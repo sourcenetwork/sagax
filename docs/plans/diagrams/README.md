@@ -86,3 +86,11 @@ What each phase ships and the gate it must pass.
 Source: [09-phases.mermaid](09-phases.mermaid)
 
 ![Phases and gates](09-phases.png)
+
+## 10. What a .sgax file is
+
+The cache directory is a row of `.sgax` files. One file holds many compiled queries.
+
+Source: [10-sgax-file.mermaid](10-sgax-file.mermaid)
+
+![What a .sgax file is](10-sgax-file.png)

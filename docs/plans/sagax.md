@@ -30,7 +30,33 @@ Diagrams: [diagrams/](diagrams/README.md). Status table: [STATUS.md](STATUS.md).
 - Scale: a pipeline holds one page of input. Operators that must keep rows (sort, group, join build)
   are charged to the host's memory ledger and spill through the host. Nothing scales with table size.
 
-### 0.1 Decisions
+### 0.1 How it works, in plain words
+
+1. A query arrives on a worker. The host turns it into a sagax plan. Values such as the `10` in
+   `age = 10` are not part of the plan; they travel beside it.
+2. sagax looks the plan up in one table in memory. Every worker uses the same table.
+3. What the worker does next depends on what it finds:
+   - the plan with native code: it runs that code;
+   - the plan without native code: it interprets the plan's bytecode;
+   - no plan: it makes the bytecode, runs it, and the plan is added to the table.
+4. A plan that is used enough is compiled to native code in the background. The code is written
+   into a `.sgax` file and then run straight from that file, with no copy where the platform allows
+   it (D1).
+5. After a restart the `.sgax` files are read back, so nothing is compiled a second time.
+
+A `.sgax` file is a box of fixed size that holds many compiled queries, not one. For each query it
+holds the plan, the bytecode and the native code. The cache directory is a row of these boxes, and
+when the byte cap is reached the oldest box is deleted. The rest of this plan calls one such file a
+segment.
+
+![What a .sgax file is: many compiled queries in one file of fixed size](diagrams/10-sgax-file.png)
+
+Source: [diagrams/10-sgax-file.mermaid](diagrams/10-sgax-file.mermaid).
+
+Copies: no byte is copied per row, per page or per query unless its form must change. Every copy
+that remains is listed in 2.3 with how often it happens and why.
+
+### 0.2 Decisions
 
 Decided by the operator:
 
@@ -69,6 +95,8 @@ Open, each with the choice this plan assumes until the operator says otherwise:
 | D11 | How a `.sgax` cache file is laid out: one file per segment holding records and code, or code in the `.sgax` file and records in a second file beside it | One file per segment (2.6) |
 | D12 | What a node uses from a file another node made: plan bytes only, lowered and compiled locally; or also bytecode after verification; or also native code under a shared key | Plan bytes from anyone; bytecode and native code only from the host's own files (2.6) |
 | D13 | A request the host has seen before: the host parses it and builds its plan again to look the record up, or the cache also finds a record by the request bytes the host hands it, so the host skips its own parsing and planning | The host builds the plan each time. E0 measures what parsing and planning cost in defradb.rs, and that decides |
+| D14 | Plan bytes and bytecode at start: read once from the `.sgax` file into memory, or mapped and used in place with no copy | Read once, in a job. Bytes the verifier checked can then never change, a disk error stays an error value, and no worker waits on a page the kernel dropped (2.3) |
+| D15 | The plan as the host builds it: a tree that is encoded into its key bytes on every query, or the builder writes the key bytes directly, so a hit copies and allocates nothing | The builder writes the key bytes directly (2.2) |
 
 ## 1. Problem and context
 
@@ -134,6 +162,10 @@ Source: [diagrams/01-shape.mermaid](diagrams/01-shape.mermaid).
 ### 2.2 Plan and key
 
 - The plan is a typed tree of relational operators over typed expressions.
+- The plan builder writes that tree as one byte string, in one pass, into a buffer from the worker's
+  scratch memory. Those bytes are the plan and its canonical encoding at once: no tree is built
+  beside them and nothing is encoded afterwards (D15). A node's children are written in order
+  inside it, so a tree has exactly one byte string.
 - Argument values are never part of a plan. The plan builder turns every literal into a typed
   parameter slot, and the values travel separately, into `start`. `WHERE age = 10` and
   `WHERE age = 8` are therefore the same plan, the same record and the same compiled code. The
@@ -146,11 +178,12 @@ Source: [diagrams/01-shape.mermaid](diagrams/01-shape.mermaid).
 - The plan is chosen without looking at the values: a value that matches very many rows runs the
   same plan as one that matches few. That is the price of reuse. Which index a plan uses is the
   host planner's choice when it lowers the query.
-- A type checker rejects an ill-typed plan before anything runs.
-- The canonical encoding is a deterministic byte string. Two plans have the same bytes only when they
-  are the same plan (proved in Lean, Phase 1).
-- A lookup hashes the canonical bytes with rapidhash and confirms a hit by comparing the bytes
-  themselves, so a hash collision can never select the wrong code.
+- A type checker rejects an ill-typed plan before anything runs. It runs when a plan is first seen;
+  a hit means these same bytes passed it before, under the same catalog.
+- Two plans have the same bytes only when they are the same plan (proved in Lean, Phase 1).
+- A lookup hashes the bytes in place with rapidhash and confirms a hit by comparing the bytes
+  themselves, so a hash collision can never select the wrong code. On a hit nothing is copied or
+  allocated. On a miss the bytes are copied once, into the new record.
 - The plan key is the canonical bytes plus everything that changes the bytecode: catalog version,
   layout digest, dialect digest and bytecode version. The bytecode version is the sagax release's,
   because any release may change the lowering. The key names no machine, so it means the same on
@@ -207,17 +240,26 @@ Both forms:
   the request, so the host can skip what lies outside them.
 - One plan can scan rows in one place and columns in another.
 
-Where a copy remains, and why:
+Every copy, how often, and why. The rule: no byte is copied per row, per page or per query unless
+its form must change. What is not in this table is not copied.
 
-| Step | Copy | Reason |
-|---|---|---|
-| Varint or self-describing number into a vector | Transform | The stored form is not the machine form |
-| A key the host stores compressed | One copy into the page's key buffer, by the host | regolith rebuilds every key; it cannot lend one |
-| A value the host had to build | One copy, by the host's storage engine | regolith: memtable entries, reverse scans, merge results |
-| Rows kept across pages (sort, group, join build) | Copy of kept columns, or a pinned page | A pinned regolith value keeps its whole block alive, so pinning is charged by block |
-| A column the host lends | None for values and validity; one view built per variable-length value | A view lets a comparison start without following an offset |
-| Output | Written once into the host's sink | The sink is the host's wire, row or column format |
-| Loading compiled code | None when it runs from the cache file, one otherwise | See 2.6 |
+| What | Copy | How often | Why |
+|---|---|---|---|
+| The plan as a lookup key | None: the builder writes the key bytes, hashed and compared in place (2.2) | | |
+| Argument values | None: borrowed from the host for the length of the run | | |
+| A string or bytes value in a row | None: a view into the host's bytes | | |
+| A column the host lends | None for values and validity; one view built per variable-length value | | A view lets a comparison start without following an offset |
+| Varint or self-describing number into a vector | Transform | Per value read | The stored form is not the machine form |
+| A key the host stores compressed | One copy into the page's key buffer, by the host | Per row | regolith rebuilds every key; it cannot lend one (D7) |
+| A value the host had to build | One copy, by the host's storage engine | Per such value | regolith: memtable entries, reverse scans, merge results (D7) |
+| Rows kept across pages (sort, group, join build) | Copy of kept columns, or a pinned page | Per kept row | A pinned regolith value keeps its whole block alive, so pinning is charged by block |
+| Output | sagax hands the sink views. The sink writes each value once into its buffer, or keeps the page and sends the bytes by reference | Per output value | The sink is the host's wire, row or column format |
+| A new plan's key bytes | One copy into its record | Once per plan | The scratch buffer is reused by the next query |
+| Compiled code and its record | One write into the `.sgax` file | Once per compiled plan, in a job | Keeping bytes across a restart means writing them |
+| Native code, run from the `.sgax` file | None: the file's pages are mapped | | |
+| Native code, copied mode | One copy into executable memory | Once per plan per process start, in a job | Only where running from the file is not proven (D1) |
+| Plan bytes and bytecode at start | One read from the `.sgax` file into memory | Once per plan per process start, in a job | Bytes the verifier checked must never change after the check, and a mapped page the kernel dropped would make a worker wait for the disk (D14) |
+| Eviction | Code and records still in use are written into the newest file | Once per eviction, in a job | It frees the oldest file |
 
 ### 2.4 Pipelines and the effect protocol
 
@@ -548,6 +590,8 @@ while engine.run_job() {}
 ```
 
 - The snippet shows the shape; exact signatures are settled in Phase 1.
+- The host builds `plan` with a builder it takes from its `Workspace`, so the plan's bytes sit in
+  that worker's scratch memory (2.2). `params` is borrowed, never copied.
 - `prepare` returns a handle to a record. A record carries a flag, set and cleared by jobs, that says
   it is in the index. `start` on a handle whose record is not in the index (a miss whose add job has
   not run, a later duplicate, a record a trim removed) looks the plan up once more, takes the shared
@@ -696,7 +740,7 @@ How it goes in without breaking anything:
 | Crash resistance of the cache | ok, by the recovery rule and fault injection | caveat: recent entries can be lost in a crash | ok | Phase 4 |
 | Byte cap | ok, allocated bytes counted | caveat: usable capacity is the cap minus one segment | ok | Phase 4 |
 | Running code from the file | caveat: checked locally on Linux x86_64 only | caveat: per platform, off until E2 proves it | ok | E2, copied baseline |
-| Zero-copy | caveat: sagax makes three required copies; the host's storage engine adds a key copy and, for some values, one more (2.3) | ok, stated | ok | Count allocations per row in benches |
+| Zero-copy | caveat: per row, a number is decoded and the host's storage engine copies the key and some values; every other copy is once per plan, in a job (2.3) | ok, every copy is listed | ok | Count copies and allocations per row and per query in benches; a count above the table of 2.3 is a defect |
 | Thread-per-core embedding | ok, by construction: workers touch memory only and never write the index | caveat: loading code interrupts every core; a dropped code page is read back on a worker | ok | Thread-recording test layer, E2 |
 | Blocking operators | not-yet | ok | ok, by ledger and spill | Phase 6 |
 | No-JIT targets | ok, interpreter only | ok: no persisted code there | ok | Stated in STATUS.md |
@@ -924,4 +968,9 @@ See [STATUS.md](STATUS.md).
   everywhere and a tag on native code (2.2). What a node uses from another node's file is D12.
   defradb.rs's surfaces were read: one integration point, identity kept out of plans, one engine
   per database (D10, 2.10). An application on defradb.rs was read: its requests have fixed shapes
-  with every value a variable, which raised D13.
+  with every value a variable, which raised D13. The index footer of a sealed segment is gone; one
+  scan from the back reads every segment.
+- 2026-12-01: the operator stressed zero-copy everywhere and asked for a plain overview. Added: the
+  overview (0.1) with a diagram of a `.sgax` file; the table of every copy with how often it happens
+  (2.3). The plan builder now writes the key bytes directly, so a hit copies and allocates nothing
+  (D15). Plan bytes and bytecode are still read once at start, for the reasons in D14.

@@ -5,7 +5,7 @@ Legend: done | partial | not-started.
 
 | Phase / workstream | Status | Done | Remaining |
 |---|---|---|---|
-| Plan approval | not-started | Plan written and checked three times against source (defradb.rs, regolith 0.2.5, kovan, cranelift-codegen 0.137.2). One query cache shared by every worker, thread-per-core embedding, index written by jobs only, rows and columns as equal input forms, `.sgax` files, ephyra property tests, nine rendered diagrams | Operator approval; open decisions D1 to D13 |
+| Plan approval | not-started | Plan written and checked three times against source (defradb.rs, regolith 0.2.5, kovan, cranelift-codegen 0.137.2). One query cache shared by every worker, thread-per-core embedding, index written by jobs only, rows and columns as equal input forms, `.sgax` files, every copy listed, ephyra property tests, ten rendered diagrams | Operator approval; open decisions D1 to D15 |
 | Phase 0 (de-risk, E0 to E6) | not-started | One small local check that code can run from a file (Linux x86_64, tmpfs and btrfs). It is not E2 | All seven experiments |
 | Phase 1: plan, types, key, dialect, reference evaluator | not-started | | All |
 | Phase 2: layouts, row pages, column batches, views, vectors | not-started | | All |

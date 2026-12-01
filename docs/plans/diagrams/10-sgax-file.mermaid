@@ -1,0 +1,30 @@
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TB
+    subgraph DIR["The cache directory: a row of .sgax files, never above the byte cap"]
+        direction LR
+        F1["000001.sgax<br/>the oldest:<br/>deleted first when<br/>the cap is reached"]
+        F2["000002.sgax<br/>full"]
+        F3["000003.sgax<br/>the newest:<br/>being filled"]
+        F1 ~~~ F2 ~~~ F3
+    end
+
+    subgraph FILE["Inside one .sgax file: many compiled queries, one fixed size"]
+        direction LR
+        CODE["Native code<br/>of query A, B, C ...<br/>Fills from the front.<br/>Workers run it straight<br/>from the file, with no copy,<br/>where the platform allows"]
+        FREE["Free space<br/>The file is full when<br/>the two sides meet"]
+        REC["Records, one per query:<br/>its plan, its bytecode,<br/>where its code is.<br/>Fill from the back.<br/>Read once at start,<br/>to fill the table in memory"]
+        CODE ~~~ FREE ~~~ REC
+    end
+
+    DIR -->|"one file, opened up"| FILE
+
+    classDef disk fill:#e8e8e8,stroke:#666666,color:#000
+    classDef native fill:#f8d7da,stroke:#b02a37,color:#000
+    classDef note fill:#ffffff,stroke:#999999,color:#000
+
+    class F1,F2,F3,REC disk
+    class CODE native
+    class FREE note
+
+    style DIR fill:#fafafa,stroke:#999999,color:#000
+    style FILE fill:#fafafa,stroke:#999999,color:#000

@@ -40,6 +40,7 @@ Decided by the operator:
 | Concurrency substrate | kovan |
 | Threading | Thread-per-core, easily embedded |
 | Compiled-query storage | Exactly one query cache per process, shared by every worker; no per-worker cache |
+| Plan reuse | Queries that differ only in argument values share one plan, one record and one compiled code |
 | Cache | On disk, crash resistant, byte cap configured through the builder, files evicted |
 | Copies | Zero-copy wherever a copy is not a required transformation |
 | Property tests | ephyra, in a `pbt/` workspace as pinc has |
@@ -122,8 +123,19 @@ Source: [diagrams/01-shape.mermaid](diagrams/01-shape.mermaid).
 
 ### 2.2 Plan and key
 
-- The plan is a typed tree of relational operators over typed expressions. Literals are parameters,
-  so one plan serves every binding of its values.
+- The plan is a typed tree of relational operators over typed expressions.
+- Argument values are never part of a plan. The plan builder turns every literal into a typed
+  parameter slot, and the values travel separately, into `start`. `WHERE age = 10` and
+  `WHERE age = 8` are therefore the same plan, the same record and the same compiled code. The
+  builder has no way to put a value into a plan, so a host cannot lose reuse by forgetting to mark
+  a literal.
+- A list (`IN (...)`) is one parameter of list type, so its length does not change the plan. A limit
+  and an offset are parameters too.
+- What does make a different plan: a different shape (collections, fields, operators, sort order) or
+  a different argument type (an integer against a float).
+- The plan is chosen without looking at the values: a value that matches very many rows runs the
+  same plan as one that matches few. That is the price of reuse. Which index a plan uses is the
+  host planner's choice when it lowers the query.
 - A type checker rejects an ill-typed plan before anything runs.
 - The canonical encoding is a deterministic byte string. Two plans have the same bytes only when they
   are the same plan (proved in Lean, Phase 1).
@@ -695,6 +707,8 @@ Source: [diagrams/09-phases.mermaid](diagrams/09-phases.mermaid).
 - One cache: many threads prepare the same plan at once. The index must end with exactly one record
   for it, every prepare after the add job has run must return that record, and exactly one compile
   must be requested.
+- Plan reuse: the same query shape prepared with different argument values, from any worker, must
+  find the same record, run the same code and request no second compile.
 - Platforms in CI: Linux x86_64 and aarch64, macOS arm64, `wasm32-unknown-unknown` (interpreter
   only), and an iOS build check.
 - Performance: every change that can move a number ships before-and-after results from a script in
@@ -729,7 +743,7 @@ Areas, by the phase that adds them:
 
 | File | Property | Phase |
 |---|---|---|
-| `plan_key.rs` | Encode then decode gives the plan back; two different plans never share bytes; the checker accepts every generated well-typed plan and rejects each single-edit ill-typed one | 1 |
+| `plan_key.rs` | Encode then decode gives the plan back; two different plans never share bytes; the same query shape built with different argument values, list lengths, limits and offsets always gives the same bytes; the checker accepts every generated well-typed plan and rejects each single-edit ill-typed one | 1 |
 | `layout.rs` | The layout decoder equals the reference decoder on valid rows; on mangled rows it never reads outside the row and sends the row to the fallback | 2 |
 | `bytecode.rs` | Every lowered plan passes the verifier; mangled bytecode is rejected or runs within its buffers | 3 |
 | `interpreter.rs` | The interpreter equals the reference evaluator on generated plans and data | 3 |
@@ -783,3 +797,5 @@ See [STATUS.md](STATUS.md).
   mapping alive; copied code is charged to the ledger; a failed write does not lead to repeated
   compiles; a catalog change makes every cached plan a miss. Diagrams redrawn for readability, nine
   now, and shown in this plan as images.
+- 2026-12-01: the operator required that queries differing only in argument values share one plan.
+  It was the design already (2.2); it is now a decision, spelled out there, and tested (6, 6.1).

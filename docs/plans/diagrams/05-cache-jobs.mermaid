@@ -1,0 +1,52 @@
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TB
+    subgraph ADD["Job: add a plan"]
+        direction TB
+        A1["Take a record<br/>a worker lowered"]
+        A2["Plan already in the index?<br/>The first record stays"]
+        A3["Otherwise add it.<br/>Every worker finds it now"]
+        A1 --> A2 --> A3
+    end
+
+    subgraph EVICT["Job: evict the oldest segment"]
+        direction TB
+        E1["Rewrite records used lately<br/>into the new segment"]
+        E2["Clear the native slot<br/>of the rest"]
+        E3["Unlink the files"]
+        E4["Release the mapping once<br/>no kernel is inside"]
+        E1 --> E2 --> E3 --> E4
+    end
+
+    subgraph START["At start: read the cache back"]
+        direction TB
+        S1["Take the directory lock"]
+        S2["Read the data files.<br/>Stop at the first failing digest"]
+        S3["Fill the index, newest first,<br/>up to the memory bound"]
+        S4["Check a record's code digest<br/>before its first run"]
+        S1 --> S2 --> S3 --> S4
+    end
+
+    subgraph WRITE["Job: write a batch of compiled code"]
+        direction TB
+        W1["Take a batch of<br/>compiled kernels"]
+        W2["Write code into whole pages,<br/>each page once"]
+        W3["Append the records"]
+        W4["Wait for writeback.<br/>A failure retires the segment"]
+        W5["Load: map from the file,<br/>or copy"]
+        W6["Set each record's<br/>native slot"]
+        W1 --> W2 --> W3 --> W4 --> W5 --> W6
+    end
+
+    ADD ~~~ EVICT
+    START ~~~ WRITE
+
+    classDef job fill:#fff3cd,stroke:#b8860b,color:#000
+    classDef check fill:#e6d9f5,stroke:#6a3fa0,color:#000
+
+    class A1,A3,W1,W2,W3,W5,W6,E1,E2,E3,E4,S1,S3 job
+    class A2,W4,S2,S4 check
+
+    style ADD fill:#fafafa,stroke:#999999,color:#000
+    style WRITE fill:#fafafa,stroke:#999999,color:#000
+    style EVICT fill:#fafafa,stroke:#999999,color:#000
+    style START fill:#fafafa,stroke:#999999,color:#000

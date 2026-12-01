@@ -1,0 +1,53 @@
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TB
+    subgraph GIVES["1. The host plugs in seven things"]
+        direction TB
+        subgraph ROWA[" "]
+            direction LR
+            FE["Frontend<br/>its query, lowered<br/>to a sagax plan"]
+            CAT["Catalog<br/>types, fields,<br/>indexes"]
+            LAY["Layout<br/>how stored<br/>bytes decode"]
+            DIA["Dialect<br/>functions, nulls,<br/>ordering, errors"]
+            FE ~~~ CAT ~~~ LAY ~~~ DIA
+        end
+        subgraph ROWB[" "]
+            direction LR
+            STP["Steps<br/>pages, lookups,<br/>host steps, spill"]
+            JOB["Jobs<br/>a place where<br/>work may block"]
+            LED["Ledger<br/>memory<br/>grants"]
+            STP ~~~ JOB ~~~ LED
+        end
+        ROWA ~~~ ROWB
+    end
+
+    subgraph SAGAX["2. sagax runs the plan. It has no thread, no runtime and no I/O of its own"]
+        direction LR
+        PLAN["Typed plan<br/>checked, then turned<br/>into a cache key"]
+        CACHE[("One query cache<br/>per process<br/>a record per plan")]
+        INT["Interpreter<br/>every target"]
+        JIT["Cranelift code<br/>native targets"]
+        PLAN -->|"look up"| CACHE
+        CACHE -->|"bytecode"| INT
+        CACHE -->|"native code, when ready"| JIT
+    end
+
+    OUT["3. Rows are written once into the host's sink"]
+
+    GIVES --> SAGAX --> OUT
+
+    classDef host fill:#e8e8e8,stroke:#666666,color:#000
+    classDef worker fill:#d8f0d8,stroke:#2e7d32,color:#000
+    classDef job fill:#fff3cd,stroke:#b8860b,color:#000
+    classDef store fill:#d6e6f8,stroke:#1565c0,color:#000
+    classDef native fill:#f8d7da,stroke:#b02a37,color:#000
+
+    class FE,CAT,LAY,DIA,STP,LED,OUT host
+    class JOB job
+    class PLAN,INT worker
+    class JIT native
+    class CACHE store
+
+    style GIVES fill:#fafafa,stroke:#999999,color:#000
+    style ROWA fill:none,stroke:none
+    style ROWB fill:none,stroke:none
+    style SAGAX fill:#fafafa,stroke:#999999,color:#000

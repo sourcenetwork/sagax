@@ -1,0 +1,58 @@
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TB
+    subgraph V1["Results"]
+        direction LR
+        T1["ephyra generates plans and data.<br/>The reference evaluator, the interpreter<br/>and Cranelift all run them"]
+        M1["Must hold:<br/>all three give the same answer"]
+        T1 --- M1
+    end
+
+    subgraph V2["Cache on disk"]
+        direction LR
+        T2["Writes are torn, zeroed, reordered<br/>and flipped. The writer is killed<br/>at every step"]
+        M2["Must hold: a record that fails its digest<br/>is never loaded, and the directory<br/>never exceeds the cap"]
+        T2 --- M2
+    end
+
+    subgraph V3["One cache"]
+        direction LR
+        T3["Many threads prepare<br/>the same plan at once"]
+        M3["Must hold: one record in the index,<br/>one compile"]
+        T3 --- M3
+    end
+
+    subgraph V4["Thread-per-core"]
+        direction LR
+        T4["Pinned workers. The test layers record<br/>which thread makes each call"]
+        M4["Must hold: no file call, mapping call<br/>or index write from a worker"]
+        T4 --- M4
+    end
+
+    subgraph V5["Proofs"]
+        direction LR
+        T5["TLA+ model of every protocol,<br/>each with a planted bug it must catch"]
+        M5["Lean proof of every encoding<br/>and data structure"]
+        T5 --- M5
+    end
+
+    subgraph V6["In production"]
+        direction LR
+        T6["Shadow mode: both tiers run<br/>the same sampled pages"]
+        M6["A mismatch turns that kernel off<br/>and is reported"]
+        T6 --- M6
+    end
+
+    V1 ~~~ V2 ~~~ V3 ~~~ V4 ~~~ V5 ~~~ V6
+
+    classDef test fill:#fff3cd,stroke:#b8860b,color:#000
+    classDef check fill:#e6d9f5,stroke:#6a3fa0,color:#000
+
+    class T1,T2,T3,T4,T5,T6 test
+    class M1,M2,M3,M4,M5,M6 check
+
+    style V1 fill:#fafafa,stroke:#999999,color:#000
+    style V2 fill:#fafafa,stroke:#999999,color:#000
+    style V3 fill:#fafafa,stroke:#999999,color:#000
+    style V4 fill:#fafafa,stroke:#999999,color:#000
+    style V5 fill:#fafafa,stroke:#999999,color:#000
+    style V6 fill:#fafafa,stroke:#999999,color:#000

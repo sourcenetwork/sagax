@@ -1,0 +1,41 @@
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TB
+    subgraph MEM["In memory: one index for the whole process"]
+        direction LR
+        IDX["Index<br/>cache key to record.<br/>Workers look plans up,<br/>jobs add and remove them"]
+        REC["Record, one per plan<br/>key bytes, bytecode,<br/>counters"]
+        SLOT["Native slot<br/>empty until the code<br/>is loaded"]
+        IDX --> REC --> SLOT
+    end
+
+    subgraph DIR["On disk: one directory, never above the byte cap"]
+        direction TB
+        subgraph ROWA[" "]
+            direction LR
+            CODE["Newest segment: code file<br/>fixed size, fully allocated,<br/>machine code only"]
+            DATA["Newest segment: data file<br/>append-only records,<br/>each with its digests"]
+            CODE ~~~ DATA
+        end
+        subgraph ROWB[" "]
+            direction LR
+            OLD["Older segments<br/>the oldest is<br/>evicted first"]
+            LOCK["Lock file<br/>one process owns<br/>the directory"]
+            OLD ~~~ LOCK
+        end
+        ROWA ~~~ ROWB
+    end
+
+    MEM -->|"a native slot points into a code file"| DIR
+
+    classDef store fill:#d6e6f8,stroke:#1565c0,color:#000
+    classDef disk fill:#e8e8e8,stroke:#666666,color:#000
+    classDef native fill:#f8d7da,stroke:#b02a37,color:#000
+
+    class IDX,REC store
+    class SLOT,CODE native
+    class DATA,OLD,LOCK disk
+
+    style MEM fill:#fafafa,stroke:#999999,color:#000
+    style DIR fill:#fafafa,stroke:#999999,color:#000
+    style ROWA fill:none,stroke:none
+    style ROWB fill:none,stroke:none

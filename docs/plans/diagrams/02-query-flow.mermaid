@@ -1,0 +1,41 @@
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TB
+    subgraph WORKER["On the worker that received the query: memory only, never waits"]
+        direction TB
+        Q["1. A query arrives on any worker.<br/>The host lowers it to a sagax plan"]
+        P["2. prepare: look the plan up in the one query cache.<br/>Found: the shared record.<br/>Not found: lower it to bytecode here"]
+        R["3. resume: run one page.<br/>Native code if the record has it,<br/>the interpreter if not"]
+        S["4. Not finished: a step goes back to the host<br/>(needs a page, needs keys, host step, yield).<br/>The host fulfils it and calls resume again"]
+        D["5. Finished: the rows are<br/>in the host's sink"]
+        Q --> P --> R
+        R --> S
+        S -->|"again"| R
+        R -->|"done"| D
+    end
+
+    subgraph JOBS["In jobs, run by the host where work may block"]
+        direction TB
+        A["New plan: add its record to the cache.<br/>If the plan is there already,<br/>the first record stays"]
+        C["Hot plan: compile it with Cranelift.<br/>Asked once per plan, when interpreting<br/>costs more than compiling"]
+        G["Check: no relocation, no trap site.<br/>If it fails, the plan stays interpreted"]
+        W["Write code and record to disk,<br/>wait for writeback"]
+        L["Load the code, set the native slot.<br/>Every worker uses it<br/>from its next step"]
+        C --> G --> W --> L
+    end
+
+    WORKER -.->|"queues work, never waits for it"| JOBS
+
+    classDef host fill:#e8e8e8,stroke:#666666,color:#000
+    classDef worker fill:#d8f0d8,stroke:#2e7d32,color:#000
+    classDef job fill:#fff3cd,stroke:#b8860b,color:#000
+    classDef store fill:#d6e6f8,stroke:#1565c0,color:#000
+    classDef check fill:#e6d9f5,stroke:#6a3fa0,color:#000
+
+    class Q,D host
+    class R,S worker
+    class P store
+    class A,C,W,L job
+    class G check
+
+    style WORKER fill:#fafafa,stroke:#999999,color:#000
+    style JOBS fill:#fafafa,stroke:#999999,color:#000

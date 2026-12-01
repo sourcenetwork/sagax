@@ -1,0 +1,33 @@
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TB
+    REQ["Network edge, on cores of its own<br/>each request is routed to one worker<br/>and stays on it: no task stealing"]
+
+    W0["Worker 0, pinned to its core<br/>prepare, start, resume:<br/>memory only, never waits.<br/>Its own Workspace:<br/>scratch memory, no plans"]
+    W1["Worker 1, pinned to its core<br/>prepare, start, resume:<br/>memory only, never waits.<br/>Its own Workspace:<br/>scratch memory, no plans"]
+    WN["Worker N, pinned to its core<br/>prepare, start, resume:<br/>memory only, never waits.<br/>Its own Workspace:<br/>scratch memory, no plans"]
+
+    IDX[("Engine: exactly one per process.<br/>The one query cache.<br/>Every worker looks plans up in it,<br/>jobs add and remove them")]
+
+    JB["Host blocking pool, off the workers<br/>engine.run_job():<br/>add a record, compile, write a batch,<br/>evict, release a mapping"]
+
+    DISK[("One cache directory<br/>segment files under<br/>the byte cap")]
+
+    REQ --> W0
+    REQ --> W1
+    REQ --> WN
+    W0 --> IDX
+    W1 --> IDX
+    WN --> IDX
+    IDX -.->|"work queued,<br/>host nudged"| JB
+    JB -->|"adds records,<br/>sets native slots"| IDX
+    JB <-->|"reads and writes"| DISK
+
+    classDef host fill:#e8e8e8,stroke:#666666,color:#000
+    classDef worker fill:#d8f0d8,stroke:#2e7d32,color:#000
+    classDef job fill:#fff3cd,stroke:#b8860b,color:#000
+    classDef store fill:#d6e6f8,stroke:#1565c0,color:#000
+
+    class REQ host
+    class W0,W1,WN worker
+    class JB job
+    class IDX,DISK store

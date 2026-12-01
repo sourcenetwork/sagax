@@ -1,0 +1,65 @@
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TB
+    subgraph R1["1. New plan"]
+        direction LR
+        S1["A worker lowers it to bytecode<br/>and runs it interpreted"]
+        N1["A job adds the record to the index.<br/>From then on every worker shares it"]
+        S1 --- N1
+    end
+
+    subgraph R2["2. Interpreted"]
+        direction LR
+        S2["The record is shared.<br/>Its native slot is empty"]
+        N2["It asks for native code once, when<br/>interpreting costs more than compiling"]
+        S2 --- N2
+    end
+
+    subgraph R3["3. Compiled, in a job"]
+        direction LR
+        S3["Cranelift produces the kernel"]
+        N3["Relocation or trap site found:<br/>discarded, the plan stays at step 2"]
+        S3 --- N3
+    end
+
+    subgraph R4["4. Written, in a job"]
+        direction LR
+        S4["Code and record are on disk.<br/>Writeback has finished"]
+        N4["Writeback failed: the segment is retired,<br/>the plan stays at step 2"]
+        S4 --- N4
+    end
+
+    subgraph R5["5. Native"]
+        direction LR
+        S5["The native slot is set.<br/>Every worker runs the code"]
+        N5["Segment evicted: a record used lately is<br/>rewritten and stays native.<br/>Any other goes back to step 2"]
+        S5 --- N5
+    end
+
+    subgraph R6["After a restart"]
+        direction LR
+        S6["Records whose digest passes<br/>are back in the index"]
+        N6["A job checks the code digest before<br/>the first run. Code that fails<br/>is never executed"]
+        S6 --- N6
+    end
+
+    R1 --> R2 --> R3 --> R4 --> R5
+    R5 ~~~ R6
+
+    classDef worker fill:#d8f0d8,stroke:#2e7d32,color:#000
+    classDef job fill:#fff3cd,stroke:#b8860b,color:#000
+    classDef disk fill:#e8e8e8,stroke:#666666,color:#000
+    classDef native fill:#f8d7da,stroke:#b02a37,color:#000
+    classDef check fill:#e6d9f5,stroke:#6a3fa0,color:#000
+
+    class S1,S2 worker
+    class S3 job
+    class S4,S6 disk
+    class S5 native
+    class N1,N2,N3,N4,N5,N6 check
+
+    style R1 fill:#fafafa,stroke:#999999,color:#000
+    style R2 fill:#fafafa,stroke:#999999,color:#000
+    style R3 fill:#fafafa,stroke:#999999,color:#000
+    style R4 fill:#fafafa,stroke:#999999,color:#000
+    style R5 fill:#fafafa,stroke:#999999,color:#000
+    style R6 fill:#fafafa,stroke:#999999,color:#000

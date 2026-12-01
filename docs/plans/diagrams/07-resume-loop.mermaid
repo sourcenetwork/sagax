@@ -1,0 +1,33 @@
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TB
+    A["1. The query task calls<br/>run.resume(input, budget)"]
+    B["2. sagax runs one page at most,<br/>or until the budget is spent.<br/>Memory only: it never waits"]
+    C{{"3. sagax returns one Step"}}
+
+    subgraph HOST["4. The host does what the Step asks, then goes back to 1"]
+        direction LR
+        P["NeedPage or NeedKeys<br/>read from storage, awaited.<br/>The keys and values are lent"]
+        H["Host<br/>decrypt, run a lens,<br/>or spill"]
+        Y["Yield<br/>flush the sink, let the other<br/>tasks on this core run"]
+        P ~~~ H ~~~ Y
+    end
+
+    D["5. Done<br/>the rows are in the host's sink"]
+    X["Cancel or deadline: the host stops calling resume and drops the run.<br/>No sagax code is running then, so that is always safe"]
+
+    A --> B --> C
+    C -->|"any other Step"| HOST
+    C -->|"Done"| D
+    HOST ~~~ X
+
+    classDef host fill:#e8e8e8,stroke:#666666,color:#000
+    classDef worker fill:#d8f0d8,stroke:#2e7d32,color:#000
+    classDef check fill:#e6d9f5,stroke:#6a3fa0,color:#000
+    classDef note fill:#ffffff,stroke:#999999,color:#000
+
+    class A,P,H,Y,D host
+    class B worker
+    class C check
+    class X note
+
+    style HOST fill:#fafafa,stroke:#999999,color:#000

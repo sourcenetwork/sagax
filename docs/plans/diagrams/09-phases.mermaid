@@ -1,0 +1,107 @@
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TB
+    AP{{"The operator approves the plan"}}
+
+    subgraph PH0["Phase 0: measure before building. A failed experiment changes the plan"]
+        direction TB
+        subgraph ROWA[" "]
+            direction LR
+            E0["E0<br/>profile today's<br/>engine"]
+            E1["E1<br/>code with no<br/>relocation, no trap"]
+            E2["E2<br/>run code from<br/>the cache file"]
+            E3["E3<br/>damaged pages<br/>against recovery"]
+            E0 ~~~ E1 ~~~ E2 ~~~ E3
+        end
+        subgraph ROWB[" "]
+            direction LR
+            E4["E4<br/>lowering time, compile<br/>time and code size"]
+            E5["E5<br/>vectorized filter<br/>against today's"]
+            E6["E6<br/>filling a page<br/>from regolith"]
+            E4 ~~~ E5 ~~~ E6
+        end
+        ROWA ~~~ ROWB
+    end
+
+    subgraph PH1["Phase 1"]
+        direction LR
+        S1["Ships: plan, types, type checker,<br/>canonical encoding, dialect interface,<br/>reference evaluator"]
+        G1["Gate: Lean proof of the encoding.<br/>pbt: plan_key"]
+        S1 --- G1
+    end
+
+    subgraph PH2["Phase 2"]
+        direction LR
+        S2["Ships: layout descriptions,<br/>reference decoder, pages, views, vectors"]
+        G2["Gate: Lean round-trip per primitive.<br/>pbt: layout"]
+        S2 --- G2
+    end
+
+    subgraph PH3["Phase 3"]
+        direction LR
+        S3["Ships: bytecode, verifier, interpreter,<br/>effect driver, streaming operators,<br/>Engine, Workspace, job queue,<br/>the query cache in memory"]
+        G3["Gate: TLA+ driver and find or add.<br/>No file call, mapping call or index write<br/>on a worker. Throughput at 1, 4, 16, 64.<br/>pbt: bytecode, interpreter, driver, cache_find"]
+        S3 --- G3
+    end
+
+    subgraph PH4["Phase 4"]
+        direction LR
+        S4["Ships: the cache on disk.<br/>Segments, records, write path, recovery,<br/>eviction, both bounds, both load modes"]
+        G4["Gate: TLA+ write, load, evict, release,<br/>recover. Fault injection.<br/>pbt: cache_model, cache_crash"]
+        S4 --- G4
+    end
+
+    subgraph PH5["Phase 5"]
+        direction LR
+        S5["Ships: Cranelift tier.<br/>Lowering, guards, relocation and trap check,<br/>compile jobs, tier switch"]
+        G5["Gate: three executors agree.<br/>A kernel class ships only where it is faster.<br/>pbt: native, driver"]
+        S5 --- G5
+    end
+
+    subgraph PH6["Phase 6"]
+        direction LR
+        S6["Ships: sort, group by, hash join<br/>in both tiers, with host spill"]
+        G6["Gate: TLA+ spill, Lean merge laws.<br/>Memory never above the grant.<br/>pbt: spill"]
+        S6 --- G6
+    end
+
+    subgraph PH7["Phase 7"]
+        direction LR
+        S7["Ships: hardening and 0.1.<br/>Shadow mode, metrics, documentation"]
+        G7["Gate: API review.<br/>Property-test coverage work"]
+        S7 --- G7
+    end
+
+    subgraph PH8["Phase 8: in defradb.rs, with its own design package"]
+        direction LR
+        S8["Ships: the integration.<br/>One typed plan, a page per await,<br/>batched point reads, the engine switch"]
+        G8["Gate: the testo corpus agrees<br/>under both engines"]
+        S8 --- G8
+    end
+
+    AP --> PH0 --> PH1 --> PH2 --> PH3 --> PH4 --> PH5 --> PH6 --> PH7 --> PH8
+
+    classDef ask fill:#e8e8e8,stroke:#666666,color:#000
+    classDef exp fill:#fff3cd,stroke:#b8860b,color:#000
+    classDef worker fill:#d8f0d8,stroke:#2e7d32,color:#000
+    classDef store fill:#d6e6f8,stroke:#1565c0,color:#000
+    classDef native fill:#f8d7da,stroke:#b02a37,color:#000
+    classDef check fill:#e6d9f5,stroke:#6a3fa0,color:#000
+
+    class AP,S8 ask
+    class E0,E1,E2,E3,E4,E5,E6 exp
+    class S1,S2,S3,S6,S7 worker
+    class S4 store
+    class S5 native
+    class G1,G2,G3,G4,G5,G6,G7,G8 check
+
+    style PH0 fill:#fafafa,stroke:#999999,color:#000
+    style ROWA fill:none,stroke:none
+    style ROWB fill:none,stroke:none
+    style PH1 fill:#fafafa,stroke:#999999,color:#000
+    style PH2 fill:#fafafa,stroke:#999999,color:#000
+    style PH3 fill:#fafafa,stroke:#999999,color:#000
+    style PH4 fill:#fafafa,stroke:#999999,color:#000
+    style PH5 fill:#fafafa,stroke:#999999,color:#000
+    style PH6 fill:#fafafa,stroke:#999999,color:#000
+    style PH7 fill:#fafafa,stroke:#999999,color:#000
+    style PH8 fill:#fafafa,stroke:#999999,color:#000

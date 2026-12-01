@@ -1,9 +1,11 @@
 # Plan: sagax, a pluggable query compilation engine
 
 > Status: PLAN ONLY
-> Source research: none, operator-directed. Evidence is a code read of defradb.rs (8fb0b5e71),
-> afterburner (98a39d2), kovan (7355dc8), regolith 0.2.5 and cranelift-codegen 0.137.2, plus one small
-> local check of mapped execution, all on 2026-12-01. No performance number is measured.
+> Source research: [query-compilation-2026-12](../papers/query-compilation-2026-12/JUDGEMENT.md)
+> for sections 2.12 to 2.14; the rest is operator-directed. Evidence is a code read of defradb.rs
+> (8fb0b5e71), afterburner (98a39d2), kovan (7355dc8), regolith 0.2.5 and cranelift-codegen 0.137.2,
+> plus one small local check of mapped execution, all on 2026-12-01. No performance number is
+> measured.
 > No product code until this plan is approved.
 
 Diagrams: [diagrams/](diagrams/README.md). Status table: [STATUS.md](STATUS.md).
@@ -24,6 +26,13 @@ Diagrams: [diagrams/](diagrams/README.md). Status table: [STATUS.md](STATUS.md).
   The same file format can later be shipped with an application or shared between nodes.
 - Row stores and column stores are both served: rows are decoded by a declared layout that sagax
   compiles, columns are lent as they are.
+- Speed comes from work not done (one plan per query shape, only the fields a query reads are
+  decoded), then from SIMD primitives both tiers share, then from native code for what an
+  interpreter does badly (2.12).
+- Every target defradb.rs builds is covered (2.13): native code on Linux and macOS, the
+  interpreter alone on iOS and in the browser, where native code may not be generated.
+- All 52 query-like computations found in defradb.rs are mapped (2.14): 46 run on sagax, and 6
+  are writes, remote calls or callbacks that stay in the host.
 - Honesty: no speed number exists yet, so "fastest" is a gate, not a promise. Phase 0 measures before
   anything is built. What can be guaranteed is correctness and safe failure: three executors must
   agree on every plan, and every assumption in this plan has a fallback that is already proven (3.1).
@@ -97,6 +106,8 @@ Open, each with the choice this plan assumes until the operator says otherwise:
 | D13 | A request the host has seen before: the host parses it and builds its plan again to look the record up, or the cache also finds a record by the request bytes the host hands it, so the host skips its own parsing and planning | The host builds the plan each time. E0 measures what parsing and planning cost in defradb.rs, and that decides |
 | D14 | Plan bytes and bytecode at start: read once from the `.sgax` file into memory, or mapped and used in place with no copy | Read once, in a job. Bytes the verifier checked can then never change, a disk error stays an error value, and no worker waits on a page the kernel dropped (2.3) |
 | D15 | The plan as the host builds it: a tree that is encoded into its key bytes on every query, or the builder writes the key bytes directly, so a hit copies and allocates nothing | The builder writes the key bytes directly (2.2) |
+| D16 | A compiled tier in the browser: sagax writes a WebAssembly module per plan and the browser compiles it, or the interpreter is the only tier there | Interpreter only in 0.1. E8 measures one module written by hand against the interpreter; a second code generator is planned only if that pays (2.13) |
+| D17 | Build settings in defradb.rs that trade size for speed: Cranelift built for size, as today, or for speed; the sagax crate built for speed inside the size-optimized browser build, or for size like the rest | Cranelift stays as it is, because compiles are background work. The sagax crate is built for speed on every target. E4 and E8 measure both, in bytes and in time (2.12) |
 
 ## 1. Problem and context
 
@@ -175,6 +186,11 @@ Source: [diagrams/01-shape.mermaid](diagrams/01-shape.mermaid).
   and an offset are parameters too.
 - What does make a different plan: a different shape (collections, fields, operators, sort order) or
   a different argument type (an integer against a float).
+- A choice among behaviours (a sort direction, a time unit, which aggregate) is part of the shape:
+  it is written as an operator variant, never as a value. Systems that made such a choice a
+  parameter had to take it back out.
+- A value that must be prepared before it is used (a `LIKE` pattern, a long `IN` list) is prepared
+  once per run, in `start`. It is never prepared per row and never written into the plan.
 - The plan is chosen without looking at the values: a value that matches very many rows runs the
   same plan as one that matches few. That is the price of reuse. Which index a plan uses is the
   host planner's choice when it lowers the query.
@@ -185,12 +201,17 @@ Source: [diagrams/01-shape.mermaid](diagrams/01-shape.mermaid).
   themselves, so a hash collision can never select the wrong code. On a hit nothing is copied or
   allocated. On a miss the bytes are copied once, into the new record.
 - The plan key is the canonical bytes plus everything that changes the bytecode: catalog version,
-  layout digest, dialect digest and bytecode version. The bytecode version is the sagax release's,
-  because any release may change the lowering. The key names no machine, so it means the same on
-  every target. The index and every record are keyed by it.
+  layout digest, dialect digest and bytecode version. The key names no machine, so it means the same
+  on every target. The index and every record are keyed by it.
+- The bytecode version is a number of its own, raised only by a release that changes the lowering
+  or the bytecode. CI keeps the bytecode digests of a fixed set of plans, and a digest that changes
+  while the number does not fails the build. A release that leaves the lowering alone therefore
+  keeps every record.
 - Native code carries a tag of what it was built for: helper table signature digest, sagax codegen
-  epoch, target triple, CPU feature set and page size. Code whose tag is not this process's is never
-  run; its record keeps its bytecode and is compiled again.
+  epoch, the Cranelift version and every one of its settings, target triple, CPU feature set and
+  page size. Code whose tag is not this process's is never run; its record keeps its bytecode and
+  is compiled again. The codegen epoch is guarded like the bytecode version: CI keeps the digest of
+  what sagax hands to Cranelift for the same plans.
 - The catalog version is one value for the whole catalog. Any catalog change (a new collection, a
   schema change, an index added or dropped) therefore makes every cached plan a miss: each is lowered
   and compiled again, and the old records leave with their segments. Results stay correct. Keying a
@@ -209,10 +230,12 @@ Rows (a row or document store):
 - A pipeline reads a page: an array of key and value slices the host fills. The bytes stay where the
   host holds them (for regolith, in its cached blocks) and are valid until the host releases the
   page. The layout is applied to each value and each key, not to one framed buffer.
-- Variable-length values are views: a pointer and a length into those bytes, with a short inline
-  prefix for fast comparison. They are never copied while the page is alive.
+- A variable-length value is a 16-byte view: its length, its first 4 bytes, and then either the rest
+  of a value of 12 bytes or less, or a pointer into the page. Most comparisons end at the first 4
+  bytes. Bytes behind a pointer are never copied while the page is alive.
 - Fixed-width values are decoded into typed vectors with a validity bitmap. A selection vector marks
-  surviving rows; rows are not compacted.
+  surviving rows. A chunk in which few rows survive is packed together before a costly operator
+  (2.12); a view moves as 16 bytes and its value stays where it is.
 - Stages run in this order: decode the fields the predicates need, evaluate predicates, then decode
   the output fields for surviving rows only.
 - A row the layout cannot handle (an unknown tag, a legacy encoding, a dynamic value) goes to the
@@ -247,7 +270,8 @@ its form must change. What is not in this table is not copied.
 |---|---|---|---|
 | The plan as a lookup key | None: the builder writes the key bytes, hashed and compared in place (2.2) | | |
 | Argument values | None: borrowed from the host for the length of the run | | |
-| A string or bytes value in a row | None: a view into the host's bytes | | |
+| A string or bytes value in a row | Its first bytes, 12 at most, into its 16-byte view. The rest stays in the host's bytes | Per value read | A short value is compared without touching the page; a long one by its first 4 bytes |
+| Packing a sparse chunk | The views and fixed-width values of surviving rows move inside sagax's vectors | Per packed row | A costly operator then runs on full chunks (2.12) |
 | A column the host lends | None for values and validity; one view built per variable-length value | | A view lets a comparison start without following an offset |
 | Varint or self-describing number into a vector | Transform | Per value read | The stored form is not the machine form |
 | A key the host stores compressed | One copy into the page's key buffer, by the host | Per row | regolith rebuilds every key; it cannot lend one (D7) |
@@ -277,6 +301,18 @@ its form must change. What is not in this table is not copied.
   aggregation pass) returns yield when the budget is spent.
 - Errors are values: a kernel returns an error step and the dialect turns it into the host's error.
   Helper functions are `extern "C"`, do not panic, and a panic backstop converts one into an error.
+- A source can be rows the host already holds: the document of an event, the rows a transaction
+  read. The pipeline asks for them with the same step as any page. A plan the host prepares once and
+  keeps (a subscription, a replication filter, the key extraction of an index) runs on such rows
+  with no parsing and no planning.
+- A result can be nested: a parent row holds a list of child rows (a relation, the members of a
+  group). In vectors that is a list column: offsets over child vectors. Children are asked for a
+  whole page of parents at once and arrive in pages. The sink is told where a list opens and where
+  it closes, so a parent with very many children is streamed like any other row.
+- A sink can take rows for a client, keys for an index or ids for a write. sagax writes values into
+  each the same way.
+- A run counts the rows into and out of every operator. The counts steer the choices of 2.12 and
+  are what an explain of an executed query prints.
 
 ![The resume loop: one call, one step back, the host does the work](diagrams/07-resume-loop.png)
 
@@ -287,8 +323,8 @@ Source: [diagrams/07-resume-loop.mermaid](diagrams/07-resume-loop.mermaid).
 | Tier | Where | Role |
 |---|---|---|
 | Reference evaluator | Tests only | Row at a time, no optimization. The executable specification |
-| Interpreter | Every target | Register bytecode over vectors, checked once by a verifier, then run without per-instruction checks |
-| Cranelift | Native targets | The same bytecode lowered to machine code |
+| Interpreter | Every target | Register bytecode over vectors, checked once by a verifier, then run without per-instruction checks. Its primitives are SIMD kernels chosen for the CPU (2.12) |
+| Cranelift | Native targets where the platform lets a program generate code (2.13) | Machine code for the parts of the same bytecode an interpreter does badly. It calls the same primitives (2.12) |
 
 - The state of a pipeline is defined by the bytecode, not by the tier. Both tiers are the same
   function over the same state, so a query can switch tier at any step boundary, in either direction.
@@ -297,9 +333,9 @@ Source: [diagrams/07-resume-loop.mermaid](diagrams/07-resume-loop.mermaid).
   both tiers. That is what lets a `.sgax` file made on one machine be read on another (2.6).
 - A query starts in the interpreter at once. Compilation is a job (2.9); the query switches when the
   code is ready, or a later query finds it in the cache.
-- A scalar function is one Rust function in the dialect. Both tiers call it. An inline lowering in
-  the Cranelift tier is an optimization added per function, and each one is tested against the
-  function it replaces over an edge-value set.
+- A scalar function is one Rust function in the dialect, written over whole vectors (2.12). Both
+  tiers call it. An inline lowering in the Cranelift tier is an optimization added per function,
+  and each one is tested against the function it replaces over an edge-value set.
 - Guards exist only in decode stages and typed dispatch. A failed guard sends the row to the generic
   path.
 - Generated code contains no absolute address and needs no relocation: helpers and constants are
@@ -310,7 +346,8 @@ Source: [diagrams/07-resume-loop.mermaid](diagrams/07-resume-loop.mermaid).
 - Both rules are checked on every compile, not assumed: a kernel whose compile result lists a
   relocation or a trap site is discarded, and its plan stays in the interpreter.
 - Compile policy: a plan is compiled when its interpreted work exceeds the measured cost of
-  compiling it. Both sides come from running averages, not from a constant.
+  compiling it. Both sides come from running averages, not from a constant. Work adds up across
+  the runs of a plan, in rows and in calls (2.12).
 
 What the Cranelift source says about the two rules (0.137.2, read on 2026-12-01):
 
@@ -426,7 +463,8 @@ Loading, two modes:
 - The copied mode is the proven baseline on every native target. Running from the file is enabled per
   platform only after experiment E2 proves it there, and only when the startup probe passes in the
   configured directory (a `noexec` mount, a signing rule or a security policy fails it). If executable
-  memory is refused as well, the native tier is off. The resolved mode is logged once.
+  memory is refused as well, the native tier is off. The resolved mode is logged once. What each
+  platform allows is in 2.13.
 
 Why each rule of the from-file mode exists:
 
@@ -447,7 +485,8 @@ Reading back at start:
 - The index is filled from the records that pass, newest first, until the memory bound is reached.
   A record whose plan key names another catalog, layout, dialect or bytecode version is skipped. A
   record whose code was built for another target, CPU or build keeps its bytecode and loses its
-  code. Bytecode is read from the record and passes the verifier before it is used. If two records
+  code. It had earned its compile, so it is queued to be compiled again at once, newest record
+  first, and an upgrade is not a cold start. Bytecode is read from the record and passes the verifier before it is used. If two records
   carry the same key (a plan trimmed from memory and compiled again later), the newer one is used.
   Code is not trusted yet.
 - A query that arrives before that job has finished misses, and runs in the interpreter.
@@ -597,8 +636,10 @@ while engine.run_job() {}
   not run, a later duplicate, a record a trim removed) looks the plan up once more, takes the shared
   record if there is one and queues its own again if not. A handle a host keeps for a prepared
   statement or a subscription therefore ends on the shared record and its native code.
-- sagax follows semantic versioning on the plug traits. An upgrade changes the bytecode version and
-  the codegen epoch, so a new build never runs bytecode or code an older build made.
+- sagax follows semantic versioning on the plug traits. A release that changes the lowering raises
+  the bytecode version, and one that changes code generation raises the codegen epoch, so a build
+  never runs bytecode or code made under other rules. A release that changes neither keeps the
+  whole cache (2.2).
 
 ### 2.9 Thread-per-core embedding
 
@@ -725,6 +766,227 @@ How it goes in without breaking anything:
 - Diagrams are `.mermaid` files with a rendered PNG and SVG beside each, made by
   `docs/plans/diagrams/render.sh`.
 
+### 2.12 Performance design
+
+The evidence for every choice here is in
+[the research judgement](../papers/query-compilation-2026-12/JUDGEMENT.md). None of it is a
+measurement of sagax. Each choice names the experiment that confirms it or removes it.
+
+Speed comes from three things, in this order:
+
+1. Work that is not done: one plan per query shape, only the fields a query reads are decoded, and
+   output fields are decoded for surviving rows only (2.2, 2.3).
+2. SIMD primitives, written by hand, that the interpreter and native code both call.
+3. Native code for the work an interpreter does badly.
+
+Who does which work:
+
+| Work | Interpreter | Cranelift tier |
+|---|---|---|
+| Arithmetic, comparison and selection over fixed-width vectors | A SIMD primitive | The same primitive, called |
+| Decoding a declared layout, wanted fields only | One decode primitive per chunk, driven by the list of wanted fields | Code generated for that layout and those fields |
+| A filter of several parts over strings and other variable-length values | One primitive per part, with a selection written between parts | One loop that leaves a row at its first failing part |
+| Hashing and comparing keys of several columns (group, join) | One primitive per column | One loop per key shape |
+| Sort, spill, building a join table | Rust code | The same Rust code, called |
+
+- Cranelift lowers vectors of at most 128 bits on every target, so AVX2 and AVX-512 code cannot
+  come from it. That is why wide SIMD lives in primitives and generated code calls them.
+- Native code is generated only for the rows above where the two columns differ. A class of kernel
+  ships only where it is measured faster than the interpreter (Phase 5 gate).
+
+Primitives:
+
+- A primitive is a Rust function over whole vectors with a selection. There is one set per CPU
+  tier: scalar on every target, SSE2, AVX2 and AVX-512 on x86_64, NEON on aarch64, `simd128` on
+  wasm32. It is the arrangement defradb.rs already uses for its vector distance kernels.
+- On x86_64 every tier is compiled in and one is chosen when the engine is built, into a table of
+  function pointers. Nothing is chosen per row or per call. NEON and `simd128` are fixed when
+  sagax is compiled.
+- The builder can cap the tier (`max_simd`), for a host that wants AVX-512 off. The default is the
+  widest tier the CPU reports and CI has tested. A tier no CI machine ran stays off.
+- The interpreter reaches a primitive by opcode and generated code reaches it through the context
+  table, so each is written, tested and tuned once.
+- A dialect function has the same form: whole vectors and a selection in, a vector out, so one call
+  serves a chunk. sagax ships an adapter for a host that only has a function of one value. Vector
+  distance functions (cosine, Euclidean, dot) are dialect functions of this kind.
+- Fused primitives. For the shapes that occur most (a field compared with a parameter, two fields
+  compared, one field decoded and compared), one primitive does the work of several. The lowering
+  picks it when the shape matches, and the bytecode names it, so bytecode stays the same on every
+  target. The candidates come from E0's profile; each stays only where E5 measures it faster. This
+  is what brings iOS and the browser, which get no generated code, closer to compiled speed.
+
+Vectors:
+
+- A page is worked through in chunks of at most 1,024 rows, so a chunk's vectors stay in the CPU's
+  cache. E5 sweeps 256 to 4,096 on each CPU tier.
+- Survivors of a filter are marked in a selection vector. When most rows survive, computing every
+  row and marking survivors in a bitmap can be faster. That form is added per primitive only after
+  E5 finds the crossover on that CPU tier, and it is then chosen per chunk from the share of rows
+  that survived the chunk before.
+- A chunk in which few rows survive is packed together with the following ones before a costly
+  operator (a join probe, an aggregate, a sort) sees it. The threshold starts from E5 and then
+  follows each operator's own counts.
+- The parts of a filter are reordered while it runs: the part that drops the most rows per unit of
+  cost goes first. A function's cost class is declared by the dialect; the counts are the run's
+  own. A part that can return an error is never moved, and no part moves across it, so the same
+  rows fail as in the written order.
+
+Choices from counts:
+
+- Every choice above is made from counts the run already keeps: rows into and out of each operator,
+  hits and misses of each probe. They are exact and free on every target.
+- A run keeps its counts to itself and adds them to the plan's record once, when it ends. The next
+  run starts from the record's averages. Nothing shared is written per page (2.9).
+- The answer never depends on a choice. A property test runs the same plan under every chunk size,
+  filter order, selection form and packing point and compares the results.
+- Choosing by racing several versions of one primitive against a timer is deferred (STATUS.md).
+
+Keys, hashing and sorting:
+
+- All sort keys of a row become one byte string whose plain byte order is the wanted order. The
+  dialect supplies the encoder; defradb.rs's index key encoder already is one. Rows are sorted by
+  these bytes with the standard library's sort. A long string contributes a prefix, and equal
+  prefixes are settled on the full values. Bytes compared as bytes are always a total order, so no
+  comparator can make the sort panic.
+- Top-k keeps a bounded heap over the same keys.
+- A join table is built once and then only read: rows stored together, a directory of slots, and a
+  one-byte tag per slot that is checked before a row is touched.
+- A group table uses open addressing with the hash stored beside each slot. Its rows live in pages
+  addressed by page number and offset, never by pointer, so a page can be spilled and read back as
+  it is.
+- Output order never depends on a hash. Where the host's rule is first seen, first out, groups are
+  emitted in arrival order.
+- Keyed lookups go out as one request per chunk (`NeedKeys`). E6 measures whether regolith answers
+  a sorted batch faster; if it does, sagax sorts each request and maps the answers back.
+- Probing with prefetch helps only when a table is larger than the cache and slows probes when it
+  is not. It is not in 0.1 unless Phase 6 measures a gain, and then only above a table size.
+
+One-row requests:
+
+- Vectors spread a fixed cost over many rows. With one row there is nothing to spread it over, and
+  most application requests are small: a document by id, a filter that returns a few, a
+  subscription checked against one event.
+- The fixed cost of a query is therefore gated on its own: the instructions and allocations of
+  `prepare`, `start`, one `resume` and the drop, on a hit. No allocation is allowed there; buffers
+  come from the `Workspace`. A kept plan skips `prepare`.
+- The compile policy counts calls as well as rows, so a plan that runs very often over one row
+  earns native code.
+- E7 measures a one-document request end to end, interpreted and native.
+
+Compiling:
+
+- When. A record adds up the work its plan has done across all runs, in rows and in calls. The
+  plan is compiled when the time the interpreter has spent on it passes the time compiling it is
+  expected to take. Waiting compile requests are answered hottest first.
+- Where time is read. In jobs, for the compile time of each kernel class. On native targets, from
+  the CPU's cycle counter around a sampled kernel call, which is not a system call. Budgets use no
+  clock (2.4).
+- How. Cranelift runs with its optimizer on and its backtracking register allocator, because the
+  code is compiled once and kept. Its checker of generated IR is on in tests and off in release
+  builds. E4 measures the cheaper settings per kernel class; a setting changes only on that
+  evidence.
+- There is one native tier. A faster, weaker compiler in front of it is rejected for now: the
+  interpreter already runs the plan while it waits, and the wait is paid once per plan per machine.
+- After an upgrade, a CPU change or a page-size change, a plan that had code is compiled again in
+  the background at start (2.6). An upgrade is not a cold start.
+
+Build settings of the host that bear on speed (D17):
+
+- defradb.rs builds Cranelift for size. Compiles are background jobs, so that slows the arrival of
+  native code, not a query. E4 measures by how much.
+- defradb.rs's browser build is for size throughout. The interpreter is the only tier there, so
+  this plan assumes the sagax crate is built for speed inside that build. E8 measures both, in
+  bytes and in time.
+
+What sagax cannot make faster: eight costs in the host's own read path, among them three point
+reads per scanned document, a full decode with copies, and one awaited read per id. They bound what
+any engine can gain. They are listed with their evidence in
+[the coverage annex](coverage-defradb.md), and E0 measures each one's share first.
+
+### 2.13 Platforms
+
+Every target defradb.rs builds, with what sagax runs there. The rules of each platform, with a
+source for every cell and for platforms the host does not build, are in
+[the platform matrix](../papers/query-compilation-2026-12/sources/platform-matrix.md). They come
+from documentation and source, not from runs. E2 runs them.
+
+| Target | In defradb.rs | Tiers | How code is loaded | SIMD primitives | Cache |
+|---|---|---|---|---|---|
+| Linux x86_64 | Built, tested, released | Interpreter, Cranelift | From the file once E2 proves it; copied otherwise | SSE2, AVX2, AVX-512, chosen at start | Directory |
+| Linux aarch64 | Built and released; not in pull request CI | Interpreter, Cranelift | The same | NEON | Directory |
+| macOS arm64 | Built, tested, released | Interpreter, Cranelift | Copied only: code in a file must be signed | NEON | Directory |
+| macOS x86_64 | Built and released; not tested | Interpreter, Cranelift | Copied; from the file is not verified | SSE2, AVX2, AVX-512, chosen at start | Directory |
+| iOS and its simulators | Static library, build check | Interpreter | No generated code, by platform rule | NEON; on the x86_64 simulator as on x86_64 | Memory only |
+| Browser (`wasm32-unknown-unknown`) | Built, tested in a headless browser, released | Interpreter (a compiled tier is D16) | No native code | `simd128` | Memory only |
+| Windows | One crate only | Not in 0.1 (D4) | | | |
+
+Android, musl, riscv64 and big-endian targets are not built by the host and are not planned. The
+matrix says what each would need.
+
+![Platforms: which tier runs where, and how code is loaded](diagrams/11-platforms.png)
+
+Source: [diagrams/11-platforms.mermaid](diagrams/11-platforms.mermaid).
+
+What follows from the platform rules:
+
+- The start-up test tries the exact calls each load mode will make, in the configured directory.
+  The engine runs from the file where E2 proved the platform and the test passes, copies where
+  that passes instead, and interprets where neither does. The mode and the reason are logged once.
+- The two modes fail in different places. A process under a write-or-execute policy
+  (`PR_SET_MDWE`, systemd's `MemoryDenyWriteExecute`) cannot make copied memory executable but can
+  still map code from a file. A `noexec` mount, or SELinux without the file permission, refuses
+  the file and allows the copy. Trying both is what keeps the native tier on.
+- aarch64: before any worker can run new code, the load job makes the instruction cache coherent
+  and synchronizes every core, with the calls wasmtime uses. x86_64 needs neither.
+- The page size is read at start: 4, 16 or 64 KiB on aarch64. Code fills whole pages of the running
+  system's size, and the size is in the code tag (2.2).
+- macOS: copied code takes the path wasmtime takes in the host's lens runtime. Under the Hardened
+  Runtime the host executable needs an entitlement for it, and a library cannot carry one. Without
+  it the start-up test fails and the engine interprets. Which entitlements defradb.rs's released
+  binary and an application built on it carry is not verified (E2). A path that needs only the
+  narrower entitlement is deferred (STATUS.md).
+- iOS: interpreter only, for good. The `jit` feature is off, so no code generator is in the build.
+- Browser: one thread and no directory. The cache is memory only and jobs run between tasks (2.9).
+- Where the operating system may delete cache files, a missing segment is the same as an evicted
+  one: its plans are interpreted and compiled again.
+- Every target the host builds is little-endian, and a `.sgax` file says so in its header.
+- sagax's own CI runs Linux aarch64, which the host's pull request CI does not.
+
+### 2.14 Coverage of defradb.rs
+
+A read of defradb.rs found 52 places where a query-like computation runs per row, per document or
+per event. [The coverage annex](coverage-defradb.md) maps each one, with what it costs today.
+
+| How it runs on sagax | Count | Examples |
+|---|---|---|
+| A plan, run as pipelines | 35 | Scans, index scans, filters, order, limit, cursors, grouping, aggregates, joins, commits, search, views, backfill, finding the targets of a write, export, the Postgres surface |
+| A kept plan, run on rows the host hands in | 5 | Subscriptions, the event stream, replication filters, index upkeep on a write |
+| One host step per page inside a pipeline | 4 | Access checks, lens migration, the tokenizer |
+| Rows produced by the host, taken as a source | 2 | Time travel, full-text postings |
+| Stays in the host | 6 | Writes, remote calls and callbacks: not query computations |
+
+![Coverage: the 52 computations of defradb.rs and how each runs on sagax](diagrams/12-coverage.png)
+
+Source: [diagrams/12-coverage.mermaid](diagrams/12-coverage.mermaid).
+
+What coverage adds to sagax, by phase:
+
+| Phase | Added |
+|---|---|
+| 1 | Types: a JSON value, lists, a vector of fixed length |
+| 3 | Nested results; rows handed in by the host and kept plans; unnest and a key sink; JSON path, contains and has-key; list predicates (any, all, none); distance functions; score columns from a host source; reverse scans and tuple comparison for cursors; semi and anti join by lookup; counters per operator |
+| 6 | Semi and anti join by hash; distinct, set operations, count of distinct values; sort inside groups an index already orders; top-k per parent; rank fusion; a time bucket function |
+
+- One evaluator replaces seven. The read found seven filter evaluators and four sort comparators
+  in defradb.rs that do not agree. On sagax each meaning is a named dialect function, and the host
+  says which one a use gets. What each use should mean is decided in defradb.rs, in `reqs/`,
+  against Go (Phase 8).
+- Not covered: thousands of kept plans checked against one event are run one after another.
+  Matching them all at once is deferred (STATUS.md).
+- Order of adoption in Phase 8, assumed until E0's profile says otherwise: scans and filters, then
+  kept plans (today each event is parsed, planned and run once per subscriber), then joins and
+  aggregates, then search, then the Postgres surface.
+
 ## 3. Features: correctness, honesty, scale
 
 | Feature | Math correct? | Honest? | Scales to target? | Action |
@@ -745,6 +1007,15 @@ How it goes in without breaking anything:
 | Blocking operators | not-yet | ok | ok, by ledger and spill | Phase 6 |
 | No-JIT targets | ok, interpreter only | ok: no persisted code there | ok | Stated in STATUS.md |
 | Trust in the cache directory | caveat: digest, optional key, permissions | ok, stated | ok | Document for integrators |
+| SIMD primitives per CPU tier | ok, each tier tested against the scalar one | caveat: no speed measured; a tier CI cannot run stays off | ok, per chunk | Phase 3, E5 |
+| Fused primitives | ok, each tested against the primitives it replaces | caveat: which ones pay is not measured | ok | E0 picks candidates, E5 keeps or drops each |
+| Choices from counts | ok: a property test shows the answer never depends on a choice | ok | ok, nothing shared written per page | Phase 3 |
+| One-row requests | ok | caveat: vectors gain nothing over one row; the fixed cost is not measured | ok | E7, then a tracked number |
+| An upgrade keeps the cache | caveat: it rests on the version numbers being raised when they must | ok | ok | CI digests of a fixed plan set fail the build otherwise |
+| Platforms | ok: one bytecode on every target | caveat: the rules are read, not run | ok | E2 |
+| Nested results | not-yet | ok | ok: one page of parents and one of children | Phase 3 |
+| Kept plans | ok, the same code path as any plan | caveat: many kept plans against one row run one after another | not-yet for thousands per event | Phase 3; deferred item in STATUS.md |
+| Coverage of defradb.rs | caveat: 52 computations found by a code read; not every line number was checked twice | ok: the 6 that stay in the host are named | ok | Phase 8 checks each against the testo corpus |
 
 ### 3.1 Assumptions, and what happens if one is wrong
 
@@ -763,6 +1034,10 @@ No single assumption can stop the plan. Each has a fallback that works today.
 | The interpreter beats today's engine | None. E5 measures it | The plan stops before Phase 3 and is revised |
 | Native code beats the interpreter for a kernel class | None. Phase 5 measures it | That class ships interpreted |
 | The dialect reproduces the host's results exactly | None until Phase 8 | The shape stays on the existing engine until the testo corpus agrees |
+| A SIMD primitive beats the scalar loop on each CPU tier | Other systems' results; none of ours. E5 measures it | That tier of that primitive is dropped; the scalar one is always there |
+| The platform rules are as the documentation says | Read on 2026-12-01, each with a source; not run | The start-up test decides on the running machine, whatever the documentation says |
+| A host under macOS's Hardened Runtime carries the entitlement | The lens runtime needs the same today; not verified by a run | Interpreter only on that host |
+| The version numbers are raised when the lowering or the code generation changes | A CI check on digests of a fixed plan set | The build fails before a release can run stale bytecode or code |
 
 ## 4. Phases
 
@@ -781,37 +1056,65 @@ to `pbt/` (6.1).
     the same file while its code pages are mapped. Records which platforms get that mode.
     Also: the delay a busy pinned thread sees when another thread loads or releases code, and, on
     aarch64, a stress run of many threads executing pages as they appear.
+    Also both load modes where a platform rule can refuse one (2.13): a process under a
+    write-or-execute policy, a system with 16 or 64 KiB pages, SELinux enforcing, and macOS with
+    and without the Hardened Runtime, each where CI offers such a machine. One that CI cannot
+    offer is recorded as not run.
   - E3: torn, zeroed, reordered and bit-flipped pages against a prototype recovery scan. Kill
     criterion: any failing record is accepted.
   - E4: time to lower and verify a plan, and compile time and code size per kernel class, built with
     defradb.rs's release profile (it builds Cranelift for size). Sizes segments, the memory bound and
     the compile policy, and says whether `prepare` needs a budget (2.6).
+    Also each cheaper Cranelift setting against this plan's choice (optimizer off, the single-pass
+    register allocator), and Cranelift built for speed against built for size (D17).
   - E5: a prototype vectorized filter against the current defradb.rs filter. Shows what the
     interpreter alone is worth.
+    On AVX2, AVX-512, NEON and `simd128` it also sweeps the chunk size, finds where a bitmap beats
+    a selection vector and where packing a sparse chunk pays, tries the fused primitives E0 points
+    to, and sets a decode primitive against a decode written by hand for one layout, which stands
+    in for generated code (2.12).
   - E6: fill a page from regolith 0.2.5 three ways: `TxnCursor::next_page`, a cursor driven directly
     with one key buffer per page, and point reads as a `get_slice` loop against `multi_get`. Counts
     allocations and copies per row. Decides D7.
-- Phase 1: plan, types, type checker, canonical encoding, dialect interface, reference evaluator.
+  - E7: a one-document request end to end: where its time goes in defradb.rs today, and the fixed
+    cost of a prototype `prepare`, `start`, `resume` and drop, in instructions and allocations.
+    Says what sagax is worth for small requests (2.12).
+  - E8: the browser. The interpreter prototype built for size and for speed, in bytes and in time.
+    One kernel written by hand as a WebAssembly module of its own, sharing the main module's
+    memory, against the interpreter, in two browser engines, with the delay its compile adds on
+    the one thread. Decides D16 and the browser half of D17.
+- Phase 1: plan, types (scalars, a JSON value, lists, a vector of fixed length), type checker,
+  canonical encoding, dialect interface with functions over whole vectors, reference evaluator.
   Gates: Lean proof of the canonical encoding; property tests of the checker and the encoding.
 - Phase 2: layout descriptions, the reference decoder, row pages, column batches, views and vectors.
   Gates: Lean round-trip proof per layout primitive; property tests against a test host decoder,
   with mangled bytes; the same data read as rows and as columns gives the same vectors.
-- Phase 3: bytecode, verifier, interpreter, effect driver; streaming operators (scan, index scan,
-  filter, project, limit, bounded top-k, ungrouped aggregate, keyed lookup join). Also `Engine`,
+- Phase 3, in two steps.
+  Step a: bytecode, verifier, interpreter, effect driver; the primitives for every CPU tier, with
+  chunks, packing and filter reordering (2.12); streaming operators (scan, index scan, filter,
+  project, limit, bounded top-k, ungrouped aggregate, keyed lookup join). Also `Engine`,
   `Workspace`, the job queue and the query cache in memory.
+  Step b, the shapes a document store needs (2.14): nested results, rows handed in and kept plans,
+  unnest and a key sink, JSON and list predicates, distance functions, score columns from a host
+  source, reverse scans and tuple comparison, semi and anti join by lookup, counters per operator.
   Gates: TLA+ model of the driver and of find-or-add in the cache; differential against the
-  reference evaluator on two test hosts, a row store and a column store, with equal answers;
-  allocation counts; a test host with pinned workers where any file call, mapping call or index
+  reference evaluator on two test hosts, a row store and a column store, with equal answers; every
+  CPU tier of every primitive equal to the scalar one; allocation counts, and none on a one-row
+  query that hits; a test host with pinned workers where any file call, mapping call or index
   write from a worker thread fails; throughput per worker at 1, 4, 16 and 64 workers.
 - Phase 4: the cache on disk: `.sgax` segments, records, the write path, recovery, eviction, both bounds,
   builder configuration, probe, both load modes.
   Gates: TLA+ model of write, load, evict, release and recover; fault-injection suite; property tests
   that the directory never exceeds the cap and that a failing record is never loaded.
-- Phase 5: Cranelift tier: lowering, guards, the relocation and trap check, compile jobs, tier
-  switch, CPU feature keying.
+- Phase 5: Cranelift tier: lowering of the kernel classes of 2.12, guards, the relocation and trap
+  check, compile jobs answered hottest first, tier switch, the full code tag, compiling again after
+  an upgrade, and the load step each platform needs (2.13).
   Gates: three-way differential on every kernel class; numbers against the interpreter; a kernel
   class ships only where it is faster.
-- Phase 6: blocking operators in both tiers (sort, group by, hash join) with host spill.
+- Phase 6: blocking operators in both tiers with host spill: sort on byte keys, group by, hash
+  join; then semi and anti join by hash, distinct, set operations, count of distinct values, sort
+  inside groups an index already orders, top-k per parent, rank fusion and a time bucket function
+  (2.14).
   Gates: TLA+ model of the spill protocol; Lean proofs of accumulator merge laws; memory never above
   the ledger's grant.
 - Phase 7: hardening and 0.1: shadow mode, metrics, documentation, property-test coverage work,
@@ -820,7 +1123,9 @@ to `pbt/` (6.1).
   It needs, on the defradb.rs side: one typed plan shared by execution and explain, a storage call
   that returns a whole page per await, batched point reads in place of three awaited reads per
   document, one `Workspace` per worker, jobs on the blocking pool, the engine switch and the
-  both-engines CI run of 2.10, and an answer for the Go-shaped explain counters.
+  both-engines CI run of 2.10, and an answer for the Go-shaped explain counters. Also the eight
+  read-path costs of the coverage annex, the meaning of each filter and order use (2.14), and the
+  build settings of D17.
 
 ![The phases: what each one ships and the gate it must pass](diagrams/09-phases.png)
 
@@ -831,11 +1136,13 @@ Source: [diagrams/09-phases.mermaid](diagrams/09-phases.mermaid).
 - Input: one page of rows or one column batch per kernel call. The page size is the host's
   (defradb.rs today: 256 KiB or 1024 entries; one entry can overshoot, and regolith allows a value
   up to 64 MiB).
-- Working memory per query: vectors sized to one page, plus a per-query arena, both drawn from the
+- Working memory per query: vectors sized to one chunk of at most 1,024 rows (2.12), plus a
+  per-query arena, both drawn from the
   worker's `Workspace`. Every allocation is charged to the host's ledger before it exists and
   released through the same seam.
 - Operators that keep rows hold at most their granted budget, then spill through the effect protocol.
   Top-k is bounded by k.
+- A nested result holds one page of parents and one page of their children at a time.
 - Cache: disk bytes bounded by the cap; memory bounded by `max_memory`; copied code bounded by the
   disk cap; one mapping per segment plus its reserved range.
 - Jobs: one bounded queue; a full queue drops the request, and the plan stays interpreted or
@@ -864,9 +1171,15 @@ Source: [diagrams/09-phases.mermaid](diagrams/09-phases.mermaid).
   must be requested.
 - Plan reuse: the same query shape prepared with different argument values, from any worker, must
   find the same record, run the same code and request no second compile.
-- Platforms in CI: Linux x86_64 and aarch64, macOS arm64, `wasm32-unknown-unknown` (interpreter
-  only), and an iOS build check. The bytecode of a fixed set of plans must have the same digest on
-  every one of them.
+- Platforms in CI: Linux x86_64 and aarch64, macOS arm64, `wasm32-unknown-unknown` in a headless
+  browser (interpreter only), and build checks for iOS and macOS x86_64. The bytecode of a fixed
+  set of plans must have the same digest on every one of them.
+- SIMD: every CPU tier of every primitive is run against the scalar tier on a machine that has it.
+  A tier no CI machine has is reported as not tested and stays off by default.
+- Choices: the same plan is run under every chunk size, filter order, selection form and packing
+  point, and the answers must be equal.
+- Small requests: the instructions and allocations of a one-row query that hits are tracked, and a
+  rise is a defect.
 - Who is asking (Phase 8, in defradb.rs): two identities running the same query shape must share one
   record, and each must see only the rows it may read.
 - Performance: every change that can move a number ships before-and-after results from a script in
@@ -908,11 +1221,17 @@ Areas, by the phase that adds them:
 | `driver.rs` | Output does not depend on where pages are cut, on the budget, on yields, or on a tier switch at any step; a run dropped at any step leaks nothing | 3, 5 |
 | `cache_find.rs` | Any interleaving of prepares of the same plan from many threads, and of the jobs that add them, leaves one record in the index and one compile request; no interleaving has a worker thread write the index | 3 |
 | `inputs.rs` | The same plan over the same data gives the same result fed as row pages and as column batches, wherever pages and batches are cut | 3 |
+| `primitives.rs` | Every CPU tier of every primitive, and every fused primitive, equals the scalar primitive on generated vectors and selections, at every length and every start offset | 3 |
+| `choices.rs` | A plan's result does not depend on the chunk size, the order of filter parts, the selection form or where sparse chunks are packed | 3 |
+| `nested.rs` | A nested result equals the reference wherever the pages of parents and of children are cut | 3 |
+| `kept.rs` | A kept plan run on rows the host hands in equals the same plan run on a scan of those rows | 3 |
 | `sgax_file.rs` | A written `.sgax` file reads back to the same records; a mangled one never yields a record that fails its digest, or bytecode that fails the verifier | 4 |
 | `cache_model.rs` | A random sequence of add, find, evict, close and reopen matches an in-memory model; the directory never exceeds the cap; memory never exceeds its bound | 4 |
 | `cache_crash.rs` | A crash at any write step, with torn, zeroed, reordered or flipped pages, never yields a loaded record that fails its digest | 4 |
 | `native.rs` | The Cranelift tier equals the interpreter and the reference evaluator; every inline lowering equals the function it replaces on edge values | 5 |
+| `code_tag.rs` | Code runs only when every field of its tag equals the process's; changing any one field makes it a miss | 5 |
 | `spill.rs` | Sort, group and join equal the reference under any memory grant and any spill point; accumulator merges are associative and commutative where declared | 6 |
+| `sort_keys.rs` | The byte order of encoded sort keys equals the dialect's order, for every type, direction and null rule | 6 |
 
 ## 7. Status
 
@@ -936,6 +1255,16 @@ See [STATUS.md](STATUS.md).
   owns every thread and its placement; background work is handed to it as jobs.
 - Rejected by the operator: a plan cache per worker. The same query on another worker must find the
   code that is already compiled, so there is one query cache per process.
+- Rejected for now: a second, faster native compiler in front of Cranelift. The compile is paid once
+  per plan per machine and the interpreter runs meanwhile. E4 reopens it if compile time is ever
+  the limit.
+- Rejected: copy-and-patch code generation. It needs Clang when the library is built, per target.
+- Rejected: Cranelift's Pulley interpreter as the portable tier. It runs one machine-like
+  instruction at a time; sagax's interpreter works on vectors.
+- Rejected: tail-call dispatch in the interpreter. It needs an unstable Rust feature for a gain of
+  a few percent in interpreters that dispatch per row, and sagax dispatches per chunk.
+- Rejected: a varint format built for SIMD. sagax reads the host's stored format and does not
+  change it.
 - 2026-12-01: plan written from the operator's direction and the code read.
 - 2026-12-01: checked against regolith 0.2.5. A page is now an array of key and value slices, not one
   byte range; the host-side key copy and value copies are listed in 2.3; E6, D7 and D8 added.
@@ -974,3 +1303,11 @@ See [STATUS.md](STATUS.md).
   overview (0.1) with a diagram of a `.sgax` file; the table of every copy with how often it happens
   (2.3). The plan builder now writes the key bytes directly, so a hit copies and allocates nothing
   (D15). Plan bytes and bytecode are still read once at start, for the reasons in D14.
+- 2026-12-01: the operator asked for the most speed, every platform defradb.rs builds, and every
+  query computation of defradb.rs. Research saved under `docs/papers/query-compilation-2026-12`.
+  Added: the performance design (2.12), the platform table (2.13), coverage of 52 computations
+  (2.14) with an annex, experiments E7 and E8, decisions D16 and D17. Changed: sparse chunks are
+  now packed; a string view is 16 bytes; the bytecode version and the codegen epoch are numbers of
+  their own, so an upgrade keeps the cache; the code tag carries every Cranelift setting; a plan
+  that had code is compiled again at start; dialect functions take whole vectors; Phase 3 has two
+  steps.

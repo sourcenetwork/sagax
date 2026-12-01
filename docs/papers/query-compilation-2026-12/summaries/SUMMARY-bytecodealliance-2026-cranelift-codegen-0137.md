@@ -1,0 +1,7 @@
+Claim: (Source reading, not a paper.) Cranelift 0.137.2 targets x86-64, AArch64, riscv64, s390x and Pulley, lowers vectors up to 128 bits, and offers opt_level none/speed and regalloc backtracking/single_pass.
+Method: Reading the cranelift-codegen and cranelift-codegen-meta 0.137.2 sources and the Wasmtime stability-tier and Pulley pages.
+Result: x64 lower.isle matches only 128-bit lane shapes and isle.rs:1344 guards `ty.bits() <= 128`; context.rs:194 runs the egraph only above opt_level none; relocations arise only from external names, calls, global values and TLS, so context-table calls give relocation-free code; the incremental cache key hashes the stencil, triple and all shared and ISA flags. Pulley is Tier 2, has no threads, and publishes no performance numbers.
+Evidence tier: 2
+Performance: No 256-bit AVX2 or 512-bit lowering: a Cranelift kernel is at most 128-bit SIMD, while a hand-written Rust interpreter primitive can use AVX2 or AVX-512 through target features.
+Correctness: enable_verifier is on by default and costs compile time; probestack is off by default, so large frames need care.
+Relevance: Highest for sagax's back end. Three consequences: (1) the native tag must include the Cranelift flags (opt level, regalloc), not only CPU features; (2) vectorized interpreter primitives may out-run Cranelift code on AVX2/AVX-512 hosts; (3) the no-relocation rule is achievable and checkable from CompiledCode.

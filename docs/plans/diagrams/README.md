@@ -94,3 +94,19 @@ The cache directory is a row of `.sgax` files. One file holds many compiled quer
 Source: [10-sgax-file.mermaid](10-sgax-file.mermaid)
 
 ![What a .sgax file is](10-sgax-file.png)
+
+## 11. Platforms
+
+Every target defradb.rs builds: which tier runs there, how code is loaded, which SIMD primitives.
+
+Source: [11-platforms.mermaid](11-platforms.mermaid)
+
+![Platforms](11-platforms.png)
+
+## 12. Coverage of defradb.rs
+
+The 52 query-like computations found in defradb.rs, and how each runs on sagax.
+
+Source: [12-coverage.mermaid](12-coverage.mermaid)
+
+![Coverage of defradb.rs](12-coverage.png)

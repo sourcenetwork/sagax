@@ -1,0 +1,60 @@
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TB
+    subgraph L["Linux x86_64 and aarch64: built and released by defradb.rs"]
+        direction LR
+        LT["Interpreter<br/>and native code"]
+        LC["Code runs straight from the .sgax file<br/>once experiment E2 proves the platform.<br/>Copied into memory otherwise.<br/>A start-up test tries both"]
+        LS["SIMD primitives:<br/>SSE2, AVX2 or AVX-512, chosen at start.<br/>NEON on aarch64"]
+        LT --- LC --- LS
+    end
+
+    subgraph M["macOS arm64 and x86_64: built and released by defradb.rs"]
+        direction LR
+        MT["Interpreter<br/>and native code"]
+        MC["Code is copied into memory.<br/>Code in a file would have to be signed.<br/>Under the Hardened Runtime the host<br/>needs an entitlement"]
+        MS["SIMD primitives:<br/>NEON on arm64.<br/>On x86_64 as on Linux"]
+        MT --- MC --- MS
+    end
+
+    subgraph I["iOS and its simulators: a static library of defradb.rs"]
+        direction LR
+        IT["Interpreter only"]
+        IC["No generated code:<br/>the platform forbids it.<br/>The cache is in memory only"]
+        IS["SIMD primitives:<br/>NEON"]
+        IT --- IC --- IS
+    end
+
+    subgraph B["Browser, wasm32: built and released by defradb.rs"]
+        direction LR
+        BT["Interpreter only.<br/>A compiled tier is<br/>open decision D16"]
+        BC["No native code. One thread:<br/>jobs run between tasks.<br/>The cache is in memory only"]
+        BS["SIMD primitives:<br/>simd128"]
+        BT --- BC --- BS
+    end
+
+    subgraph W["Windows: defradb.rs builds one crate there"]
+        direction LR
+        WT["Not in 0.1<br/>(open decision D4)"]
+        WC["Three rules of the cache need their own design:<br/>deleting a mapped file, joining mapped ranges,<br/>registering unwind tables"]
+        WT --- WC
+    end
+
+    L ~~~ M ~~~ I ~~~ B ~~~ W
+
+    classDef host fill:#e8e8e8,stroke:#666666,color:#000
+    classDef worker fill:#d8f0d8,stroke:#2e7d32,color:#000
+    classDef store fill:#d6e6f8,stroke:#1565c0,color:#000
+    classDef native fill:#f8d7da,stroke:#b02a37,color:#000
+    classDef note fill:#ffffff,stroke:#999999,color:#000
+
+    class LT,MT native
+    class IT,BT,LS,MS,IS,BS worker
+    class LC,MC store
+    class IC,BC note
+    class WT,WC host
+
+    style L fill:#fafafa,stroke:#999999,color:#000
+    style M fill:#fafafa,stroke:#999999,color:#000
+    style I fill:#fafafa,stroke:#999999,color:#000
+    style B fill:#fafafa,stroke:#999999,color:#000
+    style W fill:#fafafa,stroke:#999999,color:#000

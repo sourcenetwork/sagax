@@ -1,0 +1,42 @@
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TB
+    ALL["defradb.rs today: 52 places where a query-like computation<br/>runs per row, per document or per event"]
+
+    subgraph ON["46 run on sagax"]
+        direction TB
+        subgraph R1[" "]
+            direction LR
+            PLAN["35 as a plan<br/>scans, index scans, filters, order, limit,<br/>cursors, grouping, aggregates, joins,<br/>commits, search, views, backfill,<br/>write targets, export, the Postgres surface"]
+            KEPT["5 as a kept plan<br/>prepared once, then run on rows<br/>the host hands in:<br/>subscriptions, the event stream,<br/>replication filters, index upkeep"]
+            PLAN ~~~ KEPT
+        end
+        subgraph R2[" "]
+            direction LR
+            STEP["4 with one host step per page<br/>access checks on reads and writes,<br/>lens migration, the tokenizer"]
+            SRC["2 on rows the host produces<br/>time travel, full-text postings"]
+            STEP ~~~ SRC
+        end
+        R1 ~~~ R2
+    end
+
+    HOST["6 stay in the host<br/>writes, remote calls and callbacks:<br/>vector insert, embeddings, update operators,<br/>defaults and validation,<br/>the replication callback, backup import"]
+
+    NEED["What full coverage adds to sagax:<br/>nested results, kept plans, unnest and a key sink,<br/>JSON and list predicates, distance functions,<br/>score columns, cursors, semi and anti join,<br/>distinct and set operations, top-k per parent"]
+
+    ALL --> ON
+    ALL --> HOST
+    ON --> NEED
+
+    classDef host fill:#e8e8e8,stroke:#666666,color:#000
+    classDef worker fill:#d8f0d8,stroke:#2e7d32,color:#000
+    classDef job fill:#fff3cd,stroke:#b8860b,color:#000
+    classDef note fill:#ffffff,stroke:#999999,color:#000
+
+    class ALL,HOST host
+    class PLAN,KEPT worker
+    class STEP,SRC job
+    class NEED note
+
+    style ON fill:#fafafa,stroke:#999999,color:#000
+    style R1 fill:none,stroke:none
+    style R2 fill:none,stroke:none

@@ -8,23 +8,29 @@ flowchart TB
             direction LR
             E0["E0<br/>profile today's<br/>engine"]
             E1["E1<br/>code with no<br/>relocation, no trap"]
-            E2["E2<br/>run code from<br/>the cache file"]
-            E3["E3<br/>damaged pages<br/>against recovery"]
-            E0 ~~~ E1 ~~~ E2 ~~~ E3
+            E2["E2<br/>run code from the cache<br/>file, on each platform"]
+            E0 ~~~ E1 ~~~ E2
         end
         subgraph ROWB[" "]
             direction LR
-            E4["E4<br/>lowering time, compile<br/>time and code size"]
-            E5["E5<br/>vectorized filter<br/>against today's"]
-            E6["E6<br/>filling a page<br/>from regolith"]
-            E4 ~~~ E5 ~~~ E6
+            E3["E3<br/>damaged pages<br/>against recovery"]
+            E4["E4<br/>lowering time, compile time,<br/>Cranelift settings"]
+            E5["E5<br/>vectorized filter against<br/>today's, on each CPU tier"]
+            E3 ~~~ E4 ~~~ E5
         end
-        ROWA ~~~ ROWB
+        subgraph ROWC[" "]
+            direction LR
+            E6["E6<br/>filling a page<br/>from regolith"]
+            E7["E7<br/>the cost of a<br/>one-document request"]
+            E8["E8<br/>the browser: size, speed,<br/>a module per plan"]
+            E6 ~~~ E7 ~~~ E8
+        end
+        ROWA ~~~ ROWB ~~~ ROWC
     end
 
     subgraph PH1["Phase 1"]
         direction LR
-        S1["Ships: plan, types, type checker,<br/>canonical encoding, dialect interface,<br/>reference evaluator"]
+        S1["Ships: plan, types with JSON, lists and vectors,<br/>type checker, canonical encoding,<br/>dialect interface, reference evaluator"]
         G1["Gate: Lean proof of the encoding.<br/>pbt: plan_key"]
         S1 --- G1
     end
@@ -38,8 +44,8 @@ flowchart TB
 
     subgraph PH3["Phase 3"]
         direction LR
-        S3["Ships: bytecode, verifier, interpreter,<br/>effect driver, streaming operators,<br/>Engine, Workspace, job queue,<br/>the query cache in memory"]
-        G3["Gate: TLA+ driver and find or add.<br/>A row host and a column host agree.<br/>No file call, mapping call or index write<br/>on a worker. Throughput at 1, 4, 16, 64.<br/>pbt: bytecode, interpreter, driver,<br/>cache_find, inputs"]
+        S3["Ships: bytecode, verifier, interpreter,<br/>SIMD primitives per CPU tier, effect driver,<br/>streaming operators, nested results, kept plans,<br/>Engine, Workspace, job queue,<br/>the query cache in memory"]
+        G3["Gate: TLA+ driver and find or add.<br/>A row host and a column host agree.<br/>Every CPU tier equals the scalar one.<br/>No allocation on a one-row hit.<br/>No file call, mapping call or index write<br/>on a worker. Throughput at 1, 4, 16, 64.<br/>pbt: bytecode, interpreter, driver, cache_find,<br/>inputs, primitives, choices, nested, kept"]
         S3 --- G3
     end
 
@@ -52,15 +58,15 @@ flowchart TB
 
     subgraph PH5["Phase 5"]
         direction LR
-        S5["Ships: Cranelift tier.<br/>Lowering, guards, relocation and trap check,<br/>compile jobs, tier switch"]
-        G5["Gate: three executors agree.<br/>A kernel class ships only where it is faster.<br/>pbt: native, driver"]
+        S5["Ships: Cranelift tier.<br/>Lowering, guards, relocation and trap check,<br/>compile jobs, tier switch, the full code tag,<br/>the load step of each platform"]
+        G5["Gate: three executors agree.<br/>A kernel class ships only where it is faster.<br/>pbt: native, driver, code_tag"]
         S5 --- G5
     end
 
     subgraph PH6["Phase 6"]
         direction LR
-        S6["Ships: sort, group by, hash join<br/>in both tiers, with host spill"]
-        G6["Gate: TLA+ spill, Lean merge laws.<br/>Memory never above the grant.<br/>pbt: spill"]
+        S6["Ships: sort, group by, hash join<br/>in both tiers, with host spill.<br/>Then distinct, set operations,<br/>semi and anti join, top-k per parent"]
+        G6["Gate: TLA+ spill, Lean merge laws.<br/>Memory never above the grant.<br/>pbt: spill, sort_keys"]
         S6 --- G6
     end
 
@@ -73,7 +79,7 @@ flowchart TB
 
     subgraph PH8["Phase 8: in defradb.rs, with its own design package"]
         direction LR
-        S8["Ships: the integration.<br/>One typed plan, a page per await,<br/>batched point reads, the engine switch"]
+        S8["Ships: the integration.<br/>One typed plan, a page per await,<br/>batched point reads, the engine switch,<br/>the 46 computations, one family at a time"]
         G8["Gate: the testo corpus agrees<br/>under both engines"]
         S8 --- G8
     end
@@ -88,7 +94,7 @@ flowchart TB
     classDef check fill:#e6d9f5,stroke:#6a3fa0,color:#000
 
     class AP,S8 ask
-    class E0,E1,E2,E3,E4,E5,E6 exp
+    class E0,E1,E2,E3,E4,E5,E6,E7,E8 exp
     class S1,S2,S3,S6,S7 worker
     class S4 store
     class S5 native
@@ -97,6 +103,7 @@ flowchart TB
     style PH0 fill:#fafafa,stroke:#999999,color:#000
     style ROWA fill:none,stroke:none
     style ROWB fill:none,stroke:none
+    style ROWC fill:none,stroke:none
     style PH1 fill:#fafafa,stroke:#999999,color:#000
     style PH2 fill:#fafafa,stroke:#999999,color:#000
     style PH3 fill:#fafafa,stroke:#999999,color:#000

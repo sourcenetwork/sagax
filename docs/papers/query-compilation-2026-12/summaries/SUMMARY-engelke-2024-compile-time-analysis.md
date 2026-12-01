@@ -1,0 +1,7 @@
+Claim: For query compilation, Cranelift matches unoptimized LLVM in code quality but compiles only 20-35% faster; a single-pass direct emitter compiles 16x faster than Cranelift at similar run time.
+Method: Umbra with six back ends (interpreter, DirectEmit, Cranelift, LLVM-cheap, LLVM-opt, GCC) on TPC-H and TPC-DS; Xeon Gold 6338 (32 cores) and Apple M1; compile time profiled per phase.
+Result: Table III, TPC-DS SF10, x86-64 compile/exec: interpreter 0.03/15.40 s, DirectEmit 0.06/4.83, Cranelift 1.07/4.62, LLVM-cheap 1.63/5.23, LLVM-opt 11.36/4.12. AArch64: Cranelift 0.61/16.37, LLVM-opt 5.86/12.88. Fig. 4: register allocation is Cranelift's largest compile phase; LLVM's allocator is 42% faster. Fig. 7: at SF10 DirectEmit is almost always the best back end overall.
+Evidence tier: 1
+Performance: Cranelift code within 12% (x86-64) and 27% (AArch64) of LLVM -O2-class code; its compile is about 18x a direct emitter's. Custom crc32 and overflow instructions added up to 19-41%.
+Correctness: Cranelift's JIT wrapper lacked GOT/PLT and unwind info; the authors had to avoid PC-relative relocations and hand-write DWARF CFI. Results tied to a 2023 Cranelift snapshot and Umbra's IR.
+Relevance: Highest. Puts a number on sagax's Cranelift tier: about 1 s for 6678 functions on x86-64, so roughly 0.16 ms per function, and code near LLVM. It also shows a cheaper first native tier exists. sagax's context-table, no-relocation rule avoids the problems the authors hit.

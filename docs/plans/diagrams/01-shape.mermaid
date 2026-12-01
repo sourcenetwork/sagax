@@ -6,13 +6,13 @@ flowchart TB
             direction LR
             FE["Frontend<br/>its query, lowered<br/>to a sagax plan"]
             CAT["Catalog<br/>types, fields,<br/>indexes"]
-            LAY["Layout<br/>how stored<br/>bytes decode"]
+            LAY["Layout<br/>how stored rows decode,<br/>or the column types"]
             DIA["Dialect<br/>functions, nulls,<br/>ordering, errors"]
             FE ~~~ CAT ~~~ LAY ~~~ DIA
         end
         subgraph ROWB[" "]
             direction LR
-            STP["Steps<br/>pages, lookups,<br/>host steps, spill"]
+            STP["Steps<br/>row pages or column batches,<br/>lookups, host steps, spill"]
             JOB["Jobs<br/>a place where<br/>work may block"]
             LED["Ledger<br/>memory<br/>grants"]
             STP ~~~ JOB ~~~ LED
@@ -22,8 +22,8 @@ flowchart TB
 
     subgraph SAGAX["2. sagax runs the plan. It has no thread, no runtime and no I/O of its own"]
         direction LR
-        PLAN["Typed plan<br/>checked, then turned<br/>into a cache key"]
-        CACHE[("One query cache<br/>per process<br/>a record per plan")]
+        PLAN["Typed plan<br/>checked, then turned<br/>into a plan key"]
+        CACHE[("One query cache<br/>shared by every worker<br/>a record per plan")]
         INT["Interpreter<br/>every target"]
         JIT["Cranelift code<br/>native targets"]
         PLAN -->|"look up"| CACHE

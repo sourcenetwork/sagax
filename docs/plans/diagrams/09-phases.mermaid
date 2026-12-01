@@ -31,22 +31,22 @@ flowchart TB
 
     subgraph PH2["Phase 2"]
         direction LR
-        S2["Ships: layout descriptions,<br/>reference decoder, pages, views, vectors"]
-        G2["Gate: Lean round-trip per primitive.<br/>pbt: layout"]
+        S2["Ships: layout descriptions, reference decoder,<br/>row pages, column batches, views, vectors"]
+        G2["Gate: Lean round-trip per primitive.<br/>Rows and columns give the same vectors.<br/>pbt: layout"]
         S2 --- G2
     end
 
     subgraph PH3["Phase 3"]
         direction LR
         S3["Ships: bytecode, verifier, interpreter,<br/>effect driver, streaming operators,<br/>Engine, Workspace, job queue,<br/>the query cache in memory"]
-        G3["Gate: TLA+ driver and find or add.<br/>No file call, mapping call or index write<br/>on a worker. Throughput at 1, 4, 16, 64.<br/>pbt: bytecode, interpreter, driver, cache_find"]
+        G3["Gate: TLA+ driver and find or add.<br/>A row host and a column host agree.<br/>No file call, mapping call or index write<br/>on a worker. Throughput at 1, 4, 16, 64.<br/>pbt: bytecode, interpreter, driver,<br/>cache_find, inputs"]
         S3 --- G3
     end
 
     subgraph PH4["Phase 4"]
         direction LR
-        S4["Ships: the cache on disk.<br/>Segments, records, write path, recovery,<br/>eviction, both bounds, both load modes"]
-        G4["Gate: TLA+ write, load, evict, release,<br/>recover. Fault injection.<br/>pbt: cache_model, cache_crash"]
+        S4["Ships: the cache on disk.<br/>.sgax segments, records, write path, recovery,<br/>eviction, both bounds, both load modes"]
+        G4["Gate: TLA+ write, load, evict, release,<br/>recover. Fault injection.<br/>pbt: sgax_file, cache_model, cache_crash"]
         S4 --- G4
     end
 

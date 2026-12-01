@@ -7,6 +7,13 @@ flowchart TB
         T1 --- M1
     end
 
+    subgraph V7["Rows and columns"]
+        direction LR
+        T7["The same data is served by a row test host<br/>and by a column test host"]
+        M7["Must hold: every plan gives<br/>the same answer on both"]
+        T7 --- M7
+    end
+
     subgraph V2["Cache on disk"]
         direction LR
         T2["Writes are torn, zeroed, reordered<br/>and flipped. The writer is killed<br/>at every step"]
@@ -42,15 +49,16 @@ flowchart TB
         T6 --- M6
     end
 
-    V1 ~~~ V2 ~~~ V3 ~~~ V4 ~~~ V5 ~~~ V6
+    V1 ~~~ V7 ~~~ V2 ~~~ V3 ~~~ V4 ~~~ V5 ~~~ V6
 
     classDef test fill:#fff3cd,stroke:#b8860b,color:#000
     classDef check fill:#e6d9f5,stroke:#6a3fa0,color:#000
 
-    class T1,T2,T3,T4,T5,T6 test
-    class M1,M2,M3,M4,M5,M6 check
+    class T1,T2,T3,T4,T5,T6,T7 test
+    class M1,M2,M3,M4,M5,M6,M7 check
 
     style V1 fill:#fafafa,stroke:#999999,color:#000
+    style V7 fill:#fafafa,stroke:#999999,color:#000
     style V2 fill:#fafafa,stroke:#999999,color:#000
     style V3 fill:#fafafa,stroke:#999999,color:#000
     style V4 fill:#fafafa,stroke:#999999,color:#000

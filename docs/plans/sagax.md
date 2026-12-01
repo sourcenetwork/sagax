@@ -13,14 +13,17 @@ Diagrams: [diagrams/](diagrams/README.md). Status table: [STATUS.md](STATUS.md).
 - sagax is a library, in its own repository, that takes a typed query plan from a host database and
   runs it as whole pipelines. A vectorized interpreter runs on every target. Native targets add a
   Cranelift tier. It parses no query language and does no I/O.
-- One query cache per process. A plan's native code is compiled in one place, and every worker runs
-  that same code. No worker keeps a cache of its own, so a query never meets a second compile because
+- One query cache, shared by every worker. A plan's native code is compiled in one place, and every
+  worker runs that same code. No worker keeps a cache of its own, so a query never meets a second compile because
   it landed on another core.
 - It embeds in a thread-per-core host with no thread, runtime, lock or blocking call of its own.
   Workers call three functions that touch memory only and never wait. Everything that can block or
   wait is a job the host runs where it chooses.
-- The query cache is a local directory under a byte cap set through the builder (512 MiB in the first
-  integration). It survives a crash at any point, and old files are evicted.
+- The query cache is a local directory of `.sgax` files under a byte cap set through the builder
+  (512 MiB in the first integration). It survives a crash at any point, and old files are evicted.
+  The same file format can later be shipped with an application or shared between nodes.
+- Row stores and column stores are both served: rows are decoded by a declared layout that sagax
+  compiles, columns are lent as they are.
 - Honesty: no speed number exists yet, so "fastest" is a gate, not a promise. Phase 0 measures before
   anything is built. What can be guaranteed is correctness and safe failure: three executors must
   agree on every plan, and every assumption in this plan has a fallback that is already proven (3.1).
@@ -35,13 +38,16 @@ Decided by the operator:
 |---|---|
 | Code generation | Interpreter on every target, Cranelift on native targets |
 | Boundary | sagax owns whole pipelines |
-| Input contract | Declared layouts, staged pipeline, columnar fallback (option 3) |
+| Input contract | Row stores and column stores, of equal rank: declared layouts and a staged pipeline for rows (option 3), lent column batches for columns |
+| First host | defradb.rs |
 | Repository | `github.com/sourcenetwork/sagax`, default branch `master`, used as a library |
 | Concurrency substrate | kovan |
 | Threading | Thread-per-core, easily embedded |
-| Compiled-query storage | Exactly one query cache per process, shared by every worker; no per-worker cache |
+| Compiled-query storage | Exactly one query cache, shared by every worker; no per-worker cache. An engine never has a second store. A process that holds several databases is D10 |
 | Plan reuse | Queries that differ only in argument values share one plan, one record and one compiled code |
 | Cache | On disk, crash resistant, byte cap configured through the builder, files evicted |
+| File extension | Every file that holds compiled queries is a `.sgax` file |
+| Shipping and sharing | Later: compiled queries shipped with an application, and shared between nodes over the network (pinc in defradb.rs). The file format allows both from the start |
 | Copies | Zero-copy wherever a copy is not a required transformation |
 | Property tests | ephyra, in a `pbt/` workspace as pinc has |
 | Docs | Committed and pushed to the repository regularly; diagrams as Mermaid with rendered PNG and SVG |
@@ -59,6 +65,10 @@ Open, each with the choice this plan assumes until the operator says otherwise:
 | D7 | regolith read path: an adapter on today's API first, or two additions to regolith planned in from the start (a page call without one allocation per key, a batched point read without copies) | Adapter first; E6 decides the additions |
 | D8 | Cache contents when the host encrypts its data at rest: plan bytes in clear, plan bytes encrypted with a host key, or memory only | Plan bytes encrypted when a key is supplied; code stays in clear (2.6) |
 | D9 | Who adds a record to the shared index: a job only, so a worker never waits but a new plan can be lowered to bytecode more than once until its job has run; or the worker itself, so the record is shared at once but the worker can spin while kovan's map is resized | A job only (2.6, 2.7) |
+| D10 | A process that holds several databases (the FFI node registry and the in-process tests of defradb.rs do): one engine per database, or one engine for the process shared by all of them | One per database: each has exactly one query cache, shared by all its workers, in its own directory (2.10) |
+| D11 | How a `.sgax` cache file is laid out: one file per segment holding records and code, or code in the `.sgax` file and records in a second file beside it | One file per segment (2.6) |
+| D12 | What a node uses from a file another node made: plan bytes only, lowered and compiled locally; or also bytecode after verification; or also native code under a shared key | Plan bytes from anyone; bytecode and native code only from the host's own files (2.6) |
+| D13 | A request the host has seen before: the host parses it and builds its plan again to look the record up, or the cache also finds a record by the request bytes the host hands it, so the host skips its own parsing and planning | The host builds the plan each time. E0 measures what parsing and planning cost in defradb.rs, and that decides |
 
 ## 1. Problem and context
 
@@ -110,10 +120,10 @@ pipeline returns. Seven plug points, each a trait or a declared value:
 | Plug | What the host provides | Why it is a plug |
 |---|---|---|
 | Frontend | A sagax plan built through the plan builder | sagax parses no query language |
-| Catalog | Types, fields, indexes, row estimates, a version | Plans are typed against it; its version is in the cache key |
-| Layout | A declared description of how stored bytes decode, and key builders for scan bounds | sagax compiles the decode; the description is the single source |
+| Catalog | Types, fields, indexes, row estimates, a version | Plans are typed against it; its version is in the plan key |
+| Layout | For a row store, a declared description of how stored bytes decode. For a column store, the column types. Key builders for scan bounds | sagax compiles the row decode; the description is the single source |
 | Dialect | Scalar functions and operators: signatures, null rules, ordering, error values | Semantics are the host's; sagax supplies none of its own |
-| Steps | Fulfilment of pipeline requests: pages, keyed lookups, host steps, spill | sagax never does I/O |
+| Steps | Fulfilment of pipeline requests: row pages or column batches, keyed lookups, host steps, spill | sagax never does I/O |
 | Jobs | A place to run blocking work, and a nudge when work is waiting | sagax owns no thread |
 | Ledger | Memory grants | Every byte sagax holds is charged to the host first |
 
@@ -141,15 +151,24 @@ Source: [diagrams/01-shape.mermaid](diagrams/01-shape.mermaid).
   are the same plan (proved in Lean, Phase 1).
 - A lookup hashes the canonical bytes with rapidhash and confirms a hit by comparing the bytes
   themselves, so a hash collision can never select the wrong code.
-- The full cache key adds everything that changes generated code: catalog version, layout digest,
-  dialect digest, helper table signature digest, sagax codegen epoch, target triple, CPU feature set
-  and page size.
+- The plan key is the canonical bytes plus everything that changes the bytecode: catalog version,
+  layout digest, dialect digest and bytecode version. The bytecode version is the sagax release's,
+  because any release may change the lowering. The key names no machine, so it means the same on
+  every target. The index and every record are keyed by it.
+- Native code carries a tag of what it was built for: helper table signature digest, sagax codegen
+  epoch, target triple, CPU feature set and page size. Code whose tag is not this process's is never
+  run; its record keeps its bytecode and is compiled again.
 - The catalog version is one value for the whole catalog. Any catalog change (a new collection, a
   schema change, an index added or dropped) therefore makes every cached plan a miss: each is lowered
   and compiled again, and the old records leave with their segments. Results stay correct. Keying a
   plan by only the catalog entries it names is deferred (STATUS.md).
 
-### 2.3 Data: layouts, views, vectors
+### 2.3 Data: rows, columns, vectors
+
+A scan takes its input in one of two forms, of equal rank. Inside sagax both become the same
+vectors, so every operator, both tiers and every test are shared.
+
+Rows (a row or document store):
 
 - A layout description declares records, length prefixes, tags, varints, fixed-width numbers and
   self-describing scalars. The interpreter interprets it and the Cranelift tier compiles it, so the
@@ -167,8 +186,26 @@ Source: [diagrams/01-shape.mermaid](diagrams/01-shape.mermaid).
   host's fallback decoder for that row and is patched into the vectors. It is slower, never rejected.
 - A field the host must transform first (decrypt, migrate through a lens) is declared opaque. The
   pipeline asks for it as one host step per page.
-- Scan bounds are built by the host's key builders from the parameters, once per scan.
-- A host with no layout description fills vectors itself. That is the columnar fallback.
+- A row host with no layout description can decode into column batches itself. It gives up the
+  compiled decode and nothing else.
+
+Columns (a column store, or a columnar file or index of a row store):
+
+- The host lends a column batch: for a run of rows, one buffer per column. Fixed-width values are in
+  machine form with a validity bitmap; variable-length values are offsets and bytes.
+- The buffer layouts are those of the Arrow columnar format, so a host built on Arrow lends its
+  buffers as they are. sagax does not depend on Arrow's crates.
+- sagax reads a lent buffer in place. For a variable-length column it builds one view per value over
+  the lent bytes; no value byte is copied.
+- The request for a batch names the columns the pipeline reads, so the host touches no other column.
+- An encoded column (dictionary, run-length) is decoded by the host before it is lent. Running on
+  the encoded form is deferred (STATUS.md).
+
+Both forms:
+
+- Scan bounds are built by the host's key builders from the parameters, once per scan, and travel in
+  the request, so the host can skip what lies outside them.
+- One plan can scan rows in one place and columns in another.
 
 Where a copy remains, and why:
 
@@ -178,14 +215,16 @@ Where a copy remains, and why:
 | A key the host stores compressed | One copy into the page's key buffer, by the host | regolith rebuilds every key; it cannot lend one |
 | A value the host had to build | One copy, by the host's storage engine | regolith: memtable entries, reverse scans, merge results |
 | Rows kept across pages (sort, group, join build) | Copy of kept columns, or a pinned page | A pinned regolith value keeps its whole block alive, so pinning is charged by block |
-| Output | Written once into the host's sink | The sink is the host's wire or row format |
+| A column the host lends | None for values and validity; one view built per variable-length value | A view lets a comparison start without following an offset |
+| Output | Written once into the host's sink | The sink is the host's wire, row or column format |
 | Loading compiled code | None when it runs from the cache file, one otherwise | See 2.6 |
 
 ### 2.4 Pipelines and the effect protocol
 
 - A plan is cut into pipelines at the operators that must see all their input.
-- Each pipeline is a resumable state machine. `resume` runs synchronously over one page and returns
-  one step: need a page, need these keys, run this host step, yield, or done.
+- Each pipeline is a resumable state machine. `resume` runs synchronously over one page of rows or
+  one column batch and returns one step: need a page, need these keys, run this host step, yield,
+  or done.
 - Output has no step of its own. Rows are written into the host's sink as they are produced. The sink
   bounds itself in bytes and can answer that it is full; the pipeline then stops at that row and
   returns yield, and the host flushes its sink before it calls again.
@@ -209,8 +248,11 @@ Source: [diagrams/07-resume-loop.mermaid](diagrams/07-resume-loop.mermaid).
 | Interpreter | Every target | Register bytecode over vectors, checked once by a verifier, then run without per-instruction checks |
 | Cranelift | Native targets | The same bytecode lowered to machine code |
 
-- The state layout of a pipeline is defined by the bytecode, not by the tier. Both tiers are the same
+- The state of a pipeline is defined by the bytecode, not by the tier. Both tiers are the same
   function over the same state, so a query can switch tier at any step boundary, in either direction.
+- Bytecode is the same bytes on every target. It names state by slot, never by byte offset, and
+  holds nothing sized by a pointer or a page; each target turns slots into offsets, the same way for
+  both tiers. That is what lets a `.sgax` file made on one machine be read on another (2.6).
 - A query starts in the interpreter at once. Compilation is a job (2.9); the query switches when the
   code is ready, or a later query finds it in the cache.
 - A scalar function is one Rust function in the dialect. Both tiers call it. An inline lowering in
@@ -238,9 +280,11 @@ What the Cranelift source says about the two rules (0.137.2, read on 2026-12-01)
   only when the CPU has the feature; otherwise it calls a helper through the context table.
 - `TargetIsa` is `Send + Sync` (`isa/mod.rs:284`), so one target description serves every job.
 
-### 2.6 The query cache: one store per process
+### 2.6 The query cache: one store
 
-A process has exactly one query cache. It is the only place a compiled query lives.
+An engine has exactly one query cache. It is the only place a compiled query lives, and every worker
+uses it. A host builds one engine per database, so a process that holds one database has exactly one
+cache (D10 covers a process that holds several).
 
 ```rust
 let engine = sagax::Engine::builder()
@@ -265,11 +309,11 @@ minimum.
 
 What is in it:
 
-- One index, in memory: from the cache key to one record. Every worker looks plans up in this same
+- One index, in memory: from the plan key to one record. Every worker looks plans up in this same
   index. Only jobs add to it or remove from it (2.7 says why).
 - One record per plan: its key bytes, its bytecode, its counters, and a slot for native code that is
   empty until the code is compiled, written and loaded.
-- One directory: segment files that hold the native code and the records.
+- One directory of `.sgax` segment files that hold the records and the native code.
 
 ![The one query cache: one index in memory, one directory on disk](diagrams/04-query-cache.png)
 
@@ -301,14 +345,20 @@ Source: [diagrams/02-query-flow.mermaid](diagrams/02-query-flow.mermaid).
 
 Files:
 
-- The directory holds segments. A segment is two files. The code file has a fixed size, is fully
-  allocated when it is created, and holds only machine code. The data file is an append-only list of
-  records and is read with ordinary reads; it is never mapped.
-- A record holds: magic, format version, segment id and its own offset, tier, cache key, the
-  canonical plan bytes, metadata (parameter slots, guard table), the code range, a digest of the
-  record and a digest of its code.
+- The directory holds segments. A segment is one file, `<number>.sgax`. Every file that holds
+  compiled queries has that extension, in the cache and when shipped.
+- A cache segment has a fixed size and is fully allocated when it is created. Machine code fills
+  whole pages from the front. Records are appended from the back, each ending with its length, so
+  the scan at start walks them from the back. A page holds code or records, never both, and the
+  segment is full when the two would meet, so no split between them is fixed in advance. Only code
+  pages are ever mapped; records are read with ordinary reads.
+- A header names the format version. A record holds: magic, segment id and its own offset, the plan
+  key, the canonical plan bytes, the bytecode, metadata (parameter slots, guard table), and, for its
+  native code, the tag, the range and a digest of the code. A digest covers the record.
+- The cache directory holds compiled plans only. A plan that is still interpreted lives in memory.
 - Segments exist because Linux limits mappings per process (`vm.max_map_count`, 65530 by kernel
-  default) and because one file per query wastes most of a page each.
+  default; several engines in one process share that limit) and because one file per query wastes
+  most of a page each.
 - One process owns a directory, enforced by a lock file. A second process gets an error telling it to
   use its own directory.
 
@@ -316,9 +366,9 @@ Write path, all of it inside a job. One write job runs at a time, kept by an ato
 `run_job` call takes other work instead.
 
 1. Take a batch of compiled kernels from the bounded queue.
-2. Write their code into the next whole pages of the code file. A page is written once, completely,
+2. Write their code into the next whole pages of the segment. A page is written once, completely,
    and never again.
-3. Append their records to the data file.
+3. Append their records to the same file.
 4. Wait until the kernel reports both ranges written to the device. If that fails, the segment is
    retired, the batch is dropped and counted, and the plans stay in the interpreter.
 5. Load the code (below).
@@ -340,7 +390,7 @@ Why each rule of the from-file mode exists:
 
 | Rule | What it prevents |
 |---|---|
-| The code file is fully allocated at creation | A mapped page with no disk block behind it; a full disk is reported when the segment is created, not while code runs |
+| The segment file is fully allocated at creation | A mapped page with no disk block behind it; a full disk is reported when the segment is created, not while code runs |
 | A page is written once, then mapped | A page changing under a core that may already have fetched instructions from it |
 | Writeback is waited for before the code is used | The kernel dropping a code page and reading back bytes that never reached the device |
 | The mapping comes from a read-only descriptor | The mapping being switched to writable. The local check showed a mapping from a read-write descriptor can be |
@@ -349,14 +399,15 @@ Reading back at start:
 
 - `build` takes the directory lock and runs the load-mode probe. It is the one call that touches
   files outside a job, so the host calls it at start, off its workers.
-- A job then waits once for each segment's pending writeback and reads the data files, one segment
-  per unit of work. A sealed segment has an index footer; an unsealed one is scanned record by record
-  and the scan stops at the first record whose digest fails. Everything after it is discarded.
+- A job then waits once for each segment's pending writeback and reads its records, one segment per
+  unit of work. The scan stops at the first record whose digest fails; everything after it is
+  discarded.
 - The index is filled from the records that pass, newest first, until the memory bound is reached.
-  A record whose key names another build, target, catalog, layout or dialect than the current one is
-  skipped. Bytecode is lowered again from the stored plan bytes, in the job. If two records carry the
-  same key (a plan trimmed from memory and compiled again later), the newer one is used. Code is not
-  trusted yet.
+  A record whose plan key names another catalog, layout, dialect or bytecode version is skipped. A
+  record whose code was built for another target, CPU or build keeps its bytecode and loses its
+  code. Bytecode is read from the record and passes the verifier before it is used. If two records
+  carry the same key (a plan trimmed from memory and compiled again later), the newer one is used.
+  Code is not trusted yet.
 - A query that arrives before that job has finished misses, and runs in the interpreter.
 - A record's code is checked against its digest once per process, by a job, before its first
   execution. The query that needed it runs in the interpreter meanwhile. `warm_on_open` checks every
@@ -380,13 +431,13 @@ Bounds and eviction:
   since the last pass are written into the new segment as a fresh batch, up to half a segment so
   eviction always frees space. The rest are dropped and compiled again on demand.
 - Order of an eviction: the slot of a record carried over is switched to its new code once that is
-  loaded; the slot of a dropped record is cleared; then the old files are unlinked.
+  loaded; the slot of a dropped record is cleared; then the old file is unlinked.
 - A slot's value holds a reference on its segment's mapping, and a kernel call holds a guard for its
   whole length (2.7). So a mapping is released only when no slot points into it and no kernel call is
   inside it. The bytes return to the cap when the mapping is released.
 - Memory: `max_memory` bounds the in-memory part (keys, plan bytes, bytecode), charged to the ledger.
   The job that adds a record first removes the coldest records until the new one fits. A removed
-  record's native slot is cleared, so no record outside the index points into a code file; its code
+  record's native slot is cleared, so no record outside the index points into a segment; its code
   stays on disk until its segment is evicted. A plan whose record cannot be added still runs in the
   interpreter; it is not cached this time.
 - Loaded code: run from the file, it is file-backed and bounded by the disk cap. Copied, it is memory
@@ -407,12 +458,40 @@ Trust:
   same protection as the database files: owner-only permissions and the lock.
 - With an `integrity_key` the digests are keyed, so a file this installation did not write is refused.
 - Bytecode is verified structurally before use, so the interpreter tier is memory safe whatever the
-  disk holds.
+  disk holds. That stored bytecode is the bytecode of its plan rests on the record's digest, as it
+  does for native code.
 - What the directory reveals: plan shapes (collection and field identifiers, operators) and native
   code. Literal values are never in it, because they are parameters. A host that encrypts its data at
   rest supplies a key and the stored plan bytes are encrypted with it; code cannot be, because it is
   executed. A host that cannot accept that runs the cache in memory only (D8).
 - The directory is the host's choice and sits beside the database directory, never inside it.
+
+Shipping and sharing `.sgax` files (later, not part of 0.1):
+
+- The same format carries compiled queries out of the cache: a pack an application ships with its
+  installer, or the hot plans one node offers another. Such a file holds records, is sized to its
+  contents, and usually has no native code.
+- What travels well: plan bytes and bytecode, which are the same on every target (2.5). An
+  application that knows its queries when it is built can ship them, so a fresh install lowers
+  nothing. A node that joins a cluster can be told the hot plans and compile them before it takes
+  traffic.
+- sagax moves no bytes. It writes such a file and reads one, both as jobs; the host carries it (over
+  pinc in defradb.rs).
+- What a receiver uses depends on who made the file (D12):
+
+| Made by | Plan bytes | Bytecode | Native code |
+|---|---|---|---|
+| Another node | Type-checked against the local catalog, then lowered and compiled locally | Not used | Never |
+| The host itself (shipped with the application, or carrying its keyed digest) | Used | Used after the verifier passes | Used only when its tag is exactly this process's |
+
+- Why another node's bytecode is not run: after the verifier it is memory safe, but nothing shows
+  that it does what its plan says. Why another node's native code is never run: it is arbitrary
+  machine code inside the host's process. A digest shows that a file is intact, not who wrote it.
+- Both uses need a plan key that two machines agree on. Two things are missing for that and are
+  deferred with them (STATUS.md): the catalog version must come from the content of the entries a
+  plan names, and a plan must name collections and fields by identifiers that mean the same on both
+  machines (in defradb.rs: content-derived schema ids, not the short ids each node allocates).
+- The format is fixed now so that neither use needs a format change later.
 
 ### 2.7 kovan underneath
 
@@ -420,7 +499,7 @@ Each line names the kovan call it relies on, read in kovan 0.2.6:
 
 | Need | kovan piece |
 |---|---|
-| The index from cache key to record | `kovan-map` `HopscotchMap` with the rapidhash fast hasher; `get` on workers, `insert_if_absent` and `remove` in jobs only |
+| The index from plan key to record | `kovan-map` `HopscotchMap` with the rapidhash fast hasher; `get` on workers, `insert_if_absent` and `remove` in jobs only |
 | A record's native code slot | `kovan::AtomOption`: `load`, `store_some`, `store_none` |
 | Current catalog, layouts, dialect | `kovan::Atom`, swapped as whole snapshots |
 | Records to add, compile requests, write batches, mappings to release | `kovan-queue` `ArrayQueue`; `push` hands the value back when the queue is full |
@@ -445,7 +524,7 @@ Each line names the kovan call it relies on, read in kovan 0.2.6:
 ### 2.8 Using it
 
 ```rust
-// once per process
+// once per database
 let engine = sagax::Engine::builder() /* 2.6 */ .build()?;
 
 // once per worker, kept in the worker's state
@@ -474,8 +553,8 @@ while engine.run_job() {}
   not run, a later duplicate, a record a trim removed) looks the plan up once more, takes the shared
   record if there is one and queues its own again if not. A handle a host keeps for a prepared
   statement or a subscription therefore ends on the shared record and its native code.
-- sagax follows semantic versioning on the plug traits. An upgrade changes the codegen epoch, so old
-  cached code is never executed by a new build.
+- sagax follows semantic versioning on the plug traits. An upgrade changes the bytecode version and
+  the codegen epoch, so a new build never runs bytecode or code an older build made.
 
 ### 2.9 Thread-per-core embedding
 
@@ -484,7 +563,7 @@ only and never wait. Everything else is a job the host runs where it chooses.
 
 | Object | How many | Holds |
 |---|---|---|
-| `Engine` | One per process, `Send + Sync` | The one query cache, and the catalog, layout and dialect snapshots |
+| `Engine` | One per database, so one per process unless the process holds several databases (D10). `Send + Sync` | The one query cache, and the catalog, layout and dialect snapshots |
 | `Workspace` | One per worker, made on it, not `Send` | Reusable scratch memory for running queries. No plan and no compiled code |
 | Run | One per query, not `Send` | The pipeline state and buffers taken from its worker's `Workspace` |
 | Job | A bounded unit queued inside the engine | Add a record (trimming the coldest first), compile a kernel, check a record, write a batch, one eviction step, release a mapping, read one segment back at start |
@@ -555,6 +634,30 @@ What sagax needs from a host, and where defradb.rs stands on each today:
 | One typed plan for execution and explain | Missing: three planning paths. Phase 8 |
 | Results equal to today's engine | The testo corpus is the judge (below) |
 
+Where it goes in, read in defradb.rs on 2026-12-01:
+
+- Every surface runs a query through one trait, `QueryExecutor` (`prepare_request`, then
+  `execute_prepared`): HTTP (`surfaces/http/src/query_context.rs`), FFI and embedded
+  (`entry-points/defra-node/src/lib.rs`), the Postgres wire surface
+  (`database/pg-compat/src/handler/mod.rs`). sagax goes in below it, in the query runner, so no
+  surface has an integration of its own. The CLI and the browser client were not read.
+- Who is asking never enters a plan or its key. Identity, signing configuration and the DAC bypass
+  stay in the request's context, in defradb.rs's query task, and access checks are host steps that
+  defradb.rs runs with that context. Two identities share one compiled plan and each sees only its
+  own rows.
+- A response is one JSON value today (`QueryResponse.data`, `engine/query/src/executor.rs`), so the
+  first sink builds that value. Streaming a response to the socket is a defradb.rs change of its
+  own, in the Phase 8 package.
+- Postgres prepared statements (parse, bind, execute) map onto a kept handle and its parameters.
+- An application built on defradb.rs was read on 2026-12-01. Its request builder binds every value
+  as a GraphQL variable, at about 550 call sites by a text count, so the text of a call site never
+  changes and each is one plan under 2.2. It builds for macOS arm64, Linux x86_64, iOS and wasm32;
+  the last two are interpreter only, where bytecode shipped in a `.sgax` file is all there is to
+  reuse. Whether defradb.rs still parses that text on every call is D13.
+- A process can hold several nodes (the FFI node registry, `entry-points/ffi/src/state/registry.rs`,
+  and the in-process tests). Each node is its own database and builds its own engine, with its own
+  directory (D10).
+
 How it goes in without breaking anything:
 
 - Adoption is per query shape. A shape the lowering does not cover runs on the existing engine, so
@@ -584,6 +687,8 @@ How it goes in without breaking anything:
 |---|---|---|---|---|
 | Canonical plan key | ok, by Lean proof of injectivity | ok | ok | Phase 1 |
 | Declared layout decode | caveat: must match the host's decoder | ok | ok, per page | Fuzz against the host decoder, fall back per row |
+| Column batches | ok, nothing is decoded | caveat: encoded columns are decoded by the host first | ok, per batch | A column test host beside the row one, same suite |
+| Portable `.sgax` files | caveat: bytecode must be the same bytes on every target | ok: shipping and sharing are later, only the format is fixed now | ok | Bytecode digest of a fixed plan set compared across CI platforms |
 | Interpreter | ok, against the reference evaluator | ok | ok | Phase 3 |
 | Cranelift tier | caveat: native code cannot be verified, only tested | caveat: speedup not measured | ok | Three-way differential, guards, shadow mode, the relocation and trap check |
 | Tier switch mid-query | ok, by shared state layout and a TLA+ model | ok | ok | Phase 5 |
@@ -609,7 +714,8 @@ No single assumption can stop the plan. Each has a fallback that works today.
 | regolith's read API is enough | Source read (section 1) | Nothing to fall back from; D7 only adds speed |
 | kovan's API is enough, unchanged | Source read (2.7): a lookup never waits; a writer can, so only jobs write | Nothing to fall back from |
 | The host can run blocking jobs | `Pool::spawn_blocking` exists | Interpreter only |
-| The layout language can express `DFV` and its values | Format read; not built | Per-row fallback decoder, then the columnar fallback |
+| The layout language can express `DFV` and its values | Format read; not built | Per-row fallback decoder, then the host decodes into column batches |
+| A column store can lend its buffers as they are | The Arrow layout is public and stable; not built | The host copies a batch into sagax's vectors once |
 | The interpreter beats today's engine | None. E5 measures it | The plan stops before Phase 3 and is revised |
 | Native code beats the interpreter for a kernel class | None. Phase 5 measures it | That class ships interpreted |
 | The dialect reproduces the host's results exactly | None until Phase 8 | The shape stays on the existing engine until the testo corpus agrees |
@@ -622,11 +728,13 @@ to `pbt/` (6.1).
 
 - Phase 0 (de-risk). Each experiment records a result; a failed one changes this plan before Phase 1.
   - E0: profile defradb.rs `query_e2e`, `filter` and `document_read`. Shows how per-row time splits
-    between decode, awaits and expression evaluation. Decides which pipelines matter first.
+    between decode, awaits and expression evaluation. Decides which pipelines matter first. Also the
+    share of a small query's time that goes to parsing and planning, which decides D13.
   - E1: Cranelift emits a kernel that calls helpers through a context table, and its compile result
     lists no relocation and no trap site, on x86_64 and aarch64.
   - E2: run code from the file as 2.6 describes, on Linux x86_64 (a small local check has passed),
-    Linux aarch64 and macOS arm64, and on a `noexec` mount. Records which platforms get that mode.
+    Linux aarch64 and macOS arm64, and on a `noexec` mount, with records written to other pages of
+    the same file while its code pages are mapped. Records which platforms get that mode.
     Also: the delay a busy pinned thread sees when another thread loads or releases code, and, on
     aarch64, a stress run of many threads executing pages as they appear.
   - E3: torn, zeroed, reordered and bit-flipped pages against a prototype recovery scan. Kill
@@ -641,17 +749,17 @@ to `pbt/` (6.1).
     allocations and copies per row. Decides D7.
 - Phase 1: plan, types, type checker, canonical encoding, dialect interface, reference evaluator.
   Gates: Lean proof of the canonical encoding; property tests of the checker and the encoding.
-- Phase 2: layout descriptions, the reference decoder, pages, views and vectors.
+- Phase 2: layout descriptions, the reference decoder, row pages, column batches, views and vectors.
   Gates: Lean round-trip proof per layout primitive; property tests against a test host decoder,
-  with mangled bytes.
+  with mangled bytes; the same data read as rows and as columns gives the same vectors.
 - Phase 3: bytecode, verifier, interpreter, effect driver; streaming operators (scan, index scan,
   filter, project, limit, bounded top-k, ungrouped aggregate, keyed lookup join). Also `Engine`,
   `Workspace`, the job queue and the query cache in memory.
   Gates: TLA+ model of the driver and of find-or-add in the cache; differential against the
-  reference evaluator; allocation counts; a test host with pinned workers where any file call,
-  mapping call or index write from a worker thread fails; throughput per worker at 1, 4, 16 and 64
-  workers.
-- Phase 4: the cache on disk: segments, records, the write path, recovery, eviction, both bounds,
+  reference evaluator on two test hosts, a row store and a column store, with equal answers;
+  allocation counts; a test host with pinned workers where any file call, mapping call or index
+  write from a worker thread fails; throughput per worker at 1, 4, 16 and 64 workers.
+- Phase 4: the cache on disk: `.sgax` segments, records, the write path, recovery, eviction, both bounds,
   builder configuration, probe, both load modes.
   Gates: TLA+ model of write, load, evict, release and recover; fault-injection suite; property tests
   that the directory never exceeds the cap and that a failing record is never loaded.
@@ -676,8 +784,9 @@ Source: [diagrams/09-phases.mermaid](diagrams/09-phases.mermaid).
 
 ## 5. Scale and streaming
 
-- Input: one page per kernel call. The page size is the host's (defradb.rs today: 256 KiB or 1024
-  entries; one entry can overshoot, and regolith allows a value up to 64 MiB).
+- Input: one page of rows or one column batch per kernel call. The page size is the host's
+  (defradb.rs today: 256 KiB or 1024 entries; one entry can overshoot, and regolith allows a value
+  up to 64 MiB).
 - Working memory per query: vectors sized to one page, plus a per-query arena, both drawn from the
   worker's `Workspace`. Every allocation is charged to the host's ledger before it exists and
   released through the same seam.
@@ -696,6 +805,8 @@ Source: [diagrams/09-phases.mermaid](diagrams/09-phases.mermaid).
 - Three executors, one answer: the reference evaluator, the interpreter and the Cranelift tier run
   the same generated plans over generated data, including nulls, missing fields, extreme numbers and
   malformed rows. Any difference fails the build.
+- Two input forms, one answer: the same generated data is served by a row test host and by a column
+  test host. Every plan runs on both, and the answers must be equal.
 - Cache: a file layer under test injects torn, zeroed, reordered and flipped writes and kills the
   writer at every step. Recovery must never load a record that fails its digest.
 - Shadow mode in production: both tiers on sampled pages; a mismatch disables that kernel and is
@@ -710,7 +821,10 @@ Source: [diagrams/09-phases.mermaid](diagrams/09-phases.mermaid).
 - Plan reuse: the same query shape prepared with different argument values, from any worker, must
   find the same record, run the same code and request no second compile.
 - Platforms in CI: Linux x86_64 and aarch64, macOS arm64, `wasm32-unknown-unknown` (interpreter
-  only), and an iOS build check.
+  only), and an iOS build check. The bytecode of a fixed set of plans must have the same digest on
+  every one of them.
+- Who is asking (Phase 8, in defradb.rs): two identities running the same query shape must share one
+  record, and each must see only the rows it may read.
 - Performance: every change that can move a number ships before-and-after results from a script in
   the repository. A claim without a number is written as "not measured yet".
 - The gate (format, lint with warnings as errors, docs, tests) is green before any push of code is
@@ -749,6 +863,8 @@ Areas, by the phase that adds them:
 | `interpreter.rs` | The interpreter equals the reference evaluator on generated plans and data | 3 |
 | `driver.rs` | Output does not depend on where pages are cut, on the budget, on yields, or on a tier switch at any step; a run dropped at any step leaks nothing | 3, 5 |
 | `cache_find.rs` | Any interleaving of prepares of the same plan from many threads, and of the jobs that add them, leaves one record in the index and one compile request; no interleaving has a worker thread write the index | 3 |
+| `inputs.rs` | The same plan over the same data gives the same result fed as row pages and as column batches, wherever pages and batches are cut | 3 |
+| `sgax_file.rs` | A written `.sgax` file reads back to the same records; a mangled one never yields a record that fails its digest, or bytecode that fails the verifier | 4 |
 | `cache_model.rs` | A random sequence of add, find, evict, close and reopen matches an in-memory model; the directory never exceeds the cap; memory never exceeds its bound | 4 |
 | `cache_crash.rs` | A crash at any write step, with torn, zeroed, reordered or flipped pages, never yields a loaded record that fails its digest | 4 |
 | `native.rs` | The Cranelift tier equals the interpreter and the reference evaluator; every inline lowering equals the function it replaces on edge values | 5 |
@@ -766,8 +882,10 @@ See [STATUS.md](STATUS.md).
   the module's memory, SIMD is capped at 128 bits, and afterburner adds a fresh sandbox per call and
   its BUSL-1.1 license.
 - Rejected: expression kernels only. The operator chose whole pipelines.
-- Rejected: host decodes into columns as the only contract. It leaves decoding uncompiled. It stays
-  as the fallback for a host with no layout description.
+- Rejected: host decodes into columns as the only contract. It leaves a row store's decoding
+  uncompiled. Column batches stay as one of the two input forms.
+- Rejected by the operator: a Substrait adapter. Substrait as the plan format itself was ruled out by
+  the check of 2026-12-01: it defines no canonical bytes, and it is not stable yet.
 - Rejected: one file per compiled query. It hits the per-process mapping limit and wastes most of a
   page per query.
 - Rejected: a thread or runtime owned by sagax for compiling and cache writes. A thread-per-core host
@@ -799,3 +917,11 @@ See [STATUS.md](STATUS.md).
   now, and shown in this plan as images.
 - 2026-12-01: the operator required that queries differing only in argument values share one plan.
   It was the design already (2.2); it is now a decision, spelled out there, and tested (6, 6.1).
+- 2026-12-01: the operator required row stores and column stores to be served alike, the `.sgax`
+  extension, and compiled queries that can later be shipped and shared between nodes. Column batches
+  are now an input form of equal rank (2.3). A segment is one `.sgax` file holding records and code
+  (D11); a record carries its bytecode; the key is split into a plan key that means the same
+  everywhere and a tag on native code (2.2). What a node uses from another node's file is D12.
+  defradb.rs's surfaces were read: one integration point, identity kept out of plans, one engine
+  per database (D10, 2.10). An application on defradb.rs was read: its requests have fixed shapes
+  with every value a variable, which raised D13.

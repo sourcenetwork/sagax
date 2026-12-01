@@ -41,7 +41,7 @@ Source: [03-thread-per-core.mermaid](03-thread-per-core.mermaid)
 
 ## 4. The one query cache
 
-One index in memory and one directory on disk.
+One index in memory and one directory of `.sgax` files on disk.
 
 Source: [04-query-cache.mermaid](04-query-cache.mermaid)
 

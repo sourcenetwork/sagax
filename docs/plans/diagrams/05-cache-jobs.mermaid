@@ -12,7 +12,7 @@ flowchart TB
         direction TB
         E1["Rewrite records used lately<br/>into the new segment"]
         E2["Clear the native slot<br/>of the rest"]
-        E3["Unlink the files"]
+        E3["Unlink the .sgax file"]
         E4["Release the mapping once<br/>no kernel is inside"]
         E1 --> E2 --> E3 --> E4
     end
@@ -20,8 +20,8 @@ flowchart TB
     subgraph START["At start: read the cache back"]
         direction TB
         S1["Take the directory lock"]
-        S2["Read the data files.<br/>Stop at the first failing digest"]
-        S3["Fill the index, newest first,<br/>up to the memory bound"]
+        S2["Read each segment's records.<br/>Stop at the first failing digest"]
+        S3["Verify the stored bytecode.<br/>Fill the index, newest first,<br/>up to the memory bound"]
         S4["Check a record's code digest<br/>before its first run"]
         S1 --> S2 --> S3 --> S4
     end
@@ -30,7 +30,7 @@ flowchart TB
         direction TB
         W1["Take a batch of<br/>compiled kernels"]
         W2["Write code into whole pages,<br/>each page once"]
-        W3["Append the records"]
+        W3["Append the records<br/>to the same .sgax file"]
         W4["Wait for writeback.<br/>A failure retires the segment"]
         W5["Load: map from the file,<br/>or copy"]
         W6["Set each record's<br/>native slot"]

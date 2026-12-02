@@ -1,0 +1,26 @@
+[package]
+name = "sagax-cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared lock-free kovan query cache, .sgax segment files, crash recovery, and eviction"
+
+[features]
+default = ["jit"]
+jit = ["sagax-jit/jit"]
+
+[dependencies]
+sagax-core.workspace = true
+sagax-plan.workspace = true
+sagax-vm.workspace = true
+sagax-jit.workspace = true
+kovan.workspace = true
+kovan-map.workspace = true
+kovan-queue.workspace = true
+rapidhash.workspace = true
+blake3.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

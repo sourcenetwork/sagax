@@ -1,0 +1,290 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use sagax_cache::cache::CompileSpec;
+use sagax_cache::{
+    CacheConfig, FileOps, OsFileOps, PlanRecord, QueryCache, SegmentHeader, SegmentRecord,
+};
+use sagax_core::{
+    CappedLedger, CollectionId, CollectionSchema, DataType, Digest32, FieldId, FieldSchema,
+    Ledger, MemoryCatalog, NoopNotifier, Result, SGAX_FORMAT_VERSION, SagaxError, StandardDialect,
+};
+use sagax_jit::JitCompiler;
+use sagax_plan::{BinaryOp, Expr, PlanKey, PlanNode, PlanSpec, encode_plan};
+use sagax_vm::PlanLowerer;
+
+fn make_test_record(cat_ver: u64, layout_d: Digest32, dialect_d: Digest32, col: u16) -> Arc<PlanRecord> {
+    let mut cat = MemoryCatalog::new(cat_ver);
+    cat.insert_collection(CollectionSchema {
+        id: CollectionId(1),
+        name: "t".to_owned(),
+        fields: vec![
+            FieldSchema {
+                id: FieldId(0),
+                name: "a".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            FieldSchema {
+                id: FieldId(1),
+                name: "b".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+        ],
+    });
+    let dialect = StandardDialect::new();
+    let plan = PlanSpec {
+        param_types: vec![DataType::Int64],
+        root: PlanNode::Filter {
+            input: Box::new(PlanNode::Scan {
+                collection: CollectionId(1),
+                projection: vec![FieldId(0), FieldId(1)],
+                reverse: false,
+                include_meta: false,
+            }),
+            predicates: vec![Expr::Binary {
+                op: BinaryOp::Gt,
+                left: Box::new(Expr::Column(col)),
+                right: Box::new(Expr::Param(0)),
+            }],
+        },
+    };
+    let mut plan_bytes = Vec::new();
+    encode_plan(&plan, &mut plan_bytes).unwrap();
+    let mut key_bytes = Vec::new();
+    PlanKey::write_into(&mut key_bytes, cat_ver, layout_d, dialect_d, &plan_bytes);
+    let key = PlanKey::from_bytes(&key_bytes);
+    let prog = Arc::new(PlanLowerer::lower(&plan, &cat, &dialect).unwrap());
+    let mut bc = Vec::new();
+    prog.encode(&mut bc).unwrap();
+    Arc::new(PlanRecord::new(key, plan_bytes.into_boxed_slice(), prog, bc.len()))
+}
+
+#[test]
+fn cache_config_requires_bounds_and_four_segments() {
+    let tmp = std::env::temp_dir().join("sagax_cfg_test");
+    assert!(CacheConfig::dir(&tmp).build().is_err());
+    assert!(CacheConfig::dir(&tmp).max_bytes(1024).build().is_err());
+    assert!(
+        CacheConfig::dir(&tmp)
+            .segment_size(32 * 1024)
+            .max_bytes(3 * 32 * 1024)
+            .max_memory(1024 * 1024)
+            .build()
+            .is_err()
+    );
+    assert!(
+        CacheConfig::dir(&tmp)
+            .segment_size(32 * 1024)
+            .max_bytes(4 * 32 * 1024)
+            .max_memory(1024 * 1024)
+            .build()
+            .is_ok()
+    );
+}
+
+#[test]
+fn sgax_persistence_restart_recovery_and_eviction() {
+    let dir = std::env::temp_dir().join(format!("sagax_cache_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let layout_d = Digest32::of(b"layout");
+    let dialect_d = Digest32::of(b"dialect");
+    let enc_key = [7u8; 32];
+    let mac_key = [9u8; 32];
+
+    let cfg = CacheConfig::dir(&dir)
+        .segment_size(32 * 1024)
+        .max_bytes(4 * 32 * 1024)
+        .max_memory(64 * 1024)
+        .integrity_key(mac_key)
+        .plan_encryption_key(enc_key)
+        .warm_on_open(true)
+        .build()
+        .unwrap();
+
+    // Directory lock prevents second process/owner on same directory.
+    let cache = QueryCache::open(
+        cfg.clone(),
+        Arc::new(CappedLedger::new(8 * 1024 * 1024)),
+        Arc::new(NoopNotifier),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        QueryCache::open(
+            cfg.clone(),
+            Arc::new(CappedLedger::new(8 * 1024 * 1024)),
+            Arc::new(NoopNotifier),
+            None
+        ),
+        Err(SagaxError::DirectoryLocked(_))
+    ));
+
+    let compiler = JitCompiler::new().ok();
+    let rec0 = make_test_record(1, layout_d, dialect_d, 0);
+    let rec1 = make_test_record(1, layout_d, dialect_d, 1);
+    let key0 = rec0.key.clone();
+    let key1 = rec1.key.clone();
+
+    assert!(cache.submit_add(Arc::clone(&rec0)));
+    assert!(cache.submit_add(Arc::clone(&rec1)));
+    while cache.run_job(compiler.as_ref(), 1, layout_d, dialect_d) {}
+
+    let hit0 = cache.lookup(key0.as_bytes()).unwrap();
+    assert!(hit0.in_index.load(Ordering::Acquire));
+
+    if compiler.is_some() {
+        assert!(cache.request_compile(Arc::clone(&hit0), CompileSpec::KeyHash));
+        while cache.run_job(compiler.as_ref(), 1, layout_d, dialect_d) {}
+        assert!(hit0.native_slot.load().is_some());
+    }
+
+    drop(cache);
+
+    // Reopen cache from disk and verify record recovers and native code loads under warm_on_open!
+    let reopened = QueryCache::open(
+        cfg,
+        Arc::new(CappedLedger::new(8 * 1024 * 1024)),
+        Arc::new(NoopNotifier),
+        None,
+    )
+    .unwrap();
+    while reopened.run_job(compiler.as_ref(), 1, layout_d, dialect_d) {}
+
+    let recovered0 = reopened.lookup(key0.as_bytes()).unwrap();
+    assert!(reopened.lookup(key1.as_bytes()).is_none() || recovered0.in_index.load(Ordering::Acquire));
+    if compiler.is_some() {
+        assert!(recovered0.native_slot.load().is_some());
+    }
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn torn_or_flipped_segment_record_is_never_loaded() {
+    let dir = std::env::temp_dir().join(format!("sagax_corrupt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let seg_path = dir.join("0000000000000001.sgax");
+    let seg_size = 32 * 1024u64;
+    let fops = OsFileOps;
+    fops.create_preallocated(&seg_path, seg_size).unwrap();
+    let hdr = SegmentHeader {
+        format_version: SGAX_FORMAT_VERSION,
+        endianness: 0,
+        segment_id: 1,
+        page_size: 4096,
+        segment_size: seg_size,
+    }
+    .encode(None);
+    fops.write_at(&seg_path, 0, &hdr).unwrap();
+
+    let rec = make_test_record(1, Digest32::ZERO, Digest32::ZERO, 0);
+    let mut bc = Vec::new();
+    rec.program.encode(&mut bc).unwrap();
+    let mut seg_rec = SegmentRecord {
+        segment_id: 1,
+        record_offset: 0,
+        plan_key: rec.key.clone(),
+        plan_bytes: rec.plan_bytes.to_vec(),
+        bytecode_bytes: bc,
+        native: None,
+    };
+    let probe_len = seg_rec.encode(None, None).unwrap().len() as u64;
+    let rec_offset = seg_size - probe_len;
+    seg_rec.record_offset = rec_offset;
+    let mut encoded = seg_rec.encode(None, None).unwrap();
+    // Flip a bit in the payload!
+    encoded[12] ^= 0x01;
+    fops.write_at(&seg_path, rec_offset, &encoded).unwrap();
+    fops.sync_file(&seg_path).unwrap();
+
+    let cfg = CacheConfig::dir(&dir)
+        .segment_size(32 * 1024)
+        .max_bytes(4 * 32 * 1024)
+        .max_memory(64 * 1024)
+        .build()
+        .unwrap();
+    let cache = QueryCache::open(
+        cfg,
+        Arc::new(CappedLedger::new(1024 * 1024)),
+        Arc::new(NoopNotifier),
+        None,
+    )
+    .unwrap();
+    while cache.run_job(None, 1, Digest32::ZERO, Digest32::ZERO) {}
+    assert!(cache.lookup(rec.key.as_bytes()).is_none());
+    drop(cache);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct FailingWriteOps {
+    inner: OsFileOps,
+    fail_writes: AtomicBool,
+}
+
+impl FileOps for FailingWriteOps {
+    fn create_preallocated(&self, path: &Path, size: u64) -> Result<()> {
+        self.inner.create_preallocated(path, size)
+    }
+    fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<()> {
+        if self.fail_writes.load(Ordering::Acquire) && offset >= 4096 {
+            return Err(SagaxError::CacheIo("injected write error".to_owned()));
+        }
+        self.inner.write_at(path, offset, data)
+    }
+    fn sync_file(&self, path: &Path) -> Result<()> {
+        self.inner.sync_file(path)
+    }
+    fn read_at(&self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.inner.read_at(path, offset, len)
+    }
+    fn file_len(&self, path: &Path) -> Result<u64> {
+        self.inner.file_len(path)
+    }
+    fn remove_file(&self, path: &Path) -> Result<()> {
+        self.inner.remove_file(path)
+    }
+}
+
+#[test]
+fn failed_write_stops_repeated_compiles() {
+    let dir = std::env::temp_dir().join(format!("sagax_fail_write_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let Ok(comp) = JitCompiler::new() else {
+        return;
+    };
+
+    let fops = Arc::new(FailingWriteOps {
+        inner: OsFileOps,
+        fail_writes: AtomicBool::new(true),
+    });
+    let cfg = CacheConfig::dir(&dir)
+        .segment_size(32 * 1024)
+        .max_bytes(4 * 32 * 1024)
+        .max_memory(64 * 1024)
+        .build()
+        .unwrap();
+    let cache = QueryCache::open(
+        cfg,
+        Arc::new(CappedLedger::new(8 * 1024 * 1024)),
+        Arc::new(NoopNotifier),
+        Some(fops),
+    )
+    .unwrap();
+
+    let rec = make_test_record(1, Digest32::ZERO, Digest32::ZERO, 0);
+    assert!(cache.submit_add(Arc::clone(&rec)));
+    assert!(cache.request_compile(Arc::clone(&rec), CompileSpec::KeyHash));
+    while cache.run_job(Some(&comp), 1, Digest32::ZERO, Digest32::ZERO) {}
+
+    // A second request_compile must be a no-op because `compile_requested` remains set.
+    assert!(!cache.request_compile(Arc::clone(&rec), CompileSpec::KeyHash));
+    assert_eq!(cache.metrics().write_failures, 1);
+    drop(cache);
+    let _ = std::fs::remove_dir_all(&dir);
+}

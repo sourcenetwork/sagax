@@ -13,4 +13,3 @@ thiserror.workspace = true
 blake3.workspace = true
 rapidhash.workspace = true
 kovan.workspace = true
-kovan-map.workspace = true

@@ -123,6 +123,7 @@ fn read_data_type(r: &mut BcReader<'_>, depth: usize) -> Result<DataType> {
         7 => Ok(DataType::Json),
         8 => Ok(DataType::List(Box::new(read_data_type(r, depth + 1)?))),
         9 => Ok(DataType::FixedVector(r.read_u32()?)),
+        10 => Ok(DataType::Tuple(read_types(r, depth + 1)?)),
         t => Err(SagaxError::BytecodeVerify(format!("bad DataType {t}"))),
     }
 }
@@ -170,6 +171,7 @@ fn read_binary_op(tag: u8) -> Result<BinaryOp> {
         11 => Ok(BinaryOp::Mul),
         12 => Ok(BinaryOp::Div),
         13 => Ok(BinaryOp::Rem),
+        14 => Ok(BinaryOp::StrictNe),
         _ => Err(SagaxError::BytecodeVerify(format!("bad BinaryOp {tag}"))),
     }
 }
@@ -260,14 +262,16 @@ fn decode_expr(r: &mut BcReader<'_>, depth: usize) -> Result<ExprCode> {
                 let ac = r.read_u16()? as usize;
                 let mut arms = Vec::with_capacity(ac.min(64));
                 for _ in 0..ac {
-                    arms.push((RegId(r.read_u16()?), RegId(r.read_u16()?)));
+                    let w = decode_expr(r, depth + 1)?;
+                    let t = decode_expr(r, depth + 1)?;
+                    arms.push((w, t));
                 }
-                let else_reg = RegId(r.read_u16()?);
+                let else_expr = Box::new(decode_expr(r, depth + 1)?);
                 let ret_type = read_data_type(r, depth + 1)?;
                 RegInst::Case {
                     dst,
                     arms,
-                    else_reg,
+                    else_expr,
                     ret_type,
                 }
             }
@@ -334,11 +338,17 @@ fn decode_expr(r: &mut BcReader<'_>, depth: usize) -> Result<ExprCode> {
                 for _ in 0..rc {
                     right.push(RegId(r.read_u16()?));
                 }
+                let oc = r.read_u16()? as usize;
+                let mut orders = Vec::with_capacity(oc.min(64));
+                for _ in 0..oc {
+                    orders.push((read_sort_dir(r.read_u8()?)?, read_null_order(r.read_u8()?)?));
+                }
                 RegInst::TupleCmp {
                     dst,
                     op,
                     left,
                     right,
+                    orders,
                 }
             }
             18 => {
@@ -349,6 +359,9 @@ fn decode_expr(r: &mut BcReader<'_>, depth: usize) -> Result<ExprCode> {
                     1 => TimeUnit::Minute,
                     2 => TimeUnit::Hour,
                     3 => TimeUnit::Day,
+                    4 => TimeUnit::Microsecond,
+                    5 => TimeUnit::Millisecond,
+                    6 => TimeUnit::Week,
                     t => return Err(SagaxError::BytecodeVerify(format!("bad TimeUnit {t}"))),
                 };
                 let width_param = r.read_u16()?;
@@ -359,6 +372,23 @@ fn decode_expr(r: &mut BcReader<'_>, depth: usize) -> Result<ExprCode> {
                     width_param,
                 }
             }
+            19 => RegInst::LogicLazy {
+                dst: RegId(r.read_u16()?),
+                is_and: r.read_bool()?,
+                left: RegId(r.read_u16()?),
+                right: Box::new(decode_expr(r, depth + 1)?),
+            },
+            20 => RegInst::JsonContainedIn {
+                dst: RegId(r.read_u16()?),
+                src: RegId(r.read_u16()?),
+                container_param: r.read_u16()?,
+            },
+            21 => RegInst::ListAgg {
+                dst: RegId(r.read_u16()?),
+                src: RegId(r.read_u16()?),
+                kind: read_agg_kind(r.read_u8()?)?,
+                inner_col: read_opt_u16(r)?,
+            },
             tag => return Err(SagaxError::BytecodeVerify(format!("bad RegInst tag {tag}"))),
         };
         insts.push(inst);
@@ -388,19 +418,47 @@ fn decode_sort_keys(r: &mut BcReader<'_>) -> Result<Vec<BytecodeSortKey>> {
     let mut out = Vec::with_capacity(n.min(64));
     for _ in 0..n {
         let expr = decode_expr(r, 0)?;
-        let dir = match r.read_u8()? {
-            0 => SortDir::Asc,
-            1 => SortDir::Desc,
-            t => return Err(SagaxError::BytecodeVerify(format!("bad SortDir {t}"))),
-        };
-        let nulls = match r.read_u8()? {
-            0 => NullOrder::NullsFirst,
-            1 => NullOrder::NullsLast,
-            t => return Err(SagaxError::BytecodeVerify(format!("bad NullOrder {t}"))),
-        };
+        let dir = read_sort_dir(r.read_u8()?)?;
+        let nulls = read_null_order(r.read_u8()?)?;
         out.push(BytecodeSortKey { expr, dir, nulls });
     }
     Ok(out)
+}
+
+fn read_sort_dir(tag: u8) -> Result<SortDir> {
+    match tag {
+        0 => Ok(SortDir::Asc),
+        1 => Ok(SortDir::Desc),
+        t => Err(SagaxError::BytecodeVerify(format!("bad SortDir {t}"))),
+    }
+}
+
+fn read_null_order(tag: u8) -> Result<NullOrder> {
+    match tag {
+        0 => Ok(NullOrder::NullsFirst),
+        1 => Ok(NullOrder::NullsLast),
+        t => Err(SagaxError::BytecodeVerify(format!("bad NullOrder {t}"))),
+    }
+}
+
+fn read_agg_kind(tag: u8) -> Result<AggregateKind> {
+    match tag {
+        0 => Ok(AggregateKind::Count),
+        1 => Ok(AggregateKind::CountDistinct),
+        2 => Ok(AggregateKind::Sum),
+        3 => Ok(AggregateKind::Avg),
+        4 => Ok(AggregateKind::Min),
+        5 => Ok(AggregateKind::Max),
+        t => Err(SagaxError::BytecodeVerify(format!("bad AggregateKind {t}"))),
+    }
+}
+
+fn read_opt_u16(r: &mut BcReader<'_>) -> Result<Option<u16>> {
+    if r.read_bool()? {
+        Ok(Some(r.read_u16()?))
+    } else {
+        Ok(None)
+    }
 }
 
 fn decode_join_kind(tag: u8) -> Result<JoinKind> {
@@ -409,6 +467,8 @@ fn decode_join_kind(tag: u8) -> Result<JoinKind> {
         1 => Ok(JoinKind::Left),
         2 => Ok(JoinKind::Semi),
         3 => Ok(JoinKind::Anti),
+        4 => Ok(JoinKind::Right),
+        5 => Ok(JoinKind::Full),
         _ => Err(SagaxError::BytecodeVerify(format!("bad JoinKind {tag}"))),
     }
 }
@@ -423,6 +483,7 @@ fn decode_pipeline(r: &mut BcReader<'_>) -> Result<PipelineCode> {
             out_cols: read_u16s(r)?,
             reverse: r.read_bool()?,
             include_meta: r.read_bool()?,
+            limit_param: read_opt_u16(r)?,
         },
         1 => PipelineSource::IndexScan {
             collection: CollectionId(r.read_u32()?),
@@ -530,6 +591,7 @@ fn decode_pipeline(r: &mut BcReader<'_>) -> Result<PipelineCode> {
                 mode: match r.read_u8()? {
                     0 => UnnestMode::List,
                     1 => UnnestMode::JsonLeaves,
+                    2 => UnnestMode::Tokens,
                     t => return Err(SagaxError::BytecodeVerify(format!("bad UnnestMode {t}"))),
                 },
             },
@@ -573,17 +635,7 @@ fn decode_pipeline(r: &mut BcReader<'_>) -> Result<PipelineCode> {
             let ac = r.read_u16()? as usize;
             let mut aggs = Vec::with_capacity(ac.min(64));
             for _ in 0..ac {
-                let kind = match r.read_u8()? {
-                    0 => AggregateKind::Count,
-                    1 => AggregateKind::CountDistinct,
-                    2 => AggregateKind::Sum,
-                    3 => AggregateKind::Avg,
-                    4 => AggregateKind::Min,
-                    5 => AggregateKind::Max,
-                    t => {
-                        return Err(SagaxError::BytecodeVerify(format!("bad AggregateKind {t}")));
-                    }
-                };
+                let kind = read_agg_kind(r.read_u8()?)?;
                 let expr = if r.read_bool()? {
                     Some(decode_expr(r, 0)?)
                 } else {
@@ -626,11 +678,8 @@ fn decode_pipeline(r: &mut BcReader<'_>) -> Result<PipelineCode> {
             nest_id: r.read_u16()?,
             child_key: decode_expr(r, 0)?,
             child_sort: decode_sort_keys(r)?,
-            child_limit_param: if r.read_bool()? {
-                Some(r.read_u16()?)
-            } else {
-                None
-            },
+            child_limit_param: read_opt_u16(r)?,
+            child_offset_param: read_opt_u16(r)?,
         },
         6 => PipelineSink::NestJoinParent {
             nest_id: r.read_u16()?,

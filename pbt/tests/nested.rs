@@ -44,6 +44,7 @@ fn prop_nested_join_matches_reference() {
                     nulls: NullOrder::NullsLast,
                 }],
                 child_limit_param: Some(0),
+                child_offset_param: None,
             },
         };
 

@@ -7,6 +7,9 @@ use crate::bitmap::SelectionVector;
 use crate::string_view::StringView;
 use crate::vector::{ColumnData, ColumnVector, DataChunk};
 
+const MAX_JSON_DEPTH: usize = 64;
+const MAX_LIST_ELEMENTS: usize = 65_536;
+
 pub(super) fn read_byte(raw: &[u8], pos: &mut usize) -> Result<u8> {
     let b = *raw
         .get(*pos)
@@ -50,16 +53,16 @@ fn write_uvarint(out: &mut Vec<u8>, mut v: u64) {
     }
 }
 
-pub(super) fn read_field_slice_from_stream<'a>(
+pub(super) fn read_field_range_from_stream(
     enc: FieldEncoding,
-    raw: &'a [u8],
+    raw: &[u8],
     pos: &mut usize,
-) -> Result<&'a [u8]> {
+) -> Result<(usize, usize)> {
     let start = *pos;
     match enc {
         FieldEncoding::BoolByte => {
             let _ = read_byte(raw, pos)?;
-            Ok(&raw[start..*pos])
+            Ok((start, *pos))
         }
         FieldEncoding::FixedI64Le
         | FieldEncoding::FixedI64Be
@@ -72,15 +75,17 @@ pub(super) fn read_field_slice_from_stream<'a>(
                 return Err(SagaxError::Layout("truncated 8-byte field".to_owned()));
             }
             *pos = end;
-            Ok(&raw[start..end])
+            Ok((start, end))
         }
         FieldEncoding::VarIntUnsigned | FieldEncoding::VarIntSigned => {
             let _ = read_uvarint(raw, pos)?;
-            Ok(&raw[start..*pos])
+            Ok((start, *pos))
         }
         FieldEncoding::LengthPrefixedString
         | FieldEncoding::LengthPrefixedBytes
-        | FieldEncoding::JsonBytes => {
+        | FieldEncoding::JsonBytes
+        | FieldEncoding::OpaqueHostStep(_)
+        | FieldEncoding::List => {
             let len = read_uvarint(raw, pos)? as usize;
             let body_start = *pos;
             let end = body_start
@@ -92,10 +97,12 @@ pub(super) fn read_field_slice_from_stream<'a>(
                 ));
             }
             *pos = end;
-            Ok(&raw[body_start..end])
+            Ok((body_start, end))
         }
         FieldEncoding::FixedFloat32Vec(dim) => {
-            let byte_len = (dim as usize) * 4;
+            let byte_len = (dim as usize)
+                .checked_mul(4)
+                .ok_or_else(|| SagaxError::Layout("vec length overflow".to_owned()))?;
             let end = start
                 .checked_add(byte_len)
                 .ok_or_else(|| SagaxError::Layout("vec length overflow".to_owned()))?;
@@ -103,7 +110,7 @@ pub(super) fn read_field_slice_from_stream<'a>(
                 return Err(SagaxError::Layout("truncated FixedVector field".to_owned()));
             }
             *pos = end;
-            Ok(&raw[start..end])
+            Ok((start, end))
         }
         FieldEncoding::SelfDescribingScalar => {
             let tag = read_byte(raw, pos)?;
@@ -113,10 +120,13 @@ pub(super) fn read_field_slice_from_stream<'a>(
                     let _ = read_byte(raw, pos)?;
                 }
                 3..=6 => {
-                    if *pos + 8 > raw.len() {
+                    let end = (*pos)
+                        .checked_add(8)
+                        .ok_or_else(|| SagaxError::Layout("scalar offset overflow".to_owned()))?;
+                    if end > raw.len() {
                         return Err(SagaxError::Layout("truncated scalar".to_owned()));
                     }
-                    *pos += 8;
+                    *pos = end;
                 }
                 7 | 8 => {
                     let len = read_uvarint(raw, pos)? as usize;
@@ -130,11 +140,8 @@ pub(super) fn read_field_slice_from_stream<'a>(
                 }
                 _ => return Err(SagaxError::Layout(format!("unknown scalar tag {tag}"))),
             }
-            Ok(&raw[start..*pos])
+            Ok((start, *pos))
         }
-        FieldEncoding::OpaqueHostStep(_) => Err(SagaxError::Layout(
-            "opaque field requires host transformation step".to_owned(),
-        )),
     }
 }
 
@@ -147,7 +154,9 @@ pub(super) fn decode_field_payload(
 ) -> Result<()> {
     match enc {
         FieldEncoding::LengthPrefixedString => decode_string_slice(payload, col, arena),
-        FieldEncoding::LengthPrefixedBytes => decode_bytes_slice(payload, col, arena),
+        FieldEncoding::LengthPrefixedBytes | FieldEncoding::OpaqueHostStep(_) => {
+            decode_bytes_slice(payload, col, arena)
+        }
         FieldEncoding::JsonBytes => decode_json_slice(payload, col),
         _ => decode_field_value_raw(enc, payload, col, arena),
     }
@@ -206,6 +215,11 @@ pub(super) fn decode_field_value_raw(
         (FieldEncoding::VarIntUnsigned, ColumnData::Int64(dst) | ColumnData::Timestamp(dst)) => {
             let mut pos = 0usize;
             let v = read_uvarint(payload, &mut pos)?;
+            if pos != payload.len() {
+                return Err(SagaxError::Layout(
+                    "trailing bytes in VarIntUnsigned payload".to_owned(),
+                ));
+            }
             let i = i64::try_from(v)
                 .map_err(|_| SagaxError::Layout("unsigned varint exceeds i64::MAX".to_owned()))?;
             dst.push(i);
@@ -214,16 +228,26 @@ pub(super) fn decode_field_value_raw(
         (FieldEncoding::VarIntSigned, ColumnData::Int64(dst) | ColumnData::Timestamp(dst)) => {
             let mut pos = 0usize;
             let v = read_uvarint(payload, &mut pos)?;
+            if pos != payload.len() {
+                return Err(SagaxError::Layout(
+                    "trailing bytes in VarIntSigned payload".to_owned(),
+                ));
+            }
             dst.push(zigzag_decode(v));
             col.validity.push(true);
         }
         (FieldEncoding::LengthPrefixedString, _) => decode_string_slice(payload, col, arena)?,
-        (FieldEncoding::LengthPrefixedBytes, _) => decode_bytes_slice(payload, col, arena)?,
+        (FieldEncoding::LengthPrefixedBytes | FieldEncoding::OpaqueHostStep(_), _) => {
+            decode_bytes_slice(payload, col, arena)?;
+        }
         (FieldEncoding::JsonBytes, _) => decode_json_slice(payload, col)?,
         (FieldEncoding::FixedFloat32Vec(dim), ColumnData::FixedVector { dim: vdim, data })
             if dim == *vdim =>
         {
-            if payload.len() != (dim as usize) * 4 {
+            let expected = (dim as usize)
+                .checked_mul(4)
+                .ok_or_else(|| SagaxError::Layout("vector byte len overflow".to_owned()))?;
+            if payload.len() != expected {
                 return Err(SagaxError::Layout(
                     "invalid FixedVector byte len".to_owned(),
                 ));
@@ -234,49 +258,32 @@ pub(super) fn decode_field_value_raw(
             }
             col.validity.push(true);
         }
-        (FieldEncoding::SelfDescribingScalar, _) => {
+        (FieldEncoding::List, ColumnData::List { offsets, child, .. }) => {
             let mut pos = 0usize;
-            let tag = read_byte(payload, &mut pos)?;
-            match tag {
-                0 => col.push_null(),
-                1 => {
-                    let b = read_byte(payload, &mut pos)? != 0;
-                    col.push_scalar(&ScalarValue::Bool(b), arena)?;
-                }
-                3 => {
-                    let b = payload
-                        .get(pos..pos + 8)
-                        .ok_or_else(|| SagaxError::Layout("truncated i64".to_owned()))?;
-                    let v = i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-                    col.push_scalar(&ScalarValue::Int64(v), arena)?;
-                }
-                4 => {
-                    let b = payload
-                        .get(pos..pos + 8)
-                        .ok_or_else(|| SagaxError::Layout("truncated f64".to_owned()))?;
-                    let v = f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-                    col.push_scalar(&ScalarValue::Float64(v), arena)?;
-                }
-                7 => {
-                    let len = read_uvarint(payload, &mut pos)? as usize;
-                    let s_bytes = payload
-                        .get(pos..pos + len)
-                        .ok_or_else(|| SagaxError::Layout("truncated string".to_owned()))?;
-                    decode_string_slice(s_bytes, col, arena)?;
-                }
-                8 => {
-                    let len = read_uvarint(payload, &mut pos)? as usize;
-                    let b_bytes = payload
-                        .get(pos..pos + len)
-                        .ok_or_else(|| SagaxError::Layout("truncated bytes".to_owned()))?;
-                    decode_bytes_slice(b_bytes, col, arena)?;
-                }
-                other => {
-                    return Err(SagaxError::Layout(format!(
-                        "unsupported SelfDescribingScalar tag {other}"
-                    )));
-                }
+            let count = read_uvarint(payload, &mut pos)? as usize;
+            if count > MAX_LIST_ELEMENTS {
+                return Err(SagaxError::Layout(
+                    "list element count exceeds limit".to_owned(),
+                ));
             }
+            for _ in 0..count {
+                let (s, e) = read_field_range_from_stream(
+                    FieldEncoding::SelfDescribingScalar,
+                    payload,
+                    &mut pos,
+                )?;
+                decode_self_describing_scalar(&payload[s..e], child, arena)?;
+            }
+            if pos != payload.len() {
+                return Err(SagaxError::Layout(
+                    "trailing bytes in List field".to_owned(),
+                ));
+            }
+            offsets.push(child.len() as u32);
+            col.validity.push(true);
+        }
+        (FieldEncoding::SelfDescribingScalar, _) => {
+            decode_self_describing_scalar(payload, col, arena)?;
         }
         _ => {
             return Err(SagaxError::Layout(format!(
@@ -288,22 +295,115 @@ pub(super) fn decode_field_value_raw(
     Ok(())
 }
 
-fn decode_string_slice(
+fn decode_self_describing_scalar(
     payload: &[u8],
     col: &mut ColumnVector,
     arena: &mut crate::ChunkArena,
+) -> Result<()> {
+    let mut pos = 0usize;
+    let tag = read_byte(payload, &mut pos)?;
+    match tag {
+        0 => col.push_null(),
+        1 => {
+            let b = read_byte(payload, &mut pos)? != 0;
+            col.push_scalar(&ScalarValue::Bool(b), arena)?;
+        }
+        2 => {
+            let b = read_byte(payload, &mut pos)? as i8;
+            col.push_scalar(&ScalarValue::Int64(i64::from(b)), arena)?;
+        }
+        3 => {
+            let end = pos
+                .checked_add(8)
+                .ok_or_else(|| SagaxError::Layout("i64 offset overflow".to_owned()))?;
+            let b = payload
+                .get(pos..end)
+                .ok_or_else(|| SagaxError::Layout("truncated i64".to_owned()))?;
+            pos = end;
+            let v = i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            col.push_scalar(&ScalarValue::Int64(v), arena)?;
+        }
+        4 => {
+            let end = pos
+                .checked_add(8)
+                .ok_or_else(|| SagaxError::Layout("f64 offset overflow".to_owned()))?;
+            let b = payload
+                .get(pos..end)
+                .ok_or_else(|| SagaxError::Layout("truncated f64".to_owned()))?;
+            pos = end;
+            let v = f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            col.push_scalar(&ScalarValue::Float64(v), arena)?;
+        }
+        5 => {
+            let end = pos
+                .checked_add(8)
+                .ok_or_else(|| SagaxError::Layout("timestamp offset overflow".to_owned()))?;
+            let b = payload
+                .get(pos..end)
+                .ok_or_else(|| SagaxError::Layout("truncated timestamp".to_owned()))?;
+            pos = end;
+            let v = i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            col.push_scalar(&ScalarValue::Timestamp(v), arena)?;
+        }
+        6 => {
+            let end = pos
+                .checked_add(8)
+                .ok_or_else(|| SagaxError::Layout("i64be offset overflow".to_owned()))?;
+            let b = payload
+                .get(pos..end)
+                .ok_or_else(|| SagaxError::Layout("truncated i64be".to_owned()))?;
+            pos = end;
+            let v = i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            col.push_scalar(&ScalarValue::Int64(v), arena)?;
+        }
+        7 => {
+            let len = read_uvarint(payload, &mut pos)? as usize;
+            let end = pos
+                .checked_add(len)
+                .ok_or_else(|| SagaxError::Layout("string length overflow".to_owned()))?;
+            let s_bytes = payload
+                .get(pos..end)
+                .ok_or_else(|| SagaxError::Layout("truncated string".to_owned()))?;
+            pos = end;
+            decode_string_slice(s_bytes, col, arena)?;
+        }
+        8 => {
+            let len = read_uvarint(payload, &mut pos)? as usize;
+            let end = pos
+                .checked_add(len)
+                .ok_or_else(|| SagaxError::Layout("bytes length overflow".to_owned()))?;
+            let b_bytes = payload
+                .get(pos..end)
+                .ok_or_else(|| SagaxError::Layout("truncated bytes".to_owned()))?;
+            pos = end;
+            decode_bytes_slice(b_bytes, col, arena)?;
+        }
+        other => {
+            return Err(SagaxError::Layout(format!(
+                "unsupported SelfDescribingScalar tag {other}"
+            )));
+        }
+    }
+    if pos != payload.len() {
+        return Err(SagaxError::Layout(
+            "trailing bytes in SelfDescribingScalar payload".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn decode_string_slice(
+    payload: &[u8],
+    col: &mut ColumnVector,
+    _arena: &mut crate::ChunkArena,
 ) -> Result<()> {
     if core::str::from_utf8(payload).is_err() {
         return Err(SagaxError::Layout("invalid UTF-8 in row string".to_owned()));
     }
     match &mut col.data {
         ColumnData::String(dst) => {
-            // SAFETY: payload points into the host page which remains live while this page chunk runs;
-            // intern into arena only if needed, or borrow directly for zero copy.
-            // Wait: `decode_stage` is called on `RowPage` and `StringView::from_borrowed(payload)`
-            // avoids copying bytes > 12 while the page is live!
-            // However, if a stage later moves across pages (like compaction/spill), `compact_into` copies when needed.
-            let _ = arena;
+            // SAFETY: payload borrows from the host RowPage which outlives the chunk step;
+            // long views are interned into dst.arena on compaction or pipeline handoff.
             dst.push(unsafe { StringView::from_borrowed(payload) });
             col.validity.push(true);
             Ok(())
@@ -333,7 +433,12 @@ fn decode_bytes_slice(
 
 fn decode_json_slice(payload: &[u8], col: &mut ColumnVector) -> Result<()> {
     let mut pos = 0usize;
-    let val = decode_json_value(payload, &mut pos)?;
+    let val = decode_json_value(payload, &mut pos, 0)?;
+    if pos != payload.len() {
+        return Err(SagaxError::Layout(
+            "trailing bytes in JsonBytes payload".to_owned(),
+        ));
+    }
     match &mut col.data {
         ColumnData::Json(dst) => {
             dst.push(val);
@@ -346,17 +451,25 @@ fn decode_json_slice(payload: &[u8], col: &mut ColumnVector) -> Result<()> {
     }
 }
 
-fn decode_json_value(raw: &[u8], pos: &mut usize) -> Result<JsonValue> {
+fn decode_json_value(raw: &[u8], pos: &mut usize, depth: usize) -> Result<JsonValue> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(SagaxError::Layout(
+            "json nesting depth exceeds limit".to_owned(),
+        ));
+    }
     match read_byte(raw, pos)? {
         0 => Ok(JsonValue::Null),
         1 => Ok(JsonValue::Bool(read_byte(raw, pos)? != 0)),
         2 => Ok(JsonValue::Int(zigzag_decode(read_uvarint(raw, pos)?))),
         3 => {
-            if *pos + 8 > raw.len() {
+            let end = (*pos)
+                .checked_add(8)
+                .ok_or_else(|| SagaxError::Layout("json float overflow".to_owned()))?;
+            if end > raw.len() {
                 return Err(SagaxError::Layout("truncated json float".to_owned()));
             }
-            let b = &raw[*pos..*pos + 8];
-            *pos += 8;
+            let b = &raw[*pos..end];
+            *pos = end;
             Ok(JsonValue::Float(f64::from_le_bytes([
                 b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
             ])))
@@ -376,14 +489,24 @@ fn decode_json_value(raw: &[u8], pos: &mut usize) -> Result<JsonValue> {
         }
         5 => {
             let len = read_uvarint(raw, pos)? as usize;
+            if len > MAX_LIST_ELEMENTS {
+                return Err(SagaxError::Layout(
+                    "json array length exceeds limit".to_owned(),
+                ));
+            }
             let mut items = Vec::with_capacity(len.min(256));
             for _ in 0..len {
-                items.push(decode_json_value(raw, pos)?);
+                items.push(decode_json_value(raw, pos, depth + 1)?);
             }
             Ok(JsonValue::Array(items))
         }
         6 => {
             let len = read_uvarint(raw, pos)? as usize;
+            if len > MAX_LIST_ELEMENTS {
+                return Err(SagaxError::Layout(
+                    "json object length exceeds limit".to_owned(),
+                ));
+            }
             let mut entries = Vec::with_capacity(len.min(256));
             for _ in 0..len {
                 let klen = read_uvarint(raw, pos)? as usize;
@@ -397,9 +520,10 @@ fn decode_json_value(raw: &[u8], pos: &mut usize) -> Result<JsonValue> {
                 let k = core::str::from_utf8(bytes)
                     .map_err(|_| SagaxError::Layout("invalid UTF-8 json key".to_owned()))?
                     .to_owned();
-                let v = decode_json_value(raw, pos)?;
+                let v = decode_json_value(raw, pos, depth + 1)?;
                 entries.push((k, v));
             }
+            entries.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
             Ok(JsonValue::Object(entries))
         }
         tag => Err(SagaxError::Layout(format!("unknown json tag {tag}"))),
@@ -460,6 +584,7 @@ pub(super) fn truncate_vector(col: &mut ColumnVector, target_len: usize) {
             truncate_vector(child, child_len);
         }
         ColumnData::FixedVector { dim, data } => data.truncate(target_len * (*dim as usize)),
+        ColumnData::Tuple { rows, .. } => rows.truncate(target_len),
     }
 }
 
@@ -494,6 +619,11 @@ impl LayoutEncoder {
                     out.push(encoding_tag(field.encoding));
                     if hdr.has_priority {
                         write_uvarint(out, 1);
+                    }
+                    if hdr.has_name {
+                        let name = format!("f{}", field.field_id.0);
+                        write_uvarint(out, name.len() as u64);
+                        out.extend_from_slice(name.as_bytes());
                     }
                     write_uvarint(out, tmp.len() as u64);
                     out.extend_from_slice(&tmp);
@@ -558,7 +688,10 @@ fn encode_field_payload(
             }
             out.extend_from_slice(s.as_bytes());
         }
-        (FieldEncoding::LengthPrefixedBytes, ScalarValue::Bytes(b)) => {
+        (
+            FieldEncoding::LengthPrefixedBytes | FieldEncoding::OpaqueHostStep(_),
+            ScalarValue::Bytes(b),
+        ) => {
             if include_len_prefix {
                 write_uvarint(out, b.len() as u64);
             }
@@ -573,6 +706,17 @@ fn encode_field_payload(
             } else {
                 encode_json_value(j, out);
             }
+        }
+        (FieldEncoding::List, ScalarValue::List(items)) => {
+            let mut body = Vec::new();
+            write_uvarint(&mut body, items.len() as u64);
+            for item in items {
+                encode_field_payload(FieldEncoding::SelfDescribingScalar, item, false, &mut body)?;
+            }
+            if include_len_prefix {
+                write_uvarint(out, body.len() as u64);
+            }
+            out.extend_from_slice(&body);
         }
         (FieldEncoding::FixedFloat32Vec(dim), ScalarValue::FixedVector(v))
             if v.len() == dim as usize =>
@@ -593,6 +737,10 @@ fn encode_field_payload(
         (FieldEncoding::SelfDescribingScalar, ScalarValue::Float64(f)) => {
             out.push(4);
             out.extend_from_slice(&f.to_le_bytes());
+        }
+        (FieldEncoding::SelfDescribingScalar, ScalarValue::Timestamp(t)) => {
+            out.push(5);
+            out.extend_from_slice(&t.to_le_bytes());
         }
         (FieldEncoding::SelfDescribingScalar, ScalarValue::String(s)) => {
             out.push(7);

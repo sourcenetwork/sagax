@@ -41,6 +41,8 @@ pub enum BinaryOp {
     Div = 12,
     /// Checked remainder (`Int64` checked, `Float64` IEEE).
     Rem = 13,
+    /// Strict inequality without coercion.
+    StrictNe = 14,
 }
 
 /// Unary operators over typed expressions.
@@ -93,6 +95,12 @@ pub enum TimeUnit {
     Hour = 2,
     /// Days.
     Day = 3,
+    /// Microseconds.
+    Microsecond = 4,
+    /// Milliseconds.
+    Millisecond = 5,
+    /// 7-day weeks.
+    Week = 6,
 }
 
 /// Typed scalar/vector expression node containing no literal values.
@@ -204,6 +212,8 @@ pub enum Expr {
         left: Vec<Expr>,
         /// Right tuple expressions.
         right: Vec<Expr>,
+        /// Per-element sort direction & null order (empty defaults to `(Asc, NullsFirst)`).
+        orders: Vec<(SortDir, NullOrder)>,
     },
     /// Align a `Timestamp` expression down to a bucket boundary of `width_param * unit`.
     TimeBucket {
@@ -213,6 +223,22 @@ pub enum Expr {
         unit: TimeUnit,
         /// Parameter slot holding positive `Int64` bucket width.
         width_param: u16,
+    },
+    /// Structural JSON contained-in check (`expr <@ container_param`).
+    JsonContainedIn {
+        /// Target JSON expression.
+        expr: Box<Expr>,
+        /// Parameter slot holding container `DataType::Json`.
+        container_param: u16,
+    },
+    /// Scalar aggregate over a list or nested relation/group column (`DataType::List`).
+    ListAgg {
+        /// List or nested `List(Tuple(...))` expression.
+        expr: Box<Expr>,
+        /// Aggregate kind (`Count`, `CountDistinct`, `Sum`, `Avg`, `Min`, `Max`).
+        kind: AggregateKind,
+        /// Optional tuple column index when `expr` is a nested `List(Tuple(...))`.
+        inner_col: Option<u16>,
     },
 }
 
@@ -250,6 +276,10 @@ pub enum JoinKind {
     Semi = 2,
     /// Left anti join (emit left row if no right row matches).
     Anti = 3,
+    /// Right outer join.
+    Right = 4,
+    /// Full outer join.
+    Full = 5,
 }
 
 /// Unnest source mode.
@@ -260,6 +290,8 @@ pub enum UnnestMode {
     List = 0,
     /// Unnest leaf values of a `DataType::Json`.
     JsonLeaves = 1,
+    /// Unnest whitespace/punctuation tokens of a `DataType::String` or `DataType::List(String)`.
+    Tokens = 2,
 }
 
 /// Set operation variants.
@@ -436,6 +468,8 @@ pub enum PlanNode {
         child_sort: Vec<SortKeySpec>,
         /// Optional per-parent child limit parameter slot.
         child_limit_param: Option<u16>,
+        /// Optional per-parent child offset parameter slot.
+        child_offset_param: Option<u16>,
     },
     /// Explode a list or JSON value column into multiple rows.
     Unnest {

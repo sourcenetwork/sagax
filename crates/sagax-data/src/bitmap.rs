@@ -58,17 +58,24 @@ impl ValidityBitmap {
         }
         if self.all_valid && !default_valid {
             self.materialize_words();
+            self.all_valid = false;
         }
+        let old_len = self.len;
         let word_count = new_len.div_ceil(64);
         self.words
             .resize(word_count, if default_valid { u64::MAX } else { 0 });
-        if default_valid && new_len > self.len {
-            let old = self.len;
-            for idx in old..new_len {
+        self.len = new_len;
+        if default_valid && new_len > old_len {
+            for idx in old_len..new_len {
                 self.set(idx, true);
             }
         }
-        self.len = new_len;
+        // Clear stale bits above `new_len` when shrinking so future pushes never inherit old 1 bits.
+        let rem = new_len % 64;
+        if rem > 0 && word_count > 0 {
+            let mask = (1u64 << rem) - 1;
+            self.words[word_count - 1] &= mask;
+        }
         self.recompute_all_valid();
     }
 
@@ -149,8 +156,11 @@ impl ValidityBitmap {
         if w >= self.words.len() {
             self.words.resize(w + 1, 0);
         }
+        let bit = 1u64 << (idx % 64);
         if valid {
-            self.words[w] |= 1u64 << (idx % 64);
+            self.words[w] |= bit;
+        } else {
+            self.words[w] &= !bit;
         }
     }
 
@@ -259,10 +269,13 @@ pub enum SelectionMode {
     Bitmap,
 }
 
-/// Surviving row selection over a [`crate::DataChunk`].
+/// Surviving row selection over a [`crate::DataChunk`], supporting both flat/index lists and dense bitmaps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectionVector {
+    mode: SelectionMode,
     indices: Vec<u16>,
+    bitmap: Vec<u64>,
+    domain_len: usize,
     len: usize,
     is_flat: bool,
 }
@@ -277,25 +290,120 @@ impl SelectionVector {
     /// Create a flat selection covering `0..len` without allocating indices.
     pub fn new_flat(len: usize) -> Self {
         Self {
+            mode: SelectionMode::Indices,
             indices: Vec::new(),
+            bitmap: Vec::new(),
+            domain_len: len,
             len,
             is_flat: true,
         }
     }
 
+    /// Active representation mode (`Indices` or `Bitmap`).
+    #[inline]
+    pub fn mode(&self) -> SelectionMode {
+        self.mode
+    }
+
+    /// Returns `true` when currently stored as a dense bitmask.
+    #[inline]
+    pub fn is_bitmap(&self) -> bool {
+        self.mode == SelectionMode::Bitmap && !self.is_flat
+    }
+
     /// Reset to flat selection over `0..len`.
     pub fn reset_flat(&mut self, len: usize) {
+        self.mode = SelectionMode::Indices;
         self.indices.clear();
+        self.bitmap.clear();
+        self.domain_len = len;
         self.len = len;
         self.is_flat = true;
     }
 
-    /// Replace surviving indices explicitly.
+    /// Replace surviving indices explicitly in `Indices` mode.
     pub fn set_indices(&mut self, new_indices: &[u16]) {
+        self.mode = SelectionMode::Indices;
         self.indices.clear();
         self.indices.extend_from_slice(new_indices);
+        self.bitmap.clear();
         self.len = self.indices.len();
         self.is_flat = false;
+    }
+
+    /// Replace surviving rows using a dense 64-bit LSB-first bitmap over `0..domain_len`.
+    pub fn set_from_bitmap(&mut self, words: &[u64], domain_len: usize) {
+        self.mode = SelectionMode::Bitmap;
+        self.domain_len = domain_len;
+        self.bitmap.clear();
+        let wc = domain_len.div_ceil(64);
+        self.bitmap.resize(wc, 0);
+        for (dst, &src) in self.bitmap.iter_mut().zip(words.iter()) {
+            *dst = src;
+        }
+        let rem = domain_len % 64;
+        if rem > 0 && wc > 0 {
+            self.bitmap[wc - 1] &= (1u64 << rem) - 1;
+        }
+        self.indices.clear();
+        let mut count = 0usize;
+        for (wi, &word) in self.bitmap.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                let row = wi * 64 + tz;
+                if row < domain_len {
+                    self.indices.push(row as u16);
+                    count += 1;
+                }
+                w &= w - 1;
+            }
+        }
+        self.len = count;
+        self.is_flat = false;
+    }
+
+    /// Materialize bitmap words over `domain_len` rows.
+    pub fn to_bitmap(&self, domain_len: usize, out: &mut Vec<u64>) {
+        let wc = domain_len.div_ceil(64);
+        out.clear();
+        out.resize(wc, 0);
+        if self.is_flat {
+            let n = self.len.min(domain_len);
+            let full = n / 64;
+            for w in &mut out[..full] {
+                *w = u64::MAX;
+            }
+            let rem = n % 64;
+            if rem > 0 && full < wc {
+                out[full] = (1u64 << rem) - 1;
+            }
+        } else if self.mode == SelectionMode::Bitmap && self.domain_len >= domain_len {
+            for (d, &s) in out.iter_mut().zip(self.bitmap.iter()) {
+                *d = s;
+            }
+            let rem = domain_len % 64;
+            if rem > 0 && wc > 0 {
+                out[wc - 1] &= (1u64 << rem) - 1;
+            }
+        } else {
+            for &idx in &self.indices {
+                let r = idx as usize;
+                if r < domain_len {
+                    out[r / 64] |= 1u64 << (r % 64);
+                }
+            }
+        }
+    }
+
+    /// Borrow underlying bitmap words when in explicit `Bitmap` mode.
+    #[inline]
+    pub fn bitmap_words(&self) -> Option<&[u64]> {
+        if self.mode == SelectionMode::Bitmap && !self.is_flat {
+            Some(&self.bitmap)
+        } else {
+            None
+        }
     }
 
     /// Number of active rows selected.
@@ -336,7 +444,7 @@ impl SelectionVector {
         }
     }
 
-    /// Materialize physical row indices into `out` regardless of flat/indexed representation.
+    /// Materialize physical row indices into `out` regardless of flat/indexed/bitmap representation.
     pub fn materialize_into(&self, out: &mut Vec<u16>) {
         out.clear();
         if self.is_flat {
@@ -355,6 +463,8 @@ impl SelectionVector {
         F: FnMut(usize) -> bool,
     {
         if self.is_flat {
+            self.mode = SelectionMode::Indices;
+            self.bitmap.clear();
             self.indices.clear();
             for i in 0..self.len {
                 if pred(i) {
@@ -374,6 +484,17 @@ impl SelectionVector {
             }
             self.indices.truncate(write);
             self.len = write;
+            if self.mode == SelectionMode::Bitmap {
+                let wc = self.domain_len.div_ceil(64);
+                self.bitmap.fill(0);
+                self.bitmap.resize(wc, 0);
+                for &r in &self.indices {
+                    let row = r as usize;
+                    if row < self.domain_len {
+                        self.bitmap[row / 64] |= 1u64 << (row % 64);
+                    }
+                }
+            }
         }
     }
 }

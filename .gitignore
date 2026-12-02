@@ -1,5 +1,10 @@
 /target
 pbt/target
 benches/target
+tests/target
+docs/decs/e8_wasm/target
+docs/decs/e8_wasm/Cargo.lock
+**/*.wasm
+**/*.cwasm
 **/*.rs.bk
 .DS_Store

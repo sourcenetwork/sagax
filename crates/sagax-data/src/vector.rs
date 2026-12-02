@@ -40,6 +40,13 @@ pub enum ColumnData {
         /// Contiguous element data.
         data: Vec<f32>,
     },
+    /// Heterogeneous tuple rows (used inside nested `_group` and `NestJoin` columns).
+    Tuple {
+        /// Element schema.
+        fields: Vec<DataType>,
+        /// Row slices matching `fields`.
+        rows: Vec<Vec<ScalarValue>>,
+    },
 }
 
 /// Typed column vector paired with a [`ValidityBitmap`].
@@ -78,6 +85,10 @@ impl ColumnVector {
                 dim: *dim,
                 data: Vec::with_capacity(cap * (*dim as usize)),
             },
+            DataType::Tuple(fields) => ColumnData::Tuple {
+                fields: fields.clone(),
+                rows: Vec::with_capacity(cap),
+            },
         };
         Self {
             data_type,
@@ -103,6 +114,7 @@ impl ColumnVector {
                 child.clear();
             }
             ColumnData::FixedVector { data, .. } => data.clear(),
+            ColumnData::Tuple { rows, .. } => rows.clear(),
         }
     }
 
@@ -175,6 +187,17 @@ impl ColumnVector {
                 data.extend_from_slice(vec);
                 self.validity.push(true);
             }
+            (ColumnData::Tuple { fields, rows }, ScalarValue::List(items)) => {
+                if items.len() != fields.len() {
+                    return Err(SagaxError::Execution(format!(
+                        "expected tuple width {}, got {}",
+                        fields.len(),
+                        items.len()
+                    )));
+                }
+                rows.push(items.clone());
+                self.validity.push(true);
+            }
             _ => {
                 return Err(SagaxError::Execution(format!(
                     "type mismatch pushing {:?} into {:?}",
@@ -200,6 +223,9 @@ impl ColumnVector {
             }
             ColumnData::FixedVector { dim, data } => {
                 data.resize(data.len() + (*dim as usize), 0.0);
+            }
+            ColumnData::Tuple { rows, .. } => {
+                rows.push(Vec::new());
             }
         }
     }
@@ -241,7 +267,116 @@ impl ColumnVector {
                 let start = idx * d;
                 ScalarValue::FixedVector(data[start..start + d].to_vec())
             }
+            ColumnData::Tuple { rows, .. } => ScalarValue::List(rows[idx].clone()),
         }
+    }
+
+    fn append_single_row(
+        &mut self,
+        src: &Self,
+        r: usize,
+        arena_opt: Option<&mut ChunkArena>,
+    ) -> Result<()> {
+        if !src.validity.is_valid(r) {
+            self.push_null();
+            return Ok(());
+        }
+        match (&mut self.data, &src.data) {
+            (ColumnData::Null, ColumnData::Null) => self.validity.push(false),
+            (ColumnData::Bool(dst), ColumnData::Bool(s)) => {
+                dst.push(s[r]);
+                self.validity.push(true);
+            }
+            (ColumnData::Int64(dst), ColumnData::Int64(s)) => {
+                dst.push(s[r]);
+                self.validity.push(true);
+            }
+            (ColumnData::Float64(dst), ColumnData::Float64(s)) => {
+                dst.push(s[r]);
+                self.validity.push(true);
+            }
+            (ColumnData::Timestamp(dst), ColumnData::Timestamp(s)) => {
+                dst.push(s[r]);
+                self.validity.push(true);
+            }
+            (ColumnData::String(dst), ColumnData::String(s))
+            | (ColumnData::Bytes(dst), ColumnData::Bytes(s)) => {
+                let view = s[r];
+                let out_view = if !view.is_inline() {
+                    if let Some(arena) = arena_opt {
+                        // SAFETY: `src` backing page/arena is live during compaction.
+                        let bytes = unsafe { view.as_bytes() };
+                        StringView::from_arena(bytes, arena)
+                    } else {
+                        view
+                    }
+                } else {
+                    view
+                };
+                dst.push(out_view);
+                self.validity.push(true);
+            }
+            (ColumnData::Json(dst), ColumnData::Json(s)) => {
+                dst.push(s[r].clone());
+                self.validity.push(true);
+            }
+            (
+                ColumnData::List {
+                    offsets: doff,
+                    child: dchild,
+                    ..
+                },
+                ColumnData::List {
+                    offsets: soff,
+                    child: schild,
+                    ..
+                },
+            ) => {
+                let start = soff[r] as usize;
+                let end = soff[r + 1] as usize;
+                dchild.append_range(schild, start, end, arena_opt)?;
+                doff.push(dchild.len() as u32);
+                self.validity.push(true);
+            }
+            (
+                ColumnData::FixedVector {
+                    dim: dd,
+                    data: ddata,
+                },
+                ColumnData::FixedVector {
+                    dim: sd,
+                    data: sdata,
+                },
+            ) if dd == sd => {
+                let d = *dd as usize;
+                ddata.extend_from_slice(&sdata[r * d..(r + 1) * d]);
+                self.validity.push(true);
+            }
+            (ColumnData::Tuple { rows: drows, .. }, ColumnData::Tuple { rows: srows, .. }) => {
+                drows.push(srows[r].clone());
+                self.validity.push(true);
+            }
+            _ => {
+                return Err(SagaxError::Execution(
+                    "column type mismatch in append_selected".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Append a contiguous physical row range `start..end` from `src` into `self`.
+    pub fn append_range(
+        &mut self,
+        src: &Self,
+        start: usize,
+        end: usize,
+        mut copy_long_views_into: Option<&mut ChunkArena>,
+    ) -> Result<()> {
+        for r in start..end {
+            self.append_single_row(src, r, copy_long_views_into.as_deref_mut())?;
+        }
+        Ok(())
     }
 
     /// Append selected rows from `src` at indices `sel` into `self`.
@@ -252,95 +387,11 @@ impl ColumnVector {
         &mut self,
         src: &Self,
         sel: &SelectionVector,
-        copy_long_views_into: Option<&mut ChunkArena>,
+        mut copy_long_views_into: Option<&mut ChunkArena>,
     ) -> Result<()> {
-        let mut arena_opt = copy_long_views_into;
         for pos in 0..sel.len() {
             let r = sel.get(pos) as usize;
-            if !src.validity.is_valid(r) {
-                self.push_null();
-                continue;
-            }
-            match (&mut self.data, &src.data) {
-                (ColumnData::Null, ColumnData::Null) => self.validity.push(true),
-                (ColumnData::Bool(dst), ColumnData::Bool(s)) => {
-                    dst.push(s[r]);
-                    self.validity.push(true);
-                }
-                (ColumnData::Int64(dst), ColumnData::Int64(s)) => {
-                    dst.push(s[r]);
-                    self.validity.push(true);
-                }
-                (ColumnData::Float64(dst), ColumnData::Float64(s)) => {
-                    dst.push(s[r]);
-                    self.validity.push(true);
-                }
-                (ColumnData::Timestamp(dst), ColumnData::Timestamp(s)) => {
-                    dst.push(s[r]);
-                    self.validity.push(true);
-                }
-                (ColumnData::String(dst), ColumnData::String(s))
-                | (ColumnData::Bytes(dst), ColumnData::Bytes(s)) => {
-                    let view = s[r];
-                    let out_view = if !view.is_inline() {
-                        if let Some(arena) = arena_opt.as_deref_mut() {
-                            // SAFETY: `src` backing page/arena is live during compaction.
-                            let bytes = unsafe { view.as_bytes() };
-                            StringView::from_arena(bytes, arena)
-                        } else {
-                            view
-                        }
-                    } else {
-                        view
-                    };
-                    dst.push(out_view);
-                    self.validity.push(true);
-                }
-                (ColumnData::Json(dst), ColumnData::Json(s)) => {
-                    dst.push(s[r].clone());
-                    self.validity.push(true);
-                }
-                (
-                    ColumnData::List {
-                        offsets: doff,
-                        child: dchild,
-                        ..
-                    },
-                    ColumnData::List {
-                        offsets: soff,
-                        child: schild,
-                        ..
-                    },
-                ) => {
-                    let start = soff[r] as usize;
-                    let end = soff[r + 1] as usize;
-                    let mut sub_sel = SelectionVector::default();
-                    let sub_indices: Vec<u16> = (start..end).map(|i| i as u16).collect();
-                    sub_sel.set_indices(&sub_indices);
-                    dchild.append_selected(schild, &sub_sel, arena_opt.as_deref_mut())?;
-                    doff.push(dchild.len() as u32);
-                    self.validity.push(true);
-                }
-                (
-                    ColumnData::FixedVector {
-                        dim: dd,
-                        data: ddata,
-                    },
-                    ColumnData::FixedVector {
-                        dim: sd,
-                        data: sdata,
-                    },
-                ) if dd == sd => {
-                    let d = *dd as usize;
-                    ddata.extend_from_slice(&sdata[r * d..(r + 1) * d]);
-                    self.validity.push(true);
-                }
-                _ => {
-                    return Err(SagaxError::Execution(
-                        "column type mismatch in append_selected".to_owned(),
-                    ));
-                }
-            }
+            self.append_single_row(src, r, copy_long_views_into.as_deref_mut())?;
         }
         Ok(())
     }
@@ -398,6 +449,7 @@ impl DataChunk {
                 "target chunk schema length mismatch in compact_into".to_owned(),
             ));
         }
+        let dst_before = dst.row_count;
         for (dst_col, src_col) in dst.columns.iter_mut().zip(self.columns.iter()) {
             let arena_ref = if copy_long_views {
                 Some(&mut dst.arena)
@@ -406,7 +458,10 @@ impl DataChunk {
             };
             dst_col.append_selected(src_col, &self.selection, arena_ref)?;
         }
-        dst.row_count = dst.columns.first().map_or(0, ColumnVector::len);
+        dst.row_count = dst
+            .columns
+            .first()
+            .map_or(dst_before + self.selection.len(), ColumnVector::len);
         dst.selection.reset_flat(dst.row_count);
         Ok(())
     }

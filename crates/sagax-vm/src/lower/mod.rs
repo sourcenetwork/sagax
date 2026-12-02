@@ -8,7 +8,7 @@ mod expr;
 use expr::{lower_expr, stage_scan_predicates};
 
 use sagax_core::{AggregateKind, BYTECODE_VERSION, Catalog, DataType, Dialect, Result, SagaxError};
-use sagax_plan::{JoinKind, PlanNode, PlanSpec, SinkMode, SortKeySpec};
+use sagax_plan::{JoinKind, PlanNode, PlanSpec, SinkMode, SortKeySpec, TypeChecker, UnnestMode};
 
 use crate::bytecode::{
     BytecodeAgg, BytecodeProgram, BytecodeSortKey, PipelineCode, PipelineSink, PipelineSource,
@@ -26,6 +26,7 @@ impl PlanLowerer {
         catalog: &dyn Catalog,
         dialect: &dyn Dialect,
     ) -> Result<BytecodeProgram> {
+        let typed = TypeChecker::check(plan, catalog, dialect)?;
         let mut ctx = LowerCtx {
             catalog,
             dialect,
@@ -45,6 +46,12 @@ impl PlanLowerer {
         let mut open = ctx.lower_open(root_inner)?;
         stage_scan_predicates(&mut open);
         let final_schema = open.schema.clone();
+        if final_schema != typed.output_schema {
+            return Err(SagaxError::InvalidPlan(format!(
+                "lowered schema {final_schema:?} differs from checked schema {:?}",
+                typed.output_schema
+            )));
+        }
         ctx.pipelines.push(PipelineCode {
             source: open.source,
             stages: open.stages,
@@ -169,6 +176,7 @@ impl<'a> LowerCtx<'a> {
                         out_cols: Vec::new(),
                         reverse: *reverse,
                         include_meta: *include_meta,
+                        limit_param: None,
                     },
                     stages: Vec::new(),
                     schema,
@@ -288,6 +296,14 @@ impl<'a> LowerCtx<'a> {
                 offset_param,
             } => {
                 let mut open = self.lower_open(input)?;
+                if open.stages.is_empty()
+                    && let PipelineSource::Scan {
+                        limit_param: scan_limit,
+                        ..
+                    } = &mut open.source
+                {
+                    *scan_limit = Some(*limit_param);
+                }
                 let op_index = self.next_op();
                 open.stages.push(StageOp::Limit {
                     op_index,
@@ -397,7 +413,9 @@ impl<'a> LowerCtx<'a> {
                     });
                 }
                 if *keep_group_members {
-                    out_schema.push(DataType::List(Box::new(DataType::Json)));
+                    out_schema.push(DataType::List(Box::new(DataType::Tuple(
+                        open.schema.clone(),
+                    ))));
                 }
                 let buf_id = self.next_buf();
                 self.finish_into(
@@ -437,7 +455,10 @@ impl<'a> LowerCtx<'a> {
                         .ok_or_else(|| SagaxError::TypeCheck(format!("unknown field {:?}", fid)))?;
                     right_schema.push(f.data_type.clone());
                 }
-                if matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                if matches!(
+                    kind,
+                    JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
+                ) {
                     open.schema.extend(right_schema.iter().cloned());
                 }
                 let op_index = self.next_op();
@@ -491,7 +512,10 @@ impl<'a> LowerCtx<'a> {
                     .as_ref()
                     .map(|f| lower_expr(f, &combined, self.params, self.dialect))
                     .transpose()?;
-                if matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                if matches!(
+                    kind,
+                    JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
+                ) {
                     left_open.schema = combined;
                 }
                 let op_index = self.next_op();
@@ -512,6 +536,7 @@ impl<'a> LowerCtx<'a> {
                 child_key,
                 child_sort,
                 child_limit_param,
+                child_offset_param,
             } => {
                 let child_open = self.lower_open(child)?;
                 let c_schema = child_open.schema.clone();
@@ -525,14 +550,15 @@ impl<'a> LowerCtx<'a> {
                         child_key: ckey,
                         child_sort: csort,
                         child_limit_param: *child_limit_param,
+                        child_offset_param: *child_offset_param,
                     },
-                    c_schema,
+                    c_schema.clone(),
                 );
 
                 let parent_open = self.lower_open(parent)?;
                 let pkey = lower_expr(parent_key, &parent_open.schema, self.params, self.dialect)?;
                 let mut out_schema = parent_open.schema.clone();
-                out_schema.push(DataType::List(Box::new(DataType::Json)));
+                out_schema.push(DataType::List(Box::new(DataType::Tuple(c_schema))));
                 let buf_id = self.next_buf();
                 self.finish_into(
                     parent_open,
@@ -559,11 +585,18 @@ impl<'a> LowerCtx<'a> {
             } => {
                 let mut open = self.lower_open(input)?;
                 let idx = *col_idx as usize;
-                open.schema[idx] = match &open.schema[idx] {
-                    DataType::List(inner) => (**inner).clone(),
-                    DataType::Json => DataType::Json,
-                    other => {
-                        return Err(SagaxError::TypeCheck(format!(
+                let slot = open.schema.get_mut(idx).ok_or_else(|| {
+                    SagaxError::InvalidPlan("Unnest col_idx out of range".to_owned())
+                })?;
+                *slot = match (mode, &*slot) {
+                    (UnnestMode::List, DataType::List(inner)) => (**inner).clone(),
+                    (UnnestMode::JsonLeaves, DataType::Json) => DataType::Json,
+                    (UnnestMode::Tokens, DataType::String | DataType::Json) => DataType::String,
+                    (UnnestMode::Tokens, DataType::List(inner)) if **inner == DataType::String => {
+                        DataType::String
+                    }
+                    (_, other) => {
+                        return Err(SagaxError::InvalidPlan(format!(
                             "Unnest unsupported on {other:?}"
                         )));
                     }

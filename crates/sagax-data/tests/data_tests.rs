@@ -74,6 +74,7 @@ fn dfv_tagged_layout_staged_decode_equals_column_batch() {
         encoding: LayoutEncoding::TaggedPartList(TaggedPartHeader {
             magic: b"DFV\x01".to_vec(),
             has_priority: true,
+            has_name: false,
         }),
         fields: vec![
             LayoutField {
@@ -222,6 +223,7 @@ fn mangled_row_routes_to_fallback_safely() {
         encoding: LayoutEncoding::TaggedPartList(TaggedPartHeader {
             magic: b"DFV\x01".to_vec(),
             has_priority: false,
+            has_name: false,
         }),
         fields: vec![LayoutField {
             field_id: FieldId(0),

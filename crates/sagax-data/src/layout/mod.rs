@@ -2,7 +2,7 @@
 //!
 //! Supports:
 //! - [`LayoutEncoding::TaggedPartList`]: models `DFV\x01`-style document layouts with header magic,
-//!   part count, per-part id/tag/priority, and length-prefixed payload bytes.
+//!   part count, per-part id/tag/priority/name, and length-prefixed payload bytes.
 //! - [`LayoutEncoding::FixedTuple`]: dense tuple layout with presence bitmap and fixed/varint fields.
 //! - [`LayoutEncoding::KeyTuple`]: order-preserving index key byte tuples.
 
@@ -57,6 +57,8 @@ pub enum FieldEncoding {
     FixedFloat32Vec(u32),
     /// Opaque field requiring host transformation (decrypt / lens) before use.
     OpaqueHostStep(HostStepId),
+    /// Varint element count followed by self-describing scalar elements (length-framed in streams).
+    List,
 }
 
 /// Description of one declared field in a [`LayoutSpec`].
@@ -77,14 +79,16 @@ pub struct LayoutField {
 pub struct TaggedPartHeader {
     /// Expected magic prefix (for example `b"DFV\x01"`). Empty means no magic prefix.
     pub magic: Vec<u8>,
-    /// Whether each part carries an extra u32 priority/version word after its wire tag.
+    /// Whether each part carries an extra varint priority/version word after its wire tag/kind.
     pub has_priority: bool,
+    /// Whether each part carries a varint length-prefixed UTF-8 field name (`DFV\x01` format).
+    pub has_name: bool,
 }
 
 /// Overall physical structure of a stored row or index key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayoutEncoding {
-    /// Tagged sparse part list (`magic | part_count: varint | [wire_tag: varint | kind: u8 | (priority: varint) | len: varint | bytes]*`).
+    /// Tagged sparse part list (`magic | part_count: varint | [wire_tag: varint | kind: u8 | (priority: varint) | (name: varint+bytes) | len: varint | bytes]*`).
     TaggedPartList(TaggedPartHeader),
     /// Sequential fields preceded by an LSB-first presence bitmap (`ceil(fields.len() / 8)` bytes).
     FixedTuple,
@@ -104,7 +108,7 @@ pub struct LayoutSpec {
 }
 
 impl LayoutSpec {
-    /// Deterministic digest over this layout specification.
+    /// Deterministic digest over this layout specification including types, dimensions, and opaque steps.
     pub fn digest(&self) -> Digest32 {
         let mut h = blake3::Hasher::new();
         match self.id {
@@ -122,7 +126,7 @@ impl LayoutSpec {
                 h.update(&[0]);
                 h.update(&(hdr.magic.len() as u32).to_le_bytes());
                 h.update(&hdr.magic);
-                h.update(&[u8::from(hdr.has_priority)]);
+                h.update(&[u8::from(hdr.has_priority), u8::from(hdr.has_name)]);
             }
             LayoutEncoding::FixedTuple => {
                 h.update(&[1]);
@@ -135,7 +139,17 @@ impl LayoutSpec {
         for f in &self.fields {
             h.update(&f.field_id.0.to_le_bytes());
             h.update(&f.wire_tag.to_le_bytes());
+            hash_data_type(&f.data_type, &mut h);
             h.update(&[encoding_tag(f.encoding)]);
+            match f.encoding {
+                FieldEncoding::FixedFloat32Vec(dim) => {
+                    h.update(&dim.to_le_bytes());
+                }
+                FieldEncoding::OpaqueHostStep(step) => {
+                    h.update(&step.0.to_le_bytes());
+                }
+                _ => {}
+            }
         }
         Digest32(*h.finalize().as_bytes())
     }
@@ -143,6 +157,50 @@ impl LayoutSpec {
     /// Look up field metadata by [`FieldId`].
     pub fn field(&self, id: FieldId) -> Option<&LayoutField> {
         self.fields.iter().find(|f| f.field_id == id)
+    }
+}
+
+fn hash_data_type(ty: &DataType, h: &mut blake3::Hasher) {
+    match ty {
+        DataType::Null => {
+            h.update(&[0]);
+        }
+        DataType::Bool => {
+            h.update(&[1]);
+        }
+        DataType::Int64 => {
+            h.update(&[2]);
+        }
+        DataType::Float64 => {
+            h.update(&[3]);
+        }
+        DataType::Timestamp => {
+            h.update(&[4]);
+        }
+        DataType::String => {
+            h.update(&[5]);
+        }
+        DataType::Bytes => {
+            h.update(&[6]);
+        }
+        DataType::Json => {
+            h.update(&[7]);
+        }
+        DataType::List(inner) => {
+            h.update(&[8]);
+            hash_data_type(inner, h);
+        }
+        DataType::FixedVector(dim) => {
+            h.update(&[9]);
+            h.update(&dim.to_le_bytes());
+        }
+        DataType::Tuple(fields) => {
+            h.update(&[10]);
+            h.update(&(fields.len() as u32).to_le_bytes());
+            for f in fields {
+                hash_data_type(f, h);
+            }
+        }
     }
 }
 
@@ -161,6 +219,7 @@ pub(super) fn encoding_tag(enc: FieldEncoding) -> u8 {
         FieldEncoding::JsonBytes => 10,
         FieldEncoding::FixedFloat32Vec(_) => 11,
         FieldEncoding::OpaqueHostStep(_) => 12,
+        FieldEncoding::List => 13,
     }
 }
 
@@ -246,16 +305,27 @@ impl FallbackDecoder for NoFallbackDecoder {
     }
 }
 
+/// Reusable scratch buffers eliminating per-row heap allocations inside [`LayoutDecoder`].
+#[derive(Clone, Debug, Default)]
+pub struct DecodeScratch {
+    wanted_indices: Vec<usize>,
+    slices: Vec<Option<(FieldEncoding, usize, usize)>>,
+    wanted_matched: Vec<Option<(FieldEncoding, usize, usize)>>,
+}
+
+impl DecodeScratch {
+    /// Create empty reusable decode scratch memory.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// Reference and staged row decoder matching the declared [`LayoutSpec`].
 pub struct LayoutDecoder;
 
 impl LayoutDecoder {
     /// Decode ONLY `wanted` fields for the rows selected by `selection` (or all rows if `None`)
     /// from `entries`, patching columns into `dst`.
-    ///
-    /// Staged execution calls this first for predicate fields (`selection = None`), runs the
-    /// filter, and then calls it again for output fields (`selection = Some(&chunk.selection)`).
-    /// Every read is strictly bounds-checked against `entry.value` / `entry.key`.
     pub fn decode_stage(
         spec: &LayoutSpec,
         entries: &[RowEntry<'_>],
@@ -265,6 +335,31 @@ impl LayoutDecoder {
         arena: &mut crate::ChunkArena,
         fallback: Option<&dyn FallbackDecoder>,
     ) -> Result<()> {
+        let mut scratch = DecodeScratch::default();
+        Self::decode_stage_with_scratch(
+            spec,
+            entries,
+            wanted,
+            selection,
+            dst,
+            arena,
+            fallback,
+            &mut scratch,
+        )
+    }
+
+    /// Decode ONLY `wanted` fields using caller-supplied reusable `scratch` (zero per-row allocs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_stage_with_scratch(
+        spec: &LayoutSpec,
+        entries: &[RowEntry<'_>],
+        wanted: &[FieldId],
+        selection: Option<&SelectionVector>,
+        dst: &mut [ColumnVector],
+        arena: &mut crate::ChunkArena,
+        fallback: Option<&dyn FallbackDecoder>,
+        scratch: &mut DecodeScratch,
+    ) -> Result<()> {
         if dst.len() != wanted.len() {
             return Err(SagaxError::Layout(format!(
                 "destination columns ({}) do not match wanted fields ({})",
@@ -272,41 +367,32 @@ impl LayoutDecoder {
                 wanted.len()
             )));
         }
-        let wanted_specs: Vec<&LayoutField> = wanted
-            .iter()
-            .map(|fid| {
-                spec.field(*fid).ok_or_else(|| {
+        scratch.wanted_indices.clear();
+        for fid in wanted {
+            let pos = spec
+                .fields
+                .iter()
+                .position(|f| f.field_id == *fid)
+                .ok_or_else(|| {
                     SagaxError::Layout(format!(
                         "field {:?} is not declared in layout {:?}",
                         fid, spec.id
                     ))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+                })?;
+            scratch.wanted_indices.push(pos);
+        }
+
+        for vec in dst.iter_mut() {
+            vec.clear();
+        }
 
         match selection {
             None => {
-                for vec in dst.iter_mut() {
-                    vec.clear();
-                }
                 for entry in entries {
-                    Self::decode_single_entry(
-                        spec,
-                        entry,
-                        wanted,
-                        &wanted_specs,
-                        dst,
-                        arena,
-                        fallback,
-                    )?;
+                    Self::decode_single_entry(spec, entry, wanted, dst, arena, fallback, scratch)?;
                 }
             }
             Some(sel) => {
-                // Decode only surviving physical rows; append densely into `dst` (or align with sel).
-                // For dense surviving output columns, clear and push one value per selected row!
-                for vec in dst.iter_mut() {
-                    vec.clear();
-                }
                 for pos in 0..sel.len() {
                     let row_idx = sel.get(pos) as usize;
                     let entry = entries.get(row_idx).ok_or_else(|| {
@@ -315,15 +401,7 @@ impl LayoutDecoder {
                             entries.len()
                         ))
                     })?;
-                    Self::decode_single_entry(
-                        spec,
-                        entry,
-                        wanted,
-                        &wanted_specs,
-                        dst,
-                        arena,
-                        fallback,
-                    )?;
+                    Self::decode_single_entry(spec, entry, wanted, dst, arena, fallback, scratch)?;
                 }
             }
         }
@@ -334,16 +412,16 @@ impl LayoutDecoder {
         spec: &LayoutSpec,
         entry: &RowEntry<'_>,
         wanted: &[FieldId],
-        wanted_specs: &[&LayoutField],
         dst: &mut [ColumnVector],
         arena: &mut crate::ChunkArena,
         fallback: Option<&dyn FallbackDecoder>,
+        scratch: &mut DecodeScratch,
     ) -> Result<()> {
         let raw = match spec.id {
             LayoutId::CollectionValue(_) => entry.value,
             LayoutId::IndexKey(_) => entry.key,
         };
-        match Self::try_decode_row_slices(spec, raw, wanted_specs, dst, arena) {
+        match Self::try_decode_row_slices(spec, raw, dst, arena, scratch) {
             Ok(()) => Ok(()),
             Err(layout_err) => {
                 let Some(fb) = fallback else {
@@ -364,26 +442,22 @@ impl LayoutDecoder {
     }
 
     /// Attempt zero-copy decoding of `raw` into `dst`, appending 1 row to each column on success.
-    /// On error, rolls back any partial pushes in `dst` so fallback stays atomic per row.
     fn try_decode_row_slices(
         spec: &LayoutSpec,
         raw: &[u8],
-        wanted_specs: &[&LayoutField],
         dst: &mut [ColumnVector],
         arena: &mut crate::ChunkArena,
+        scratch: &mut DecodeScratch,
     ) -> Result<()> {
         let start_len = dst.first().map_or(0, ColumnVector::len);
         let res = match &spec.encoding {
             LayoutEncoding::TaggedPartList(hdr) => {
-                Self::decode_tagged_parts(hdr, raw, wanted_specs, dst, arena)
+                Self::decode_tagged_parts(spec, hdr, raw, dst, arena, scratch)
             }
-            LayoutEncoding::FixedTuple => {
-                Self::decode_fixed_tuple(spec, raw, wanted_specs, dst, arena)
-            }
-            LayoutEncoding::KeyTuple => Self::decode_key_tuple(spec, raw, wanted_specs, dst, arena),
+            LayoutEncoding::FixedTuple => Self::decode_fixed_tuple(spec, raw, dst, arena, scratch),
+            LayoutEncoding::KeyTuple => Self::decode_key_tuple(spec, raw, dst, arena, scratch),
         };
         if res.is_err() {
-            // Roll back partial column pushes on error so the row length invariant holds.
             for col in dst.iter_mut() {
                 truncate_vector(col, start_len);
             }
@@ -392,11 +466,12 @@ impl LayoutDecoder {
     }
 
     fn decode_tagged_parts(
+        spec: &LayoutSpec,
         hdr: &TaggedPartHeader,
         raw: &[u8],
-        wanted_specs: &[&LayoutField],
         dst: &mut [ColumnVector],
         arena: &mut crate::ChunkArena,
+        scratch: &mut DecodeScratch,
     ) -> Result<()> {
         let mut pos = 0usize;
         if !hdr.magic.is_empty() {
@@ -411,13 +486,28 @@ impl LayoutDecoder {
             return Err(SagaxError::Layout("unreasonable part count".to_owned()));
         }
 
-        // Track which wanted columns received a slice in this row.
-        let mut matched: Vec<Option<(FieldEncoding, &[u8])>> = vec![None; wanted_specs.len()];
+        scratch.wanted_matched.clear();
+        scratch
+            .wanted_matched
+            .resize(scratch.wanted_indices.len(), None);
+
         for _ in 0..part_count {
             let wire_tag = read_uvarint(raw, &mut pos)? as u32;
             let _kind = read_byte(raw, &mut pos)?;
             if hdr.has_priority {
                 let _priority = read_uvarint(raw, &mut pos)?;
+            }
+            if hdr.has_name {
+                let name_len = read_uvarint(raw, &mut pos)? as usize;
+                let name_end = pos
+                    .checked_add(name_len)
+                    .ok_or_else(|| SagaxError::Layout("part name overflow".to_owned()))?;
+                if name_end > raw.len() {
+                    return Err(SagaxError::Layout("truncated part name".to_owned()));
+                }
+                let _name = core::str::from_utf8(&raw[pos..name_end])
+                    .map_err(|_| SagaxError::Layout("invalid UTF-8 part name".to_owned()))?;
+                pos = name_end;
             }
             let len = read_uvarint(raw, &mut pos)? as usize;
             let end = pos
@@ -428,12 +518,13 @@ impl LayoutDecoder {
                     "truncated part payload in TaggedPartList".to_owned(),
                 ));
             }
-            let payload = &raw[pos..end];
+            let start = pos;
             pos = end;
 
-            for (i, f) in wanted_specs.iter().enumerate() {
+            for (i, &field_idx) in scratch.wanted_indices.iter().enumerate() {
+                let f = &spec.fields[field_idx];
                 if f.wire_tag == wire_tag {
-                    matched[i] = Some((f.encoding, payload));
+                    scratch.wanted_matched[i] = Some((f.encoding, start, end));
                 }
             }
         }
@@ -443,10 +534,12 @@ impl LayoutDecoder {
             ));
         }
 
-        for (i, slot) in matched.into_iter().enumerate() {
-            match slot {
+        for (i, slot) in scratch.wanted_matched.iter().enumerate() {
+            match *slot {
                 None => dst[i].push_null(),
-                Some((enc, payload)) => decode_field_payload(enc, payload, &mut dst[i], arena)?,
+                Some((enc, start, end)) => {
+                    decode_field_payload(enc, &raw[start..end], &mut dst[i], arena)?;
+                }
             }
         }
         Ok(())
@@ -455,9 +548,9 @@ impl LayoutDecoder {
     fn decode_fixed_tuple(
         spec: &LayoutSpec,
         raw: &[u8],
-        wanted_specs: &[&LayoutField],
         dst: &mut [ColumnVector],
         arena: &mut crate::ChunkArena,
+        scratch: &mut DecodeScratch,
     ) -> Result<()> {
         let bitmap_bytes = spec.fields.len().div_ceil(8);
         if raw.len() < bitmap_bytes {
@@ -466,25 +559,34 @@ impl LayoutDecoder {
             ));
         }
         let presence = &raw[..bitmap_bytes];
+        let max_wanted = scratch.wanted_indices.iter().copied().max();
+        let scan_limit = match max_wanted {
+            Some(m) => m + 1,
+            None => return Ok(()),
+        };
         let mut pos = bitmap_bytes;
-        let mut slices: Vec<Option<(FieldEncoding, &[u8])>> = vec![None; spec.fields.len()];
-        for (idx, field) in spec.fields.iter().enumerate() {
+        scratch.slices.clear();
+        scratch.slices.resize(scan_limit, None);
+
+        for (idx, field) in spec.fields.iter().take(scan_limit).enumerate() {
             let is_present = (presence[idx / 8] >> (idx % 8)) & 1 == 1;
             if !is_present {
                 continue;
             }
-            let payload = read_field_slice_from_stream(field.encoding, raw, &mut pos)?;
-            slices[idx] = Some((field.encoding, payload));
+            let (s, e) = read_field_range_from_stream(field.encoding, raw, &mut pos)?;
+            scratch.slices[idx] = Some((field.encoding, s, e));
         }
-        for (i, wf) in wanted_specs.iter().enumerate() {
-            let field_pos = spec
-                .fields
-                .iter()
-                .position(|f| f.field_id == wf.field_id)
-                .ok_or_else(|| SagaxError::Layout("wanted field missing".to_owned()))?;
-            match slices[field_pos] {
+        if scan_limit == spec.fields.len() && pos != raw.len() {
+            return Err(SagaxError::Layout(
+                "trailing bytes in FixedTuple row".to_owned(),
+            ));
+        }
+        for (i, &field_idx) in scratch.wanted_indices.iter().enumerate() {
+            match scratch.slices[field_idx] {
                 None => dst[i].push_null(),
-                Some((enc, payload)) => decode_field_value_raw(enc, payload, &mut dst[i], arena)?,
+                Some((enc, s, e)) => {
+                    decode_field_value_raw(enc, &raw[s..e], &mut dst[i], arena)?;
+                }
             }
         }
         Ok(())
@@ -493,24 +595,31 @@ impl LayoutDecoder {
     fn decode_key_tuple(
         spec: &LayoutSpec,
         raw: &[u8],
-        wanted_specs: &[&LayoutField],
         dst: &mut [ColumnVector],
         arena: &mut crate::ChunkArena,
+        scratch: &mut DecodeScratch,
     ) -> Result<()> {
+        let max_wanted = scratch.wanted_indices.iter().copied().max();
+        let scan_limit = match max_wanted {
+            Some(m) => m + 1,
+            None => return Ok(()),
+        };
         let mut pos = 0usize;
-        let mut slices: Vec<(FieldEncoding, &[u8])> = Vec::with_capacity(spec.fields.len());
-        for field in &spec.fields {
-            let payload = read_field_slice_from_stream(field.encoding, raw, &mut pos)?;
-            slices.push((field.encoding, payload));
+        scratch.slices.clear();
+        scratch.slices.resize(scan_limit, None);
+        for (idx, field) in spec.fields.iter().take(scan_limit).enumerate() {
+            let (s, e) = read_field_range_from_stream(field.encoding, raw, &mut pos)?;
+            scratch.slices[idx] = Some((field.encoding, s, e));
         }
-        for (i, wf) in wanted_specs.iter().enumerate() {
-            let field_pos = spec
-                .fields
-                .iter()
-                .position(|f| f.field_id == wf.field_id)
-                .ok_or_else(|| SagaxError::Layout("wanted field missing".to_owned()))?;
-            let (enc, payload) = slices[field_pos];
-            decode_field_value_raw(enc, payload, &mut dst[i], arena)?;
+        if scan_limit == spec.fields.len() && pos != raw.len() {
+            return Err(SagaxError::Layout(
+                "trailing bytes in KeyTuple row".to_owned(),
+            ));
+        }
+        for (i, &field_idx) in scratch.wanted_indices.iter().enumerate() {
+            let (enc, s, e) = scratch.slices[field_idx]
+                .ok_or_else(|| SagaxError::Layout("wanted key field missing".to_owned()))?;
+            decode_field_value_raw(enc, &raw[s..e], &mut dst[i], arena)?;
         }
         Ok(())
     }

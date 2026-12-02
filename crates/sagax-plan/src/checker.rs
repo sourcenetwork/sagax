@@ -99,6 +99,12 @@ fn check_node(
             }
             let mut out = Vec::with_capacity(key_fields.len());
             for fid in key_fields {
+                if !idx_schema.key_fields.contains(fid) {
+                    return Err(SagaxError::TypeCheck(format!(
+                        "field {:?} is not in index {}",
+                        fid, idx_schema.name
+                    )));
+                }
                 let field = col_schema.field(*fid).ok_or_else(|| {
                     SagaxError::TypeCheck(format!(
                         "unknown field {:?} in collection {}",
@@ -267,7 +273,7 @@ fn check_node(
                 out.push(ty);
             }
             if *keep_group_members {
-                out.push(DataType::List(Box::new(DataType::Json)));
+                out.push(DataType::List(Box::new(DataType::Tuple(in_schema))));
             }
             Ok(out)
         }
@@ -279,25 +285,37 @@ fn check_node(
             kind,
         } => {
             let mut out = check_node(left, params, catalog, dialect)?;
-            if (*left_key_col as usize) >= out.len() {
-                return Err(SagaxError::TypeCheck(
-                    "LookupJoin left_key_col out of range".to_owned(),
-                ));
+            let key_ty = out.get(*left_key_col as usize).ok_or_else(|| {
+                SagaxError::TypeCheck("LookupJoin left_key_col out of range".to_owned())
+            })?;
+            if !matches!(
+                key_ty,
+                DataType::Bytes
+                    | DataType::String
+                    | DataType::Int64
+                    | DataType::Timestamp
+                    | DataType::Null
+            ) {
+                return Err(SagaxError::TypeCheck(format!(
+                    "LookupJoin left_key_col type {key_ty:?} is not a lookup key type"
+                )));
             }
             let right_schema = catalog.collection(*right_collection).ok_or_else(|| {
                 SagaxError::TypeCheck(format!("unknown collection {:?}", right_collection))
             })?;
+            let mut right_tys = Vec::with_capacity(right_projection.len());
+            for fid in right_projection {
+                let field = right_schema.field(*fid).ok_or_else(|| {
+                    SagaxError::TypeCheck(format!("unknown field {:?} in LookupJoin target", fid))
+                })?;
+                right_tys.push(field.data_type.clone());
+            }
             match kind {
-                crate::ir::JoinKind::Inner | crate::ir::JoinKind::Left => {
-                    for fid in right_projection {
-                        let field = right_schema.field(*fid).ok_or_else(|| {
-                            SagaxError::TypeCheck(format!(
-                                "unknown field {:?} in LookupJoin target",
-                                fid
-                            ))
-                        })?;
-                        out.push(field.data_type.clone());
-                    }
+                crate::ir::JoinKind::Inner
+                | crate::ir::JoinKind::Left
+                | crate::ir::JoinKind::Right
+                | crate::ir::JoinKind::Full => {
+                    out.extend(right_tys);
                 }
                 crate::ir::JoinKind::Semi | crate::ir::JoinKind::Anti => {}
             }
@@ -338,7 +356,10 @@ fn check_node(
                 }
             }
             match kind {
-                crate::ir::JoinKind::Inner | crate::ir::JoinKind::Left => Ok(combined),
+                crate::ir::JoinKind::Inner
+                | crate::ir::JoinKind::Left
+                | crate::ir::JoinKind::Right
+                | crate::ir::JoinKind::Full => Ok(combined),
                 crate::ir::JoinKind::Semi | crate::ir::JoinKind::Anti => Ok(l_schema),
             }
         }
@@ -349,6 +370,7 @@ fn check_node(
             child_key,
             child_sort,
             child_limit_param,
+            child_offset_param,
         } => {
             let mut p_schema = check_node(parent, params, catalog, dialect)?;
             let c_schema = check_node(child, params, catalog, dialect)?;
@@ -365,7 +387,10 @@ fn check_node(
             if let Some(lp) = child_limit_param {
                 expect_param_int(params, *lp, "NestJoin child limit")?;
             }
-            p_schema.push(DataType::List(Box::new(DataType::Json)));
+            if let Some(op) = child_offset_param {
+                expect_param_int(params, *op, "NestJoin child offset")?;
+            }
+            p_schema.push(DataType::List(Box::new(DataType::Tuple(c_schema))));
             Ok(p_schema)
         }
         PlanNode::Unnest {
@@ -382,6 +407,14 @@ fn check_node(
             let elem_ty = match (mode, col_ty) {
                 (crate::ir::UnnestMode::List, DataType::List(inner)) => *inner,
                 (crate::ir::UnnestMode::JsonLeaves, DataType::Json) => DataType::Json,
+                (crate::ir::UnnestMode::Tokens, DataType::String | DataType::Json) => {
+                    DataType::String
+                }
+                (crate::ir::UnnestMode::Tokens, DataType::List(inner))
+                    if *inner == DataType::String =>
+                {
+                    DataType::String
+                }
                 (_, other) => {
                     return Err(SagaxError::TypeCheck(format!(
                         "Unnest incompatible with column type {other:?}"
@@ -448,10 +481,14 @@ fn check_node(
         }
         PlanNode::Sink { input, mode } => {
             let in_schema = check_node(input, params, catalog, dialect)?;
-            if matches!(mode, crate::ir::SinkMode::DocIds) && in_schema.is_empty() {
-                return Err(SagaxError::TypeCheck(
-                    "DocIds sink requires at least one column".to_owned(),
-                ));
+            if matches!(
+                mode,
+                crate::ir::SinkMode::DocIds | crate::ir::SinkMode::IndexKeys
+            ) && in_schema.is_empty()
+            {
+                return Err(SagaxError::TypeCheck(format!(
+                    "{mode:?} sink requires at least one column"
+                )));
             }
             Ok(in_schema)
         }
@@ -513,9 +550,16 @@ fn check_expr(
                     }
                     Ok(DataType::Bool)
                 }
+                BinaryOp::StrictEq | BinaryOp::StrictNe => {
+                    if lt != rt && lt != DataType::Null && rt != DataType::Null {
+                        return Err(SagaxError::TypeCheck(format!(
+                            "strict equality requires matching types, got {lt:?} and {rt:?}"
+                        )));
+                    }
+                    Ok(DataType::Bool)
+                }
                 BinaryOp::Eq
                 | BinaryOp::Ne
-                | BinaryOp::StrictEq
                 | BinaryOp::Lt
                 | BinaryOp::Le
                 | BinaryOp::Gt
@@ -529,9 +573,21 @@ fn check_expr(
                 }
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
                     if lt == DataType::Null {
+                        if !rt.is_numeric() && rt != DataType::Null {
+                            return Err(SagaxError::TypeCheck(format!(
+                                "arithmetic {:?} requires numeric types, got Null and {rt:?}",
+                                op
+                            )));
+                        }
                         return Ok(rt);
                     }
                     if rt == DataType::Null {
+                        if !lt.is_numeric() {
+                            return Err(SagaxError::TypeCheck(format!(
+                                "arithmetic {:?} requires numeric types, got {lt:?} and Null",
+                                op
+                            )));
+                        }
                         return Ok(lt);
                     }
                     if !lt.is_numeric() || !rt.is_numeric() {
@@ -643,7 +699,12 @@ fn check_expr(
             Ok(result_ty)
         }
         Expr::Cast { expr, target } => {
-            let _ = check_expr(expr, schema, params, dialect)?;
+            let src = check_expr(expr, schema, params, dialect)?;
+            if !is_cast_supported(&src, target) {
+                return Err(SagaxError::TypeCheck(format!(
+                    "unsupported cast from {src:?} to {target:?}"
+                )));
+            }
             Ok(target.clone())
         }
         Expr::JsonPath { expr, .. } => {
@@ -717,7 +778,12 @@ fn check_expr(
                 ))),
             }
         }
-        Expr::TupleCmp { op, left, right } => {
+        Expr::TupleCmp {
+            op,
+            left,
+            right,
+            orders,
+        } => {
             if !matches!(
                 op,
                 BinaryOp::Eq
@@ -734,6 +800,11 @@ fn check_expr(
             if left.len() != right.len() || left.is_empty() {
                 return Err(SagaxError::TypeCheck(
                     "TupleCmp requires equal non-empty tuples".to_owned(),
+                ));
+            }
+            if !orders.is_empty() && orders.len() != left.len() {
+                return Err(SagaxError::TypeCheck(
+                    "TupleCmp orders length must match tuple width".to_owned(),
                 ));
             }
             for (l, r) in left.iter().zip(right.iter()) {
@@ -759,5 +830,91 @@ fn check_expr(
             }
             Ok(DataType::Timestamp)
         }
+        Expr::JsonContainedIn {
+            expr,
+            container_param,
+        } => {
+            let ety = check_expr(expr, schema, params, dialect)?;
+            let cty = param_type(params, *container_param)?;
+            if !matches!(ety, DataType::Json | DataType::Null) || *cty != DataType::Json {
+                return Err(SagaxError::TypeCheck(
+                    "JsonContainedIn requires Json input and Json container parameter".to_owned(),
+                ));
+            }
+            Ok(DataType::Bool)
+        }
+        Expr::ListAgg {
+            expr,
+            kind,
+            inner_col,
+        } => {
+            let lty = check_expr(expr, schema, params, dialect)?;
+            let inner = match lty {
+                DataType::List(inner) => *inner,
+                DataType::Null => DataType::Null,
+                other => {
+                    return Err(SagaxError::TypeCheck(format!(
+                        "ListAgg requires List input, got {other:?}"
+                    )));
+                }
+            };
+            let elem_ty = match inner_col {
+                Some(col) => match &inner {
+                    DataType::Tuple(fields) => fields
+                        .get(*col as usize)
+                        .ok_or_else(|| {
+                            SagaxError::TypeCheck("ListAgg inner_col out of range".to_owned())
+                        })?
+                        .clone(),
+                    DataType::Null => DataType::Null,
+                    other => {
+                        return Err(SagaxError::TypeCheck(format!(
+                            "ListAgg with inner_col requires List(Tuple), got List({other:?})"
+                        )));
+                    }
+                },
+                None => inner,
+            };
+            match kind {
+                AggregateKind::Count | AggregateKind::CountDistinct => Ok(DataType::Int64),
+                AggregateKind::Sum => {
+                    if !elem_ty.is_numeric() && elem_ty != DataType::Null {
+                        return Err(SagaxError::TypeCheck(format!(
+                            "ListAgg Sum requires numeric elements, got {elem_ty:?}"
+                        )));
+                    }
+                    Ok(elem_ty)
+                }
+                AggregateKind::Avg => {
+                    if !elem_ty.is_numeric() && elem_ty != DataType::Null {
+                        return Err(SagaxError::TypeCheck(format!(
+                            "ListAgg Avg requires numeric elements, got {elem_ty:?}"
+                        )));
+                    }
+                    Ok(DataType::Float64)
+                }
+                AggregateKind::Min | AggregateKind::Max => Ok(elem_ty),
+            }
+        }
     }
+}
+
+fn is_cast_supported(src: &DataType, target: &DataType) -> bool {
+    if src == target || *src == DataType::Null || *target == DataType::Null {
+        return true;
+    }
+    matches!(
+        (src, target),
+        (
+            DataType::Int64,
+            DataType::Float64 | DataType::Timestamp | DataType::String
+        ) | (DataType::Float64, DataType::Int64 | DataType::String)
+            | (DataType::Timestamp, DataType::Int64)
+            | (DataType::Bool, DataType::String)
+            | (
+                DataType::String,
+                DataType::Int64 | DataType::Float64 | DataType::Bytes
+            )
+            | (DataType::Bytes, DataType::String)
+    )
 }

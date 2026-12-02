@@ -1,0 +1,29 @@
+[workspace]
+
+[package]
+name = "sagax-e8-wasm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+sagax = { path = "../../../crates/sagax", default-features = false }
+sagax-core = { path = "../../../crates/sagax-core" }
+sagax-plan = { path = "../../../crates/sagax-plan" }
+sagax-data = { path = "../../../crates/sagax-data" }
+sagax-simd = { path = "../../../crates/sagax-simd" }
+sagax-vm = { path = "../../../crates/sagax-vm" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.size-opt]
+inherits = "release"
+opt-level = "z"
+strip = "symbols"

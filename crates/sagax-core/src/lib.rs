@@ -11,10 +11,10 @@ pub mod types;
 
 pub use error::{Result, SagaxError};
 pub use plugs::{
-    CappedLedger, Catalog, CollectionSchema, Dialect, FieldSchema, FuncMeta, IndexSchema,
-    JobNotifier, KeyBounds, Ledger, MemoryCatalog, MemoryGrant, MemorySpillStore, NoopNotifier,
-    OpCounters, RunStats, ScanBound, ScanRange, SpillHandle, SpillStore, StandardDialect,
-    UnlimitedLedger, std_func,
+    CappedLedger, Catalog, CollectionSchema, CustomScalarFn, Dialect, FieldSchema, FuncMeta,
+    IndexSchema, JobNotifier, KeyBounds, Ledger, MemoryCatalog, MemoryGrant, MemorySpillStore,
+    NoopNotifier, OpCounters, RunStats, ScanBound, ScanRange, SpillHandle, SpillStore,
+    StandardDialect, UnlimitedLedger, VectorAdapter, std_func,
 };
 pub use types::{
     AggregateKind, CollectionId, CostClass, DataType, Digest32, FieldId, FuncId, HostStepId,
@@ -22,7 +22,7 @@ pub use types::{
 };
 
 /// Bytecode format version encoded into every plan key and `.sgax` record.
-pub const BYTECODE_VERSION: u32 = 1;
+pub const BYTECODE_VERSION: u32 = 2;
 
 /// Code generation epoch encoded into every native code tag.
 pub const CODEGEN_EPOCH: u32 = 1;

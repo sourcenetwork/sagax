@@ -67,8 +67,22 @@ fn write_data_type(out: &mut Vec<u8>, ty: &DataType) -> Result<()> {
             out.push(9);
             write_u32(out, *dim);
         }
+        DataType::Tuple(fields) => {
+            out.push(10);
+            write_types(out, fields)?;
+        }
     }
     Ok(())
+}
+
+fn write_opt_u16(out: &mut Vec<u8>, v: Option<u16>) {
+    match v {
+        Some(p) => {
+            out.push(1);
+            write_u16(out, p);
+        }
+        None => out.push(0),
+    }
 }
 
 fn write_types(out: &mut Vec<u8>, tys: &[DataType]) -> Result<()> {
@@ -200,18 +214,52 @@ fn encode_expr(out: &mut Vec<u8>, e: &ExprCode) -> Result<()> {
             RegInst::Case {
                 dst,
                 arms,
-                else_reg,
+                else_expr,
                 ret_type,
             } => {
                 out.push(10);
                 write_u16(out, dst.0);
                 write_u16_len(out, arms.len())?;
                 for (w, t) in arms {
-                    write_u16(out, w.0);
-                    write_u16(out, t.0);
+                    encode_expr(out, w)?;
+                    encode_expr(out, t)?;
                 }
-                write_u16(out, else_reg.0);
+                encode_expr(out, else_expr)?;
                 write_data_type(out, ret_type)?;
+            }
+            RegInst::LogicLazy {
+                dst,
+                is_and,
+                left,
+                right,
+            } => {
+                out.push(19);
+                write_u16(out, dst.0);
+                out.push(u8::from(*is_and));
+                write_u16(out, left.0);
+                encode_expr(out, right)?;
+            }
+            RegInst::JsonContainedIn {
+                dst,
+                src,
+                container_param,
+            } => {
+                out.push(20);
+                write_u16(out, dst.0);
+                write_u16(out, src.0);
+                write_u16(out, *container_param);
+            }
+            RegInst::ListAgg {
+                dst,
+                src,
+                kind,
+                inner_col,
+            } => {
+                out.push(21);
+                write_u16(out, dst.0);
+                write_u16(out, src.0);
+                out.push(*kind as u8);
+                write_opt_u16(out, *inner_col);
             }
             RegInst::Cast { dst, src, target } => {
                 out.push(11);
@@ -277,6 +325,7 @@ fn encode_expr(out: &mut Vec<u8>, e: &ExprCode) -> Result<()> {
                 op,
                 left,
                 right,
+                orders,
             } => {
                 out.push(17);
                 write_u16(out, dst.0);
@@ -288,6 +337,11 @@ fn encode_expr(out: &mut Vec<u8>, e: &ExprCode) -> Result<()> {
                 write_u16_len(out, right.len())?;
                 for r in right {
                     write_u16(out, r.0);
+                }
+                write_u16_len(out, orders.len())?;
+                for (dir, nulls) in orders {
+                    out.push(*dir as u8);
+                    out.push(*nulls as u8);
                 }
             }
             RegInst::TimeBucket {
@@ -331,6 +385,7 @@ fn encode_pipeline(out: &mut Vec<u8>, p: &PipelineCode) -> Result<()> {
             out_cols,
             reverse,
             include_meta,
+            limit_param,
         } => {
             out.push(0);
             write_u32(out, collection.0);
@@ -340,6 +395,7 @@ fn encode_pipeline(out: &mut Vec<u8>, p: &PipelineCode) -> Result<()> {
             write_u16s(out, out_cols)?;
             out.push(u8::from(*reverse));
             out.push(u8::from(*include_meta));
+            write_opt_u16(out, *limit_param);
         }
         PipelineSource::IndexScan {
             collection,
@@ -571,18 +627,14 @@ fn encode_pipeline(out: &mut Vec<u8>, p: &PipelineCode) -> Result<()> {
             child_key,
             child_sort,
             child_limit_param,
+            child_offset_param,
         } => {
             out.push(5);
             write_u16(out, *nest_id);
             encode_expr(out, child_key)?;
             encode_sort_keys(out, child_sort)?;
-            match child_limit_param {
-                Some(p) => {
-                    out.push(1);
-                    write_u16(out, *p);
-                }
-                None => out.push(0),
-            }
+            write_opt_u16(out, *child_limit_param);
+            write_opt_u16(out, *child_offset_param);
         }
         PipelineSink::NestJoinParent {
             nest_id,

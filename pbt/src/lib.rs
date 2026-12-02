@@ -99,6 +99,7 @@ pub fn sample_layout() -> LayoutSpec {
         encoding: LayoutEncoding::TaggedPartList(TaggedPartHeader {
             magic: b"DFV\x01".to_vec(),
             has_priority: true,
+            has_name: false,
         }),
         fields: vec![
             LayoutField {

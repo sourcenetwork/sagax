@@ -37,6 +37,23 @@ impl PlanKey {
         scratch.extend_from_slice(canonical_plan_bytes);
     }
 
+    /// Fill an already-reserved 76-byte key header at the start of `buf` in place (zero copies/allocations).
+    pub fn fill_header(
+        buf: &mut [u8],
+        catalog_version: u64,
+        layout_digest: Digest32,
+        dialect_digest: Digest32,
+    ) -> bool {
+        if buf.len() < PLAN_KEY_HEADER_LEN {
+            return false;
+        }
+        buf[0..8].copy_from_slice(&catalog_version.to_le_bytes());
+        buf[8..40].copy_from_slice(layout_digest.as_bytes());
+        buf[40..72].copy_from_slice(dialect_digest.as_bytes());
+        buf[72..76].copy_from_slice(&BYTECODE_VERSION.to_le_bytes());
+        true
+    }
+
     /// Construct an owned [`PlanKey`] by copying raw key bytes once (used only on cache miss).
     pub fn from_bytes(bytes: &[u8]) -> Self {
         Self {

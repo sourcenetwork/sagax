@@ -2,7 +2,9 @@
 
 use core::cmp::Ordering;
 
-use sagax_core::{Dialect, JsonValue, Result, SagaxError, ScalarValue};
+use sagax_core::{
+    AggregateKind, Dialect, JsonValue, NullOrder, Result, SagaxError, ScalarValue, SortDir,
+};
 
 use super::ReferenceEvaluator;
 use crate::ir::{BinaryOp, DistanceMetric, Expr, ListPredKind, TimeUnit, UnaryOp};
@@ -183,13 +185,15 @@ impl<'a> ReferenceEvaluator<'a> {
                 ScalarValue::Null => Ok(ScalarValue::Null),
                 ScalarValue::List(items) => {
                     let mut any_true = false;
-                    let mut all_true = true;
+                    let mut any_false = false;
+                    let mut saw_null = false;
                     for item in items {
                         let single_row = [item];
                         let res = self.eval_expr(item_pred, &single_row, params)?;
                         match res {
                             ScalarValue::Bool(true) => any_true = true,
-                            ScalarValue::Bool(false) | ScalarValue::Null => all_true = false,
+                            ScalarValue::Bool(false) => any_false = true,
+                            ScalarValue::Null => saw_null = true,
                             other => {
                                 return Err(SagaxError::Execution(format!(
                                     "ListPred arm returned {other:?}"
@@ -197,11 +201,36 @@ impl<'a> ReferenceEvaluator<'a> {
                             }
                         }
                     }
-                    Ok(ScalarValue::Bool(match kind {
-                        ListPredKind::Any => any_true,
-                        ListPredKind::All => all_true,
-                        ListPredKind::None => !any_true,
-                    }))
+                    let out = match kind {
+                        ListPredKind::Any => {
+                            if any_true {
+                                ScalarValue::Bool(true)
+                            } else if saw_null {
+                                ScalarValue::Null
+                            } else {
+                                ScalarValue::Bool(false)
+                            }
+                        }
+                        ListPredKind::All => {
+                            if any_false {
+                                ScalarValue::Bool(false)
+                            } else if saw_null {
+                                ScalarValue::Null
+                            } else {
+                                ScalarValue::Bool(true)
+                            }
+                        }
+                        ListPredKind::None => {
+                            if any_true {
+                                ScalarValue::Bool(false)
+                            } else if saw_null {
+                                ScalarValue::Null
+                            } else {
+                                ScalarValue::Bool(true)
+                            }
+                        }
+                    };
+                    Ok(out)
                 }
                 other => Err(SagaxError::Execution(format!("ListPred on {other:?}"))),
             },
@@ -227,14 +256,37 @@ impl<'a> ReferenceEvaluator<'a> {
                     ))),
                 }
             }
-            Expr::TupleCmp { op, left, right } => {
-                for (l, r) in left.iter().zip(right.iter()) {
+            Expr::TupleCmp {
+                op,
+                left,
+                right,
+                orders,
+            } => {
+                for (i, (l, r)) in left.iter().zip(right.iter()).enumerate() {
                     let lv = self.eval_expr(l, row, params)?;
                     let rv = self.eval_expr(r, row, params)?;
-                    if lv.is_null() || rv.is_null() {
-                        return Ok(ScalarValue::Null);
-                    }
-                    let ord = self.dialect.compare(&lv, &rv);
+                    let (dir, nulls) = orders
+                        .get(i)
+                        .copied()
+                        .unwrap_or((SortDir::Asc, NullOrder::NullsFirst));
+                    let ord = match (lv.is_null(), rv.is_null()) {
+                        (true, true) => Ordering::Equal,
+                        (true, false) => match nulls {
+                            NullOrder::NullsFirst => Ordering::Less,
+                            NullOrder::NullsLast => Ordering::Greater,
+                        },
+                        (false, true) => match nulls {
+                            NullOrder::NullsFirst => Ordering::Greater,
+                            NullOrder::NullsLast => Ordering::Less,
+                        },
+                        (false, false) => {
+                            let c = self.dialect.compare(&lv, &rv);
+                            match dir {
+                                SortDir::Asc => c,
+                                SortDir::Desc => c.reverse(),
+                            }
+                        }
+                    };
                     if ord != Ordering::Equal {
                         let res = match op {
                             BinaryOp::Eq => false,
@@ -271,19 +323,72 @@ impl<'a> ReferenceEvaluator<'a> {
                     ScalarValue::Null => Ok(ScalarValue::Null),
                     ScalarValue::Timestamp(ns) => {
                         let unit_ns: i64 = match unit {
+                            TimeUnit::Microsecond => 1_000,
+                            TimeUnit::Millisecond => 1_000_000,
                             TimeUnit::Second => 1_000_000_000,
                             TimeUnit::Minute => 60_000_000_000,
                             TimeUnit::Hour => 3_600_000_000_000,
                             TimeUnit::Day => 86_400_000_000_000,
+                            TimeUnit::Week => 604_800_000_000_000,
                         };
-                        let step = unit_ns.saturating_mul(w);
-                        Ok(ScalarValue::Timestamp(
-                            ns.div_euclid(step).saturating_mul(step),
-                        ))
+                        let step = unit_ns.checked_mul(w).ok_or_else(|| {
+                            SagaxError::Execution("TimeBucket width overflow".to_owned())
+                        })?;
+                        let bucketed = ns.div_euclid(step).checked_mul(step).ok_or_else(|| {
+                            SagaxError::Execution("TimeBucket timestamp overflow".to_owned())
+                        })?;
+                        Ok(ScalarValue::Timestamp(bucketed))
                     }
                     other => Err(SagaxError::Execution(format!("TimeBucket on {other:?}"))),
                 }
             }
+            Expr::JsonContainedIn {
+                expr,
+                container_param,
+            } => {
+                let v = self.eval_expr(expr, row, params)?;
+                match (v, &params[*container_param as usize]) {
+                    (ScalarValue::Null, _) | (_, ScalarValue::Null) => Ok(ScalarValue::Null),
+                    (ScalarValue::Json(j), ScalarValue::Json(container)) => {
+                        Ok(ScalarValue::Bool(container.contains(&j)))
+                    }
+                    (other, _) => Err(SagaxError::Execution(format!(
+                        "JsonContainedIn on {other:?}"
+                    ))),
+                }
+            }
+            Expr::ListAgg {
+                expr,
+                kind,
+                inner_col,
+            } => match self.eval_expr(expr, row, params)? {
+                ScalarValue::Null => Ok(ScalarValue::Null),
+                ScalarValue::List(items) => {
+                    let mut vals = Vec::new();
+                    for item in items {
+                        let v = match inner_col {
+                            Some(col) => match item {
+                                ScalarValue::List(fields) => fields
+                                    .get(*col as usize)
+                                    .cloned()
+                                    .unwrap_or(ScalarValue::Null),
+                                ScalarValue::Null => ScalarValue::Null,
+                                other => {
+                                    return Err(SagaxError::Execution(format!(
+                                        "ListAgg inner_col expected tuple row, got {other:?}"
+                                    )));
+                                }
+                            },
+                            None => item,
+                        };
+                        if !v.is_null() {
+                            vals.push(v);
+                        }
+                    }
+                    eval_agg_values(*kind, self.dialect, vals)
+                }
+                other => Err(SagaxError::Execution(format!("ListAgg on {other:?}"))),
+            },
         }
     }
 }
@@ -304,6 +409,9 @@ pub fn eval_binary_non_null(
         )),
         BinaryOp::StrictEq => Ok(ScalarValue::Bool(
             dialect.equals(lv, rv, false) == Some(true),
+        )),
+        BinaryOp::StrictNe => Ok(ScalarValue::Bool(
+            dialect.equals(lv, rv, false) == Some(false),
         )),
         BinaryOp::Lt => Ok(ScalarValue::Bool(dialect.compare(lv, rv) == Ordering::Less)),
         BinaryOp::Le => Ok(ScalarValue::Bool(
@@ -487,6 +595,76 @@ pub(super) fn as_f64(val: &ScalarValue) -> Result<f64> {
         other => Err(SagaxError::Execution(format!(
             "expected numeric value, got {other:?}"
         ))),
+    }
+}
+
+/// Evaluate an aggregate over already non-null values using `dialect` ordering.
+pub fn eval_agg_values(
+    kind: AggregateKind,
+    dialect: &dyn Dialect,
+    vals: Vec<ScalarValue>,
+) -> Result<ScalarValue> {
+    match kind {
+        AggregateKind::Count => Ok(ScalarValue::Int64(vals.len() as i64)),
+        AggregateKind::CountDistinct => {
+            let set: rapidhash::RapidHashSet<KeyWrap> = vals.into_iter().map(KeyWrap).collect();
+            Ok(ScalarValue::Int64(set.len() as i64))
+        }
+        AggregateKind::Sum => {
+            if vals.is_empty() {
+                Ok(ScalarValue::Null)
+            } else if vals.iter().any(|v| matches!(v, ScalarValue::Float64(_))) {
+                let mut s = 0.0f64;
+                for v in vals {
+                    s += as_f64(&v)?;
+                }
+                Ok(ScalarValue::Float64(s))
+            } else {
+                let mut s = 0i64;
+                for v in vals {
+                    s = s
+                        .checked_add(expect_i64(&v)?)
+                        .ok_or_else(|| SagaxError::Execution("sum overflow".to_owned()))?;
+                }
+                Ok(ScalarValue::Int64(s))
+            }
+        }
+        AggregateKind::Avg => {
+            if vals.is_empty() {
+                Ok(ScalarValue::Null)
+            } else {
+                let count = vals.len() as f64;
+                let mut s = 0.0f64;
+                for v in vals {
+                    s += as_f64(&v)?;
+                }
+                Ok(ScalarValue::Float64(s / count))
+            }
+        }
+        AggregateKind::Min => {
+            let mut best: Option<ScalarValue> = None;
+            for v in vals {
+                if best
+                    .as_ref()
+                    .is_none_or(|b| dialect.compare(&v, b) == Ordering::Less)
+                {
+                    best = Some(v);
+                }
+            }
+            Ok(best.unwrap_or(ScalarValue::Null))
+        }
+        AggregateKind::Max => {
+            let mut best: Option<ScalarValue> = None;
+            for v in vals {
+                if best
+                    .as_ref()
+                    .is_none_or(|b| dialect.compare(&v, b) == Ordering::Greater)
+                {
+                    best = Some(v);
+                }
+            }
+            Ok(best.unwrap_or(ScalarValue::Null))
+        }
     }
 }
 

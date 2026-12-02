@@ -172,7 +172,10 @@ fn verify_pipeline(
                         "LookupJoin right projection/schema mismatch".to_owned(),
                     ));
                 }
-                if matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                if matches!(
+                    kind,
+                    JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
+                ) {
                     cur_schema.extend(right_schema.iter().cloned());
                 }
             }
@@ -199,7 +202,10 @@ fn verify_pipeline(
                 if let Some(on) = on_filter {
                     verify_expr(on, &combined, &prog.param_types)?;
                 }
-                if matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                if matches!(
+                    kind,
+                    JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
+                ) {
                     cur_schema = combined;
                 }
             }
@@ -298,6 +304,7 @@ fn verify_pipeline(
             child_key,
             child_sort,
             child_limit_param,
+            child_offset_param,
         } => {
             verify_expr(child_key, &cur_schema, &prog.param_types)?;
             for sk in child_sort {
@@ -305,6 +312,9 @@ fn verify_pipeline(
             }
             if let Some(lp) = child_limit_param {
                 check_param(*lp, prog)?;
+            }
+            if let Some(op) = child_offset_param {
+                check_param(*op, prog)?;
             }
             let nid = *nest_id as usize;
             if nid >= nest_ready.len() {
@@ -520,15 +530,39 @@ fn verify_expr(expr: &ExprCode, schema: &[DataType], params: &[DataType]) -> Res
             RegInst::Case {
                 dst,
                 arms,
-                else_reg,
+                else_expr,
                 ..
             } => {
                 check_reg(*dst, expr.num_regs)?;
-                check_reg(*else_reg, expr.num_regs)?;
                 for (w, t) in arms {
-                    check_reg(*w, expr.num_regs)?;
-                    check_reg(*t, expr.num_regs)?;
+                    verify_expr(w, schema, params)?;
+                    verify_expr(t, schema, params)?;
                 }
+                verify_expr(else_expr, schema, params)?;
+            }
+            RegInst::LogicLazy {
+                dst, left, right, ..
+            } => {
+                check_reg(*dst, expr.num_regs)?;
+                check_reg(*left, expr.num_regs)?;
+                verify_expr(right, schema, params)?;
+            }
+            RegInst::JsonContainedIn {
+                dst,
+                src,
+                container_param,
+            } => {
+                check_reg(*dst, expr.num_regs)?;
+                check_reg(*src, expr.num_regs)?;
+                if (*container_param as usize) >= params.len() {
+                    return Err(SagaxError::BytecodeVerify(
+                        "JsonContainedIn param out of range".to_owned(),
+                    ));
+                }
+            }
+            RegInst::ListAgg { dst, src, .. } => {
+                check_reg(*dst, expr.num_regs)?;
+                check_reg(*src, expr.num_regs)?;
             }
             RegInst::JsonHasKey {
                 dst,

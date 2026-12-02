@@ -10,6 +10,19 @@ authors = ["Theo Mahmut Bulut <theo@source.network>"]
 
 [dependencies]
 sagax = { path = "../crates/sagax" }
+cranelift-codegen = { version = "0.138.0", features = ["arm64"] }
+cranelift-frontend = "0.138.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[[bench]]
+name = "phase0_derisking"
+harness = false
+
+[[bench]]
+name = "phase0_alloc"
+harness = false
 
 [[bench]]
 name = "plan_cache"

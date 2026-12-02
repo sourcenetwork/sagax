@@ -131,6 +131,14 @@ fn read_data_type(cur: &mut Reader<'_>, depth: usize) -> Result<DataType> {
         7 => Ok(DataType::Json),
         8 => Ok(DataType::List(Box::new(read_data_type(cur, depth + 1)?))),
         9 => Ok(DataType::FixedVector(cur.read_u32()?)),
+        10 => {
+            let count = cur.read_u16()? as usize;
+            let mut fields = Vec::with_capacity(count.min(256));
+            for _ in 0..count {
+                fields.push(read_data_type(cur, depth + 1)?);
+            }
+            Ok(DataType::Tuple(fields))
+        }
         tag => Err(SagaxError::InvalidPlan(format!(
             "unknown DataType tag {tag}"
         ))),
@@ -153,6 +161,7 @@ fn read_binary_op(tag: u8) -> Result<BinaryOp> {
         11 => Ok(BinaryOp::Mul),
         12 => Ok(BinaryOp::Div),
         13 => Ok(BinaryOp::Rem),
+        14 => Ok(BinaryOp::StrictNe),
         _ => Err(SagaxError::InvalidPlan(format!("unknown BinaryOp {tag}"))),
     }
 }
@@ -292,7 +301,27 @@ fn read_expr(cur: &mut Reader<'_>, depth: usize) -> Result<Expr> {
             for _ in 0..rc {
                 right.push(read_expr(cur, depth + 1)?);
             }
-            Ok(Expr::TupleCmp { op, left, right })
+            let oc = cur.read_u16()? as usize;
+            let mut orders = Vec::with_capacity(oc.min(64));
+            for _ in 0..oc {
+                let dir = match cur.read_u8()? {
+                    0 => SortDir::Asc,
+                    1 => SortDir::Desc,
+                    t => return Err(SagaxError::InvalidPlan(format!("unknown SortDir {t}"))),
+                };
+                let nulls = match cur.read_u8()? {
+                    0 => NullOrder::NullsFirst,
+                    1 => NullOrder::NullsLast,
+                    t => return Err(SagaxError::InvalidPlan(format!("unknown NullOrder {t}"))),
+                };
+                orders.push((dir, nulls));
+            }
+            Ok(Expr::TupleCmp {
+                op,
+                left,
+                right,
+                orders,
+            })
         }
         16 => {
             let expr = Box::new(read_expr(cur, depth + 1)?);
@@ -301,6 +330,9 @@ fn read_expr(cur: &mut Reader<'_>, depth: usize) -> Result<Expr> {
                 1 => TimeUnit::Minute,
                 2 => TimeUnit::Hour,
                 3 => TimeUnit::Day,
+                4 => TimeUnit::Microsecond,
+                5 => TimeUnit::Millisecond,
+                6 => TimeUnit::Week,
                 t => return Err(SagaxError::InvalidPlan(format!("unknown TimeUnit {t}"))),
             };
             let width_param = cur.read_u16()?;
@@ -308,6 +340,40 @@ fn read_expr(cur: &mut Reader<'_>, depth: usize) -> Result<Expr> {
                 expr,
                 unit,
                 width_param,
+            })
+        }
+        17 => {
+            let expr = Box::new(read_expr(cur, depth + 1)?);
+            let container_param = cur.read_u16()?;
+            Ok(Expr::JsonContainedIn {
+                expr,
+                container_param,
+            })
+        }
+        18 => {
+            let expr = Box::new(read_expr(cur, depth + 1)?);
+            let kind = match cur.read_u8()? {
+                0 => AggregateKind::Count,
+                1 => AggregateKind::CountDistinct,
+                2 => AggregateKind::Sum,
+                3 => AggregateKind::Avg,
+                4 => AggregateKind::Min,
+                5 => AggregateKind::Max,
+                t => {
+                    return Err(SagaxError::InvalidPlan(format!(
+                        "unknown AggregateKind {t}"
+                    )));
+                }
+            };
+            let inner_col = if cur.read_bool()? {
+                Some(cur.read_u16()?)
+            } else {
+                None
+            };
+            Ok(Expr::ListAgg {
+                expr,
+                kind,
+                inner_col,
             })
         }
         tag => Err(SagaxError::InvalidPlan(format!("unknown Expr tag {tag}"))),
@@ -358,6 +424,8 @@ fn read_join_kind(tag: u8) -> Result<JoinKind> {
         1 => Ok(JoinKind::Left),
         2 => Ok(JoinKind::Semi),
         3 => Ok(JoinKind::Anti),
+        4 => Ok(JoinKind::Right),
+        5 => Ok(JoinKind::Full),
         _ => Err(SagaxError::InvalidPlan(format!("unknown JoinKind {tag}"))),
     }
 }
@@ -527,6 +595,11 @@ fn read_node(cur: &mut Reader<'_>, depth: usize) -> Result<PlanNode> {
             } else {
                 None
             };
+            let child_offset_param = if cur.read_bool()? {
+                Some(cur.read_u16()?)
+            } else {
+                None
+            };
             Ok(PlanNode::NestJoin {
                 parent,
                 child,
@@ -534,6 +607,7 @@ fn read_node(cur: &mut Reader<'_>, depth: usize) -> Result<PlanNode> {
                 child_key,
                 child_sort,
                 child_limit_param,
+                child_offset_param,
             })
         }
         14 => {
@@ -542,6 +616,7 @@ fn read_node(cur: &mut Reader<'_>, depth: usize) -> Result<PlanNode> {
             let mode = match cur.read_u8()? {
                 0 => UnnestMode::List,
                 1 => UnnestMode::JsonLeaves,
+                2 => UnnestMode::Tokens,
                 t => return Err(SagaxError::InvalidPlan(format!("unknown UnnestMode {t}"))),
             };
             Ok(PlanNode::Unnest {

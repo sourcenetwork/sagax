@@ -157,7 +157,10 @@ impl PipelineDriver {
                     let lrows = chunk_to_rows(&chunk);
                     let mut combined_schema: Vec<DataType> =
                         chunk.columns.iter().map(|c| c.data_type.clone()).collect();
-                    if matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                    if matches!(
+                        kind,
+                        JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
+                    ) {
                         combined_schema.extend(right_schema.iter().cloned());
                     }
                     let mut out_rows = Vec::new();
@@ -209,8 +212,8 @@ impl PipelineDriver {
                             hits += 1;
                         }
                         match kind {
-                            JoinKind::Inner => out_rows.extend(matched),
-                            JoinKind::Left => {
+                            JoinKind::Inner | JoinKind::Right => out_rows.extend(matched),
+                            JoinKind::Left | JoinKind::Full => {
                                 if matched.is_empty() {
                                     let mut combined = lrow;
                                     combined.resize(
@@ -330,7 +333,10 @@ impl PipelineDriver {
                 | StageOp::HashJoinProbe {
                     right_schema, kind, ..
                 } => {
-                    if matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                    if matches!(
+                        kind,
+                        JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
+                    ) {
                         schema.extend(right_schema.iter().cloned());
                     }
                 }

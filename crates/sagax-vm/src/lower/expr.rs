@@ -56,6 +56,18 @@ fn collect_expr_cols(expr: &ExprCode, used: &mut [bool]) {
                     *s = true;
                 }
             }
+            RegInst::Case {
+                arms, else_expr, ..
+            } => {
+                for (w, t) in arms {
+                    collect_expr_cols(w, used);
+                    collect_expr_cols(t, used);
+                }
+                collect_expr_cols(else_expr, used);
+            }
+            RegInst::LogicLazy { right, .. } => {
+                collect_expr_cols(right, used);
+            }
             _ => {}
         }
     }
@@ -82,6 +94,26 @@ impl<'a> ExprCompiler<'a> {
         if c > self.cost {
             self.cost = c;
         }
+    }
+
+    fn col_type(&self, col: u16) -> Result<DataType> {
+        self.schema
+            .get(col as usize)
+            .cloned()
+            .ok_or_else(|| SagaxError::TypeCheck("column out of range".to_owned()))
+    }
+
+    fn param_type(&self, param: u16) -> Result<DataType> {
+        self.params
+            .get(param as usize)
+            .cloned()
+            .ok_or_else(|| SagaxError::TypeCheck("param out of range".to_owned()))
+    }
+
+    fn fusable_col_param(&self, col: u16, param: u16) -> Result<bool> {
+        let cty = self.col_type(col)?;
+        let pty = self.param_type(param)?;
+        Ok(cty == pty && is_fusable_type(&cty))
     }
 
     fn compile(&mut self, expr: &Expr) -> Result<(RegId, DataType)> {
@@ -117,58 +149,61 @@ impl<'a> ExprCompiler<'a> {
             Expr::Binary { op, left, right } => {
                 // Fused primitive lowering: Col <cmp> Param, Param <cmp> Col, Col <cmp> Col.
                 if is_cmp_op(*op) {
-                    if let (Expr::Column(c), Expr::Param(p)) = (left.as_ref(), right.as_ref()) {
-                        let cty = &self.schema[*c as usize];
-                        let pty = &self.params[*p as usize];
-                        if cty == pty
-                            && matches!(
-                                cty,
-                                DataType::Int64 | DataType::Float64 | DataType::Timestamp
-                            )
-                        {
-                            let dst = self.alloc_reg(DataType::Bool);
-                            self.insts.push(RegInst::FusedColCmpParam {
-                                dst,
-                                col: *c,
-                                op: *op,
-                                param: *p,
-                            });
-                            return Ok((dst, DataType::Bool));
-                        }
-                    }
-                    if let (Expr::Param(p), Expr::Column(c)) = (left.as_ref(), right.as_ref()) {
-                        let cty = &self.schema[*c as usize];
-                        let pty = &self.params[*p as usize];
-                        if cty == pty
-                            && matches!(
-                                cty,
-                                DataType::Int64 | DataType::Float64 | DataType::Timestamp
-                            )
-                        {
-                            let dst = self.alloc_reg(DataType::Bool);
-                            self.insts.push(RegInst::FusedColCmpParam {
-                                dst,
-                                col: *c,
-                                op: flip_cmp_op(*op),
-                                param: *p,
-                            });
-                            return Ok((dst, DataType::Bool));
-                        }
-                    }
-                    if let (Expr::Column(lc), Expr::Column(rc)) = (left.as_ref(), right.as_ref())
-                        && self.schema[*lc as usize] == self.schema[*rc as usize]
+                    if let (Expr::Column(c), Expr::Param(p)) = (left.as_ref(), right.as_ref())
+                        && self.fusable_col_param(*c, *p)?
                     {
                         let dst = self.alloc_reg(DataType::Bool);
-                        self.insts.push(RegInst::FusedColCmpCol {
+                        self.insts.push(RegInst::FusedColCmpParam {
                             dst,
-                            left_col: *lc,
+                            col: *c,
                             op: *op,
-                            right_col: *rc,
+                            param: *p,
+                        });
+                        return Ok((dst, DataType::Bool));
+                    }
+                    if let (Expr::Param(p), Expr::Column(c)) = (left.as_ref(), right.as_ref())
+                        && self.fusable_col_param(*c, *p)?
+                    {
+                        let dst = self.alloc_reg(DataType::Bool);
+                        self.insts.push(RegInst::FusedColCmpParam {
+                            dst,
+                            col: *c,
+                            op: flip_cmp_op(*op),
+                            param: *p,
+                        });
+                        return Ok((dst, DataType::Bool));
+                    }
+                    if let (Expr::Column(lc), Expr::Column(rc)) = (left.as_ref(), right.as_ref()) {
+                        let lt = self.col_type(*lc)?;
+                        let rt = self.col_type(*rc)?;
+                        if lt == rt && is_fusable_type(&lt) {
+                            let dst = self.alloc_reg(DataType::Bool);
+                            self.insts.push(RegInst::FusedColCmpCol {
+                                dst,
+                                left_col: *lc,
+                                op: *op,
+                                right_col: *rc,
+                            });
+                            return Ok((dst, DataType::Bool));
+                        }
+                    }
+                }
+                let (lr, lt) = self.compile(left)?;
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    let right_code = lower_expr(right, self.schema, self.params, self.dialect)?;
+                    if right_code.fallible {
+                        self.fallible = true;
+                        self.bump_cost(right_code.cost);
+                        let dst = self.alloc_reg(DataType::Bool);
+                        self.insts.push(RegInst::LogicLazy {
+                            dst,
+                            is_and: *op == BinaryOp::And,
+                            left: lr,
+                            right: Box::new(right_code),
                         });
                         return Ok((dst, DataType::Bool));
                     }
                 }
-                let (lr, lt) = self.compile(left)?;
                 let (rr, rt) = self.compile(right)?;
                 let ret_ty = match op {
                     BinaryOp::And
@@ -176,6 +211,7 @@ impl<'a> ExprCompiler<'a> {
                     | BinaryOp::Eq
                     | BinaryOp::Ne
                     | BinaryOp::StrictEq
+                    | BinaryOp::StrictNe
                     | BinaryOp::Lt
                     | BinaryOp::Le
                     | BinaryOp::Gt
@@ -185,25 +221,24 @@ impl<'a> ExprCompiler<'a> {
                         }
                         DataType::Bool
                     }
-                    BinaryOp::Div | BinaryOp::Rem => {
-                        if lt == DataType::Int64 && rt == DataType::Int64 {
-                            self.fallible = true;
-                        }
-                        if lt == DataType::Float64 || rt == DataType::Float64 {
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Rem => {
+                        let ty = if lt == DataType::Null {
+                            rt.clone()
+                        } else if rt == DataType::Null {
+                            lt.clone()
+                        } else if lt == DataType::Float64 || rt == DataType::Float64 {
                             DataType::Float64
                         } else {
                             DataType::Int64
-                        }
-                    }
-                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
-                        if lt == DataType::Int64 && rt == DataType::Int64 {
+                        };
+                        if ty == DataType::Int64 {
                             self.fallible = true;
                         }
-                        if lt == DataType::Float64 || rt == DataType::Float64 {
-                            DataType::Float64
-                        } else {
-                            DataType::Int64
-                        }
+                        ty
                     }
                 };
                 let dst = self.alloc_reg(ret_ty.clone());
@@ -291,21 +326,31 @@ impl<'a> ExprCompiler<'a> {
                 when_then,
                 else_expr,
             } => {
-                let (else_reg, mut out_ty) = self.compile(else_expr)?;
+                let else_code = lower_expr(else_expr, self.schema, self.params, self.dialect)?;
+                let mut out_ty = else_code.result_type.clone();
+                if else_code.fallible {
+                    self.fallible = true;
+                }
+                self.bump_cost(else_code.cost);
                 let mut arms = Vec::with_capacity(when_then.len());
                 for (w, t) in when_then {
-                    let (wr, _) = self.compile(w)?;
-                    let (tr, tt) = self.compile(t)?;
-                    if out_ty == DataType::Null {
-                        out_ty = tt;
+                    let wcode = lower_expr(w, self.schema, self.params, self.dialect)?;
+                    let tcode = lower_expr(t, self.schema, self.params, self.dialect)?;
+                    if wcode.fallible || tcode.fallible {
+                        self.fallible = true;
                     }
-                    arms.push((wr, tr));
+                    self.bump_cost(wcode.cost);
+                    self.bump_cost(tcode.cost);
+                    if out_ty == DataType::Null {
+                        out_ty = tcode.result_type.clone();
+                    }
+                    arms.push((wcode, tcode));
                 }
                 let dst = self.alloc_reg(out_ty.clone());
                 self.insts.push(RegInst::Case {
                     dst,
                     arms,
-                    else_reg,
+                    else_expr: Box::new(else_code),
                     ret_type: out_ty.clone(),
                 });
                 Ok((dst, out_ty))
@@ -400,7 +445,12 @@ impl<'a> ExprCompiler<'a> {
                 });
                 Ok((dst, DataType::Float64))
             }
-            Expr::TupleCmp { op, left, right } => {
+            Expr::TupleCmp {
+                op,
+                left,
+                right,
+                orders,
+            } => {
                 let mut lregs = Vec::with_capacity(left.len());
                 for e in left {
                     lregs.push(self.compile(e)?.0);
@@ -415,8 +465,64 @@ impl<'a> ExprCompiler<'a> {
                     op: *op,
                     left: lregs,
                     right: rregs,
+                    orders: orders.clone(),
                 });
                 Ok((dst, DataType::Bool))
+            }
+            Expr::JsonContainedIn {
+                expr,
+                container_param,
+            } => {
+                let (sr, _) = self.compile(expr)?;
+                self.bump_cost(CostClass::Medium);
+                let dst = self.alloc_reg(DataType::Bool);
+                self.insts.push(RegInst::JsonContainedIn {
+                    dst,
+                    src: sr,
+                    container_param: *container_param,
+                });
+                Ok((dst, DataType::Bool))
+            }
+            Expr::ListAgg {
+                expr,
+                kind,
+                inner_col,
+            } => {
+                let (sr, lty) = self.compile(expr)?;
+                self.bump_cost(CostClass::Medium);
+                let elem_ty = match lty {
+                    DataType::List(inner) => match inner_col {
+                        Some(col) => match *inner {
+                            DataType::Tuple(fields) => {
+                                fields.get(*col as usize).cloned().unwrap_or(DataType::Null)
+                            }
+                            _ => DataType::Null,
+                        },
+                        None => *inner,
+                    },
+                    _ => DataType::Null,
+                };
+                let ret_ty = match kind {
+                    sagax_core::AggregateKind::Count | sagax_core::AggregateKind::CountDistinct => {
+                        DataType::Int64
+                    }
+                    sagax_core::AggregateKind::Avg => DataType::Float64,
+                    sagax_core::AggregateKind::Sum => {
+                        if elem_ty == DataType::Int64 {
+                            self.fallible = true;
+                        }
+                        elem_ty
+                    }
+                    sagax_core::AggregateKind::Min | sagax_core::AggregateKind::Max => elem_ty,
+                };
+                let dst = self.alloc_reg(ret_ty.clone());
+                self.insts.push(RegInst::ListAgg {
+                    dst,
+                    src: sr,
+                    kind: *kind,
+                    inner_col: *inner_col,
+                });
+                Ok((dst, ret_ty))
             }
             Expr::TimeBucket {
                 expr,
@@ -463,6 +569,13 @@ pub(super) fn lower_expr(
         cost: comp.cost,
         fallible: comp.fallible,
     })
+}
+
+fn is_fusable_type(ty: &DataType) -> bool {
+    matches!(
+        ty,
+        DataType::Int64 | DataType::Float64 | DataType::Timestamp
+    )
 }
 
 fn is_cmp_op(op: BinaryOp) -> bool {

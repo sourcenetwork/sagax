@@ -5,14 +5,16 @@
 
 mod expr;
 use self::expr::*;
-pub use self::expr::{cast_value, eval_binary_non_null, eval_distance, like_match};
+pub use self::expr::{
+    cast_value, eval_agg_values, eval_binary_non_null, eval_distance, like_match,
+};
 
 use core::cmp::Ordering;
 
 use rapidhash::RapidHashMap;
 use sagax_core::{
-    AggregateKind, CollectionId, Dialect, FieldId, HostStepId, IndexId, NullOrder, ParamValue,
-    Result, SagaxError, ScalarValue, SortDir, SourceId,
+    CollectionId, Dialect, FieldId, HostStepId, IndexId, NullOrder, ParamValue, Result, SagaxError,
+    ScalarValue, SortDir, SourceId,
 };
 
 use crate::ir::{Expr, JoinKind, PlanNode, PlanSpec, SetOpKind, SinkMode, SortKeySpec, UnnestMode};
@@ -266,19 +268,27 @@ impl<'a> ReferenceEvaluator<'a> {
                             }
                         }
                         (JoinKind::Inner, None) => {}
-                        (JoinKind::Left, Some(rrows)) => {
+                        (JoinKind::Left | JoinKind::Full, Some(rrows)) => {
                             for rr in rrows {
                                 let mut combined = lrow.clone();
                                 combined.extend(rr.iter().cloned());
                                 out.push(combined);
                             }
                         }
-                        (JoinKind::Left, None) => {
+                        (JoinKind::Left | JoinKind::Full, None) => {
                             let mut combined = lrow;
                             combined
                                 .resize(combined.len() + right_projection.len(), ScalarValue::Null);
                             out.push(combined);
                         }
+                        (JoinKind::Right, Some(rrows)) => {
+                            for rr in rrows {
+                                let mut combined = lrow.clone();
+                                combined.extend(rr.iter().cloned());
+                                out.push(combined);
+                            }
+                        }
+                        (JoinKind::Right, None) => {}
                         (JoinKind::Semi, Some(_)) => out.push(lrow),
                         (JoinKind::Semi, None) => {}
                         (JoinKind::Anti, None) => out.push(lrow),
@@ -297,21 +307,33 @@ impl<'a> ReferenceEvaluator<'a> {
             } => {
                 let left_rows = self.eval_node(left, params, kept_rows)?;
                 let right_rows = self.eval_node(right, params, kept_rows)?;
-                let r_width = right_rows.first().map_or(0, Vec::len);
-                let mut map: RapidHashMap<Vec<KeyWrap>, Vec<Vec<ScalarValue>>> =
-                    RapidHashMap::default();
-                for rr in right_rows {
+                let l_width = left_rows
+                    .first()
+                    .map(Vec::len)
+                    .or_else(|| node_output_width(left))
+                    .unwrap_or(0);
+                let r_width = right_rows
+                    .first()
+                    .map(Vec::len)
+                    .or_else(|| node_output_width(right))
+                    .unwrap_or(0);
+
+                // Track whether each right row (by index) matched at least once (for Right/Full joins).
+                let right_count = right_rows.len();
+                let mut right_matched = vec![false; right_count];
+                let mut map: RapidHashMap<Vec<KeyWrap>, Vec<usize>> = RapidHashMap::default();
+                for (r_idx, rr) in right_rows.iter().enumerate() {
                     let mut key = Vec::with_capacity(right_keys.len());
                     let mut has_null = false;
                     for rk in right_keys {
-                        let v = self.eval_expr(rk, &rr, params)?;
+                        let v = self.eval_expr(rk, rr, params)?;
                         if v.is_null() {
                             has_null = true;
                         }
                         key.push(KeyWrap(v));
                     }
                     if !has_null {
-                        map.entry(key).or_default().push(rr);
+                        map.entry(key).or_default().push(r_idx);
                     }
                 }
                 let mut out = Vec::new();
@@ -327,8 +349,9 @@ impl<'a> ReferenceEvaluator<'a> {
                     }
                     let candidates = if has_null { None } else { map.get(&key) };
                     let mut matched = Vec::new();
-                    if let Some(rrows) = candidates {
-                        for rr in rrows {
+                    if let Some(r_indices) = candidates {
+                        for &r_idx in r_indices {
+                            let rr = &right_rows[r_idx];
                             let mut combined = lr.clone();
                             combined.extend(rr.iter().cloned());
                             if let Some(on) = on_filter
@@ -339,12 +362,13 @@ impl<'a> ReferenceEvaluator<'a> {
                             {
                                 continue;
                             }
+                            right_matched[r_idx] = true;
                             matched.push(combined);
                         }
                     }
                     match kind {
-                        JoinKind::Inner => out.extend(matched),
-                        JoinKind::Left => {
+                        JoinKind::Inner | JoinKind::Right => out.extend(matched),
+                        JoinKind::Left | JoinKind::Full => {
                             if matched.is_empty() {
                                 let mut combined = lr;
                                 combined.resize(combined.len() + r_width, ScalarValue::Null);
@@ -365,6 +389,15 @@ impl<'a> ReferenceEvaluator<'a> {
                         }
                     }
                 }
+                if matches!(kind, JoinKind::Right | JoinKind::Full) {
+                    for (r_idx, rr) in right_rows.into_iter().enumerate() {
+                        if !right_matched[r_idx] {
+                            let mut combined = vec![ScalarValue::Null; l_width];
+                            combined.extend(rr);
+                            out.push(combined);
+                        }
+                    }
+                }
                 Ok(out)
             }
             PlanNode::NestJoin {
@@ -374,6 +407,7 @@ impl<'a> ReferenceEvaluator<'a> {
                 child_key,
                 child_sort,
                 child_limit_param,
+                child_offset_param,
             } => {
                 let parents = self.eval_node(parent, params, kept_rows)?;
                 let children = self.eval_node(child, params, kept_rows)?;
@@ -387,6 +421,11 @@ impl<'a> ReferenceEvaluator<'a> {
                 let child_limit = child_limit_param
                     .map(|p| expect_i64(&params[p as usize]))
                     .transpose()?;
+                let child_offset = child_offset_param
+                    .map(|p| expect_i64(&params[p as usize]))
+                    .transpose()?
+                    .unwrap_or(0)
+                    .max(0) as usize;
                 let mut out = Vec::with_capacity(parents.len());
                 for mut p in parents {
                     let pk = self.eval_expr(parent_key, &p, params)?;
@@ -397,6 +436,13 @@ impl<'a> ReferenceEvaluator<'a> {
                     };
                     if !child_sort.is_empty() {
                         group = self.sort_rows(group, child_sort, params)?;
+                    }
+                    if child_offset > 0 {
+                        if child_offset >= group.len() {
+                            group.clear();
+                        } else {
+                            group.drain(..child_offset);
+                        }
                     }
                     if let Some(lim) = child_limit
                         && lim >= 0
@@ -434,6 +480,37 @@ impl<'a> ReferenceEvaluator<'a> {
                                 let mut r = row.clone();
                                 r[*col_idx as usize] = ScalarValue::Json(leaf);
                                 out.push(r);
+                            }
+                        }
+                        (UnnestMode::Tokens, ScalarValue::String(s)) => {
+                            for tok in tokenize_text(s) {
+                                let mut r = row.clone();
+                                r[*col_idx as usize] = ScalarValue::String(tok);
+                                out.push(r);
+                            }
+                        }
+                        (UnnestMode::Tokens, ScalarValue::List(items)) => {
+                            for item in items {
+                                if let ScalarValue::String(s) = item {
+                                    for tok in tokenize_text(s) {
+                                        let mut r = row.clone();
+                                        r[*col_idx as usize] = ScalarValue::String(tok);
+                                        out.push(r);
+                                    }
+                                }
+                            }
+                        }
+                        (UnnestMode::Tokens, ScalarValue::Json(j)) => {
+                            let mut leaves = Vec::new();
+                            collect_json_leaves(j, &mut leaves);
+                            for leaf in leaves {
+                                if let sagax_core::JsonValue::String(s) = leaf {
+                                    for tok in tokenize_text(&s) {
+                                        let mut r = row.clone();
+                                        r[*col_idx as usize] = ScalarValue::String(tok);
+                                        out.push(r);
+                                    }
+                                }
                             }
                         }
                         _ => {}
@@ -520,35 +597,59 @@ impl<'a> ReferenceEvaluator<'a> {
                 score_col,
                 k_param,
             } => {
-                let l = self.eval_node(left, params, kept_rows)?;
-                let r = self.eval_node(right, params, kept_rows)?;
+                let mut l = self.eval_node(left, params, kept_rows)?;
+                let mut r = self.eval_node(right, params, kept_rows)?;
                 let k = expect_i64(&params[*k_param as usize])?.max(1) as f64;
+                let id_c = *id_col as usize;
+                let sc_c = *score_col as usize;
+                let sort_ranked = |rows: &mut Vec<Vec<ScalarValue>>| {
+                    rows.sort_by(|a, b| {
+                        let sa = match a.get(sc_c) {
+                            Some(ScalarValue::Float64(f)) => *f,
+                            Some(ScalarValue::Int64(i)) => *i as f64,
+                            _ => f64::NEG_INFINITY,
+                        };
+                        let sb = match b.get(sc_c) {
+                            Some(ScalarValue::Float64(f)) => *f,
+                            Some(ScalarValue::Int64(i)) => *i as f64,
+                            _ => f64::NEG_INFINITY,
+                        };
+                        sb.total_cmp(&sa).then_with(|| a[id_c].total_cmp(&b[id_c]))
+                    });
+                };
+                sort_ranked(&mut l);
+                sort_ranked(&mut r);
+
                 let mut scores: RapidHashMap<KeyWrap, (f64, Vec<ScalarValue>)> =
                     RapidHashMap::default();
-                for (rank, row) in l.into_iter().enumerate() {
-                    let id = KeyWrap(row[*id_col as usize].clone());
-                    let rrf = 1.0 / (k + (rank as f64) + 1.0);
-                    scores
-                        .entry(id)
-                        .and_modify(|(s, _)| *s += rrf)
-                        .or_insert((rrf, row));
-                }
-                for (rank, row) in r.into_iter().enumerate() {
-                    let id = KeyWrap(row[*id_col as usize].clone());
-                    let rrf = 1.0 / (k + (rank as f64) + 1.0);
-                    scores
-                        .entry(id)
-                        .and_modify(|(s, _)| *s += rrf)
-                        .or_insert((rrf, row));
-                }
+                let mut add_ranked = |rows: Vec<Vec<ScalarValue>>| {
+                    let mut seen_in_input: rapidhash::RapidHashSet<KeyWrap> =
+                        rapidhash::RapidHashSet::default();
+                    for (rank, row) in rows.into_iter().enumerate() {
+                        let id = KeyWrap(row[id_c].clone());
+                        if !seen_in_input.insert(id.clone()) {
+                            continue;
+                        }
+                        let rrf = 1.0 / (k + (rank as f64) + 1.0);
+                        scores
+                            .entry(id)
+                            .and_modify(|(s, _)| *s += rrf)
+                            .or_insert((rrf, row));
+                    }
+                };
+                add_ranked(l);
+                add_ranked(r);
                 let mut merged: Vec<(f64, Vec<ScalarValue>)> = scores
                     .into_values()
                     .map(|(s, mut row)| {
-                        row[*score_col as usize] = ScalarValue::Float64(s);
+                        row[sc_c] = ScalarValue::Float64(s);
                         (s, row)
                     })
                     .collect();
-                merged.sort_by(|a, b| b.0.total_cmp(&a.0));
+                merged.sort_by(|a, b| {
+                    b.0.total_cmp(&a.0)
+                        .then_with(|| a.1[id_c].total_cmp(&b.1[id_c]))
+                });
                 Ok(merged.into_iter().map(|(_, r)| r).collect())
             }
             PlanNode::HostStep { input, step_id, .. } => {
@@ -679,72 +780,7 @@ impl<'a> ReferenceEvaluator<'a> {
                         filtered_vals.push(v);
                     }
                 }
-                let val = match agg.kind {
-                    AggregateKind::Count => ScalarValue::Int64(filtered_vals.len() as i64),
-                    AggregateKind::CountDistinct => {
-                        let set: rapidhash::RapidHashSet<KeyWrap> =
-                            filtered_vals.into_iter().map(KeyWrap).collect();
-                        ScalarValue::Int64(set.len() as i64)
-                    }
-                    AggregateKind::Sum => {
-                        if filtered_vals.is_empty() {
-                            ScalarValue::Null
-                        } else if filtered_vals
-                            .iter()
-                            .any(|v| matches!(v, ScalarValue::Float64(_)))
-                        {
-                            let mut s = 0.0f64;
-                            for v in filtered_vals {
-                                s += as_f64(&v)?;
-                            }
-                            ScalarValue::Float64(s)
-                        } else {
-                            let mut s = 0i64;
-                            for v in filtered_vals {
-                                s = s.checked_add(expect_i64(&v)?).ok_or_else(|| {
-                                    SagaxError::Execution("sum overflow".to_owned())
-                                })?;
-                            }
-                            ScalarValue::Int64(s)
-                        }
-                    }
-                    AggregateKind::Avg => {
-                        if filtered_vals.is_empty() {
-                            ScalarValue::Null
-                        } else {
-                            let count = filtered_vals.len() as f64;
-                            let mut s = 0.0f64;
-                            for v in filtered_vals {
-                                s += as_f64(&v)?;
-                            }
-                            ScalarValue::Float64(s / count)
-                        }
-                    }
-                    AggregateKind::Min => {
-                        let mut best: Option<ScalarValue> = None;
-                        for v in filtered_vals {
-                            if best
-                                .as_ref()
-                                .is_none_or(|b| self.dialect.compare(&v, b) == Ordering::Less)
-                            {
-                                best = Some(v);
-                            }
-                        }
-                        best.unwrap_or(ScalarValue::Null)
-                    }
-                    AggregateKind::Max => {
-                        let mut best: Option<ScalarValue> = None;
-                        for v in filtered_vals {
-                            if best
-                                .as_ref()
-                                .is_none_or(|b| self.dialect.compare(&v, b) == Ordering::Greater)
-                            {
-                                best = Some(v);
-                            }
-                        }
-                        best.unwrap_or(ScalarValue::Null)
-                    }
-                };
+                let val = eval_agg_values(agg.kind, self.dialect, filtered_vals)?;
                 row_out.push(val);
             }
             if keep_group_members {
@@ -756,4 +792,81 @@ impl<'a> ReferenceEvaluator<'a> {
         }
         Ok(out)
     }
+}
+
+/// Infer the exact static column count produced by `node` when known from the plan IR.
+fn node_output_width(node: &PlanNode) -> Option<usize> {
+    match node {
+        PlanNode::Scan {
+            projection,
+            include_meta,
+            ..
+        } => Some(projection.len() + if *include_meta { 3 } else { 0 }),
+        PlanNode::IndexScan { key_fields, .. } => Some(key_fields.len()),
+        PlanNode::KeyLookup { projection, .. } => Some(projection.len()),
+        PlanNode::HostSource { schema, .. } | PlanNode::KeptInput { schema } => Some(schema.len()),
+        PlanNode::Filter { input, .. }
+        | PlanNode::Limit { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::TopK { input, .. }
+        | PlanNode::Unnest { input, .. }
+        | PlanNode::Distinct { input, .. }
+        | PlanNode::Sink { input, .. } => node_output_width(input),
+        PlanNode::Project { exprs, .. } => Some(exprs.len()),
+        PlanNode::Aggregate {
+            group_by,
+            aggs,
+            keep_group_members,
+            ..
+        } => Some(group_by.len() + aggs.len() + usize::from(*keep_group_members)),
+        PlanNode::LookupJoin {
+            left,
+            right_projection,
+            kind,
+            ..
+        } => {
+            let lw = node_output_width(left)?;
+            match kind {
+                JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full => {
+                    Some(lw + right_projection.len())
+                }
+                JoinKind::Semi | JoinKind::Anti => Some(lw),
+            }
+        }
+        PlanNode::HashJoin {
+            left, right, kind, ..
+        } => {
+            let lw = node_output_width(left)?;
+            match kind {
+                JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full => {
+                    Some(lw + node_output_width(right)?)
+                }
+                JoinKind::Semi | JoinKind::Anti => Some(lw),
+            }
+        }
+        PlanNode::NestJoin { parent, .. } => node_output_width(parent).map(|w| w + 1),
+        PlanNode::SetOp { left, .. } | PlanNode::RankFusion { left, .. } => node_output_width(left),
+        PlanNode::HostStep {
+            input, output_cols, ..
+        } => node_output_width(input).map(|w| w + output_cols.len()),
+    }
+}
+
+/// Split UTF-8 text into lowercase alphanumeric tokens (used by `UnnestMode::Tokens`).
+pub fn tokenize_text(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            tokens.push(core::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
 }

@@ -425,6 +425,9 @@ dependencies = [
 name = "sagax-benches"
 version = "0.1.0"
 dependencies = [
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "libc",
  "sagax",
 ]
 
@@ -450,7 +453,6 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "kovan",
- "kovan-map",
  "rapidhash",
  "thiserror",
 ]

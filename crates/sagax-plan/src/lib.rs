@@ -17,5 +17,5 @@ pub use ir::{
     AggSpec, BinaryOp, DistanceMetric, Expr, JoinKind, ListPredKind, PlanNode, PlanSpec, SetOpKind,
     SinkMode, SortKeySpec, TimeUnit, UnaryOp, UnnestMode,
 };
-pub use key::PlanKey;
-pub use reference::{ReferenceEvaluator, ReferenceHost};
+pub use key::{PLAN_KEY_HEADER_LEN, PlanKey};
+pub use reference::{ReferenceEvaluator, ReferenceHost, tokenize_text};

@@ -439,7 +439,7 @@ impl PipelineDriver {
                             map.get(&HashableKey(vec![lk.clone()]))
                         };
                         match (kind, matched) {
-                            (JoinKind::Inner, Some(rrows)) => {
+                            (JoinKind::Inner | JoinKind::Right, Some(rrows)) => {
                                 hits += 1;
                                 for rr in rrows {
                                     let mut combined = lrow.clone();
@@ -447,8 +447,8 @@ impl PipelineDriver {
                                     out_rows.push(combined);
                                 }
                             }
-                            (JoinKind::Inner, None) => misses += 1,
-                            (JoinKind::Left, Some(rrows)) => {
+                            (JoinKind::Inner | JoinKind::Right, None) => misses += 1,
+                            (JoinKind::Left | JoinKind::Full, Some(rrows)) => {
                                 hits += 1;
                                 for rr in rrows {
                                     let mut combined = lrow.clone();
@@ -456,7 +456,7 @@ impl PipelineDriver {
                                     out_rows.push(combined);
                                 }
                             }
-                            (JoinKind::Left, None) => {
+                            (JoinKind::Left | JoinKind::Full, None) => {
                                 misses += 1;
                                 let mut combined = lrow;
                                 combined.resize(combined.len() + right_width, ScalarValue::Null);

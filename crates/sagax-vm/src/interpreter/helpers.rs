@@ -13,6 +13,33 @@ use super::eval_expr_chunk_in_arena;
 use crate::bytecode::{ExprCode, RegInst};
 use crate::state::NativeHooks;
 
+/// Lightweight zero-copy view over a chunk's columns paired with a custom [`SelectionVector`].
+pub(super) struct EvalView<'a> {
+    pub(super) columns: &'a [ColumnVector],
+    pub(super) row_count: usize,
+    pub(super) selection: &'a SelectionVector,
+}
+
+impl<'a> EvalView<'a> {
+    #[inline]
+    pub(super) fn from_chunk(chunk: &'a DataChunk) -> Self {
+        Self {
+            columns: &chunk.columns,
+            row_count: chunk.row_count,
+            selection: &chunk.selection,
+        }
+    }
+
+    #[inline]
+    pub(super) fn with_selection(&self, selection: &'a SelectionVector) -> Self {
+        Self {
+            columns: self.columns,
+            row_count: self.row_count,
+            selection,
+        }
+    }
+}
+
 /// Evaluate `expr`, interning every long string/byte view (loaded or computed) into `target_arena`
 /// so the returned [`ColumnVector`] never borrows from the source chunk's arena.
 pub fn eval_expr_into_arena(
@@ -275,12 +302,11 @@ fn cmp_ordering(ord: core::cmp::Ordering, ck: CmpKind) -> bool {
 }
 
 #[inline]
-pub(super) fn is_active_row(chunk: &DataChunk, row: usize) -> bool {
-    if chunk.selection.is_flat() {
-        row < chunk.selection.len()
+pub(super) fn is_active_row(selection: &SelectionVector, row: usize) -> bool {
+    if selection.is_flat() {
+        row < selection.len()
     } else {
-        chunk
-            .selection
+        selection
             .indices()
             .is_some_and(|idx| idx.contains(&(row as u16)))
     }
@@ -290,10 +316,10 @@ pub(super) fn eval_fused_col_cmp_param(
     col: &ColumnVector,
     op: BinaryOp,
     param: &ScalarValue,
-    chunk: &DataChunk,
+    view: &EvalView<'_>,
     simd: &SimdTable,
 ) -> Result<ColumnVector> {
-    let row_count = chunk.row_count;
+    let row_count = view.row_count;
     let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
     let cmp_kind = match op {
         BinaryOp::Eq => Some(CmpKind::Eq),
@@ -317,7 +343,7 @@ pub(super) fn eval_fused_col_cmp_param(
             ColumnData::Int64(vals) | ColumnData::Timestamp(vals),
             ScalarValue::Int64(p) | ScalarValue::Timestamp(p),
             Some(ck),
-        ) if col.validity.is_all_valid() && chunk.selection.is_flat() => {
+        ) if col.validity.is_all_valid() && view.selection.is_flat() => {
             let mut matched_idx = Vec::with_capacity(row_count);
             (simd.filter_i64_param)(vals, ck, *p, &mut matched_idx);
             let ColumnData::Bool(dst) = &mut out.data else {
@@ -331,7 +357,7 @@ pub(super) fn eval_fused_col_cmp_param(
             Ok(out)
         }
         (ColumnData::Float64(vals), ScalarValue::Float64(p), Some(ck))
-            if col.validity.is_all_valid() && chunk.selection.is_flat() =>
+            if col.validity.is_all_valid() && view.selection.is_flat() =>
         {
             let mut matched_idx = Vec::with_capacity(row_count);
             (simd.filter_f64_param)(vals, ck, *p, &mut matched_idx);
@@ -386,16 +412,16 @@ pub(super) fn eval_binary_vectors(
     l: &ColumnVector,
     op: BinaryOp,
     r: &ColumnVector,
-    chunk: &DataChunk,
+    view: &EvalView<'_>,
     dialect: &dyn Dialect,
     simd: &SimdTable,
     arena: &mut ChunkArena,
 ) -> Result<ColumnVector> {
-    let row_count = chunk.row_count;
+    let row_count = view.row_count;
     // Fast SIMD path for flat valid Float64 arithmetic.
     if l.validity.is_all_valid()
         && r.validity.is_all_valid()
-        && chunk.selection.is_flat()
+        && view.selection.is_flat()
         && let (ColumnData::Float64(la), ColumnData::Float64(rb)) = (&l.data, &r.data)
         && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
     {
@@ -432,7 +458,9 @@ pub(super) fn eval_binary_vectors(
     {
         let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
         for row in 0..row_count {
-            if !is_active_row(chunk, row) || !l.validity.is_valid(row) || !r.validity.is_valid(row)
+            if !is_active_row(view.selection, row)
+                || !l.validity.is_valid(row)
+                || !r.validity.is_valid(row)
             {
                 out.push_null();
                 continue;
@@ -463,7 +491,7 @@ pub(super) fn eval_binary_vectors(
     };
     let mut out = ColumnVector::with_capacity(out_ty, row_count);
     for row in 0..row_count {
-        if !is_active_row(chunk, row) {
+        if !is_active_row(view.selection, row) {
             out.push_null();
             continue;
         }

@@ -1,0 +1,705 @@
+//! x86_64 AVX-512 512-bit SIMD primitive implementations (`avx512f + avx512dq + avx512vl`).
+
+use core::arch::x86_64::*;
+
+use sagax_core::{Result, SagaxError, SimdTier};
+
+use crate::{CmpKind, SimdTable, scalar};
+
+/// Construct the AVX-512 primitive table with all primitives natively 512-bit vectorized.
+pub fn avx512_table() -> SimdTable {
+    SimdTable {
+        tier: SimdTier::Avx512,
+        add_i64: add_i64_entry,
+        sub_i64: sub_i64_entry,
+        mul_i64: mul_i64_entry,
+        checked_add_i64: checked_add_i64_entry,
+        checked_sub_i64: checked_sub_i64_entry,
+        checked_mul_i64: scalar::checked_mul_i64,
+        add_f64: add_f64_entry,
+        sub_f64: sub_f64_entry,
+        mul_f64: mul_f64_entry,
+        filter_i64_param: filter_i64_param_entry,
+        filter_f64_param: filter_f64_param_entry,
+        filter_i64_param_bitmap: filter_i64_param_bitmap_entry,
+        filter_f64_param_bitmap: filter_f64_param_bitmap_entry,
+        filter_i64_col: filter_i64_col_entry,
+        filter_f64_col: filter_f64_col_entry,
+        filter_i64_selected: scalar::filter_i64_selected,
+        filter_f64_selected: scalar::filter_f64_selected,
+        bitmap_and: bitmap_and_entry,
+        bitmap_or: bitmap_or_entry,
+        sum_i64: sum_i64_entry,
+        min_i64: min_i64_entry,
+        max_i64: max_i64_entry,
+        sum_f64: sum_f64_entry,
+        min_f64: min_f64_entry,
+        max_f64: max_f64_entry,
+        dot_f32: dot_f32_entry,
+        euclidean_f32: euclidean_f32_entry,
+        cosine_f32: cosine_f32_entry,
+    }
+}
+
+fn add_i64_entry(a: &[i64], b: &[i64], out: &mut [i64]) {
+    unsafe { add_i64_avx512(a, b, out) }
+}
+fn sub_i64_entry(a: &[i64], b: &[i64], out: &mut [i64]) {
+    unsafe { sub_i64_avx512(a, b, out) }
+}
+fn mul_i64_entry(a: &[i64], b: &[i64], out: &mut [i64]) {
+    unsafe { mul_i64_avx512(a, b, out) }
+}
+fn checked_add_i64_entry(a: &[i64], b: &[i64], out: &mut [i64]) -> Result<()> {
+    unsafe { checked_add_i64_avx512(a, b, out) }
+}
+fn checked_sub_i64_entry(a: &[i64], b: &[i64], out: &mut [i64]) -> Result<()> {
+    unsafe { checked_sub_i64_avx512(a, b, out) }
+}
+fn add_f64_entry(a: &[f64], b: &[f64], out: &mut [f64]) {
+    unsafe { add_f64_avx512(a, b, out) }
+}
+fn sub_f64_entry(a: &[f64], b: &[f64], out: &mut [f64]) {
+    unsafe { sub_f64_avx512(a, b, out) }
+}
+fn mul_f64_entry(a: &[f64], b: &[f64], out: &mut [f64]) {
+    unsafe { mul_f64_avx512(a, b, out) }
+}
+fn filter_i64_param_entry(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Vec<u16>) {
+    unsafe { filter_i64_param_avx512(vals, op, param, out_idx) }
+}
+fn filter_f64_param_entry(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Vec<u16>) {
+    unsafe { filter_f64_param_avx512(vals, op, param, out_idx) }
+}
+fn filter_i64_param_bitmap_entry(vals: &[i64], op: CmpKind, param: i64, out_words: &mut [u64]) {
+    unsafe { filter_i64_param_bitmap_avx512(vals, op, param, out_words) }
+}
+fn filter_f64_param_bitmap_entry(vals: &[f64], op: CmpKind, param: f64, out_words: &mut [u64]) {
+    unsafe { filter_f64_param_bitmap_avx512(vals, op, param, out_words) }
+}
+fn filter_i64_col_entry(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>) {
+    unsafe { filter_i64_col_avx512(a, op, b, out_idx) }
+}
+fn filter_f64_col_entry(a: &[f64], op: CmpKind, b: &[f64], out_idx: &mut Vec<u16>) {
+    unsafe { filter_f64_col_avx512(a, op, b, out_idx) }
+}
+fn bitmap_and_entry(dst: &mut [u64], src: &[u64]) {
+    unsafe { bitmap_and_avx512(dst, src) }
+}
+fn bitmap_or_entry(dst: &mut [u64], src: &[u64]) {
+    unsafe { bitmap_or_avx512(dst, src) }
+}
+fn sum_i64_entry(vals: &[i64]) -> i64 {
+    unsafe { sum_i64_avx512(vals) }
+}
+fn min_i64_entry(vals: &[i64]) -> Option<i64> {
+    unsafe { min_i64_avx512(vals) }
+}
+fn max_i64_entry(vals: &[i64]) -> Option<i64> {
+    unsafe { max_i64_avx512(vals) }
+}
+fn sum_f64_entry(vals: &[f64]) -> f64 {
+    unsafe { sum_f64_avx512(vals) }
+}
+fn min_f64_entry(vals: &[f64]) -> Option<f64> {
+    scalar::min_f64(vals)
+}
+fn max_f64_entry(vals: &[f64]) -> Option<f64> {
+    scalar::max_f64(vals)
+}
+fn dot_f32_entry(a: &[f32], b: &[f32]) -> f64 {
+    unsafe { dot_f32_avx512(a, b) }
+}
+fn euclidean_f32_entry(a: &[f32], b: &[f32]) -> f64 {
+    unsafe { euclidean_f32_avx512(a, b) }
+}
+fn cosine_f32_entry(a: &[f32], b: &[f32]) -> f64 {
+    unsafe { cosine_f32_avx512(a, b) }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn add_i64_avx512(a: &[i64], b: &[i64], out: &mut [i64]) {
+    let n = a.len().min(b.len()).min(out.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        unsafe {
+            let va = _mm512_loadu_si512(a.as_ptr().add(i).cast::<__m512i>());
+            let vb = _mm512_loadu_si512(b.as_ptr().add(i).cast::<__m512i>());
+            _mm512_storeu_si512(
+                out.as_mut_ptr().add(i).cast::<__m512i>(),
+                _mm512_add_epi64(va, vb),
+            );
+        }
+        i += 8;
+    }
+    scalar::add_i64(&a[i..n], &b[i..n], &mut out[i..n]);
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn sub_i64_avx512(a: &[i64], b: &[i64], out: &mut [i64]) {
+    let n = a.len().min(b.len()).min(out.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        unsafe {
+            let va = _mm512_loadu_si512(a.as_ptr().add(i).cast::<__m512i>());
+            let vb = _mm512_loadu_si512(b.as_ptr().add(i).cast::<__m512i>());
+            _mm512_storeu_si512(
+                out.as_mut_ptr().add(i).cast::<__m512i>(),
+                _mm512_sub_epi64(va, vb),
+            );
+        }
+        i += 8;
+    }
+    scalar::sub_i64(&a[i..n], &b[i..n], &mut out[i..n]);
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn mul_i64_avx512(a: &[i64], b: &[i64], out: &mut [i64]) {
+    let n = a.len().min(b.len()).min(out.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        unsafe {
+            let va = _mm512_loadu_si512(a.as_ptr().add(i).cast::<__m512i>());
+            let vb = _mm512_loadu_si512(b.as_ptr().add(i).cast::<__m512i>());
+            _mm512_storeu_si512(
+                out.as_mut_ptr().add(i).cast::<__m512i>(),
+                _mm512_mullo_epi64(va, vb),
+            );
+        }
+        i += 8;
+    }
+    scalar::mul_i64(&a[i..n], &b[i..n], &mut out[i..n]);
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn checked_add_i64_avx512(a: &[i64], b: &[i64], out: &mut [i64]) -> Result<()> {
+    let n = a.len().min(b.len()).min(out.len());
+    let zero = _mm512_setzero_si512();
+    let mut i = 0;
+    while i + 8 <= n {
+        let ovf = unsafe {
+            let va = _mm512_loadu_si512(a.as_ptr().add(i).cast::<__m512i>());
+            let vb = _mm512_loadu_si512(b.as_ptr().add(i).cast::<__m512i>());
+            let sum = _mm512_add_epi64(va, vb);
+            _mm512_storeu_si512(out.as_mut_ptr().add(i).cast::<__m512i>(), sum);
+            let sign_ovf = _mm512_and_si512(_mm512_xor_si512(va, sum), _mm512_xor_si512(vb, sum));
+            _mm512_cmplt_epi64_mask(sign_ovf, zero)
+        };
+        if ovf != 0 {
+            return Err(SagaxError::Execution("integer add overflow".to_owned()));
+        }
+        i += 8;
+    }
+    scalar::checked_add_i64(&a[i..n], &b[i..n], &mut out[i..n])
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn checked_sub_i64_avx512(a: &[i64], b: &[i64], out: &mut [i64]) -> Result<()> {
+    let n = a.len().min(b.len()).min(out.len());
+    let zero = _mm512_setzero_si512();
+    let mut i = 0;
+    while i + 8 <= n {
+        let ovf = unsafe {
+            let va = _mm512_loadu_si512(a.as_ptr().add(i).cast::<__m512i>());
+            let vb = _mm512_loadu_si512(b.as_ptr().add(i).cast::<__m512i>());
+            let diff = _mm512_sub_epi64(va, vb);
+            _mm512_storeu_si512(out.as_mut_ptr().add(i).cast::<__m512i>(), diff);
+            let sign_ovf = _mm512_and_si512(_mm512_xor_si512(va, vb), _mm512_xor_si512(va, diff));
+            _mm512_cmplt_epi64_mask(sign_ovf, zero)
+        };
+        if ovf != 0 {
+            return Err(SagaxError::Execution("integer sub overflow".to_owned()));
+        }
+        i += 8;
+    }
+    scalar::checked_sub_i64(&a[i..n], &b[i..n], &mut out[i..n])
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn add_f64_avx512(a: &[f64], b: &[f64], out: &mut [f64]) {
+    let n = a.len().min(b.len()).min(out.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        unsafe {
+            let va = _mm512_loadu_pd(a.as_ptr().add(i));
+            let vb = _mm512_loadu_pd(b.as_ptr().add(i));
+            _mm512_storeu_pd(out.as_mut_ptr().add(i), _mm512_add_pd(va, vb));
+        }
+        i += 8;
+    }
+    scalar::add_f64(&a[i..n], &b[i..n], &mut out[i..n]);
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn sub_f64_avx512(a: &[f64], b: &[f64], out: &mut [f64]) {
+    let n = a.len().min(b.len()).min(out.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        unsafe {
+            let va = _mm512_loadu_pd(a.as_ptr().add(i));
+            let vb = _mm512_loadu_pd(b.as_ptr().add(i));
+            _mm512_storeu_pd(out.as_mut_ptr().add(i), _mm512_sub_pd(va, vb));
+        }
+        i += 8;
+    }
+    scalar::sub_f64(&a[i..n], &b[i..n], &mut out[i..n]);
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn mul_f64_avx512(a: &[f64], b: &[f64], out: &mut [f64]) {
+    let n = a.len().min(b.len()).min(out.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        unsafe {
+            let va = _mm512_loadu_pd(a.as_ptr().add(i));
+            let vb = _mm512_loadu_pd(b.as_ptr().add(i));
+            _mm512_storeu_pd(out.as_mut_ptr().add(i), _mm512_mul_pd(va, vb));
+        }
+        i += 8;
+    }
+    scalar::mul_f64(&a[i..n], &b[i..n], &mut out[i..n]);
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn cmp_mask8_i64_avx512(v: __m512i, p: __m512i, op: CmpKind) -> u8 {
+    match op {
+        CmpKind::Eq => _mm512_cmpeq_epi64_mask(v, p),
+        CmpKind::Ne => _mm512_cmpneq_epi64_mask(v, p),
+        CmpKind::Lt => _mm512_cmplt_epi64_mask(v, p),
+        CmpKind::Le => _mm512_cmple_epi64_mask(v, p),
+        CmpKind::Gt => _mm512_cmpgt_epi64_mask(v, p),
+        CmpKind::Ge => _mm512_cmpge_epi64_mask(v, p),
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn filter_i64_param_avx512(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Vec<u16>) {
+    out_idx.clear();
+    let n = vals.len().min(u16::MAX as usize);
+    let vp = _mm512_set1_epi64(param);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let mut mask = unsafe {
+            let v = _mm512_loadu_si512(vals.as_ptr().add(i).cast::<__m512i>());
+            cmp_mask8_i64_avx512(v, vp, op)
+        };
+        while mask != 0 {
+            let lane = mask.trailing_zeros() as usize;
+            out_idx.push((i + lane) as u16);
+            mask &= mask - 1;
+        }
+        i += 8;
+    }
+    for (off, &v) in vals[i..n].iter().enumerate() {
+        if scalar::cmp_i64_op(v, param, op) {
+            out_idx.push((i + off) as u16);
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn filter_i64_param_bitmap_avx512(
+    vals: &[i64],
+    op: CmpKind,
+    param: i64,
+    out_words: &mut [u64],
+) {
+    for w in out_words.iter_mut() {
+        *w = 0;
+    }
+    let n = vals.len();
+    let vp = _mm512_set1_epi64(param);
+    let mut i = 0usize;
+    while i + 8 <= n && (i / 64) < out_words.len() {
+        let mask = unsafe {
+            let v = _mm512_loadu_si512(vals.as_ptr().add(i).cast::<__m512i>());
+            cmp_mask8_i64_avx512(v, vp, op)
+        };
+        out_words[i / 64] |= u64::from(mask) << (i % 64);
+        i += 8;
+    }
+    for (off, &v) in vals[i..n].iter().enumerate() {
+        let idx = i + off;
+        let w = idx / 64;
+        if w >= out_words.len() {
+            break;
+        }
+        if scalar::cmp_i64_op(v, param, op) {
+            out_words[w] |= 1u64 << (idx % 64);
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn filter_i64_col_avx512(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>) {
+    out_idx.clear();
+    let n = a.len().min(b.len()).min(u16::MAX as usize);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let mut mask = unsafe {
+            let va = _mm512_loadu_si512(a.as_ptr().add(i).cast::<__m512i>());
+            let vb = _mm512_loadu_si512(b.as_ptr().add(i).cast::<__m512i>());
+            cmp_mask8_i64_avx512(va, vb, op)
+        };
+        while mask != 0 {
+            let lane = mask.trailing_zeros() as usize;
+            out_idx.push((i + lane) as u16);
+            mask &= mask - 1;
+        }
+        i += 8;
+    }
+    for idx in i..n {
+        if scalar::cmp_i64_op(a[idx], b[idx], op) {
+            out_idx.push(idx as u16);
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+unsafe fn cmp_mask8_f64_avx512(va: __m512d, vb: __m512d, op: CmpKind) -> (u8, u8) {
+    let unord = _mm512_cmp_pd_mask::<_CMP_UNORD_Q>(va, vb);
+    let mask = match op {
+        CmpKind::Eq => _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(va, vb),
+        CmpKind::Ne => _mm512_cmp_pd_mask::<_CMP_NEQ_UQ>(va, vb),
+        CmpKind::Lt => _mm512_cmp_pd_mask::<_CMP_LT_OQ>(va, vb),
+        CmpKind::Le => _mm512_cmp_pd_mask::<_CMP_LE_OQ>(va, vb),
+        CmpKind::Gt => _mm512_cmp_pd_mask::<_CMP_GT_OQ>(va, vb),
+        CmpKind::Ge => _mm512_cmp_pd_mask::<_CMP_GE_OQ>(va, vb),
+    };
+    (mask, unord)
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn filter_f64_param_avx512(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Vec<u16>) {
+    if param.is_nan() {
+        scalar::filter_f64_param(vals, op, param, out_idx);
+        return;
+    }
+    out_idx.clear();
+    let n = vals.len().min(u16::MAX as usize);
+    let vp = _mm512_set1_pd(param);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let (mut mask, unord) = unsafe {
+            let va = _mm512_loadu_pd(vals.as_ptr().add(i));
+            cmp_mask8_f64_avx512(va, vp, op)
+        };
+        if unord != 0 {
+            for lane in 0..8 {
+                if (unord & (1 << lane)) != 0 {
+                    if scalar::cmp_f64_op(vals[i + lane], param, op) {
+                        mask |= 1 << lane;
+                    } else {
+                        mask &= !(1 << lane);
+                    }
+                }
+            }
+        }
+        while mask != 0 {
+            let lane = mask.trailing_zeros() as usize;
+            out_idx.push((i + lane) as u16);
+            mask &= mask - 1;
+        }
+        i += 8;
+    }
+    for (off, &v) in vals[i..n].iter().enumerate() {
+        if scalar::cmp_f64_op(v, param, op) {
+            out_idx.push((i + off) as u16);
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn filter_f64_param_bitmap_avx512(
+    vals: &[f64],
+    op: CmpKind,
+    param: f64,
+    out_words: &mut [u64],
+) {
+    if param.is_nan() {
+        scalar::filter_f64_param_bitmap(vals, op, param, out_words);
+        return;
+    }
+    for w in out_words.iter_mut() {
+        *w = 0;
+    }
+    let n = vals.len();
+    let vp = _mm512_set1_pd(param);
+    let mut i = 0usize;
+    while i + 8 <= n && (i / 64) < out_words.len() {
+        let (mut mask, unord) = unsafe {
+            let va = _mm512_loadu_pd(vals.as_ptr().add(i));
+            cmp_mask8_f64_avx512(va, vp, op)
+        };
+        if unord != 0 {
+            for lane in 0..8 {
+                if (unord & (1 << lane)) != 0 {
+                    if scalar::cmp_f64_op(vals[i + lane], param, op) {
+                        mask |= 1 << lane;
+                    } else {
+                        mask &= !(1 << lane);
+                    }
+                }
+            }
+        }
+        out_words[i / 64] |= u64::from(mask) << (i % 64);
+        i += 8;
+    }
+    for (off, &v) in vals[i..n].iter().enumerate() {
+        let idx = i + off;
+        let w = idx / 64;
+        if w >= out_words.len() {
+            break;
+        }
+        if scalar::cmp_f64_op(v, param, op) {
+            out_words[w] |= 1u64 << (idx % 64);
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn filter_f64_col_avx512(a: &[f64], op: CmpKind, b: &[f64], out_idx: &mut Vec<u16>) {
+    out_idx.clear();
+    let n = a.len().min(b.len()).min(u16::MAX as usize);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let (mut mask, unord) = unsafe {
+            let va = _mm512_loadu_pd(a.as_ptr().add(i));
+            let vb = _mm512_loadu_pd(b.as_ptr().add(i));
+            cmp_mask8_f64_avx512(va, vb, op)
+        };
+        if unord != 0 {
+            for lane in 0..8 {
+                if (unord & (1 << lane)) != 0 {
+                    if scalar::cmp_f64_op(a[i + lane], b[i + lane], op) {
+                        mask |= 1 << lane;
+                    } else {
+                        mask &= !(1 << lane);
+                    }
+                }
+            }
+        }
+        while mask != 0 {
+            let lane = mask.trailing_zeros() as usize;
+            out_idx.push((i + lane) as u16);
+            mask &= mask - 1;
+        }
+        i += 8;
+    }
+    for idx in i..n {
+        if scalar::cmp_f64_op(a[idx], b[idx], op) {
+            out_idx.push(idx as u16);
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn bitmap_and_avx512(dst: &mut [u64], src: &[u64]) {
+    let n = dst.len().min(src.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        unsafe {
+            let a = _mm512_loadu_si512(dst.as_ptr().add(i).cast::<__m512i>());
+            let b = _mm512_loadu_si512(src.as_ptr().add(i).cast::<__m512i>());
+            _mm512_storeu_si512(
+                dst.as_mut_ptr().add(i).cast::<__m512i>(),
+                _mm512_and_si512(a, b),
+            );
+        }
+        i += 8;
+    }
+    scalar::bitmap_and(&mut dst[i..n], &src[i..n]);
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn bitmap_or_avx512(dst: &mut [u64], src: &[u64]) {
+    let n = dst.len().min(src.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        unsafe {
+            let a = _mm512_loadu_si512(dst.as_ptr().add(i).cast::<__m512i>());
+            let b = _mm512_loadu_si512(src.as_ptr().add(i).cast::<__m512i>());
+            _mm512_storeu_si512(
+                dst.as_mut_ptr().add(i).cast::<__m512i>(),
+                _mm512_or_si512(a, b),
+            );
+        }
+        i += 8;
+    }
+    scalar::bitmap_or(&mut dst[i..n], &src[i..n]);
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn sum_i64_avx512(vals: &[i64]) -> i64 {
+    let n = vals.len();
+    let mut i = 0;
+    let mut acc = _mm512_setzero_si512();
+    while i + 8 <= n {
+        unsafe {
+            let v = _mm512_loadu_si512(vals.as_ptr().add(i).cast::<__m512i>());
+            acc = _mm512_add_epi64(acc, v);
+        }
+        i += 8;
+    }
+    let mut tmp = [0i64; 8];
+    unsafe { _mm512_storeu_si512(tmp.as_mut_ptr().cast::<__m512i>(), acc) };
+    tmp.into_iter()
+        .fold(0i64, i64::wrapping_add)
+        .wrapping_add(scalar::sum_i64(&vals[i..n]))
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn min_i64_avx512(vals: &[i64]) -> Option<i64> {
+    if vals.len() < 8 {
+        return scalar::min_i64(vals);
+    }
+    let mut acc = unsafe { _mm512_loadu_si512(vals.as_ptr().cast::<__m512i>()) };
+    let mut i = 8;
+    while i + 8 <= vals.len() {
+        unsafe {
+            let v = _mm512_loadu_si512(vals.as_ptr().add(i).cast::<__m512i>());
+            acc = _mm512_min_epi64(acc, v);
+        }
+        i += 8;
+    }
+    let mut tmp = [0i64; 8];
+    unsafe { _mm512_storeu_si512(tmp.as_mut_ptr().cast::<__m512i>(), acc) };
+    let mut best = tmp[0];
+    for &x in &tmp[1..] {
+        best = best.min(x);
+    }
+    for &x in &vals[i..] {
+        best = best.min(x);
+    }
+    Some(best)
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn max_i64_avx512(vals: &[i64]) -> Option<i64> {
+    if vals.len() < 8 {
+        return scalar::max_i64(vals);
+    }
+    let mut acc = unsafe { _mm512_loadu_si512(vals.as_ptr().cast::<__m512i>()) };
+    let mut i = 8;
+    while i + 8 <= vals.len() {
+        unsafe {
+            let v = _mm512_loadu_si512(vals.as_ptr().add(i).cast::<__m512i>());
+            acc = _mm512_max_epi64(acc, v);
+        }
+        i += 8;
+    }
+    let mut tmp = [0i64; 8];
+    unsafe { _mm512_storeu_si512(tmp.as_mut_ptr().cast::<__m512i>(), acc) };
+    let mut best = tmp[0];
+    for &x in &tmp[1..] {
+        best = best.max(x);
+    }
+    for &x in &vals[i..] {
+        best = best.max(x);
+    }
+    Some(best)
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn sum_f64_avx512(vals: &[f64]) -> f64 {
+    let n = vals.len();
+    let mut i = 0;
+    let mut acc = _mm512_setzero_pd();
+    while i + 8 <= n {
+        unsafe {
+            let v = _mm512_loadu_pd(vals.as_ptr().add(i));
+            acc = _mm512_add_pd(acc, v);
+        }
+        i += 8;
+    }
+    let mut tmp = [0.0f64; 8];
+    unsafe { _mm512_storeu_pd(tmp.as_mut_ptr(), acc) };
+    tmp.into_iter().sum::<f64>() + scalar::sum_f64(&vals[i..n])
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn dot_f32_avx512(a: &[f32], b: &[f32]) -> f64 {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    let mut acc = _mm512_setzero_pd();
+    while i + 8 <= n {
+        unsafe {
+            let va = _mm512_cvtps_pd(_mm256_loadu_ps(a.as_ptr().add(i)));
+            let vb = _mm512_cvtps_pd(_mm256_loadu_ps(b.as_ptr().add(i)));
+            acc = _mm512_add_pd(acc, _mm512_mul_pd(va, vb));
+        }
+        i += 8;
+    }
+    let mut tmp = [0.0f64; 8];
+    unsafe { _mm512_storeu_pd(tmp.as_mut_ptr(), acc) };
+    tmp.into_iter().sum::<f64>() + scalar::dot_f32(&a[i..n], &b[i..n])
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn euclidean_f32_avx512(a: &[f32], b: &[f32]) -> f64 {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    let mut acc = _mm512_setzero_pd();
+    while i + 8 <= n {
+        unsafe {
+            let va = _mm512_cvtps_pd(_mm256_loadu_ps(a.as_ptr().add(i)));
+            let vb = _mm512_cvtps_pd(_mm256_loadu_ps(b.as_ptr().add(i)));
+            let d = _mm512_sub_pd(va, vb);
+            acc = _mm512_add_pd(acc, _mm512_mul_pd(d, d));
+        }
+        i += 8;
+    }
+    let mut tmp = [0.0f64; 8];
+    unsafe { _mm512_storeu_pd(tmp.as_mut_ptr(), acc) };
+    let mut total: f64 = tmp.into_iter().sum();
+    for (&x, &y) in a[i..n].iter().zip(b[i..n].iter()) {
+        let d = f64::from(x) - f64::from(y);
+        total += d * d;
+    }
+    total.sqrt()
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn cosine_f32_avx512(a: &[f32], b: &[f32]) -> f64 {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    let mut dot = _mm512_setzero_pd();
+    let mut na = _mm512_setzero_pd();
+    let mut nb = _mm512_setzero_pd();
+    while i + 8 <= n {
+        unsafe {
+            let va = _mm512_cvtps_pd(_mm256_loadu_ps(a.as_ptr().add(i)));
+            let vb = _mm512_cvtps_pd(_mm256_loadu_ps(b.as_ptr().add(i)));
+            dot = _mm512_add_pd(dot, _mm512_mul_pd(va, vb));
+            na = _mm512_add_pd(na, _mm512_mul_pd(va, va));
+            nb = _mm512_add_pd(nb, _mm512_mul_pd(vb, vb));
+        }
+        i += 8;
+    }
+    let mut tdot = [0.0f64; 8];
+    let mut tna = [0.0f64; 8];
+    let mut tnb = [0.0f64; 8];
+    unsafe {
+        _mm512_storeu_pd(tdot.as_mut_ptr(), dot);
+        _mm512_storeu_pd(tna.as_mut_ptr(), na);
+        _mm512_storeu_pd(tnb.as_mut_ptr(), nb);
+    }
+    let mut s_dot: f64 = tdot.into_iter().sum();
+    let mut s_na: f64 = tna.into_iter().sum();
+    let mut s_nb: f64 = tnb.into_iter().sum();
+    for (&x, &y) in a[i..n].iter().zip(b[i..n].iter()) {
+        let fx = f64::from(x);
+        let fy = f64::from(y);
+        s_dot += fx * fy;
+        s_na += fx * fx;
+        s_nb += fy * fy;
+    }
+    let denom = s_na.sqrt() * s_nb.sqrt();
+    if denom == 0.0 {
+        1.0
+    } else {
+        1.0 - (s_dot / denom)
+    }
+}

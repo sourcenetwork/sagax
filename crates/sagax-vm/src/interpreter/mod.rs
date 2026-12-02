@@ -2,8 +2,8 @@
 
 use sagax_core::{DataType, Dialect, Result, SagaxError, ScalarValue};
 use sagax_data::vector::ColumnData;
-use sagax_data::{ChunkArena, ColumnVector, DataChunk, SelectionMode};
-use sagax_plan::reference::{cast_value, eval_distance, like_match};
+use sagax_data::{ChunkArena, ColumnVector, DataChunk, SelectionMode, SelectionVector};
+use sagax_plan::reference::{cast_value, eval_agg_values, eval_distance, like_match};
 use sagax_plan::{BinaryOp, DistanceMetric, TimeUnit, UnaryOp};
 use sagax_simd::SimdTable;
 
@@ -13,7 +13,7 @@ use crate::state::PipelineState;
 mod helpers;
 pub use helpers::eval_expr_into_arena;
 use helpers::{
-    clone_reintern_views, eval_binary_vectors, eval_fused_col_cmp_param, is_active_row,
+    EvalView, clone_reintern_views, eval_binary_vectors, eval_fused_col_cmp_param, is_active_row,
     try_eval_fused_filter_in_place, try_eval_native_multi_filter,
 };
 
@@ -181,7 +181,27 @@ pub fn eval_expr_chunk_in_arena(
     scratch_arena: &mut ChunkArena,
     copy_loaded_views: bool,
 ) -> Result<ColumnVector> {
-    let row_count = chunk.row_count;
+    eval_expr_view_in_arena(
+        expr,
+        &EvalView::from_chunk(chunk),
+        params,
+        dialect,
+        simd,
+        scratch_arena,
+        copy_loaded_views,
+    )
+}
+
+fn eval_expr_view_in_arena(
+    expr: &ExprCode,
+    view: &EvalView<'_>,
+    params: &[ScalarValue],
+    dialect: &dyn Dialect,
+    simd: &SimdTable,
+    scratch_arena: &mut ChunkArena,
+    copy_loaded_views: bool,
+) -> Result<ColumnVector> {
+    let row_count = view.row_count;
     let mut regs: Vec<ColumnVector> = expr
         .reg_types
         .iter()
@@ -191,7 +211,7 @@ pub fn eval_expr_chunk_in_arena(
     for inst in &expr.insts {
         match inst {
             RegInst::LoadCol { dst, col } => {
-                let src = &chunk.columns[*col as usize];
+                let src = &view.columns[*col as usize];
                 regs[dst.0 as usize] = if copy_loaded_views {
                     clone_reintern_views(src, scratch_arena)
                 } else {
@@ -221,10 +241,10 @@ pub fn eval_expr_chunk_in_arena(
                 param,
             } => {
                 let vec = eval_fused_col_cmp_param(
-                    &chunk.columns[*col as usize],
+                    &view.columns[*col as usize],
                     *op,
                     &params[*param as usize],
-                    chunk,
+                    view,
                     simd,
                 )?;
                 regs[dst.0 as usize] = vec;
@@ -236,10 +256,10 @@ pub fn eval_expr_chunk_in_arena(
                 right_col,
             } => {
                 let vec = eval_binary_vectors(
-                    &chunk.columns[*left_col as usize],
+                    &view.columns[*left_col as usize],
                     *op,
-                    &chunk.columns[*right_col as usize],
-                    chunk,
+                    &view.columns[*right_col as usize],
+                    view,
                     dialect,
                     simd,
                     scratch_arena,
@@ -256,7 +276,7 @@ pub fn eval_expr_chunk_in_arena(
                     &regs[left.0 as usize],
                     *op,
                     &regs[right.0 as usize],
-                    chunk,
+                    view,
                     dialect,
                     simd,
                     scratch_arena,
@@ -268,7 +288,7 @@ pub fn eval_expr_chunk_in_arena(
                 let out_ty = expr.reg_types[dst.0 as usize].clone();
                 let mut out = ColumnVector::with_capacity(out_ty, row_count);
                 for row in 0..row_count {
-                    if !is_active_row(chunk, row) {
+                    if !is_active_row(view.selection, row) {
                         out.push_null();
                         continue;
                     }
@@ -310,7 +330,7 @@ pub fn eval_expr_chunk_in_arena(
                 let mut out = ColumnVector::with_capacity(ret_type.clone(), row_count);
                 let mut arg_buf = Vec::with_capacity(args.len());
                 for row in 0..row_count {
-                    if !is_active_row(chunk, row) {
+                    if !is_active_row(view.selection, row) {
                         out.push_null();
                         continue;
                     }
@@ -332,7 +352,7 @@ pub fn eval_expr_chunk_in_arena(
                 let list_val = &params[*list_param as usize];
                 let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
                 for row in 0..row_count {
-                    if !is_active_row(chunk, row) {
+                    if !is_active_row(view.selection, row) {
                         out.push_null();
                         continue;
                     }
@@ -381,7 +401,7 @@ pub fn eval_expr_chunk_in_arena(
                 let pat = &params[*pattern_param as usize];
                 let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
                 for row in 0..row_count {
-                    if !is_active_row(chunk, row) {
+                    if !is_active_row(view.selection, row) {
                         out.push_null();
                         continue;
                     }
@@ -404,26 +424,242 @@ pub fn eval_expr_chunk_in_arena(
             RegInst::Case {
                 dst,
                 arms,
-                else_reg,
+                else_expr,
                 ret_type,
             } => {
+                let mut cond_vecs = Vec::with_capacity(arms.len());
+                for (w, _) in arms {
+                    cond_vecs.push(eval_expr_view_in_arena(
+                        w,
+                        view,
+                        params,
+                        dialect,
+                        simd,
+                        scratch_arena,
+                        copy_loaded_views,
+                    )?);
+                }
+                let mut undecided: Vec<u16> = (0..row_count)
+                    .filter(|&r| is_active_row(view.selection, r))
+                    .map(|r| r as u16)
+                    .collect();
+                let mut val_vecs = Vec::with_capacity(arms.len());
+                let mut taken_arm = vec![None::<usize>; row_count];
+                for (arm_idx, (_, t)) in arms.iter().enumerate() {
+                    let mut arm_rows = Vec::new();
+                    let mut still = Vec::new();
+                    for &r in &undecided {
+                        let wv = unsafe { cond_vecs[arm_idx].get_scalar(r as usize) };
+                        if matches!(wv, ScalarValue::Bool(true)) {
+                            taken_arm[r as usize] = Some(arm_idx);
+                            arm_rows.push(r);
+                        } else {
+                            still.push(r);
+                        }
+                    }
+                    undecided = still;
+                    if arm_rows.is_empty() {
+                        val_vecs.push(None);
+                    } else {
+                        let mut arm_sel = SelectionVector::new_flat(row_count);
+                        arm_sel.set_indices(&arm_rows);
+                        val_vecs.push(Some(eval_expr_view_in_arena(
+                            t,
+                            &view.with_selection(&arm_sel),
+                            params,
+                            dialect,
+                            simd,
+                            scratch_arena,
+                            copy_loaded_views,
+                        )?));
+                    }
+                }
+                let else_vec = if undecided.is_empty() {
+                    None
+                } else {
+                    let mut else_sel = SelectionVector::new_flat(row_count);
+                    else_sel.set_indices(&undecided);
+                    Some(eval_expr_view_in_arena(
+                        else_expr,
+                        &view.with_selection(&else_sel),
+                        params,
+                        dialect,
+                        simd,
+                        scratch_arena,
+                        copy_loaded_views,
+                    )?)
+                };
                 let mut out = ColumnVector::with_capacity(ret_type.clone(), row_count);
-                for row in 0..row_count {
-                    if !is_active_row(chunk, row) {
+                for (row, arm_opt) in taken_arm.iter().enumerate().take(row_count) {
+                    if !is_active_row(view.selection, row) {
                         out.push_null();
                         continue;
                     }
-                    let mut chosen = None;
-                    for (wr, tr) in arms {
-                        let wv = unsafe { regs[wr.0 as usize].get_scalar(row) };
-                        if matches!(wv, ScalarValue::Bool(true)) {
-                            chosen = Some(unsafe { regs[tr.0 as usize].get_scalar(row) });
-                            break;
+                    let val = if let Some(arm_idx) = arm_opt {
+                        unsafe {
+                            val_vecs[*arm_idx]
+                                .as_ref()
+                                .unwrap_unchecked()
+                                .get_scalar(row)
+                        }
+                    } else if let Some(ev) = &else_vec {
+                        unsafe { ev.get_scalar(row) }
+                    } else {
+                        ScalarValue::Null
+                    };
+                    out.push_scalar(&val, scratch_arena)?;
+                }
+                regs[dst.0 as usize] = out;
+            }
+            RegInst::LogicLazy {
+                dst,
+                is_and,
+                left,
+                right,
+            } => {
+                let l = &regs[left.0 as usize];
+                let mut need_rhs = Vec::new();
+                for row in 0..row_count {
+                    if !is_active_row(view.selection, row) {
+                        continue;
+                    }
+                    let lv = unsafe { l.get_scalar(row) };
+                    let short = (*is_and && matches!(lv, ScalarValue::Bool(false)))
+                        || (!*is_and && matches!(lv, ScalarValue::Bool(true)));
+                    if !short {
+                        need_rhs.push(row as u16);
+                    }
+                }
+                let r_vec = if need_rhs.is_empty() {
+                    None
+                } else {
+                    let mut sub_sel = SelectionVector::new_flat(row_count);
+                    sub_sel.set_indices(&need_rhs);
+                    Some(eval_expr_view_in_arena(
+                        right,
+                        &view.with_selection(&sub_sel),
+                        params,
+                        dialect,
+                        simd,
+                        scratch_arena,
+                        copy_loaded_views,
+                    )?)
+                };
+                let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
+                for row in 0..row_count {
+                    if !is_active_row(view.selection, row) {
+                        out.push_null();
+                        continue;
+                    }
+                    let lv = unsafe { l.get_scalar(row) };
+                    if *is_and {
+                        if matches!(lv, ScalarValue::Bool(false)) {
+                            out.push_scalar(&ScalarValue::Bool(false), scratch_arena)?;
+                        } else {
+                            let rv = r_vec
+                                .as_ref()
+                                .map_or(ScalarValue::Null, |v| unsafe { v.get_scalar(row) });
+                            if matches!(rv, ScalarValue::Bool(false)) {
+                                out.push_scalar(&ScalarValue::Bool(false), scratch_arena)?;
+                            } else if matches!(lv, ScalarValue::Bool(true))
+                                && matches!(rv, ScalarValue::Bool(true))
+                            {
+                                out.push_scalar(&ScalarValue::Bool(true), scratch_arena)?;
+                            } else {
+                                out.push_null();
+                            }
+                        }
+                    } else if matches!(lv, ScalarValue::Bool(true)) {
+                        out.push_scalar(&ScalarValue::Bool(true), scratch_arena)?;
+                    } else {
+                        let rv = r_vec
+                            .as_ref()
+                            .map_or(ScalarValue::Null, |v| unsafe { v.get_scalar(row) });
+                        if matches!(rv, ScalarValue::Bool(true)) {
+                            out.push_scalar(&ScalarValue::Bool(true), scratch_arena)?;
+                        } else if matches!(lv, ScalarValue::Bool(false))
+                            && matches!(rv, ScalarValue::Bool(false))
+                        {
+                            out.push_scalar(&ScalarValue::Bool(false), scratch_arena)?;
+                        } else {
+                            out.push_null();
                         }
                     }
-                    let val = chosen
-                        .unwrap_or_else(|| unsafe { regs[else_reg.0 as usize].get_scalar(row) });
-                    out.push_scalar(&val, scratch_arena)?;
+                }
+                regs[dst.0 as usize] = out;
+            }
+            RegInst::JsonContainedIn {
+                dst,
+                src,
+                container_param,
+            } => {
+                let s = &regs[src.0 as usize];
+                let cp = &params[*container_param as usize];
+                let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
+                for row in 0..row_count {
+                    if !is_active_row(view.selection, row) {
+                        out.push_null();
+                        continue;
+                    }
+                    match (unsafe { s.get_scalar(row) }, cp) {
+                        (ScalarValue::Null, _) | (_, ScalarValue::Null) => out.push_null(),
+                        (ScalarValue::Json(j), ScalarValue::Json(c)) => {
+                            out.push_scalar(&ScalarValue::Bool(c.contains(&j)), scratch_arena)?;
+                        }
+                        (other, _) => {
+                            return Err(SagaxError::Execution(format!(
+                                "JsonContainedIn on {other:?}"
+                            )));
+                        }
+                    }
+                }
+                regs[dst.0 as usize] = out;
+            }
+            RegInst::ListAgg {
+                dst,
+                src,
+                kind,
+                inner_col,
+            } => {
+                let s = &regs[src.0 as usize];
+                let out_ty = expr.reg_types[dst.0 as usize].clone();
+                let mut out = ColumnVector::with_capacity(out_ty, row_count);
+                for row in 0..row_count {
+                    if !is_active_row(view.selection, row) {
+                        out.push_null();
+                        continue;
+                    }
+                    match unsafe { s.get_scalar(row) } {
+                        ScalarValue::Null => out.push_null(),
+                        ScalarValue::List(items) => {
+                            let mut vals = Vec::new();
+                            for item in items {
+                                let v = match inner_col {
+                                    Some(col) => match item {
+                                        ScalarValue::List(fields) => fields
+                                            .get(*col as usize)
+                                            .cloned()
+                                            .unwrap_or(ScalarValue::Null),
+                                        ScalarValue::Null => ScalarValue::Null,
+                                        other => {
+                                            return Err(SagaxError::Execution(format!(
+                                                "ListAgg inner_col expected tuple row, got {other:?}"
+                                            )));
+                                        }
+                                    },
+                                    None => item,
+                                };
+                                if !v.is_null() {
+                                    vals.push(v);
+                                }
+                            }
+                            let val = eval_agg_values(*kind, dialect, vals)?;
+                            out.push_scalar(&val, scratch_arena)?;
+                        }
+                        other => {
+                            return Err(SagaxError::Execution(format!("ListAgg on {other:?}")));
+                        }
+                    }
                 }
                 regs[dst.0 as usize] = out;
             }
@@ -431,7 +667,7 @@ pub fn eval_expr_chunk_in_arena(
                 let s = &regs[src.0 as usize];
                 let mut out = ColumnVector::with_capacity(target.clone(), row_count);
                 for row in 0..row_count {
-                    if !is_active_row(chunk, row) {
+                    if !is_active_row(view.selection, row) {
                         out.push_null();
                         continue;
                     }
@@ -445,7 +681,7 @@ pub fn eval_expr_chunk_in_arena(
                 let s = &regs[src.0 as usize];
                 let mut out = ColumnVector::with_capacity(DataType::Json, row_count);
                 for row in 0..row_count {
-                    if !is_active_row(chunk, row) {
+                    if !is_active_row(view.selection, row) {
                         out.push_null();
                         continue;
                     }
@@ -473,7 +709,7 @@ pub fn eval_expr_chunk_in_arena(
                 let kp = &params[*key_param as usize];
                 let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
                 for row in 0..row_count {
-                    if !is_active_row(chunk, row) {
+                    if !is_active_row(view.selection, row) {
                         out.push_null();
                         continue;
                     }
@@ -498,7 +734,7 @@ pub fn eval_expr_chunk_in_arena(
                 let np = &params[*needle_param as usize];
                 let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
                 for row in 0..row_count {
-                    if !is_active_row(chunk, row) {
+                    if !is_active_row(view.selection, row) {
                         out.push_null();
                         continue;
                     }
@@ -525,7 +761,7 @@ pub fn eval_expr_chunk_in_arena(
                 let s = &regs[src.0 as usize];
                 let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
                 for row in 0..row_count {
-                    if !is_active_row(chunk, row) {
+                    if !is_active_row(view.selection, row) {
                         out.push_null();
                         continue;
                     }
@@ -598,7 +834,7 @@ pub fn eval_expr_chunk_in_arena(
                     ) if dl == dr => {
                         let d = *dl as usize;
                         for row in 0..row_count {
-                            if !is_active_row(chunk, row)
+                            if !is_active_row(view.selection, row)
                                 || !l.validity.is_valid(row)
                                 || !r.validity.is_valid(row)
                             {
@@ -617,7 +853,7 @@ pub fn eval_expr_chunk_in_arena(
                     }
                     _ => {
                         for row in 0..row_count {
-                            if !is_active_row(chunk, row) {
+                            if !is_active_row(view.selection, row) {
                                 out.push_null();
                                 continue;
                             }
@@ -647,22 +883,40 @@ pub fn eval_expr_chunk_in_arena(
                 op,
                 left,
                 right,
+                orders,
             } => {
                 let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
                 for row in 0..row_count {
-                    if !is_active_row(chunk, row) {
+                    if !is_active_row(view.selection, row) {
                         out.push_null();
                         continue;
                     }
                     let mut decided = None;
-                    for (lr, rr) in left.iter().zip(right.iter()) {
+                    for (i, (lr, rr)) in left.iter().zip(right.iter()).enumerate() {
                         let lv = unsafe { regs[lr.0 as usize].get_scalar(row) };
                         let rv = unsafe { regs[rr.0 as usize].get_scalar(row) };
-                        if lv.is_null() || rv.is_null() {
-                            decided = Some(ScalarValue::Null);
-                            break;
-                        }
-                        let ord = dialect.compare(&lv, &rv);
+                        let (dir, nulls) = orders.get(i).copied().unwrap_or((
+                            sagax_core::SortDir::Asc,
+                            sagax_core::NullOrder::NullsFirst,
+                        ));
+                        let ord = match (lv.is_null(), rv.is_null()) {
+                            (true, true) => core::cmp::Ordering::Equal,
+                            (true, false) => match nulls {
+                                sagax_core::NullOrder::NullsFirst => core::cmp::Ordering::Less,
+                                sagax_core::NullOrder::NullsLast => core::cmp::Ordering::Greater,
+                            },
+                            (false, true) => match nulls {
+                                sagax_core::NullOrder::NullsFirst => core::cmp::Ordering::Greater,
+                                sagax_core::NullOrder::NullsLast => core::cmp::Ordering::Less,
+                            },
+                            (false, false) => {
+                                let c = dialect.compare(&lv, &rv);
+                                match dir {
+                                    sagax_core::SortDir::Asc => c,
+                                    sagax_core::SortDir::Desc => c.reverse(),
+                                }
+                            }
+                        };
                         if ord != core::cmp::Ordering::Equal {
                             let hit = match op {
                                 BinaryOp::Eq => false,
@@ -698,22 +952,32 @@ pub fn eval_expr_chunk_in_arena(
                     }
                 };
                 let unit_ns: i64 = match unit {
+                    TimeUnit::Microsecond => 1_000,
+                    TimeUnit::Millisecond => 1_000_000,
                     TimeUnit::Second => 1_000_000_000,
                     TimeUnit::Minute => 60_000_000_000,
                     TimeUnit::Hour => 3_600_000_000_000,
                     TimeUnit::Day => 86_400_000_000_000,
+                    TimeUnit::Week => 604_800_000_000_000,
                 };
-                let step = unit_ns.saturating_mul(w);
+                let step = unit_ns
+                    .checked_mul(w)
+                    .ok_or_else(|| SagaxError::Execution("TimeBucket width overflow".to_owned()))?;
                 let mut out = ColumnVector::with_capacity(DataType::Timestamp, row_count);
                 for row in 0..row_count {
-                    if !is_active_row(chunk, row) {
+                    if !is_active_row(view.selection, row) {
                         out.push_null();
                         continue;
                     }
                     match unsafe { s.get_scalar(row) } {
                         ScalarValue::Null => out.push_null(),
                         ScalarValue::Timestamp(ns) => {
-                            let bucket = ns.div_euclid(step).saturating_mul(step);
+                            let bucket =
+                                ns.div_euclid(step).checked_mul(step).ok_or_else(|| {
+                                    SagaxError::Execution(
+                                        "TimeBucket timestamp overflow".to_owned(),
+                                    )
+                                })?;
                             out.push_scalar(&ScalarValue::Timestamp(bucket), scratch_arena)?;
                         }
                         other => {

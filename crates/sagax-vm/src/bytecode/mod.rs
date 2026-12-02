@@ -115,16 +115,51 @@ pub enum RegInst {
         /// Case sensitivity flag.
         case_insensitive: bool,
     },
-    /// Multi-branch conditional expression.
+    /// Multi-branch conditional expression with lazily evaluated arms.
+    ///
+    /// Each `(condition, value)` pair is a self-contained sub-expression over the same
+    /// input columns; a value (or later condition) is evaluated only for rows that
+    /// reach it, so untaken fallible branches never raise errors.
     Case {
         /// Destination register.
         dst: RegId,
-        /// `(condition_reg, value_reg)` pairs.
-        arms: Vec<(RegId, RegId)>,
-        /// Default value register.
-        else_reg: RegId,
+        /// `(condition, value)` sub-expression pairs.
+        arms: Vec<(ExprCode, ExprCode)>,
+        /// Default value sub-expression.
+        else_expr: Box<ExprCode>,
         /// Output type.
         ret_type: DataType,
+    },
+    /// Short-circuit `AND` / `OR` whose right side is evaluated only for undecided rows.
+    LogicLazy {
+        /// Destination `Bool` register.
+        dst: RegId,
+        /// `true` for `AND`, `false` for `OR`.
+        is_and: bool,
+        /// Left `Bool` register.
+        left: RegId,
+        /// Right sub-expression over the same input columns.
+        right: Box<ExprCode>,
+    },
+    /// JSON containment `container_param @> src`.
+    JsonContainedIn {
+        /// Destination `Bool` register.
+        dst: RegId,
+        /// Source `Json` register.
+        src: RegId,
+        /// Container parameter slot.
+        container_param: u16,
+    },
+    /// Scalar aggregate over a list register.
+    ListAgg {
+        /// Destination register.
+        dst: RegId,
+        /// Source `List` register.
+        src: RegId,
+        /// Aggregate kind.
+        kind: AggregateKind,
+        /// Optional tuple column when the list holds tuple rows.
+        inner_col: Option<u16>,
     },
     /// Cast register `src` to `target`.
     Cast {
@@ -194,6 +229,8 @@ pub enum RegInst {
         left: Vec<RegId>,
         /// Right registers.
         right: Vec<RegId>,
+        /// Per-element `(direction, null order)`; empty means `(Asc, NullsFirst)`.
+        orders: Vec<(SortDir, NullOrder)>,
     },
     /// Time bucket alignment.
     TimeBucket {
@@ -246,6 +283,8 @@ pub enum PipelineSource {
         reverse: bool,
         /// Append `(_doc_id, _deleted, _version)`.
         include_meta: bool,
+        /// Optional pushed-down row limit parameter slot (scan stops after this many rows).
+        limit_param: Option<u16>,
     },
     /// Ordered index scan.
     IndexScan {
@@ -468,6 +507,8 @@ pub enum PipelineSink {
         child_sort: Vec<BytecodeSortKey>,
         /// Optional child limit parameter slot.
         child_limit_param: Option<u16>,
+        /// Optional child offset parameter slot.
+        child_offset_param: Option<u16>,
     },
     /// Emit parent rows joined against `nest_id` child map into `buf_id`.
     NestJoinParent {

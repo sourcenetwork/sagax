@@ -84,6 +84,8 @@ pub enum DataType {
     List(Box<DataType>),
     /// Fixed-dimension `f32` embedding vector.
     FixedVector(u32),
+    /// Fixed heterogeneous tuple row (used for nested child/group member lists).
+    Tuple(Vec<DataType>),
 }
 
 impl DataType {
@@ -121,6 +123,39 @@ pub enum JsonValue {
 }
 
 impl JsonValue {
+    /// Construct a normalized JSON object with keys sorted canonically.
+    pub fn object(mut entries: Vec<(String, JsonValue)>) -> Self {
+        for (_, v) in &mut entries {
+            v.normalize();
+        }
+        entries.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
+        Self::Object(entries)
+    }
+
+    /// Normalize all nested objects in place so object keys are sorted canonically.
+    pub fn normalize(&mut self) {
+        match self {
+            Self::Array(items) => {
+                for item in items {
+                    item.normalize();
+                }
+            }
+            Self::Object(entries) => {
+                for (_, v) in entries.iter_mut() {
+                    v.normalize();
+                }
+                entries.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
+            }
+            _ => {}
+        }
+    }
+
+    /// Return a canonically normalized clone of this JSON value.
+    pub fn normalized(mut self) -> Self {
+        self.normalize();
+        self
+    }
+
     /// Look up a nested path of object keys or array indices.
     pub fn get_path(&self, path: &[String]) -> Option<&JsonValue> {
         let mut cur = self;
@@ -190,9 +225,9 @@ impl JsonValue {
             (Self::Null, Self::Null) => Ordering::Equal,
             (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
             (Self::Int(a), Self::Int(b)) => a.cmp(b),
-            (Self::Float(a), Self::Float(b)) => a.total_cmp(b),
-            (Self::Int(a), Self::Float(b)) => (*a as f64).total_cmp(b),
-            (Self::Float(a), Self::Int(b)) => a.total_cmp(&(*b as f64)),
+            (Self::Float(a), Self::Float(b)) => canon_f64_cmp(*a, *b),
+            (Self::Int(a), Self::Float(b)) => cmp_i64_f64(*a, *b),
+            (Self::Float(a), Self::Int(b)) => cmp_i64_f64(*b, *a).reverse(),
             (Self::String(a), Self::String(b)) => a.cmp(b),
             (Self::Array(a), Self::Array(b)) => {
                 for (x, y) in a.iter().zip(b.iter()) {
@@ -289,6 +324,13 @@ impl ScalarValue {
             (Self::List(items), DataType::List(elem_ty)) => {
                 items.iter().all(|item| item.matches_type(elem_ty))
             }
+            (Self::List(items), DataType::Tuple(field_tys)) => {
+                items.len() == field_tys.len()
+                    && items
+                        .iter()
+                        .zip(field_tys.iter())
+                        .all(|(item, ty)| item.matches_type(ty))
+            }
             (Self::FixedVector(v), DataType::FixedVector(dim)) => v.len() == *dim as usize,
             _ => false,
         }
@@ -318,8 +360,8 @@ impl ScalarValue {
                 (Self::Int64(_), Self::Float64(_)) | (Self::Float64(_), Self::Int64(_))
             ) {
                 return match (self, other) {
-                    (Self::Int64(a), Self::Float64(b)) => (*a as f64).total_cmp(b),
-                    (Self::Float64(a), Self::Int64(b)) => a.total_cmp(&(*b as f64)),
+                    (Self::Int64(a), Self::Float64(b)) => cmp_i64_f64(*a, *b),
+                    (Self::Float64(a), Self::Int64(b)) => cmp_i64_f64(*b, *a).reverse(),
                     _ => Ordering::Equal,
                 };
             }
@@ -329,7 +371,7 @@ impl ScalarValue {
             (Self::Null, Self::Null) => Ordering::Equal,
             (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
             (Self::Int64(a), Self::Int64(b)) => a.cmp(b),
-            (Self::Float64(a), Self::Float64(b)) => a.total_cmp(b),
+            (Self::Float64(a), Self::Float64(b)) => canon_f64_cmp(*a, *b),
             (Self::Timestamp(a), Self::Timestamp(b)) => a.cmp(b),
             (Self::String(a), Self::String(b)) => a.cmp(b),
             (Self::Bytes(a), Self::Bytes(b)) => a.cmp(b),
@@ -345,7 +387,7 @@ impl ScalarValue {
             }
             (Self::FixedVector(a), Self::FixedVector(b)) => {
                 for (x, y) in a.iter().zip(b.iter()) {
-                    let ord = x.total_cmp(y);
+                    let ord = canon_f32_cmp(*x, *y);
                     if ord != Ordering::Equal {
                         return ord;
                     }
@@ -373,15 +415,13 @@ impl ScalarValue {
                 v.hash(state);
             }
             Self::Float64(v) => {
-                3u8.hash(state);
-                let canon = if *v == 0.0 {
-                    0.0f64.to_bits()
-                } else if v.is_nan() {
-                    f64::NAN.to_bits()
+                if let Some(i) = exact_f64_as_i64(*v) {
+                    2u8.hash(state);
+                    i.hash(state);
                 } else {
-                    v.to_bits()
-                };
-                canon.hash(state);
+                    3u8.hash(state);
+                    canon_f64_bits(*v).hash(state);
+                }
             }
             Self::Timestamp(v) => {
                 4u8.hash(state);
@@ -440,15 +480,13 @@ where
             i.hash(state);
         }
         JsonValue::Float(f) => {
-            3u8.hash(state);
-            let bits = if *f == 0.0 {
-                0.0f64.to_bits()
-            } else if f.is_nan() {
-                f64::NAN.to_bits()
+            if let Some(i) = exact_f64_as_i64(*f) {
+                2u8.hash(state);
+                i.hash(state);
             } else {
-                f.to_bits()
-            };
-            bits.hash(state);
+                3u8.hash(state);
+                canon_f64_bits(*f).hash(state);
+            }
         }
         JsonValue::String(s) => {
             4u8.hash(state);
@@ -529,6 +567,13 @@ impl ParamValue<'_> {
             (Self::List(items), DataType::List(elem_ty)) => {
                 items.iter().all(|item| item.matches_type(elem_ty))
             }
+            (Self::List(items), DataType::Tuple(field_tys)) => {
+                items.len() == field_tys.len()
+                    && items
+                        .iter()
+                        .zip(field_tys.iter())
+                        .all(|(item, ty)| item.matches_type(ty))
+            }
             (Self::FixedVector(v), DataType::FixedVector(dim)) => v.len() == *dim as usize,
             _ => false,
         }
@@ -601,4 +646,107 @@ pub enum SimdTier {
     Neon = 4,
     /// wasm32 128-bit `simd128`.
     Simd128 = 5,
+}
+
+impl SimdTier {
+    /// Cap a detected hardware tier cleanly without conflating orthogonal CPU architectures.
+    pub fn cap_for_arch(detected: Self, max_tier: Self) -> Self {
+        if max_tier == Self::Scalar {
+            return Self::Scalar;
+        }
+        match detected {
+            Self::Scalar => Self::Scalar,
+            Self::Sse2 | Self::Avx2 | Self::Avx512 => match max_tier {
+                Self::Scalar | Self::Sse2 | Self::Avx2 | Self::Avx512 => detected.min(max_tier),
+                Self::Neon | Self::Simd128 => detected,
+            },
+            Self::Neon => Self::Neon,
+            Self::Simd128 => Self::Simd128,
+        }
+    }
+}
+
+/// Normalize `-0.0` to `+0.0` and all NaNs to a single canonical quiet NaN bit pattern.
+#[inline]
+pub fn canon_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else if v.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Canonical total comparison for `f64` consistent with [`canon_f64_bits`].
+#[inline]
+pub fn canon_f64_cmp(a: f64, b: f64) -> Ordering {
+    f64::from_bits(canon_f64_bits(a)).total_cmp(&f64::from_bits(canon_f64_bits(b)))
+}
+
+/// Canonical total comparison for `f32` normalizing `-0.0` and NaNs.
+#[inline]
+fn canon_f32_cmp(a: f32, b: f32) -> Ordering {
+    let ca = if a == 0.0 {
+        0.0f32
+    } else if a.is_nan() {
+        f32::NAN
+    } else {
+        a
+    };
+    let cb = if b == 0.0 {
+        0.0f32
+    } else if b.is_nan() {
+        f32::NAN
+    } else {
+        b
+    };
+    ca.total_cmp(&cb)
+}
+
+/// If `v` equals an exact `i64` mathematically, return `Some(i64)`.
+#[inline]
+pub fn exact_f64_as_i64(v: f64) -> Option<i64> {
+    if !v.is_finite() || v.fract() != 0.0 {
+        return None;
+    }
+    if !(-9_223_372_036_854_775_808.0f64..9_223_372_036_854_775_808.0f64).contains(&v) {
+        return None;
+    }
+    Some(v as i64)
+}
+
+/// Exact transitive comparison between `i64` and `f64` (consistent with [`canon_f64_cmp`] and `hash_into`).
+#[inline]
+pub fn cmp_i64_f64(a: i64, b: f64) -> Ordering {
+    if b.is_nan() {
+        return Ordering::Less;
+    }
+    if b.is_infinite() {
+        return if b.is_sign_positive() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    if b < -9_223_372_036_854_775_808.0f64 {
+        return Ordering::Greater;
+    }
+    if b >= 9_223_372_036_854_775_808.0f64 {
+        return Ordering::Less;
+    }
+    let trunc = b.trunc() as i64;
+    match a.cmp(&trunc) {
+        Ordering::Equal => {
+            let frac = b.fract();
+            if frac > 0.0 {
+                Ordering::Less
+            } else if frac < 0.0 {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+        other => other,
+    }
 }

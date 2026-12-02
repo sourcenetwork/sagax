@@ -1,0 +1,23 @@
+[package]
+name = "sagax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pluggable vectorized and Cranelift-compiled query engine for thread-per-core databases"
+
+[features]
+default = ["jit"]
+jit = ["sagax-jit/jit", "sagax-cache/jit"]
+
+[dependencies]
+sagax-core.workspace = true
+sagax-plan.workspace = true
+sagax-data.workspace = true
+sagax-simd.workspace = true
+sagax-vm.workspace = true
+sagax-jit.workspace = true
+sagax-cache.workspace = true
+kovan.workspace = true
+rapidhash.workspace = true

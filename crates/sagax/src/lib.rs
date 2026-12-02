@@ -1,0 +1,47 @@
+//! `sagax`: a pluggable, thread-per-core vectorized and Cranelift-compiled
+//! query execution engine.
+//!
+//! # Embedding model
+//! - Build one [`Engine`] per database via [`Engine::builder`].
+//! - Create one [`Workspace`] per worker thread via [`Engine::workspace`].
+//! - Workers call [`Engine::prepare`], [`PreparedPlan::start`], and [`QueryRun::resume`]
+//!   touching memory only and never blocking, locking, or mutating the shared index.
+//! - Background threads call [`Engine::run_job`] to insert records, compile native
+//!   kernels, persist `.sgax` segments, verify disk code, and unmap retired segments.
+
+pub mod engine;
+
+pub use engine::{
+    Engine, EngineBuilder, EngineMetricsSnapshot, PreparedPlan, QueryRun, ShadowConfig, Workspace,
+};
+
+// Re-export core public APIs so host crates depend only on `sagax`.
+pub use sagax_cache::{CacheConfig, CacheMetrics, FileOps, OsFileOps, PlanRecord};
+pub use sagax_core::{
+    AggregateKind, BYTECODE_VERSION, CODEGEN_EPOCH, CappedLedger, Catalog, CollectionId,
+    CollectionSchema, CostClass, DataType, Dialect, Digest32, FieldId, FieldSchema, FuncId,
+    FuncMeta, HostStepId, IndexId, IndexSchema, JobNotifier, JsonValue, KeyBounds, Ledger,
+    MemoryCatalog, MemoryGrant, MemorySpillStore, NoopNotifier, NullOrder, OpCounters,
+    ParamValue, Result, RunStats, SGAX_FORMAT_VERSION, SagaxError, ScanBound, ScanRange,
+    ScalarValue, SimdTier, SortDir, SourceId, SpillHandle, SpillStore, StandardDialect,
+    UnlimitedLedger, std_func,
+};
+pub use sagax_data::{
+    ChunkArena, ColumnBatch, ColumnBufferRef, ColumnVector, DEFAULT_CHUNK_CAP, DataChunk,
+    FallbackDecoder, FieldEncoding, LayoutDecoder, LayoutEncoder, LayoutEncoding, LayoutField,
+    LayoutId, LayoutRegistry, LayoutSpec, RowEntry, RowPage, SelectionMode, SelectionVector,
+    SortKeyEncoder, StringView, TaggedPartHeader, ValidityBitmap,
+};
+pub use sagax_jit::{CodeTag, ExecutableMapping, HelperTable, JitCompiler, KernelClass, LoadMode};
+pub use sagax_plan::{
+    AggSpec, BinaryOp, CanonicalPlanRef, DistanceMetric, Expr, JoinKind, ListPredKind, PlanBuilder,
+    PlanKey, PlanNode, PlanSpec, ReferenceEvaluator, ReferenceHost, SetOpKind, SinkMode,
+    SortKeySpec, TimeUnit, TypeChecker, TypedPlanInfo, UnaryOp, UnnestMode, decode_plan,
+    encode_plan,
+};
+pub use sagax_simd::{CmpKind, SimdTable};
+pub use sagax_vm::{
+    BytecodeProgram, BytecodeVerifier, DocIdSink, HostStepRequest, KeySink, KeysRequest,
+    MemoryRowSink, PageRequest, PipelineDriver, PlanLowerer, ResumeInput, RowSink, SinkStatus,
+    Step, state::ExecutionKnobs, state::NativeHooks,
+};

@@ -696,7 +696,7 @@ pub fn eval_expr_into_arena(
         });
         if needs_intern {
             // Re-evaluate dialect/cast/case scalar outputs directly into target_arena?
-            // Notice `eval_expr_chunk` didn't drop `scratch_arena` until return, wait — it DID drop at return!
+            // Notice `eval_expr_chunk` dropped `scratch_arena` at return!
             // Let's delegate to an internal evaluator that takes `&mut target_arena` directly!
             return eval_expr_with_arena(expr, chunk, params, dialect, simd, target_arena);
         }

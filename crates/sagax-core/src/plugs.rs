@@ -633,20 +633,30 @@ pub trait SpillStore: Send + Sync {
     fn drop_spill(&self, handle: SpillHandle);
 }
 
-/// In-memory [`SpillStore`] for unit/property tests and memory-only configurations.
-///
-/// Uses kovan-compatible lock-free slot map via `AtomicUsize` + spin-free append-only buckets or
-/// `std::sync::Mutex` ONLY in this test/in-memory helper, never on the query cache path.
-#[derive(Debug, Default)]
+/// In-memory [`SpillStore`] using lock-free `kovan_map::HopscotchMap` and `kovan::Atom`.
+#[derive(Debug)]
 pub struct MemorySpillStore {
     next_id: AtomicUsize,
-    slots: std::sync::Mutex<RapidHashMap<SpillHandle, Vec<u8>>>,
+    slots: kovan_map::HopscotchMap<
+        SpillHandle,
+        std::sync::Arc<kovan::Atom<Vec<u8>>>,
+        rapidhash::fast::GlobalState,
+    >,
+}
+
+impl Default for MemorySpillStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MemorySpillStore {
     /// Create an empty in-memory spill store.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            next_id: AtomicUsize::new(0),
+            slots: kovan_map::HopscotchMap::with_hasher(rapidhash::fast::GlobalState::default()),
+        }
     }
 }
 
@@ -654,43 +664,37 @@ impl SpillStore for MemorySpillStore {
     fn create_spill(&self) -> Result<SpillHandle> {
         let id = self.next_id.fetch_add(1, AtomicOrdering::Relaxed) as u64 + 1;
         let handle = SpillHandle(id);
-        let mut guard = self
-            .slots
-            .lock()
-            .map_err(|_| SagaxError::Spill("spill store lock poisoned".to_owned()))?;
-        guard.insert(handle, Vec::new());
+        self.slots
+            .insert(handle, std::sync::Arc::new(kovan::Atom::new(Vec::new())));
         Ok(handle)
     }
 
     fn write_spill(&self, handle: SpillHandle, bytes: &[u8]) -> Result<()> {
-        let mut guard = self
+        let slot = self
             .slots
-            .lock()
-            .map_err(|_| SagaxError::Spill("spill store lock poisoned".to_owned()))?;
-        let buf = guard
-            .get_mut(&handle)
+            .get(&handle)
             .ok_or_else(|| SagaxError::Spill(format!("unknown spill handle {}", handle.0)))?;
-        buf.extend_from_slice(bytes);
+        slot.rcu(|cur| {
+            let mut next = cur.clone();
+            next.extend_from_slice(bytes);
+            next
+        });
         Ok(())
     }
 
     fn read_spill(&self, handle: SpillHandle, offset: u64, max_len: usize) -> Result<Vec<u8>> {
-        let guard = self
+        let slot = self
             .slots
-            .lock()
-            .map_err(|_| SagaxError::Spill("spill store lock poisoned".to_owned()))?;
-        let buf = guard
             .get(&handle)
             .ok_or_else(|| SagaxError::Spill(format!("unknown spill handle {}", handle.0)))?;
-        let start = (offset as usize).min(buf.len());
-        let end = start.saturating_add(max_len).min(buf.len());
-        Ok(buf[start..end].to_vec())
+        let guard = slot.load();
+        let start = (offset as usize).min(guard.len());
+        let end = start.saturating_add(max_len).min(guard.len());
+        Ok(guard[start..end].to_vec())
     }
 
     fn drop_spill(&self, handle: SpillHandle) {
-        if let Ok(mut guard) = self.slots.lock() {
-            guard.remove(&handle);
-        }
+        let _ = self.slots.remove(&handle);
     }
 }
 

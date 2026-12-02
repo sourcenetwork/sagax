@@ -1,0 +1,31 @@
+//! Core types, error definitions, and host plug traits for `sagax`.
+//!
+//! This crate defines the database-neutral contract between a host database and
+//! the query compilation engine: typed values, schema metadata, dialect
+//! functions, memory ledger accounting, job nudges, spill storage, and
+//! execution counters.
+
+pub mod error;
+pub mod plugs;
+pub mod types;
+
+pub use error::{Result, SagaxError};
+pub use plugs::{
+    CappedLedger, Catalog, CollectionSchema, Dialect, FieldSchema, FuncMeta, IndexSchema,
+    JobNotifier, KeyBounds, Ledger, MemoryCatalog, MemoryGrant, MemorySpillStore, NoopNotifier,
+    OpCounters, RunStats, ScanBound, ScanRange, SpillHandle, SpillStore, StandardDialect,
+    UnlimitedLedger, std_func,
+};
+pub use types::{
+    AggregateKind, CollectionId, CostClass, DataType, Digest32, FieldId, HostStepId, IndexId,
+    JsonValue, NullOrder, ParamValue, ScalarValue, SimdTier, SortDir, SourceId, FuncId,
+};
+
+/// Bytecode format version encoded into every plan key and `.sgax` record.
+pub const BYTECODE_VERSION: u32 = 1;
+
+/// Code generation epoch encoded into every native code tag.
+pub const CODEGEN_EPOCH: u32 = 1;
+
+/// `.sgax` segment file format version.
+pub const SGAX_FORMAT_VERSION: u32 = 1;

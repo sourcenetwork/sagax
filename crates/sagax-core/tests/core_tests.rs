@@ -1,0 +1,145 @@
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use sagax_core::{
+    CappedLedger, CollectionId, CollectionSchema, DataType, Dialect, Digest32, FieldId,
+    FieldSchema, IndexId, IndexSchema, JsonValue, Ledger, MemoryCatalog, MemoryGrant,
+    MemorySpillStore, ParamValue, SagaxError, ScalarValue, SpillStore, StandardDialect,
+    UnlimitedLedger, std_func,
+};
+
+#[test]
+fn capped_ledger_grants_and_releases_atomically() {
+    let ledger: Arc<dyn Ledger> = Arc::new(CappedLedger::new(1024));
+    assert_eq!(ledger.limit_bytes(), Some(1024));
+    assert_eq!(ledger.used_bytes(), 0);
+
+    {
+        let mut grant = MemoryGrant::try_new(&*ledger, 600).unwrap();
+        assert_eq!(ledger.used_bytes(), 600);
+        grant.try_grow(400).unwrap();
+        assert_eq!(ledger.used_bytes(), 1000);
+
+        let err = MemoryGrant::try_new(&*ledger, 25).err().unwrap();
+        assert!(matches!(err, SagaxError::MemoryBudgetExceeded { .. }));
+        assert_eq!(ledger.used_bytes(), 1000);
+
+        grant.shrink(250);
+        assert_eq!(grant.bytes(), 750);
+        assert_eq!(ledger.used_bytes(), 750);
+    }
+
+    assert_eq!(ledger.used_bytes(), 0);
+}
+
+#[test]
+fn unlimited_ledger_tracks_usage() {
+    let ledger = UnlimitedLedger::new();
+    ledger.try_reserve(512).unwrap();
+    assert_eq!(ledger.used_bytes(), 512);
+    ledger.release(512);
+    assert_eq!(ledger.used_bytes(), 0);
+}
+
+#[test]
+fn standard_dialect_evaluates_functions_and_errors_loudly() {
+    let dialect = StandardDialect::new();
+    assert_ne!(dialect.digest(), Digest32::ZERO);
+
+    let len = dialect
+        .eval_scalar(std_func::STR_LEN, &[ScalarValue::String("sagax".to_owned())])
+        .unwrap();
+    assert_eq!(len, ScalarValue::Int64(5));
+
+    let null_res = dialect
+        .eval_scalar(std_func::STR_UPPER, &[ScalarValue::Null])
+        .unwrap();
+    assert_eq!(null_res, ScalarValue::Null);
+
+    let coal = dialect
+        .eval_scalar(
+            std_func::COALESCE_I64,
+            &[ScalarValue::Null, ScalarValue::Int64(42)],
+        )
+        .unwrap();
+    assert_eq!(coal, ScalarValue::Int64(42));
+
+    let div_zero = dialect.eval_scalar(
+        std_func::CHECKED_DIV_I64,
+        &[ScalarValue::Int64(10), ScalarValue::Int64(0)],
+    );
+    assert!(div_zero.is_err());
+}
+
+#[test]
+fn json_value_path_contains_and_order() {
+    let doc = JsonValue::Object(vec![
+        ("a".to_owned(), JsonValue::Int(10)),
+        (
+            "nested".to_owned(),
+            JsonValue::Array(vec![JsonValue::String("x".to_owned()), JsonValue::Bool(true)]),
+        ),
+    ]);
+    assert!(doc.has_key("nested"));
+    assert!(!doc.has_key("missing"));
+    assert_eq!(
+        doc.get_path(&["nested".to_owned(), "1".to_owned()]),
+        Some(&JsonValue::Bool(true))
+    );
+    let needle = JsonValue::Object(vec![("a".to_owned(), JsonValue::Int(10))]);
+    assert!(doc.contains(&needle));
+    assert_eq!(
+        JsonValue::Int(5).total_cmp(&JsonValue::Float(5.5)),
+        Ordering::Less
+    );
+}
+
+#[test]
+fn memory_catalog_and_param_matching() {
+    let mut cat = MemoryCatalog::new(7);
+    cat.insert_collection(CollectionSchema {
+        id: CollectionId(1),
+        name: "users".to_owned(),
+        fields: vec![
+            FieldSchema {
+                id: FieldId(0),
+                name: "id".to_owned(),
+                data_type: DataType::String,
+                nullable: false,
+            },
+            FieldSchema {
+                id: FieldId(1),
+                name: "age".to_owned(),
+                data_type: DataType::Int64,
+                nullable: true,
+            },
+        ],
+    });
+    cat.insert_index(IndexSchema {
+        id: IndexId(10),
+        collection: CollectionId(1),
+        name: "by_age".to_owned(),
+        key_fields: vec![FieldId(1)],
+        unique: false,
+    });
+    assert_eq!(
+        sagax_core::Catalog::collection(&cat, CollectionId(1))
+            .unwrap()
+            .field(FieldId(1))
+            .unwrap()
+            .name,
+        "age"
+    );
+
+    let p = ParamValue::String("hello");
+    assert!(p.matches_type(&DataType::String));
+    assert!(!p.matches_type(&DataType::Int64));
+    assert_eq!(p.to_owned(), ScalarValue::String("hello".to_owned()));
+
+    let spill = MemorySpillStore::new();
+    let h = spill.create_spill().unwrap();
+    spill.write_spill(h, b"abc").unwrap();
+    spill.write_spill(h, b"def").unwrap();
+    assert_eq!(spill.read_spill(h, 2, 3).unwrap(), b"cde");
+    spill.drop_spill(h);
+}

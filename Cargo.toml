@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sagax-core",
+    "crates/sagax-plan",
+    "crates/sagax-data",
+    "crates/sagax-simd",
+    "crates/sagax-vm",
+    "crates/sagax-jit",
+    "crates/sagax-cache",
+    "crates/sagax",
+]
+exclude = ["pbt"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+repository = "https://github.com/sourcenetwork/sagax"
+
+[workspace.dependencies]
+kovan = "0.2.6"
+kovan-map = "0.2.6"
+kovan-queue = "0.2.6"
+rapidhash = "4.5.1"
+thiserror = "2.0.21"
+blake3 = "1.8.7"
+libc = "0.2.191"
+cranelift-codegen = "0.137.2"
+cranelift-frontend = "0.137.2"
+cranelift-native = "0.137.2"
+
+sagax-core = { path = "crates/sagax-core" }
+sagax-plan = { path = "crates/sagax-plan" }
+sagax-data = { path = "crates/sagax-data" }
+sagax-simd = { path = "crates/sagax-simd" }
+sagax-vm = { path = "crates/sagax-vm" }
+sagax-jit = { path = "crates/sagax-jit" }
+sagax-cache = { path = "crates/sagax-cache" }

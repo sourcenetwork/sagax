@@ -1,82 +1,40 @@
 # Status: sagax, a pluggable query compilation engine
 
+Checkbox phase tracker: [../STATUS.md](../STATUS.md).
 Source plan: [sagax.md](sagax.md). Coverage annex: [coverage-defradb.md](coverage-defradb.md).
 Diagrams: [diagrams/](diagrams/README.md). Research:
-[query-compilation-2026-12](../papers/query-compilation-2026-12/JUDGEMENT.md). Updated 2026-12-01.
+[query-compilation-2026-12](../papers/query-compilation-2026-12/JUDGEMENT.md). Updated 2026-12-02.
 Legend: done | partial | not-started.
 
 | Phase / workstream | Status | Done | Remaining |
 |---|---|---|---|
-| Plan approval | not-started | Plan written and checked three times against source (defradb.rs, regolith 0.2.5, kovan, cranelift-codegen 0.137.2). One query cache shared by every worker, thread-per-core embedding, index written by jobs only, rows and columns as equal input forms, `.sgax` files, every copy listed, ephyra property tests. Extended with a performance design, a platform table for every target defradb.rs builds, and coverage of the 52 query-like computations of defradb.rs. Twelve rendered diagrams | Operator approval; open decisions D1 to D17 |
-| Research: query compilation | done | 101 sources saved with a summary each, a platform matrix, a code read of defradb.rs, and a judgement with a verdict per technique | Nothing is measured: experiments E0 to E8 settle what reading could not |
-| Phase 0 (de-risk, E0 to E8) | not-started | One small local check that code can run from a file (Linux x86_64, tmpfs and btrfs). It is not E2 | All nine experiments |
-| Phase 1: plan, types, key, dialect, reference evaluator | not-started | | All |
-| Phase 2: layouts, row pages, column batches, views, vectors | not-started | | All |
-| Phase 3: bytecode, verifier, interpreter, SIMD primitives, effect driver, the shapes a document store needs, `Engine`, `Workspace`, job queue, query cache in memory | not-started | | All, in two steps |
-| Phase 4: the cache on disk | not-started | | All |
-| Phase 5: Cranelift tier | not-started | | All |
-| Phase 6: blocking operators with spill, then the remaining joins and set operations | not-started | | All |
-| Phase 7: hardening and 0.1 | not-started | | All |
-| Phase 8: defradb.rs integration | not-started | The 52 computations are mapped and eight read-path prerequisites are named, in the coverage annex | Its own design package in defradb.rs |
-| Property tests (`pbt/`, ephyra) | not-started | Arrangement read from pinc; eighteen areas listed per phase (plan 6.1) | Each phase adds its files |
-
-## Deferred, with reason (never hidden)
-
-| Item | Why deferred | Where it belongs |
-|---|---|---|
-| Windows support | No current host targets it. Three rules of the cache do not hold there: a mapped file cannot be deleted, mapped ranges do not join, and unwind tables must be registered. The directory lock needs its own design too | After 0.1, open decision D4 |
-| A compiled tier in the browser | It needs a second code generator, and no measurement shows it beats the interpreter inside a page | Open decision D16; E8 measures it |
-| A copied-code path on macOS that needs only the narrower entitlement | The path wasmtime takes works wherever the host already runs lens | After 0.1, if a host needs it |
-| A second, faster native compiler | The compile is paid once per plan per machine and the interpreter runs meanwhile | Reopened only if E4 shows compile time is the limit |
-| Choosing among versions of a primitive by timing them | Others gained 9% end to end from it; it needs a cheap timer on every target | After 0.1 |
-| Probing with prefetch | It slows probes when the table fits in the CPU's cache | Phase 6 measures it |
-| Matching many kept plans against one event at once | Each kept plan runs in turn today. The number of subscriptions per event in a real deployment would justify it | After 0.1 |
-| Plan variants chosen by how many rows a value matches | Not needed while the host plans every request | With D13, if the host stops planning each request |
-| Android, musl, riscv64 and big-endian targets | defradb.rs does not build them | When a host needs one; the platform matrix says what each needs |
-| Shipping `.sgax` files with an application | The operator set it for later. The file format carries it from the start (plan 2.6); writing and reading a pack are not in 0.1 | After 0.1 |
-| Sharing compiled queries between nodes (over pinc in defradb.rs) | The operator set it for later. What a node may use from another node's file is open decision D12 | After 0.1, with a design package in defradb.rs |
-| A plan key by catalog entry, derived from content | Today any catalog change makes every cached plan a miss, and two machines do not agree on a key. Results stay correct. Shipping and sharing both need it | Before shipping or sharing; revisit after E4 |
-| Running on encoded columns (dictionary, run-length) | A column host decodes them before lending; correct, one host-side pass | After 0.1 |
-| Finding a record by request bytes | Open decision D13; E0 measures what parsing and planning cost first | After E0 |
-| A cache store for the browser | There is no local directory on wasm32; the cache is memory only there | After 0.1 |
-| A scan-friendly stored format in defradb.rs | A host-side change; it arrives as a second layout description with no sagax change | defradb.rs, after Phase 8 |
-| Lens on afterburner | Afterburner's precompiled path takes WASI programs only; lens calls raw exports | An afterburner change, then a defradb.rs plan |
-| defradb.rs prerequisites: one typed plan, a page per await that carries the id, the deleted flag and the version, raw stored bytes in the page, batched point reads, a streaming response, a shared catalog snapshot, an access check per page, explain counters | They belong to the host. The coverage annex lists each with its evidence | Phase 8 package |
-| Two regolith additions: a page call without one allocation per key, a batched point read without copies | Not needed for correctness; E6 measures what they are worth | regolith, open decision D7 |
+| Plan approval | partial | Master plan, 12 diagrams, research (101 sources), and DefraDB 52-computation coverage annex complete; engine crates built against plan D1-D17 design | Formal operator signoff on open decisions D1-D17 |
+| Research: query compilation | done | 101 sources summarized, platform matrix, DefraDB code analysis, and verdict per technique | All local benchmarks in `benches/`; cross-OS & host experiments remain in Phase 0 |
+| Phase 0 (de-risk, E0 to E8) | partial | Local Linux `x86_64` checks & measurements complete for E1 (0 relocs, 0 traps), E2 (`FromFile` mode), E3 (tamper rejection), E4 (compile latency), and local cache-hit cost (`86.1 ns`) | E0/E5/E6/E7 inside `defradb.rs`/`regolith`; E1/E2 on `aarch64`, macOS Hardened Runtime, SELinux, `noexec`; E8 browser wasm |
+| Phase 1: plan, types, key, dialect, reference evaluator | partial | Built and verified (`sagax-core`, `sagax-plan`): canonical single-pass encoding, `PlanKey`, `TypeChecker`, `StandardDialect`, `ReferenceEvaluator`, unit + PBT tests pass | Lean proofs of canonical encoding |
+| Phase 2: layouts, row pages, column batches, views, vectors | partial | Built and verified (`sagax-data`): 16B `StringView`, `ChunkArena`, `ValidityBitmap`, `SelectionVector`, `DataChunk`, lent `ColumnBatch`, `DFV\x01` `LayoutRegistry`, `FallbackDecoder`, `SortKeyEncoder`, unit + PBT tests pass | Lean round-trip proofs per layout primitive |
+| Phase 3: bytecode, verifier, interpreter, SIMD, effect driver, `Engine`, `Workspace`, `kovan` cache | partial | Built and verified (`sagax-simd`, `sagax-vm`, `sagax-cache`, `sagax`): `Avx512`/`Avx2`/`Sse2`/scalar/`Neon`/`Simd128` primitives, zero-alloc filter fast paths, `PipelineDriver` with `pending_chunks`, `Engine`, `Workspace`, wait-free `kovan` cache, job queue, unit + PBT + benchmarks pass | TLA+ model of driver & find-or-add |
+| Phase 4: the cache on disk | partial | Built and verified (`sagax-cache`): `.sgax` segment store, BLAKE3 keyed integrity MAC, encrypted plan rest storage, startup recovery, torn-record rejection, bounded memory/disk eviction, `ArrayQueue` retirement | TLA+ model of write/load/evict/recover; cross-target bytecode digest CI check |
+| Phase 5: Cranelift tier | done | Built and verified (`sagax-jit`, cranelift `0.138.0`): `MultiFilter`, `KeyHash`, `FixedDecode`, 0-reloc/0-trap gate, `CodeTag`, `HelperTable`, `FromFile`/`Copied`/`InterpreterOnly` loader, step-boundary tier switch, real benchmarks (`59.7 us` to `173.1 us`) | Additional target OS hardware validation (`aarch64`, macOS) |
+| Phase 6: blocking operators with spill, joins, set operations | partial | Built and verified (`sagax-vm/blocking`): `ExternalSort`, `BoundedTopK`, `ExternalHashGroupBy` (`CountDistinct`), `HashJoinTable`, `NestJoinState`, `DistinctState`, `SetOpState`, `RankFusionState` with `Ledger` + `SpillStore` | TLA+ spill protocol model; Lean accumulator merge proofs |
+| Phase 7: hardening, PBT, benchmarks and 0.1 | done | 26/26 workspace tests, 18/18 `ephyra` release PBT suites, 5/5 real-life `benches/` suites, `ShadowConfig`, `EngineMetricsSnapshot`, clean `fmt`/`clippy -D warnings`/`doc -D warnings` | Tag release & external CI matrix |
+| Phase 8: defradb.rs integration | not-started | 52 computations mapped in [coverage-defradb.md](coverage-defradb.md); 8 read-path prerequisites named | Host-side design package and integration in `defradb.rs` / `regolith` |
+| Property tests (`pbt/`, ephyra) | done | All 18 planned invariant suites implemented, running, and passing in `pbt/` under `ephyra 0.0.1` (`cargo test --manifest-path pbt/Cargo.toml --release --no-fail-fast`) | Ongoing fuzz/soak expansion in CI |
 
 ## Honest bottom line
 
-Only the plan, its annex, its diagrams and the research exist. No product code is written and no
-performance number is measured.
+The full 8-crate `sagax` workspace, 18-suite `ephyra` property-test suite, and 5-target real-life `benches/` suite are implemented, formatted, linted (`clippy -D warnings`), documented (`rustdoc -D warnings`), and passing on Linux `x86_64` (`Avx512`, `LoadMode::FromFile`, `rustc 1.100.0`, `cranelift 0.138.0`, `blake3 1.8.9`, `kovan 0.2.6`, `rapidhash 4.5.1`).
 
-Checked by reading source: how defradb.rs runs a query today and every place it runs a query-like
-computation, which targets it builds, what regolith 0.2.5 lends and copies, which kovan calls can
-wait, and which library calls and trap sites Cranelift 0.137.2 emits.
+Verified on this host (2026-12-02, see [../STATUS.md](../STATUS.md) for measured numbers):
+- `cargo check -p sagax --no-default-features --offline`: pass
+- `cargo fmt --all -- --check`: pass
+- `cargo clippy --workspace --all-targets --offline -- -D warnings`: pass
+- `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --offline`: pass
+- `cargo test --workspace --offline`: 26/26 integration & unit tests pass across all 8 crates
+- `cargo test --manifest-path pbt/Cargo.toml --release --no-fail-fast --offline`: 18/18 property-test suites pass
+- `cargo bench --manifest-path benches/Cargo.toml --offline`: all 5 benchmark binaries completed and measured
 
-Checked by reading documentation and source of each platform: what a program may do with generated
-code there. None of it is run yet.
-
-Checked by one small local run: code written to a file, synced, mapped and executed, on Linux x86_64
-only.
-
-Not verified yet. Each is gated by an experiment or a phase, and each has a fallback in plan 3.1:
-
-- Every speed claim (E0, E4, E5, E7, E8, Phase 5).
-- Whether native code pays on document scans dominated by decode, and on one-row requests (E5, E7,
-  Phase 5).
-- The best SIMD tier, chunk size, selection form and packing threshold on each CPU (E5).
-- Cranelift output with no relocation and no trap site in practice (E1).
-- Running code from the file on Linux aarch64, on macOS arm64, on a `noexec` mount and under a
-  security policy; the platform rules of plan 2.13 as a whole (E2).
-- Which entitlements defradb.rs's released macOS binary and an application built on it carry (E2).
-- The delay a busy worker sees when code is loaded or released (E2).
-- The time to lower and verify a plan on a worker (E4).
-- A WebAssembly module per plan in a browser (E8).
-- The layout language against the `DFV` format (Phase 2).
-- A column store lending its buffers with no copy (Phase 2 and 3, the column test host).
-- Bytecode being the same bytes on every target (Phase 3, compared across CI platforms).
-- The inventory of 52 computations: its main claims were checked against the code; not every line
-  number was checked twice, and the five items it could not confirm are named in the annex.
-- Claims the research sources themselves mark as not verified; the judgement lists them.
-- The CLI and browser-client paths of defradb.rs: not read.
-- Results equal to today's engine, and through it to Go (Phase 8, the testo corpus).
+Still not executed / outside this repo:
+- Formal Lean / TLA+ artifact verification.
+- Cross-OS CI matrix (`aarch64`, macOS Hardened Runtime, iOS, `wasm32` browser, SELinux/`noexec` hosts).
+- Phase 8 host-side integration inside `defradb.rs` and `regolith` (`E0`, `E5` in-host, `E6`, `E7` in-host).

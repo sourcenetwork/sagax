@@ -1,0 +1,25 @@
+//! Platform-independent register bytecode, structural verifier, plan lowerer,
+//! vectorized interpreter, blocking spill operators, and resumable effect driver.
+//!
+//! Bytecode contains only slot indices and target-independent opcodes so `.sgax`
+//! records produce identical digests on every architecture.
+
+pub mod blocking;
+pub mod bytecode;
+pub mod driver;
+pub mod interpreter;
+pub mod lower;
+pub mod state;
+pub mod verifier;
+
+pub use bytecode::{
+    BytecodeAgg, BytecodeProgram, ExprCode, PipelineCode, PipelineSink, PipelineSource, RegId,
+    RegInst, StageOp,
+};
+pub use driver::{
+    DocIdSink, HostStepRequest, KeySink, KeysRequest, MemoryRowSink, PageRequest, PipelineDriver,
+    ResumeInput, RowSink, SinkStatus, Step,
+};
+pub use lower::PlanLowerer;
+pub use state::{NativeHooks, PipelineState};
+pub use verifier::BytecodeVerifier;

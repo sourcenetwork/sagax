@@ -1,0 +1,16 @@
+[package]
+name = "sagax-vm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Platform-independent register bytecode, verifier, lowerer, vectorized interpreter, blocking spill operators, and resumable effect driver"
+
+[dependencies]
+sagax-core.workspace = true
+sagax-plan.workspace = true
+sagax-data.workspace = true
+sagax-simd.workspace = true
+rapidhash.workspace = true
+blake3.workspace = true

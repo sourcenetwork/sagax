@@ -1,0 +1,407 @@
+//! Typed column vectors and fixed-cap [`DataChunk`]s shared by both tiers.
+
+use sagax_core::{DataType, JsonValue, Result, SagaxError, ScalarValue};
+
+use crate::bitmap::{SelectionVector, ValidityBitmap};
+use crate::string_view::{ChunkArena, StringView};
+
+/// Homogeneous typed vector storage for up to [`crate::DEFAULT_CHUNK_CAP`] rows.
+#[derive(Clone, Debug)]
+pub enum ColumnData {
+    /// Untyped null column (no payload buffer).
+    Null,
+    /// Packed booleans (`0` or `1` per row for SIMD-friendly vectorization).
+    Bool(Vec<u8>),
+    /// 64-bit signed integers.
+    Int64(Vec<i64>),
+    /// 64-bit IEEE floats.
+    Float64(Vec<f64>),
+    /// UTC nanosecond timestamps.
+    Timestamp(Vec<i64>),
+    /// 16-byte UTF-8 string views.
+    String(Vec<StringView>),
+    /// 16-byte raw byte views.
+    Bytes(Vec<StringView>),
+    /// Dynamic JSON values.
+    Json(Vec<JsonValue>),
+    /// Nested list column stored as Arrow-compatible `offsets` (`len + 1`) over `child`.
+    List {
+        /// Element type.
+        elem_type: DataType,
+        /// Start offsets (`row_count + 1` entries).
+        offsets: Vec<u32>,
+        /// Child element vector.
+        child: Box<ColumnVector>,
+    },
+    /// Fixed-dimension `f32` embedding vectors stored flat (`row_count * dim` elements).
+    FixedVector {
+        /// Vector dimensionality.
+        dim: u32,
+        /// Contiguous element data.
+        data: Vec<f32>,
+    },
+}
+
+/// Typed column vector paired with a [`ValidityBitmap`].
+#[derive(Clone, Debug)]
+pub struct ColumnVector {
+    /// Column logical type.
+    pub data_type: DataType,
+    /// Value storage.
+    pub data: ColumnData,
+    /// Null/validity bitmap.
+    pub validity: ValidityBitmap,
+}
+
+impl ColumnVector {
+    /// Create an empty [`ColumnVector`] matching `data_type` with reserved `cap` rows.
+    pub fn with_capacity(data_type: DataType, cap: usize) -> Self {
+        let data = match &data_type {
+            DataType::Null => ColumnData::Null,
+            DataType::Bool => ColumnData::Bool(Vec::with_capacity(cap)),
+            DataType::Int64 => ColumnData::Int64(Vec::with_capacity(cap)),
+            DataType::Float64 => ColumnData::Float64(Vec::with_capacity(cap)),
+            DataType::Timestamp => ColumnData::Timestamp(Vec::with_capacity(cap)),
+            DataType::String => ColumnData::String(Vec::with_capacity(cap)),
+            DataType::Bytes => ColumnData::Bytes(Vec::with_capacity(cap)),
+            DataType::Json => ColumnData::Json(Vec::with_capacity(cap)),
+            DataType::List(inner) => {
+                let mut offsets = Vec::with_capacity(cap + 1);
+                offsets.push(0);
+                ColumnData::List {
+                    elem_type: (**inner).clone(),
+                    offsets,
+                    child: Box::new(Self::with_capacity((**inner).clone(), cap)),
+                }
+            }
+            DataType::FixedVector(dim) => ColumnData::FixedVector {
+                dim: *dim,
+                data: Vec::with_capacity(cap * (*dim as usize)),
+            },
+        };
+        Self {
+            data_type,
+            data,
+            validity: ValidityBitmap::new_all_valid(0),
+        }
+    }
+
+    /// Clear all rows while preserving allocated buffer capacities.
+    pub fn clear(&mut self) {
+        self.validity.clear();
+        match &mut self.data {
+            ColumnData::Null => {}
+            ColumnData::Bool(v) => v.clear(),
+            ColumnData::Int64(v) => v.clear(),
+            ColumnData::Float64(v) => v.clear(),
+            ColumnData::Timestamp(v) => v.clear(),
+            ColumnData::String(v) | ColumnData::Bytes(v) => v.clear(),
+            ColumnData::Json(v) => v.clear(),
+            ColumnData::List { offsets, child, .. } => {
+                offsets.clear();
+                offsets.push(0);
+                child.clear();
+            }
+            ColumnData::FixedVector { data, .. } => data.clear(),
+        }
+    }
+
+    /// Number of physical rows currently stored in this vector.
+    pub fn len(&self) -> usize {
+        self.validity.len()
+    }
+
+    /// Returns `true` if `len() == 0`.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Append a [`ScalarValue`] into this vector, interning >12B strings/bytes into `arena`.
+    pub fn push_scalar(&mut self, val: &ScalarValue, arena: &mut ChunkArena) -> Result<()> {
+        if val.is_null() {
+            self.push_null();
+            return Ok(());
+        }
+        match (&mut self.data, val) {
+            (ColumnData::Null, _) => {
+                self.validity.push(false);
+            }
+            (ColumnData::Bool(v), ScalarValue::Bool(b)) => {
+                v.push(u8::from(*b));
+                self.validity.push(true);
+            }
+            (ColumnData::Int64(v), ScalarValue::Int64(i)) => {
+                v.push(*i);
+                self.validity.push(true);
+            }
+            (ColumnData::Float64(v), ScalarValue::Float64(f)) => {
+                v.push(*f);
+                self.validity.push(true);
+            }
+            (ColumnData::Float64(v), ScalarValue::Int64(i)) => {
+                v.push(*i as f64);
+                self.validity.push(true);
+            }
+            (ColumnData::Timestamp(v), ScalarValue::Timestamp(t)) => {
+                v.push(*t);
+                self.validity.push(true);
+            }
+            (ColumnData::String(v), ScalarValue::String(s)) => {
+                v.push(StringView::from_arena(s.as_bytes(), arena));
+                self.validity.push(true);
+            }
+            (ColumnData::Bytes(v), ScalarValue::Bytes(b)) => {
+                v.push(StringView::from_arena(b, arena));
+                self.validity.push(true);
+            }
+            (ColumnData::Json(v), ScalarValue::Json(j)) => {
+                v.push(j.clone());
+                self.validity.push(true);
+            }
+            (ColumnData::List { offsets, child, .. }, ScalarValue::List(items)) => {
+                for item in items {
+                    child.push_scalar(item, arena)?;
+                }
+                offsets.push(child.len() as u32);
+                self.validity.push(true);
+            }
+            (ColumnData::FixedVector { dim, data }, ScalarValue::FixedVector(vec)) => {
+                if vec.len() != *dim as usize {
+                    return Err(SagaxError::Execution(format!(
+                        "expected vector dim {dim}, got {}",
+                        vec.len()
+                    )));
+                }
+                data.extend_from_slice(vec);
+                self.validity.push(true);
+            }
+            _ => {
+                return Err(SagaxError::Execution(format!(
+                    "type mismatch pushing {:?} into {:?}",
+                    val, self.data_type
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Append a null slot (pushing default placeholder payload to keep indices aligned).
+    pub fn push_null(&mut self) {
+        self.validity.push(false);
+        match &mut self.data {
+            ColumnData::Null => {}
+            ColumnData::Bool(v) => v.push(0),
+            ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.push(0),
+            ColumnData::Float64(v) => v.push(0.0),
+            ColumnData::String(v) | ColumnData::Bytes(v) => v.push(StringView::EMPTY),
+            ColumnData::Json(v) => v.push(JsonValue::Null),
+            ColumnData::List { offsets, child, .. } => {
+                offsets.push(child.len() as u32);
+            }
+            ColumnData::FixedVector { dim, data } => {
+                data.resize(data.len() + (*dim as usize), 0.0);
+            }
+        }
+    }
+
+    /// Read row `idx` out as an owned [`ScalarValue`].
+    ///
+    /// # Safety
+    /// Any non-inline [`StringView`] in this vector must still have live backing memory.
+    pub unsafe fn get_scalar(&self, idx: usize) -> ScalarValue {
+        if !self.validity.is_valid(idx) {
+            return ScalarValue::Null;
+        }
+        match &self.data {
+            ColumnData::Null => ScalarValue::Null,
+            ColumnData::Bool(v) => ScalarValue::Bool(v[idx] != 0),
+            ColumnData::Int64(v) => ScalarValue::Int64(v[idx]),
+            ColumnData::Float64(v) => ScalarValue::Float64(v[idx]),
+            ColumnData::Timestamp(v) => ScalarValue::Timestamp(v[idx]),
+            ColumnData::String(v) => {
+                let bytes = unsafe { v[idx].as_bytes() };
+                ScalarValue::String(String::from_utf8_lossy(bytes).into_owned())
+            }
+            ColumnData::Bytes(v) => {
+                let bytes = unsafe { v[idx].as_bytes() };
+                ScalarValue::Bytes(bytes.to_vec())
+            }
+            ColumnData::Json(v) => ScalarValue::Json(v[idx].clone()),
+            ColumnData::List { offsets, child, .. } => {
+                let start = offsets[idx] as usize;
+                let end = offsets[idx + 1] as usize;
+                let mut items = Vec::with_capacity(end - start);
+                for c in start..end {
+                    items.push(unsafe { child.get_scalar(c) });
+                }
+                ScalarValue::List(items)
+            }
+            ColumnData::FixedVector { dim, data } => {
+                let d = *dim as usize;
+                let start = idx * d;
+                ScalarValue::FixedVector(data[start..start + d].to_vec())
+            }
+        }
+    }
+
+    /// Append selected rows from `src` at indices `sel` into `self`.
+    ///
+    /// For [`StringView`] columns, views move as 16 bytes when `arena` is shared or bytes are
+    /// interned into `dst_arena` if cross-chunk independence is required.
+    pub fn append_selected(
+        &mut self,
+        src: &Self,
+        sel: &SelectionVector,
+        copy_long_views_into: Option<&mut ChunkArena>,
+    ) -> Result<()> {
+        let mut arena_opt = copy_long_views_into;
+        for pos in 0..sel.len() {
+            let r = sel.get(pos) as usize;
+            if !src.validity.is_valid(r) {
+                self.push_null();
+                continue;
+            }
+            match (&mut self.data, &src.data) {
+                (ColumnData::Null, ColumnData::Null) => self.validity.push(true),
+                (ColumnData::Bool(dst), ColumnData::Bool(s)) => {
+                    dst.push(s[r]);
+                    self.validity.push(true);
+                }
+                (ColumnData::Int64(dst), ColumnData::Int64(s)) => {
+                    dst.push(s[r]);
+                    self.validity.push(true);
+                }
+                (ColumnData::Float64(dst), ColumnData::Float64(s)) => {
+                    dst.push(s[r]);
+                    self.validity.push(true);
+                }
+                (ColumnData::Timestamp(dst), ColumnData::Timestamp(s)) => {
+                    dst.push(s[r]);
+                    self.validity.push(true);
+                }
+                (ColumnData::String(dst), ColumnData::String(s))
+                | (ColumnData::Bytes(dst), ColumnData::Bytes(s)) => {
+                    let view = s[r];
+                    let out_view = if !view.is_inline() {
+                        if let Some(arena) = arena_opt.as_deref_mut() {
+                            // SAFETY: `src` backing page/arena is live during compaction.
+                            let bytes = unsafe { view.as_bytes() };
+                            StringView::from_arena(bytes, arena)
+                        } else {
+                            view
+                        }
+                    } else {
+                        view
+                    };
+                    dst.push(out_view);
+                    self.validity.push(true);
+                }
+                (ColumnData::Json(dst), ColumnData::Json(s)) => {
+                    dst.push(s[r].clone());
+                    self.validity.push(true);
+                }
+                (
+                    ColumnData::List {
+                        offsets: doff,
+                        child: dchild,
+                        ..
+                    },
+                    ColumnData::List {
+                        offsets: soff,
+                        child: schild,
+                        ..
+                    },
+                ) => {
+                    let start = soff[r] as usize;
+                    let end = soff[r + 1] as usize;
+                    let mut sub_sel = SelectionVector::default();
+                    let sub_indices: Vec<u16> = (start..end).map(|i| i as u16).collect();
+                    sub_sel.set_indices(&sub_indices);
+                    dchild.append_selected(schild, &sub_sel, arena_opt.as_deref_mut())?;
+                    doff.push(dchild.len() as u32);
+                    self.validity.push(true);
+                }
+                (
+                    ColumnData::FixedVector { dim: dd, data: ddata },
+                    ColumnData::FixedVector { dim: sd, data: sdata },
+                ) if dd == sd => {
+                    let d = *dd as usize;
+                    ddata.extend_from_slice(&sdata[r * d..(r + 1) * d]);
+                    self.validity.push(true);
+                }
+                _ => {
+                    return Err(SagaxError::Execution(
+                        "column type mismatch in append_selected".to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Chunk of columnar vectors processed together by a pipeline step.
+#[derive(Debug)]
+pub struct DataChunk {
+    /// Column vectors.
+    pub columns: Vec<ColumnVector>,
+    /// Active selection vector over physical rows `0..row_count`.
+    pub selection: SelectionVector,
+    /// Total physical rows stored in the vectors.
+    pub row_count: usize,
+    /// Chunk-local arena for computed or compacted strings.
+    pub arena: ChunkArena,
+}
+
+impl DataChunk {
+    /// Construct an empty [`DataChunk`] matching `schema` with preallocated vector capacity `cap`.
+    pub fn with_schema(schema: &[DataType], cap: usize) -> Self {
+        let columns = schema
+            .iter()
+            .map(|ty| ColumnVector::with_capacity(ty.clone(), cap))
+            .collect();
+        Self {
+            columns,
+            selection: SelectionVector::new_flat(0),
+            row_count: 0,
+            arena: ChunkArena::default(),
+        }
+    }
+
+    /// Clear every column, selection vector, and chunk arena while keeping allocations for reuse.
+    pub fn reset(&mut self) {
+        for col in &mut self.columns {
+            col.clear();
+        }
+        self.selection.reset_flat(0);
+        self.row_count = 0;
+        self.arena.reset();
+    }
+
+    /// Number of selected active rows.
+    #[inline]
+    pub fn active_len(&self) -> usize {
+        self.selection.len()
+    }
+
+    /// Compact selected rows from `self` into `dst`, moving 16-byte string views without copying
+    /// backing page bytes when `copy_long_views` is `false`.
+    pub fn compact_into(&self, dst: &mut DataChunk, copy_long_views: bool) -> Result<()> {
+        if dst.columns.len() != self.columns.len() {
+            return Err(SagaxError::Execution(
+                "target chunk schema length mismatch in compact_into".to_owned(),
+            ));
+        }
+        for (dst_col, src_col) in dst.columns.iter_mut().zip(self.columns.iter()) {
+            let arena_ref = if copy_long_views {
+                Some(&mut dst.arena)
+            } else {
+                None
+            };
+            dst_col.append_selected(src_col, &self.selection, arena_ref)?;
+        }
+        dst.row_count = dst.columns.first().map_or(0, ColumnVector::len);
+        dst.selection.reset_flat(dst.row_count);
+        Ok(())
+    }
+}

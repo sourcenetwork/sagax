@@ -1,0 +1,12 @@
+[package]
+name = "sagax-data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "String views, validity bitmaps, selection vectors, row layouts, column batches, and normalized sort keys"
+
+[dependencies]
+sagax-core.workspace = true
+rapidhash.workspace = true

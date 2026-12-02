@@ -1,0 +1,26 @@
+//! Vectorized data structures, zero-copy views, row layouts, lent column batches,
+//! and normalized byte sort keys for `sagax`.
+//!
+//! Both row-store pages and Arrow-compatible column batches materialize into
+//! [`DataChunk`]s of up to [`DEFAULT_CHUNK_CAP`] (1,024) rows using 16-byte
+//! [`StringView`] values, LSB-first [`ValidityBitmap`]s, and [`SelectionVector`]s.
+
+pub mod bitmap;
+pub mod input;
+pub mod layout;
+pub mod sort_key;
+pub mod string_view;
+pub mod vector;
+
+pub use bitmap::{SelectionMode, SelectionVector, ValidityBitmap};
+pub use input::{ColumnBatch, ColumnBufferRef, RowEntry, RowPage};
+pub use layout::{
+    FallbackDecoder, FieldEncoding, LayoutDecoder, LayoutEncoder, LayoutEncoding, LayoutField,
+    LayoutId, LayoutRegistry, LayoutSpec, TaggedPartHeader,
+};
+pub use sort_key::SortKeyEncoder;
+pub use string_view::{ChunkArena, StringView};
+pub use vector::{ColumnVector, DataChunk};
+
+/// Default chunk size in rows, keeping working vectors inside L1/L2 CPU cache.
+pub const DEFAULT_CHUNK_CAP: usize = 1024;

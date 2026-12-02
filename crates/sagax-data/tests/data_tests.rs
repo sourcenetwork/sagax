@@ -1,0 +1,293 @@
+use std::cmp::Ordering;
+
+use sagax_core::{CollectionId, DataType, FieldId, NullOrder, ScalarValue, SortDir};
+use sagax_data::{
+    ChunkArena, ColumnBatch, ColumnBufferRef, DataChunk, FallbackDecoder, FieldEncoding,
+    LayoutDecoder, LayoutEncoder, LayoutEncoding, LayoutField, LayoutId, LayoutSpec, RowEntry,
+    SelectionVector, SortKeyEncoder, StringView, TaggedPartHeader, ValidityBitmap,
+};
+
+#[test]
+fn string_view_size_inline_and_pointer_semantics() {
+    assert_eq!(core::mem::size_of::<StringView>(), 16);
+
+    let mut arena = ChunkArena::default();
+    let short = StringView::from_arena(b"hello_123456", &mut arena);
+    assert!(short.is_inline());
+    assert_eq!(unsafe { short.as_bytes() }, b"hello_123456");
+
+    let long_a = StringView::from_arena(b"abcdefghijklmnop", &mut arena);
+    let long_b = StringView::from_arena(b"abcdefghijklmnoq", &mut arena);
+    assert!(!long_a.is_inline());
+    assert!(!long_b.is_inline());
+    assert_eq!(unsafe { long_a.cmp_bytes(&long_b) }, Ordering::Less);
+    assert!(!unsafe { long_a.eq_bytes(&long_b) });
+    assert!(unsafe { long_a.eq_bytes(&long_a) });
+}
+
+#[test]
+fn validity_bitmap_and_selection_compaction() {
+    let mut bm = ValidityBitmap::new_all_valid(10);
+    assert!(bm.is_all_valid());
+    assert_eq!(bm.count_valid(), 10);
+    bm.set(3, false);
+    bm.set(7, false);
+    assert!(!bm.is_all_valid());
+    assert_eq!(bm.count_valid(), 8);
+    assert!(!bm.is_valid(3));
+    assert!(bm.is_valid(4));
+
+    let mut chunk = DataChunk::with_schema(&[DataType::Int64, DataType::String], 16);
+    let mut arena = ChunkArena::default();
+    for i in 0..5 {
+        chunk.columns[0]
+            .push_scalar(&ScalarValue::Int64(i * 10), &mut arena)
+            .unwrap();
+        chunk.columns[1]
+            .push_scalar(&ScalarValue::String(format!("long_string_value_{i}")), &mut arena)
+            .unwrap();
+    }
+    chunk.row_count = 5;
+    chunk.selection = SelectionVector::new_flat(5);
+    chunk.selection.filter_in_place(|idx| idx == 1 || idx == 4);
+
+    let mut compacted = DataChunk::with_schema(&[DataType::Int64, DataType::String], 16);
+    chunk.compact_into(&mut compacted, true).unwrap();
+    assert_eq!(compacted.row_count, 2);
+    assert_eq!(
+        unsafe { compacted.columns[0].get_scalar(0) },
+        ScalarValue::Int64(10)
+    );
+    assert_eq!(
+        unsafe { compacted.columns[1].get_scalar(1) },
+        ScalarValue::String("long_string_value_4".to_owned())
+    );
+}
+
+#[test]
+fn dfv_tagged_layout_staged_decode_equals_column_batch() {
+    let spec = LayoutSpec {
+        id: LayoutId::CollectionValue(CollectionId(1)),
+        encoding: LayoutEncoding::TaggedPartList(TaggedPartHeader {
+            magic: b"DFV\x01".to_vec(),
+            has_priority: true,
+        }),
+        fields: vec![
+            LayoutField {
+                field_id: FieldId(0),
+                wire_tag: 1,
+                data_type: DataType::String,
+                encoding: FieldEncoding::LengthPrefixedString,
+            },
+            LayoutField {
+                field_id: FieldId(1),
+                wire_tag: 2,
+                data_type: DataType::Int64,
+                encoding: FieldEncoding::VarIntSigned,
+            },
+        ],
+    };
+
+    let mut row0 = Vec::new();
+    let mut row1 = Vec::new();
+    LayoutEncoder::encode_row(
+        &spec,
+        &[
+            ScalarValue::String("alice_very_long_name".to_owned()),
+            ScalarValue::Int64(-42),
+        ],
+        &mut row0,
+    )
+    .unwrap();
+    LayoutEncoder::encode_row(
+        &spec,
+        &[ScalarValue::String("bob".to_owned()), ScalarValue::Int64(99)],
+        &mut row1,
+    )
+    .unwrap();
+
+    let entries = [
+        RowEntry {
+            key: &[],
+            value: &row0,
+            doc_id: None,
+            deleted: false,
+            version: 1,
+        },
+        RowEntry {
+            key: &[],
+            value: &row1,
+            doc_id: None,
+            deleted: false,
+            version: 2,
+        },
+    ];
+
+    // Stage 1: decode predicate field (age = FieldId(1)) only.
+    let mut pred_chunk =
+        sagax_data::layout::empty_chunk_for_fields(&spec, &[FieldId(1)], 8).unwrap();
+    LayoutDecoder::decode_stage(
+        &spec,
+        &entries,
+        &[FieldId(1)],
+        None,
+        &mut pred_chunk.columns,
+        &mut pred_chunk.arena,
+        None,
+    )
+    .unwrap();
+    pred_chunk.row_count = 2;
+    pred_chunk.selection.reset_flat(2);
+    pred_chunk.selection.set_indices(&[1]);
+
+    // Stage 2: decode output field (name = FieldId(0)) for surviving row 1 only.
+    let mut out_chunk =
+        sagax_data::layout::empty_chunk_for_fields(&spec, &[FieldId(0)], 8).unwrap();
+    LayoutDecoder::decode_stage(
+        &spec,
+        &entries,
+        &[FieldId(0)],
+        Some(&pred_chunk.selection),
+        &mut out_chunk.columns,
+        &mut out_chunk.arena,
+        None,
+    )
+    .unwrap();
+    assert_eq!(out_chunk.columns[0].len(), 1);
+    assert_eq!(
+        unsafe { out_chunk.columns[0].get_scalar(0) },
+        ScalarValue::String("bob".to_owned())
+    );
+
+    // Verify ColumnBatch produces identical chunk values for both rows.
+    let offsets = [0i32, 20, 23];
+    let str_data = b"alice_very_long_namebob";
+    let ages = [-42i64, 99];
+    let cols = [
+        (
+            FieldId(0),
+            ColumnBufferRef::Utf8 {
+                offsets: &offsets,
+                data: str_data,
+                validity: &[],
+            },
+        ),
+        (
+            FieldId(1),
+            ColumnBufferRef::Int64 {
+                values: &ages,
+                validity: &[],
+            },
+        ),
+    ];
+    let batch = ColumnBatch {
+        columns: &cols,
+        len: 2,
+    };
+    let mut col_chunk = DataChunk::with_schema(&[DataType::String, DataType::Int64], 8);
+    unsafe { batch.load_chunk_range(&[FieldId(0), FieldId(1)], 0, 2, false, &mut col_chunk) }
+        .unwrap();
+    assert_eq!(
+        unsafe { col_chunk.columns[0].get_scalar(0) },
+        ScalarValue::String("alice_very_long_name".to_owned())
+    );
+    assert_eq!(
+        unsafe { col_chunk.columns[1].get_scalar(1) },
+        ScalarValue::Int64(99)
+    );
+}
+
+struct LegacyFallback;
+impl FallbackDecoder for LegacyFallback {
+    fn decode_fallback(
+        &self,
+        _layout_id: LayoutId,
+        _entry: &RowEntry<'_>,
+        _wanted: &[FieldId],
+    ) -> sagax_core::Result<Vec<ScalarValue>> {
+        Ok(vec![ScalarValue::Int64(777)])
+    }
+}
+
+#[test]
+fn mangled_row_routes_to_fallback_safely() {
+    let spec = LayoutSpec {
+        id: LayoutId::CollectionValue(CollectionId(1)),
+        encoding: LayoutEncoding::TaggedPartList(TaggedPartHeader {
+            magic: b"DFV\x01".to_vec(),
+            has_priority: false,
+        }),
+        fields: vec![LayoutField {
+            field_id: FieldId(0),
+            wire_tag: 1,
+            data_type: DataType::Int64,
+            encoding: FieldEncoding::FixedI64Le,
+        }],
+    };
+    let mangled = b"BAD_MAGIC_TRUNCATED";
+    let entries = [RowEntry {
+        key: &[],
+        value: mangled,
+        doc_id: None,
+        deleted: false,
+        version: 1,
+    }];
+    let mut chunk = sagax_data::layout::empty_chunk_for_fields(&spec, &[FieldId(0)], 4).unwrap();
+    assert!(
+        LayoutDecoder::decode_stage(
+            &spec,
+            &entries,
+            &[FieldId(0)],
+            None,
+            &mut chunk.columns,
+            &mut chunk.arena,
+            None,
+        )
+        .is_err()
+    );
+    assert_eq!(chunk.columns[0].len(), 0);
+
+    LayoutDecoder::decode_stage(
+        &spec,
+        &entries,
+        &[FieldId(0)],
+        None,
+        &mut chunk.columns,
+        &mut chunk.arena,
+        Some(&LegacyFallback),
+    )
+    .unwrap();
+    assert_eq!(
+        unsafe { chunk.columns[0].get_scalar(0) },
+        ScalarValue::Int64(777)
+    );
+}
+
+#[test]
+fn sort_key_encoder_preserves_total_order() {
+    let vals = [
+        ScalarValue::Null,
+        ScalarValue::Int64(i64::MIN),
+        ScalarValue::Int64(-10),
+        ScalarValue::Int64(0),
+        ScalarValue::Int64(42),
+        ScalarValue::Int64(i64::MAX),
+    ];
+    let mut enc_asc = Vec::new();
+    for v in &vals {
+        let mut buf = Vec::new();
+        SortKeyEncoder::encode_one(v, SortDir::Asc, NullOrder::NullsFirst, &mut buf);
+        enc_asc.push(buf);
+    }
+    for w in enc_asc.windows(2) {
+        assert!(w[0] < w[1]);
+    }
+
+    let s1 = ScalarValue::String("ab".to_owned());
+    let s2 = ScalarValue::String("abc".to_owned());
+    let mut k1 = Vec::new();
+    let mut k2 = Vec::new();
+    SortKeyEncoder::encode_one(&s1, SortDir::Desc, NullOrder::NullsLast, &mut k1);
+    SortKeyEncoder::encode_one(&s2, SortDir::Desc, NullOrder::NullsLast, &mut k2);
+    assert!(k2 < k1);
+}

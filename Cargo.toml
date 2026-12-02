@@ -10,7 +10,7 @@ members = [
     "crates/sagax-cache",
     "crates/sagax",
 ]
-exclude = ["pbt"]
+exclude = ["pbt", "benches"]
 
 [workspace.package]
 version = "0.1.0"

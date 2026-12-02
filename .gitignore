@@ -1,4 +1,5 @@
 /target
 pbt/target
+benches/target
 **/*.rs.bk
 .DS_Store

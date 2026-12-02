@@ -1,0 +1,31 @@
+[workspace]
+
+[package]
+name = "sagax-benches"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+sagax = { path = "../crates/sagax" }
+
+[[bench]]
+name = "plan_cache"
+harness = false
+
+[[bench]]
+name = "scan_filter"
+harness = false
+
+[[bench]]
+name = "simd_kernels"
+harness = false
+
+[[bench]]
+name = "analytics_ops"
+harness = false
+
+[[bench]]
+name = "sgax_persistence"
+harness = false

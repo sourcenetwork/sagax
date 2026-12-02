@@ -436,14 +436,18 @@ impl PreparedPlan {
         };
         let kernel = (*guard).clone();
         drop(guard);
-        match hooks_for_kernel(&self.engine, &kernel) {
+        match hooks_for_kernel(&self.engine, &self.record.program, &kernel) {
             Some(hooks) => (hooks, Some(kernel)),
             None => (NativeHooks::default(), None),
         }
     }
 }
 
-fn hooks_for_kernel(engine: &EngineInner, kernel: &LoadedKernel) -> Option<NativeHooks> {
+fn hooks_for_kernel(
+    engine: &EngineInner,
+    program: &BytecodeProgram,
+    kernel: &LoadedKernel,
+) -> Option<NativeHooks> {
     if let Some(comp) = &engine.compiler
         && !kernel.tag.matches(comp.tag())
     {
@@ -458,6 +462,7 @@ fn hooks_for_kernel(engine: &EngineInner, kernel: &LoadedKernel) -> Option<Nativ
     unsafe {
         match kernel.class {
             KernelClass::MultiFilter => {
+                hooks.multi_filter_op = infer_multi_filter(program).map(|(op_idx, _)| op_idx);
                 hooks.multi_filter = Some(core::mem::transmute::<
                     *const u8,
                     unsafe extern "C" fn(
@@ -523,7 +528,7 @@ impl QueryRun {
         {
             let kernel = (*guard).clone();
             drop(guard);
-            if let Some(hooks) = hooks_for_kernel(&self.engine, &kernel) {
+            if let Some(hooks) = hooks_for_kernel(&self.engine, &self.record.program, &kernel) {
                 self.driver.set_native_hooks(hooks);
                 self._held_kernel = Some(kernel);
             }
@@ -575,28 +580,67 @@ impl QueryRun {
     }
 }
 
-/// Choose the highest-value native kernel class for `program`.
-fn infer_compile_spec(program: &BytecodeProgram) -> Option<CompileSpec> {
+/// Identify the first pure integer `Filter` stage eligible for Cranelift [`KernelClass::MultiFilter`].
+fn infer_multi_filter(program: &BytecodeProgram) -> Option<(u16, Vec<NativeFilterTerm>)> {
     for pipe in &program.pipelines {
+        let src_schema = pipe.source.schema();
         for stage in &pipe.stages {
-            if let StageOp::Filter { predicates, .. } = stage {
-                let mut terms = Vec::new();
+            if let StageOp::Filter {
+                op_index,
+                predicates,
+            } = stage
+            {
+                if predicates.is_empty() {
+                    continue;
+                }
+                let mut terms = Vec::with_capacity(predicates.len());
+                let mut eligible = true;
                 for pred in predicates {
-                    for inst in &pred.insts {
-                        if let sagax_vm::RegInst::FusedColCmpParam { col, op, param, .. } = inst {
-                            terms.push(NativeFilterTerm {
-                                col_idx: *col,
-                                op: *op,
-                                param_idx: *param,
-                            });
-                        }
+                    if let [sagax_vm::RegInst::FusedColCmpParam { col, op, param, .. }] =
+                        pred.insts.as_slice()
+                        && matches!(
+                            src_schema.get(*col as usize),
+                            Some(DataType::Int64 | DataType::Timestamp)
+                        )
+                        && matches!(
+                            op,
+                            sagax_plan::BinaryOp::Eq
+                                | sagax_plan::BinaryOp::StrictEq
+                                | sagax_plan::BinaryOp::Ne
+                                | sagax_plan::BinaryOp::Lt
+                                | sagax_plan::BinaryOp::Le
+                                | sagax_plan::BinaryOp::Gt
+                                | sagax_plan::BinaryOp::Ge
+                        )
+                    {
+                        terms.push(NativeFilterTerm {
+                            col_idx: *col,
+                            op: *op,
+                            param_idx: *param,
+                        });
+                    } else {
+                        eligible = false;
+                        break;
                     }
                 }
-                if !terms.is_empty() {
-                    return Some(CompileSpec::MultiFilter(terms));
+                if eligible && !terms.is_empty() {
+                    return Some((*op_index, terms));
                 }
             }
+            if !matches!(stage, StageOp::Filter { .. }) {
+                break;
+            }
         }
+    }
+    None
+}
+
+/// Choose the highest-value native kernel class for `program`.
+fn infer_compile_spec(program: &BytecodeProgram) -> Option<CompileSpec> {
+    if let Some((_, terms)) = infer_multi_filter(program) {
+        return Some(CompileSpec::MultiFilter(terms));
+    }
+    for pipe in &program.pipelines {
         if let PipelineSource::Scan { schema, .. } = &pipe.source
             && !schema.is_empty()
             && schema.iter().all(|t| *t == DataType::Int64)

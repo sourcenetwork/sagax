@@ -21,6 +21,8 @@ pub struct NativeHooks {
     pub multi_filter: Option<
         unsafe extern "C" fn(*const c_void, *const *const u8, usize, *const i64, *mut u8) -> i32,
     >,
+    /// Pipeline operator index whose predicates match [`NativeHooks::multi_filter`].
+    pub multi_filter_op: Option<u16>,
     /// Optional compiled row-layout decode kernel:
     /// `fn(helpers: *const c_void, raw_ptr: *const u8, raw_len: usize, out_i64: *mut i64, out_valid: *mut u8) -> i32`.
     pub layout_decode:

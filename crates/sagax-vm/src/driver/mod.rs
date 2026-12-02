@@ -386,11 +386,9 @@ impl PipelineDriver {
                             return Ok(Step::Yield);
                         }
                     }
-                    if self.pending_chunks.is_empty() {
-                        if self.source_eof {
-                            self.finish_current_pipeline()?;
-                            continue;
-                        }
+                    if self.pending_chunks.is_empty() && self.source_eof {
+                        self.finish_current_pipeline()?;
+                        continue;
                     }
                 }
                 PipeStageWait::DrainingBufferEmit { buf_id, mut offset } => {

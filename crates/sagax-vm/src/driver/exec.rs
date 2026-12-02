@@ -2,8 +2,11 @@
 
 use std::sync::Arc;
 
-use sagax_core::{FieldId, NullOrder, Result, SagaxError, ScalarValue, SortDir};
-use sagax_data::{DataChunk, LayoutDecoder, LayoutId};
+use sagax_core::{DataType, FieldId, NullOrder, Result, SagaxError, ScalarValue, SortDir};
+use sagax_data::vector::ColumnData;
+use sagax_data::{
+    ChunkArena, ColumnVector, DataChunk, LayoutDecoder, LayoutId, SelectionVector, StringView,
+};
 
 use super::stages::{chunk_to_rows, fill_meta_cols, rows_to_chunk};
 use super::{BlockingSinkState, PipeStageWait, PipelineDriver, ResumeInput, RowSink, Step};
@@ -414,25 +417,15 @@ impl PipelineDriver {
                         &mut chunk.arena,
                         fb,
                     )?;
-                    // Align surviving decoded columns into full row-indexed chunk slots.
+                    // Align surviving decoded columns into full row-indexed chunk slots without converting through ScalarValue.
                     for (&col_idx, dense_vec) in out_cols.iter().zip(out_vecs) {
-                        let mut full = sagax_data::ColumnVector::with_capacity(
-                            schema[col_idx as usize].clone(),
+                        chunk.columns[col_idx as usize] = scatter_dense_col(
+                            &dense_vec,
+                            &chunk.selection,
                             entries.len(),
-                        );
-                        let mut sel_pos = 0usize;
-                        for r in 0..entries.len() {
-                            if sel_pos < chunk.selection.len()
-                                && chunk.selection.get(sel_pos) as usize == r
-                            {
-                                let sv = unsafe { dense_vec.get_scalar(sel_pos) };
-                                full.push_scalar(&sv, &mut chunk.arena)?;
-                                sel_pos += 1;
-                            } else {
-                                full.push_null();
-                            }
-                        }
-                        chunk.columns[col_idx as usize] = full;
+                            schema[col_idx as usize].clone(),
+                            &mut chunk.arena,
+                        )?;
                     }
                     if *include_meta {
                         fill_meta_cols(&mut chunk, projection.len(), entries)?;
@@ -490,6 +483,116 @@ impl PipelineDriver {
             _ => Err(SagaxError::Protocol(
                 "RowPage provided for non-row-layout source".to_owned(),
             )),
+        }
+    }
+}
+
+fn scatter_slice<T: Copy>(
+    src: &[T],
+    dense_valid: &sagax_data::ValidityBitmap,
+    selection: &SelectionVector,
+    dst: &mut Vec<T>,
+    full_valid: &mut sagax_data::ValidityBitmap,
+    row_count: usize,
+    fill: T,
+) {
+    dst.resize(row_count, fill);
+    *full_valid = sagax_data::ValidityBitmap::new_all_null(row_count);
+    let sel_len = selection.len();
+    for (pos, &val) in src.iter().enumerate().take(sel_len) {
+        let r = selection.get(pos) as usize;
+        if dense_valid.is_valid(pos) {
+            dst[r] = val;
+            full_valid.set(r, true);
+        }
+    }
+}
+
+fn scatter_dense_col(
+    dense: &ColumnVector,
+    selection: &SelectionVector,
+    row_count: usize,
+    data_type: DataType,
+    arena: &mut ChunkArena,
+) -> Result<ColumnVector> {
+    let mut full = ColumnVector::with_capacity(data_type, row_count);
+    let sel_len = selection.len();
+    match &dense.data {
+        ColumnData::Bool(src) => {
+            let ColumnData::Bool(dst) = &mut full.data else {
+                unreachable!();
+            };
+            scatter_slice(
+                src,
+                &dense.validity,
+                selection,
+                dst,
+                &mut full.validity,
+                row_count,
+                0,
+            );
+            Ok(full)
+        }
+        ColumnData::Int64(src) | ColumnData::Timestamp(src) => match &mut full.data {
+            ColumnData::Int64(dst) | ColumnData::Timestamp(dst) => {
+                scatter_slice(
+                    src,
+                    &dense.validity,
+                    selection,
+                    dst,
+                    &mut full.validity,
+                    row_count,
+                    0,
+                );
+                Ok(full)
+            }
+            _ => unreachable!(),
+        },
+        ColumnData::Float64(src) => {
+            let ColumnData::Float64(dst) = &mut full.data else {
+                unreachable!();
+            };
+            scatter_slice(
+                src,
+                &dense.validity,
+                selection,
+                dst,
+                &mut full.validity,
+                row_count,
+                0.0,
+            );
+            Ok(full)
+        }
+        ColumnData::String(src) | ColumnData::Bytes(src) => {
+            let empty_view = StringView::default();
+            match &mut full.data {
+                ColumnData::String(dst) | ColumnData::Bytes(dst) => {
+                    scatter_slice(
+                        src,
+                        &dense.validity,
+                        selection,
+                        dst,
+                        &mut full.validity,
+                        row_count,
+                        empty_view,
+                    );
+                    Ok(full)
+                }
+                _ => unreachable!(),
+            }
+        }
+        _ => {
+            let mut sel_pos = 0usize;
+            for r in 0..row_count {
+                if sel_pos < sel_len && selection.get(sel_pos) as usize == r {
+                    let sv = unsafe { dense.get_scalar(sel_pos) };
+                    full.push_scalar(&sv, arena)?;
+                    sel_pos += 1;
+                } else {
+                    full.push_null();
+                }
+            }
+            Ok(full)
         }
     }
 }

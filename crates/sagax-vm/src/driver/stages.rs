@@ -10,7 +10,7 @@ use super::{
 };
 use crate::blocking::{HashableKey, encode_composite_sort_key};
 use crate::bytecode::{PipelineSink, StageOp};
-use crate::interpreter::{eval_expr_chunk_in_arena, eval_expr_into_arena, eval_filter_stage};
+use crate::interpreter::{eval_expr_chunk_in_arena, eval_filter_stage};
 
 impl PipelineDriver {
     pub(super) fn run_chunk_through_stages(
@@ -53,19 +53,21 @@ impl PipelineDriver {
                 }
                 StageOp::Project { op_index, exprs } => {
                     let rows_in = chunk.active_len();
+                    let re_intern = chunk.arena.capacity_bytes() > 0;
                     let out_schema: Vec<DataType> =
                         exprs.iter().map(|e| e.result_type.clone()).collect();
                     let mut next = DataChunk::with_schema(&out_schema, chunk.row_count);
                     next.row_count = chunk.row_count;
                     next.selection = chunk.selection.clone();
                     for (ci, expr) in exprs.iter().enumerate() {
-                        next.columns[ci] = eval_expr_into_arena(
+                        next.columns[ci] = eval_expr_chunk_in_arena(
                             expr,
                             &chunk,
                             &self.params,
                             &*self.dialect,
                             &self.simd,
                             &mut next.arena,
+                            re_intern,
                         )?;
                     }
                     chunk = next;

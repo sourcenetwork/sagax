@@ -12,7 +12,10 @@ use crate::state::PipelineState;
 
 mod helpers;
 pub use helpers::eval_expr_into_arena;
-use helpers::{clone_reintern_views, eval_binary_vectors, eval_fused_col_cmp_param, is_active_row};
+use helpers::{
+    clone_reintern_views, eval_binary_vectors, eval_fused_col_cmp_param, is_active_row,
+    try_eval_fused_filter_in_place, try_eval_native_multi_filter,
+};
 
 /// Evaluate `predicates` conjunctively against `chunk`, updating `chunk.selection` in place.
 ///
@@ -34,57 +37,81 @@ pub fn eval_filter_stage(
         return Ok(());
     }
 
-    // Initialize or fetch adaptive predicate order for this Filter operator.
-    let order = {
+    // Native Cranelift short-circuiting filter kernel fast path.
+    if try_eval_native_multi_filter(op_index, predicates, chunk, params, &state.native) {
+        let rows_out = chunk.active_len();
+        state.record_op(op_index, rows_in, rows_out);
+        return Ok(());
+    }
+
+    // Initialize adaptive predicate order and drop counters once per Filter operator.
+    {
         let ord = &mut state.filter_orders[op_index as usize];
         if ord.len() != predicates.len() {
             *ord = (0..predicates.len()).collect();
             state.filter_drops[op_index as usize] = vec![0; predicates.len()];
         }
-        ord.clone()
-    };
+    }
 
-    for &pred_idx in &order {
+    let pred_count = state.filter_orders[op_index as usize].len();
+    for pos in 0..pred_count {
         if chunk.selection.is_empty() {
             break;
         }
+        let pred_idx = state.filter_orders[op_index as usize][pos];
         let before = chunk.selection.len();
         let pred = &predicates[pred_idx];
-        let res_vec = eval_expr_chunk(pred, chunk, params, dialect, simd)?;
-        let ColumnData::Bool(bools) = &res_vec.data else {
-            return Err(SagaxError::Execution(
-                "filter predicate did not produce Bool column".to_owned(),
-            ));
-        };
-        let use_bitmap = state.knobs.selection_mode == SelectionMode::Bitmap
-            && chunk.selection.is_flat()
-            && (before as f64 / chunk.row_count.max(1) as f64) >= state.knobs.bitmap_threshold;
 
-        if use_bitmap {
-            let words = chunk.row_count.div_ceil(64);
-            let mut mask = vec![0u64; words];
-            for i in 0..chunk.row_count {
-                if res_vec.validity.is_valid(i) && bools[i] != 0 {
-                    mask[i / 64] |= 1u64 << (i % 64);
-                }
-            }
-            let mut surviving = Vec::with_capacity(before);
-            for (w_idx, &word) in mask.iter().enumerate() {
-                let mut w = word;
-                while w != 0 {
-                    let bit = w.trailing_zeros() as usize;
-                    let r = w_idx * 64 + bit;
-                    if r < chunk.row_count {
-                        surviving.push(r as u16);
+        let fast_handled =
+            if let [RegInst::FusedColCmpParam { col, op, param, .. }] = pred.insts.as_slice() {
+                try_eval_fused_filter_in_place(
+                    &chunk.columns[*col as usize],
+                    *op,
+                    &params[*param as usize],
+                    &mut chunk.selection,
+                    simd,
+                )
+            } else {
+                false
+            };
+
+        if !fast_handled {
+            let res_vec = eval_expr_chunk(pred, chunk, params, dialect, simd)?;
+            let ColumnData::Bool(bools) = &res_vec.data else {
+                return Err(SagaxError::Execution(
+                    "filter predicate did not produce Bool column".to_owned(),
+                ));
+            };
+            let use_bitmap = state.knobs.selection_mode == SelectionMode::Bitmap
+                && chunk.selection.is_flat()
+                && (before as f64 / chunk.row_count.max(1) as f64) >= state.knobs.bitmap_threshold;
+
+            if use_bitmap {
+                let words = chunk.row_count.div_ceil(64);
+                let mut mask = vec![0u64; words];
+                for i in 0..chunk.row_count {
+                    if res_vec.validity.is_valid(i) && bools[i] != 0 {
+                        mask[i / 64] |= 1u64 << (i % 64);
                     }
-                    w &= w - 1;
                 }
+                let mut surviving = Vec::with_capacity(before);
+                for (w_idx, &word) in mask.iter().enumerate() {
+                    let mut w = word;
+                    while w != 0 {
+                        let bit = w.trailing_zeros() as usize;
+                        let r = w_idx * 64 + bit;
+                        if r < chunk.row_count {
+                            surviving.push(r as u16);
+                        }
+                        w &= w - 1;
+                    }
+                }
+                chunk.selection.set_indices(&surviving);
+            } else {
+                chunk
+                    .selection
+                    .filter_in_place(|row| res_vec.validity.is_valid(row) && bools[row] != 0);
             }
-            chunk.selection.set_indices(&surviving);
-        } else {
-            chunk
-                .selection
-                .filter_in_place(|row| res_vec.validity.is_valid(row) && bools[row] != 0);
         }
 
         let after = chunk.selection.len();

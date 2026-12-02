@@ -1,5 +1,6 @@
 //! Blocking hash join, nest join, distinct, set operation, and rank fusion operators.
 
+use core::cmp::Ordering;
 use std::sync::Arc;
 
 use rapidhash::{RapidHashMap, RapidHashSet};
@@ -43,9 +44,8 @@ impl HashJoinTable {
         let charge = row_approx_bytes(&row) + 32;
         self.ledger.try_reserve(charge)?;
         self.held_bytes += charge;
-        let hk = HashableKey(key);
-        let h = hash_key_slice(&hk);
-        self.keys.push(hk);
+        let h = hash_key_slice(&key);
+        self.keys.push(HashableKey(key));
         self.hashes.push(h);
         self.rows.push(row);
         Ok(())
@@ -68,8 +68,7 @@ impl HashJoinTable {
         if self.buckets.is_empty() || probe_key.iter().any(ScalarValue::is_null) {
             return Vec::new();
         }
-        let hk = HashableKey(probe_key.to_vec());
-        let h = hash_key_slice(&hk);
+        let h = hash_key_slice(probe_key);
         let tag = (h >> 56) as u8;
         let b = (h as usize) & self.mask;
         let mut hits = Vec::new();
@@ -78,7 +77,7 @@ impl HashJoinTable {
                 continue;
             }
             let r = row_idx as usize;
-            if self.hashes[r] == h && self.keys[r] == hk {
+            if self.hashes[r] == h && keys_equal(&self.keys[r].0, probe_key) {
                 hits.push(self.rows[r].as_slice());
             }
         }
@@ -100,11 +99,20 @@ impl Drop for HashJoinTable {
     }
 }
 
-fn hash_key_slice(hk: &HashableKey) -> u64 {
-    use core::hash::Hash;
+fn hash_key_slice(keys: &[ScalarValue]) -> u64 {
     let mut h = rapidhash::fast::RapidHasher::default_const();
-    hk.hash(&mut h);
+    for v in keys {
+        v.hash_into(&mut h);
+    }
     core::hash::Hasher::finish(&h)
+}
+
+#[inline]
+fn keys_equal(a: &[ScalarValue], b: &[ScalarValue]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.total_cmp(y) == Ordering::Equal)
 }
 
 /// Keyed entry list `(encoded_sort_key, row)` held per parent key during nested joins.

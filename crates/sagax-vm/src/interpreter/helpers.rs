@@ -2,13 +2,16 @@
 
 use sagax_core::{DataType, Dialect, Result, ScalarValue};
 use sagax_data::vector::ColumnData;
-use sagax_data::{ChunkArena, ColumnVector, DataChunk, StringView};
+use sagax_data::{
+    ChunkArena, ColumnVector, DEFAULT_CHUNK_CAP, DataChunk, SelectionVector, StringView,
+};
 use sagax_plan::BinaryOp;
 use sagax_plan::reference::eval_binary_non_null;
 use sagax_simd::{CmpKind, SimdTable};
 
 use super::eval_expr_chunk_in_arena;
-use crate::bytecode::ExprCode;
+use crate::bytecode::{ExprCode, RegInst};
+use crate::state::NativeHooks;
 
 /// Evaluate `expr`, interning every long string/byte view (loaded or computed) into `target_arena`
 /// so the returned [`ColumnVector`] never borrows from the source chunk's arena.
@@ -74,6 +77,200 @@ pub(super) fn clone_reintern_views(col: &ColumnVector, arena: &mut ChunkArena) -
             },
         },
         _ => col.clone(),
+    }
+}
+
+#[inline]
+pub(super) fn try_eval_native_multi_filter(
+    op_index: u16,
+    predicates: &[ExprCode],
+    chunk: &mut DataChunk,
+    params: &[ScalarValue],
+    native: &NativeHooks,
+) -> bool {
+    let Some(f) = native.multi_filter else {
+        return false;
+    };
+    if native.multi_filter_op != Some(op_index)
+        || !chunk.selection.is_flat()
+        || chunk.row_count == 0
+        || chunk.row_count > DEFAULT_CHUNK_CAP
+        || chunk.columns.len() > 32
+        || params.len() > 32
+        || predicates.is_empty()
+    {
+        return false;
+    }
+
+    for pred in predicates {
+        let [RegInst::FusedColCmpParam { col, op, param, .. }] = pred.insts.as_slice() else {
+            return false;
+        };
+        let Some(c) = chunk.columns.get(*col as usize) else {
+            return false;
+        };
+        if !c.validity.is_all_valid()
+            || !matches!(c.data, ColumnData::Int64(_) | ColumnData::Timestamp(_))
+        {
+            return false;
+        }
+        let Some(p) = params.get(*param as usize) else {
+            return false;
+        };
+        if !matches!(p, ScalarValue::Int64(_) | ScalarValue::Timestamp(_)) {
+            return false;
+        }
+        if !matches!(
+            op,
+            BinaryOp::Eq
+                | BinaryOp::StrictEq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+        ) {
+            return false;
+        }
+    }
+
+    let mut col_ptrs = [core::ptr::null::<u8>(); 32];
+    for (i, c) in chunk.columns.iter().enumerate() {
+        if let ColumnData::Int64(v) | ColumnData::Timestamp(v) = &c.data {
+            col_ptrs[i] = v.as_ptr().cast::<u8>();
+        }
+    }
+    let mut param_vals = [0i64; 32];
+    for (i, p) in params.iter().enumerate() {
+        if let ScalarValue::Int64(v) | ScalarValue::Timestamp(v) = p {
+            param_vals[i] = *v;
+        }
+    }
+    let mut out_mask = [0u8; DEFAULT_CHUNK_CAP];
+    let rc = unsafe {
+        f(
+            native.helpers_ptr,
+            col_ptrs.as_ptr(),
+            chunk.row_count,
+            param_vals.as_ptr(),
+            out_mask.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return false;
+    }
+
+    let mut surviving = Vec::new();
+    for (row, &keep) in out_mask[..chunk.row_count].iter().enumerate() {
+        if keep != 0 {
+            surviving.push(row as u16);
+        }
+    }
+    chunk.selection.set_indices(&surviving);
+    true
+}
+
+#[inline]
+pub(super) fn try_eval_fused_filter_in_place(
+    col: &ColumnVector,
+    op: BinaryOp,
+    param: &ScalarValue,
+    selection: &mut SelectionVector,
+    simd: &SimdTable,
+) -> bool {
+    let cmp_kind = match op {
+        BinaryOp::Eq | BinaryOp::StrictEq => Some(CmpKind::Eq),
+        BinaryOp::Ne => Some(CmpKind::Ne),
+        BinaryOp::Lt => Some(CmpKind::Lt),
+        BinaryOp::Le => Some(CmpKind::Le),
+        BinaryOp::Gt => Some(CmpKind::Gt),
+        BinaryOp::Ge => Some(CmpKind::Ge),
+        _ => None,
+    };
+    let Some(ck) = cmp_kind else {
+        return false;
+    };
+
+    if param.is_null() {
+        if matches!(op, BinaryOp::StrictEq) {
+            selection.filter_in_place(|row| !col.validity.is_valid(row));
+        } else {
+            selection.set_indices(&[]);
+        }
+        return true;
+    }
+
+    match (&col.data, param) {
+        (
+            ColumnData::Int64(vals) | ColumnData::Timestamp(vals),
+            ScalarValue::Int64(p) | ScalarValue::Timestamp(p),
+        ) => {
+            if selection.is_flat() && col.validity.is_all_valid() {
+                let mut matched = Vec::with_capacity(selection.len());
+                (simd.filter_i64_param)(vals, ck, *p, &mut matched);
+                selection.set_indices(&matched);
+            } else {
+                let p = *p;
+                selection.filter_in_place(|row| {
+                    col.validity.is_valid(row)
+                        && match ck {
+                            CmpKind::Eq => vals[row] == p,
+                            CmpKind::Ne => vals[row] != p,
+                            CmpKind::Lt => vals[row] < p,
+                            CmpKind::Le => vals[row] <= p,
+                            CmpKind::Gt => vals[row] > p,
+                            CmpKind::Ge => vals[row] >= p,
+                        }
+                });
+            }
+            true
+        }
+        (ColumnData::Float64(vals), ScalarValue::Float64(p)) => {
+            if selection.is_flat() && col.validity.is_all_valid() {
+                let mut matched = Vec::with_capacity(selection.len());
+                (simd.filter_f64_param)(vals, ck, *p, &mut matched);
+                selection.set_indices(&matched);
+            } else {
+                selection.filter_in_place(|row| {
+                    col.validity.is_valid(row) && cmp_ordering(vals[row].total_cmp(p), ck)
+                });
+            }
+            true
+        }
+        (ColumnData::Bool(vals), ScalarValue::Bool(p)) => {
+            let pb = u8::from(*p);
+            selection.filter_in_place(|row| {
+                col.validity.is_valid(row) && cmp_ordering(vals[row].cmp(&pb), ck)
+            });
+            true
+        }
+        (ColumnData::String(views) | ColumnData::Bytes(views), ScalarValue::String(s)) => {
+            let pview = unsafe { StringView::from_borrowed(s.as_bytes()) };
+            selection.filter_in_place(|row| {
+                col.validity.is_valid(row) && unsafe { eval_view_cmp(&views[row], &pview, op) }
+            });
+            true
+        }
+        (ColumnData::String(views) | ColumnData::Bytes(views), ScalarValue::Bytes(b)) => {
+            let pview = unsafe { StringView::from_borrowed(b) };
+            selection.filter_in_place(|row| {
+                col.validity.is_valid(row) && unsafe { eval_view_cmp(&views[row], &pview, op) }
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn cmp_ordering(ord: core::cmp::Ordering, ck: CmpKind) -> bool {
+    match ck {
+        CmpKind::Eq => ord == core::cmp::Ordering::Equal,
+        CmpKind::Ne => ord != core::cmp::Ordering::Equal,
+        CmpKind::Lt => ord == core::cmp::Ordering::Less,
+        CmpKind::Le => ord != core::cmp::Ordering::Greater,
+        CmpKind::Gt => ord == core::cmp::Ordering::Greater,
+        CmpKind::Ge => ord != core::cmp::Ordering::Less,
     }
 }
 
@@ -146,6 +343,18 @@ pub(super) fn eval_fused_col_cmp_param(
                 dst[idx as usize] = 1;
             }
             out.validity = sagax_data::ValidityBitmap::new_all_valid(row_count);
+            Ok(out)
+        }
+        (ColumnData::String(views) | ColumnData::Bytes(views), ScalarValue::String(s), _)
+            if is_view_cmp_op(op) =>
+        {
+            eval_fused_view_cmp(col, views, s.as_bytes(), op, &mut out);
+            Ok(out)
+        }
+        (ColumnData::String(views) | ColumnData::Bytes(views), ScalarValue::Bytes(b), _)
+            if is_view_cmp_op(op) =>
+        {
+            eval_fused_view_cmp(col, views, b, op, &mut out);
             Ok(out)
         }
         _ => {
@@ -295,6 +504,44 @@ pub(super) fn eval_binary_vectors(
         }
     }
     Ok(out)
+}
+
+#[inline]
+fn is_view_cmp_op(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::StrictEq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge
+    )
+}
+
+fn eval_fused_view_cmp(
+    col: &ColumnVector,
+    views: &[StringView],
+    pbytes: &[u8],
+    op: BinaryOp,
+    out: &mut ColumnVector,
+) {
+    let pview = unsafe { StringView::from_borrowed(pbytes) };
+    let ColumnData::Bool(dst) = &mut out.data else {
+        unreachable!();
+    };
+    dst.reserve(views.len());
+    for (row, view) in views.iter().enumerate() {
+        if !col.validity.is_valid(row) {
+            dst.push(0);
+            out.validity.push(false);
+        } else {
+            let hit = unsafe { eval_view_cmp(view, &pview, op) };
+            dst.push(u8::from(hit));
+            out.validity.push(true);
+        }
+    }
 }
 
 unsafe fn eval_view_cmp(a: &StringView, b: &StringView, op: BinaryOp) -> bool {

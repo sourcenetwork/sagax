@@ -1,0 +1,13 @@
+[package]
+name = "sagax-plan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Typed query plans, canonical zero-copy plan builder, plan keys, type checker, and reference evaluator"
+
+[dependencies]
+sagax-core.workspace = true
+rapidhash.workspace = true
+blake3.workspace = true

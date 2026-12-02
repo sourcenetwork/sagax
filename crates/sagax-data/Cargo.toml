@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+authors.workspace = true
 description = "String views, validity bitmaps, selection vectors, row layouts, column batches, and normalized sort keys"
 
 [dependencies]

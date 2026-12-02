@@ -18,6 +18,8 @@ edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
 repository = "https://github.com/sourcenetwork/sagax"
+authors = ["Theo Mahmut Bulut <theo@source.network>"]
+description = "SAGAX: Adaptive Query Compilation Engine"
 
 [workspace.dependencies]
 kovan = "0.2.6"

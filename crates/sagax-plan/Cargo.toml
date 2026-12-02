@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+authors.workspace = true
 description = "Typed query plans, canonical zero-copy plan builder, plan keys, type checker, and reference evaluator"
 
 [dependencies]

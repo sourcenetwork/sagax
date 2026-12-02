@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+authors.workspace = true
 description = "Core types, error enum, and host plug traits for the sagax query engine"
 
 [dependencies]

@@ -3,13 +3,14 @@
 
 use std::sync::Arc;
 
-use ephyra::{Config, Source, check};
+use ephyra::{Config, Source};
 use sagax::{
     CappedLedger, ExecutionKnobs, MemoryRowSink, MemorySpillStore, NativeHooks, PipelineDriver,
     PlanLowerer, ReferenceEvaluator, SimdTable, StandardDialect,
 };
 use sagax_pbt::{
-    SampleHost, borrow_params, drive_row_pages, gen_filter_plan, gen_rows, sample_catalog,
+    SampleHost, borrow_params, check_source, drive_row_pages, gen_filter_plan, gen_rows,
+    sample_catalog,
 };
 
 #[test]
@@ -17,7 +18,7 @@ fn prop_interpreter_matches_reference_evaluator() {
     let cat = sample_catalog(1);
     let dialect = Arc::new(StandardDialect::new());
 
-    check(&Config::default().tests(120), |g: &mut Source| {
+    check_source(&Config::default().tests(120), |g: &mut Source| {
         let rows = gen_rows(g, 32);
         let host = SampleHost::new(rows);
         let (plan, params) = gen_filter_plan(g);
@@ -28,9 +29,7 @@ fn prop_interpreter_matches_reference_evaluator() {
             .eval(&plan, &p_refs, None)
             .map_err(|e| e.to_string())?;
 
-        let prog = Arc::new(
-            PlanLowerer::lower(&plan, &cat, &*dialect).map_err(|e| e.to_string())?,
-        );
+        let prog = Arc::new(PlanLowerer::lower(&plan, &cat, &*dialect).map_err(|e| e.to_string())?);
         let mut driver = PipelineDriver::new(
             prog,
             &p_refs,

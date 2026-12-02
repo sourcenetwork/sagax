@@ -3,20 +3,20 @@
 
 use std::sync::Arc;
 
-use ephyra::{Config, Source, check};
+use ephyra::{Config, Source};
 use sagax::{
     BinaryOp, CappedLedger, CollectionId, DataType, ExecutionKnobs, Expr, FieldId, MemoryRowSink,
     MemorySpillStore, NativeHooks, ParamValue, PipelineDriver, PlanLowerer, PlanNode, PlanSpec,
     ReferenceEvaluator, ResumeInput, SimdTable, StandardDialect, Step,
 };
-use sagax_pbt::{SampleHost, drive_row_pages, gen_rows, sample_catalog};
+use sagax_pbt::{SampleHost, check_source, drive_row_pages, gen_rows, sample_catalog};
 
 #[test]
 fn prop_kept_plan_equals_scan() {
     let cat = sample_catalog(1);
     let dialect = Arc::new(StandardDialect::new());
 
-    check(&Config::default().tests(80), |g: &mut Source| {
+    check_source(&Config::default().tests(80), |g: &mut Source| {
         let rows = gen_rows(g, 20);
         let host = SampleHost::new(rows.clone());
         let thresh = g.int(-100i64..=100);
@@ -60,9 +60,8 @@ fn prop_kept_plan_equals_scan() {
             .eval(&scan_plan, &[ParamValue::Int64(thresh)], None)
             .map_err(|e| e.to_string())?;
 
-        let scan_prog = Arc::new(
-            PlanLowerer::lower(&scan_plan, &cat, &*dialect).map_err(|e| e.to_string())?,
-        );
+        let scan_prog =
+            Arc::new(PlanLowerer::lower(&scan_plan, &cat, &*dialect).map_err(|e| e.to_string())?);
         let mut scan_drv = PipelineDriver::new(
             scan_prog,
             &[ParamValue::Int64(thresh)],
@@ -78,12 +77,10 @@ fn prop_kept_plan_equals_scan() {
         )
         .map_err(|e| e.to_string())?;
         let mut scan_sink = MemoryRowSink::new();
-        drive_row_pages(&mut scan_drv, &host, 6, 100, &mut scan_sink)
-            .map_err(|e| e.to_string())?;
+        drive_row_pages(&mut scan_drv, &host, 6, 100, &mut scan_sink).map_err(|e| e.to_string())?;
 
-        let kept_prog = Arc::new(
-            PlanLowerer::lower(&kept_plan, &cat, &*dialect).map_err(|e| e.to_string())?,
-        );
+        let kept_prog =
+            Arc::new(PlanLowerer::lower(&kept_plan, &cat, &*dialect).map_err(|e| e.to_string())?);
         let mut kept_drv = PipelineDriver::new(
             kept_prog,
             &[ParamValue::Int64(thresh)],

@@ -1,3 +1,10 @@
+//! Blocking relational operators with strict `Ledger` memory accounting and `SpillStore` spills:
+//! - [`ExternalSort`] on normalized byte sort keys with k-way run merging.
+//! - [`BoundedTopK`] heap bounded by `limit + offset`.
+//! - [`ExternalHashGroupBy`] with open addressing, page+offset row references, and arrival order.
+//! - [`HashJoinTable`] built-once store with 1-byte fingerprint slot tags.
+//! - [`NestJoinState`], [`DistinctState`], [`SetOpState`], and [`RankFusionState`].
+
 mod group;
 mod join;
 mod sort;
@@ -6,28 +13,15 @@ pub use group::ExternalHashGroupBy;
 pub use join::{DistinctState, HashJoinTable, NestJoinState, RankFusionState, SetOpState};
 pub use sort::{BoundedTopK, ExternalSort};
 
-//! Blocking relational operators with strict `Ledger` memory accounting and `SpillStore` spills:
-//! - [`ExternalSort`] on normalized byte sort keys with k-way run merging.
-//! - [`BoundedTopK`] heap bounded by `limit + offset`.
-//! - [`ExternalHashGroupBy`] with open addressing, page+offset row references, and arrival order.
-//! - [`HashJoinTable`] built-once store with 1-byte fingerprint slot tags.
-//! - [`NestJoinState`], [`DistinctState`], [`SetOpState`], and [`RankFusionState`].
-
 use core::cmp::Ordering;
-use std::collections::BinaryHeap;
-use std::sync::Arc;
 
-use rapidhash::{RapidHashMap, RapidHashSet};
-use sagax_core::{
-    AggregateKind, DataType, Dialect, JsonValue, Ledger, NullOrder, Result, SagaxError,
-    ScalarValue, SortDir, SpillHandle, SpillStore,
-};
+use sagax_core::{JsonValue, NullOrder, Result, SagaxError, ScalarValue, SortDir};
 use sagax_data::SortKeyEncoder;
-use sagax_plan::{JoinKind, SetOpKind};
+use sagax_plan::JoinKind;
 
 /// Estimate heap bytes occupied by one scalar row for ledger accounting.
 pub fn row_approx_bytes(row: &[ScalarValue]) -> usize {
-    let mut total = 24 + row.len() * core::mem::size_of::<ScalarValue>();
+    let mut total = 24 + core::mem::size_of_val(row);
     for v in row {
         total += scalar_extra_bytes(v);
     }
@@ -72,7 +66,7 @@ pub fn encode_composite_sort_key(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct KeyedRow {
     pub(super) sort_key: Vec<u8>,
     pub(super) row: Vec<ScalarValue>,
@@ -196,7 +190,8 @@ pub(super) fn read_scalar(bytes: &[u8], pos: &mut usize) -> Result<ScalarValue> 
                 .ok_or_else(|| SagaxError::Spill("EOF i64".to_owned()))?;
             *pos += 8;
             Ok(ScalarValue::Int64(i64::from_le_bytes(
-                s.try_into().map_err(|_| SagaxError::Spill("bad i64".to_owned()))?,
+                s.try_into()
+                    .map_err(|_| SagaxError::Spill("bad i64".to_owned()))?,
             )))
         }
         3 => {
@@ -205,7 +200,8 @@ pub(super) fn read_scalar(bytes: &[u8], pos: &mut usize) -> Result<ScalarValue> 
                 .ok_or_else(|| SagaxError::Spill("EOF f64".to_owned()))?;
             *pos += 8;
             Ok(ScalarValue::Float64(f64::from_le_bytes(
-                s.try_into().map_err(|_| SagaxError::Spill("bad f64".to_owned()))?,
+                s.try_into()
+                    .map_err(|_| SagaxError::Spill("bad f64".to_owned()))?,
             )))
         }
         4 => {
@@ -214,7 +210,8 @@ pub(super) fn read_scalar(bytes: &[u8], pos: &mut usize) -> Result<ScalarValue> 
                 .ok_or_else(|| SagaxError::Spill("EOF ts".to_owned()))?;
             *pos += 8;
             Ok(ScalarValue::Timestamp(i64::from_le_bytes(
-                s.try_into().map_err(|_| SagaxError::Spill("bad ts".to_owned()))?,
+                s.try_into()
+                    .map_err(|_| SagaxError::Spill("bad ts".to_owned()))?,
             )))
         }
         5 => {
@@ -281,7 +278,8 @@ fn read_json(bytes: &[u8], pos: &mut usize) -> Result<JsonValue> {
                 .ok_or_else(|| SagaxError::Spill("EOF json i64".to_owned()))?;
             *pos += 8;
             Ok(JsonValue::Int(i64::from_le_bytes(
-                s.try_into().map_err(|_| SagaxError::Spill("bad i64".to_owned()))?,
+                s.try_into()
+                    .map_err(|_| SagaxError::Spill("bad i64".to_owned()))?,
             )))
         }
         3 => {
@@ -290,7 +288,8 @@ fn read_json(bytes: &[u8], pos: &mut usize) -> Result<JsonValue> {
                 .ok_or_else(|| SagaxError::Spill("EOF json f64".to_owned()))?;
             *pos += 8;
             Ok(JsonValue::Float(f64::from_le_bytes(
-                s.try_into().map_err(|_| SagaxError::Spill("bad f64".to_owned()))?,
+                s.try_into()
+                    .map_err(|_| SagaxError::Spill("bad f64".to_owned()))?,
             )))
         }
         4 => {
@@ -360,8 +359,7 @@ pub(super) fn deserialize_keyed_row(bytes: &[u8], pos: &mut usize) -> Result<Key
     })
 }
 
-/// Blocking external merge sort over normalized byte keys, bounded by [`Ledger`].
-
+/// Hash wrapper for group/join keys obeying `ScalarValue::total_cmp`.
 #[derive(Clone, Debug)]
 pub struct HashableKey(pub Vec<ScalarValue>);
 
@@ -388,9 +386,6 @@ impl core::hash::Hash for HashableKey {
         }
     }
 }
-
-/// Page + offset address inside paged group storage (no raw pointers, spillable as-is).
-#[derive(Clone, Copy, Debug)]
 
 /// Apply join predicate helper for `JoinKind`.
 pub fn is_outer_join(kind: JoinKind) -> bool {

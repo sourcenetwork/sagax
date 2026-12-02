@@ -102,7 +102,9 @@ impl JitCompiler {
         {
             use cranelift_codegen::ir::condcodes::IntCC;
             use cranelift_codegen::ir::types::{I8, I32, I64};
-            use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Signature, UserFuncName};
+            use cranelift_codegen::ir::{
+                AbiParam, InstBuilder, MemFlagsData, Signature, UserFuncName,
+            };
             use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 
             let ptr_ty = self.isa.pointer_type();
@@ -117,10 +119,8 @@ impl JitCompiler {
             sig.returns.push(AbiParam::new(I32));
 
             let mut ctx = cranelift_codegen::Context::new();
-            ctx.func = cranelift_codegen::ir::Function::with_name_signature(
-                UserFuncName::user(0, 1),
-                sig,
-            );
+            ctx.func =
+                cranelift_codegen::ir::Function::with_name_signature(UserFuncName::user(0, 1), sig);
             let mut fn_ctx = FunctionBuilderContext::new();
             {
                 let mut b = FunctionBuilder::new(&mut ctx.func, &mut fn_ctx);
@@ -167,7 +167,7 @@ impl JitCompiler {
                 b.switch_to_block(loop_body);
                 b.seal_block(loop_body);
 
-                let byte_off = b.ins().imul_imm(cur_i, 8);
+                let byte_off = b.ins().imul_imm_u(cur_i, 8);
                 for (i, t) in terms.iter().enumerate() {
                     let addr = b.ins().iadd(col_bases[i], byte_off);
                     let val = b.ins().load(I64, notrap, addr, 0);
@@ -205,7 +205,7 @@ impl JitCompiler {
 
                 b.switch_to_block(store_blk);
                 b.seal_block(store_blk);
-                let next_i = b.ins().iadd_imm(cur_i, 1);
+                let next_i = b.ins().iadd_imm_u(cur_i, 1);
                 b.def_var(idx_var, next_i);
                 b.ins().jump(loop_hdr, &[]);
                 b.seal_block(loop_hdr);
@@ -215,7 +215,7 @@ impl JitCompiler {
                 let ok_ret = b.ins().iconst(I32, 0);
                 b.ins().return_(&[ok_ret]);
 
-                b.finalize();
+                b.finalize(self.isa.frontend_config());
             }
 
             let code = self.compile_and_verify(ctx)?;
@@ -239,7 +239,9 @@ impl JitCompiler {
         {
             use cranelift_codegen::ir::condcodes::IntCC;
             use cranelift_codegen::ir::types::{I32, I64};
-            use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Signature, UserFuncName};
+            use cranelift_codegen::ir::{
+                AbiParam, InstBuilder, MemFlagsData, Signature, UserFuncName,
+            };
             use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 
             let ptr_ty = self.isa.pointer_type();
@@ -259,10 +261,8 @@ impl JitCompiler {
             mix_sig.returns.push(AbiParam::new(I64));
 
             let mut ctx = cranelift_codegen::Context::new();
-            ctx.func = cranelift_codegen::ir::Function::with_name_signature(
-                UserFuncName::user(0, 2),
-                sig,
-            );
+            ctx.func =
+                cranelift_codegen::ir::Function::with_name_signature(UserFuncName::user(0, 2), sig);
             let mix_sig_ref = ctx.func.import_signature(mix_sig);
             let mut fn_ctx = FunctionBuilderContext::new();
             {
@@ -296,14 +296,14 @@ impl JitCompiler {
 
                 b.switch_to_block(loop_body);
                 b.seal_block(loop_body);
-                let off = b.ins().imul_imm(cur_i, 8);
+                let off = b.ins().imul_imm_u(cur_i, 8);
                 let v_addr = b.ins().iadd(vals_ptr, off);
                 let val = b.ins().load(I64, notrap, v_addr, 0);
                 let call = b.ins().call_indirect(mix_sig_ref, mix_fn, &[seed, val]);
                 let hash = b.inst_results(call)[0];
                 let h_addr = b.ins().iadd(out_hashes, off);
                 b.ins().store(notrap, hash, h_addr, 0);
-                let next_i = b.ins().iadd_imm(cur_i, 1);
+                let next_i = b.ins().iadd_imm_u(cur_i, 1);
                 b.def_var(idx_var, next_i);
                 b.ins().jump(loop_hdr, &[]);
                 b.seal_block(loop_hdr);
@@ -312,7 +312,7 @@ impl JitCompiler {
                 b.seal_block(exit_blk);
                 let ret0 = b.ins().iconst(I32, 0);
                 b.ins().return_(&[ret0]);
-                b.finalize();
+                b.finalize(self.isa.frontend_config());
             }
 
             let code = self.compile_and_verify(ctx)?;
@@ -335,7 +335,9 @@ impl JitCompiler {
         {
             use cranelift_codegen::ir::condcodes::IntCC;
             use cranelift_codegen::ir::types::{I8, I32, I64};
-            use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Signature, UserFuncName};
+            use cranelift_codegen::ir::{
+                AbiParam, InstBuilder, MemFlagsData, Signature, UserFuncName,
+            };
             use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 
             let ptr_ty = self.isa.pointer_type();
@@ -351,10 +353,8 @@ impl JitCompiler {
             sig.returns.push(AbiParam::new(I32));
 
             let mut ctx = cranelift_codegen::Context::new();
-            ctx.func = cranelift_codegen::ir::Function::with_name_signature(
-                UserFuncName::user(0, 3),
-                sig,
-            );
+            ctx.func =
+                cranelift_codegen::ir::Function::with_name_signature(UserFuncName::user(0, 3), sig);
             let mut fn_ctx = FunctionBuilderContext::new();
             {
                 let mut b = FunctionBuilder::new(&mut ctx.func, &mut fn_ctx);
@@ -373,7 +373,9 @@ impl JitCompiler {
                 let out_valid = b.block_params(entry)[4];
 
                 let need = b.ins().iconst(ptr_ty, need_bytes);
-                let has_enough = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, raw_len, need);
+                let has_enough = b
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, raw_len, need);
                 b.ins().brif(has_enough, ok_blk, &[], guard_blk, &[]);
 
                 b.switch_to_block(ok_blk);
@@ -393,7 +395,7 @@ impl JitCompiler {
                 let fb_ret = b.ins().iconst(I32, 1);
                 b.ins().return_(&[fb_ret]);
 
-                b.finalize();
+                b.finalize(self.isa.frontend_config());
             }
 
             let code = self.compile_and_verify(ctx)?;
@@ -415,7 +417,7 @@ impl JitCompiler {
         let mut ctrl = cranelift_codegen::control::ControlPlane::default();
         let compiled = ctx
             .compile(&*self.isa, &mut ctrl)
-            .map_err(|e| SagaxError::JitRejected(format!("Cranelift compile error: {e}")))?;
+            .map_err(|e| SagaxError::JitRejected(format!("Cranelift compile error: {e:?}")))?;
 
         // Hard safety gate: reject any kernel containing a relocation or hardware trap site.
         if !compiled.buffer.relocs().is_empty() {

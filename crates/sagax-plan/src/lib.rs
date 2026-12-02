@@ -11,13 +11,11 @@ pub mod ir;
 pub mod key;
 pub mod reference;
 
-pub use builder::{
-    CanonicalPlanRef, PlanBuilder, decode_plan, encode_plan,
-};
+pub use builder::{CanonicalPlanRef, PlanBuilder, decode_plan, encode_plan};
 pub use checker::{TypeChecker, TypedPlanInfo};
 pub use ir::{
-    AggSpec, BinaryOp, DistanceMetric, Expr, JoinKind, ListPredKind, PlanNode, PlanSpec,
-    SetOpKind, SinkMode, SortKeySpec, TimeUnit, UnaryOp, UnnestMode,
+    AggSpec, BinaryOp, DistanceMetric, Expr, JoinKind, ListPredKind, PlanNode, PlanSpec, SetOpKind,
+    SinkMode, SortKeySpec, TimeUnit, UnaryOp, UnnestMode,
 };
 pub use key::PlanKey;
 pub use reference::{ReferenceEvaluator, ReferenceHost};

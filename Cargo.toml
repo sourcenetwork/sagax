@@ -25,11 +25,11 @@ kovan-map = "0.2.6"
 kovan-queue = "0.2.6"
 rapidhash = "4.5.1"
 thiserror = "2.0.21"
-blake3 = "1.8.7"
+blake3 = "1.8.9"
 libc = "0.2.191"
-cranelift-codegen = "0.137.2"
-cranelift-frontend = "0.137.2"
-cranelift-native = "0.137.2"
+cranelift-codegen = "0.138.0"
+cranelift-frontend = "0.138.0"
+cranelift-native = "0.138.0"
 
 sagax-core = { path = "crates/sagax-core" }
 sagax-plan = { path = "crates/sagax-plan" }

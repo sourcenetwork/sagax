@@ -1,8 +1,8 @@
 use rapidhash::RapidHashMap;
 use sagax_core::{
-    AggregateKind, CollectionId, CollectionSchema, DataType, Dialect, Digest32, FieldId,
-    FieldSchema, HostStepId, IndexId, MemoryCatalog, NullOrder, ParamValue, Result, ScalarValue,
-    SortDir, SourceId, StandardDialect,
+    AggregateKind, CollectionId, CollectionSchema, DataType, Digest32, FieldId, FieldSchema,
+    HostStepId, IndexId, MemoryCatalog, NullOrder, ParamValue, Result, ScalarValue, SortDir,
+    SourceId, StandardDialect,
 };
 use sagax_plan::{
     AggSpec, BinaryOp, Expr, JoinKind, PlanBuilder, PlanKey, PlanNode, PlanSpec,
@@ -28,7 +28,12 @@ impl ReferenceHost for TestHost {
             Box::new(self.rows.iter())
         };
         for r in iter {
-            out.push(projection.iter().map(|fid| r[fid.0 as usize].clone()).collect());
+            out.push(
+                projection
+                    .iter()
+                    .map(|fid| r[fid.0 as usize].clone())
+                    .collect(),
+            );
         }
         Ok(out)
     }
@@ -59,13 +64,16 @@ impl ReferenceHost for TestHost {
         }
         let mut out = Vec::new();
         for k in keys {
-            if let ScalarValue::String(id) = k {
-                if let Some(r) = map.get(id) {
-                    out.push((
-                        k.clone(),
-                        projection.iter().map(|fid| r[fid.0 as usize].clone()).collect(),
-                    ));
-                }
+            if let ScalarValue::String(id) = k
+                && let Some(r) = map.get(id)
+            {
+                out.push((
+                    k.clone(),
+                    projection
+                        .iter()
+                        .map(|fid| r[fid.0 as usize].clone())
+                        .collect(),
+                ));
             }
         }
         Ok(out)

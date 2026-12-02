@@ -322,8 +322,14 @@ impl ColumnVector {
                     self.validity.push(true);
                 }
                 (
-                    ColumnData::FixedVector { dim: dd, data: ddata },
-                    ColumnData::FixedVector { dim: sd, data: sdata },
+                    ColumnData::FixedVector {
+                        dim: dd,
+                        data: ddata,
+                    },
+                    ColumnData::FixedVector {
+                        dim: sd,
+                        data: sdata,
+                    },
                 ) if dd == sd => {
                     let d = *dd as usize;
                     ddata.extend_from_slice(&sdata[r * d..(r + 1) * d]);

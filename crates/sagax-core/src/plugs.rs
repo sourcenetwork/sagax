@@ -1,5 +1,6 @@
 //! Host plug traits: Catalog, Dialect, Ledger, JobNotifier, SpillStore, KeyBounds, and Counters.
 
+use core::borrow::Borrow;
 use core::cmp::Ordering;
 use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
@@ -165,7 +166,12 @@ pub trait Dialect: Send + Sync {
     fn eval_scalar(&self, id: FuncId, args: &[ScalarValue]) -> Result<ScalarValue>;
 
     /// Evaluate a dialect function over a batch of rows (default delegates row-by-row to `eval_scalar`).
-    fn eval_vector(&self, id: FuncId, rows: &[&[ScalarValue]], out: &mut Vec<ScalarValue>) -> Result<()> {
+    fn eval_vector(
+        &self,
+        id: FuncId,
+        rows: &[&[ScalarValue]],
+        out: &mut Vec<ScalarValue>,
+    ) -> Result<()> {
         out.clear();
         out.reserve(rows.len());
         for args in rows {
@@ -362,7 +368,9 @@ impl Dialect for StandardDialect {
         match id {
             std_func::STR_LEN => match &args[0] {
                 ScalarValue::String(s) => Ok(ScalarValue::Int64(s.len() as i64)),
-                other => Err(SagaxError::Execution(format!("str_len invalid arg {other:?}"))),
+                other => Err(SagaxError::Execution(format!(
+                    "str_len invalid arg {other:?}"
+                ))),
             },
             std_func::STR_LOWER => match &args[0] {
                 ScalarValue::String(s) => Ok(ScalarValue::String(s.to_lowercase())),
@@ -392,11 +400,15 @@ impl Dialect for StandardDialect {
                     .checked_abs()
                     .map(ScalarValue::Int64)
                     .ok_or_else(|| SagaxError::Execution("abs_i64 overflow".to_owned())),
-                ref other => Err(SagaxError::Execution(format!("abs_i64 invalid arg {other:?}"))),
+                ref other => Err(SagaxError::Execution(format!(
+                    "abs_i64 invalid arg {other:?}"
+                ))),
             },
             std_func::ABS_F64 => match args[0] {
                 ScalarValue::Float64(v) => Ok(ScalarValue::Float64(v.abs())),
-                ref other => Err(SagaxError::Execution(format!("abs_f64 invalid arg {other:?}"))),
+                ref other => Err(SagaxError::Execution(format!(
+                    "abs_f64 invalid arg {other:?}"
+                ))),
             },
             std_func::STRICT_EQ_JSON => match (&args[0], &args[1]) {
                 (ScalarValue::Json(a), ScalarValue::Json(b)) => Ok(ScalarValue::Bool(a == b)),
@@ -416,9 +428,9 @@ impl Dialect for StandardDialect {
                     if *b == 0 {
                         return Err(SagaxError::Execution("division by zero".to_owned()));
                     }
-                    a.checked_div(*b)
-                        .map(ScalarValue::Int64)
-                        .ok_or_else(|| SagaxError::Execution("signed integer division overflow".to_owned()))
+                    a.checked_div(*b).map(ScalarValue::Int64).ok_or_else(|| {
+                        SagaxError::Execution("signed integer division overflow".to_owned())
+                    })
                 }
                 other => Err(SagaxError::Execution(format!(
                     "checked_div_i64 invalid args {other:?}"
@@ -452,7 +464,7 @@ pub trait Ledger: Send + Sync {
 /// RAII memory reservation tied to a [`Ledger`] reference or shared arc.
 pub struct MemoryGrant<L>
 where
-    L: AsRef<dyn Ledger>,
+    L: Borrow<dyn Ledger>,
 {
     ledger: L,
     bytes: usize,
@@ -460,11 +472,11 @@ where
 
 impl<L> MemoryGrant<L>
 where
-    L: AsRef<dyn Ledger>,
+    L: Borrow<dyn Ledger>,
 {
     /// Try to reserve `bytes` from `ledger`, returning an RAII grant that releases on drop.
     pub fn try_new(ledger: L, bytes: usize) -> Result<Self> {
-        ledger.as_ref().try_reserve(bytes)?;
+        ledger.borrow().try_reserve(bytes)?;
         Ok(Self { ledger, bytes })
     }
 
@@ -475,7 +487,7 @@ where
 
     /// Grow this reservation by `additional` bytes atomically.
     pub fn try_grow(&mut self, additional: usize) -> Result<()> {
-        self.ledger.as_ref().try_reserve(additional)?;
+        self.ledger.borrow().try_reserve(additional)?;
         self.bytes = self.bytes.saturating_add(additional);
         Ok(())
     }
@@ -485,18 +497,18 @@ where
         let actual = released.min(self.bytes);
         if actual > 0 {
             self.bytes -= actual;
-            self.ledger.as_ref().release(actual);
+            self.ledger.borrow().release(actual);
         }
     }
 }
 
 impl<L> Drop for MemoryGrant<L>
 where
-    L: AsRef<dyn Ledger>,
+    L: Borrow<dyn Ledger>,
 {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            self.ledger.as_ref().release(self.bytes);
+            self.ledger.borrow().release(self.bytes);
             self.bytes = 0;
         }
     }
@@ -733,7 +745,13 @@ impl Default for ScanRange {
 /// Host plug building index/scan key bounds from query parameters once per scan.
 pub trait KeyBounds: Send + Sync {
     /// Build a [`ScanRange`] for `index` from the run's scalar parameter values.
-    fn build_bounds(&self, index: IndexId, lower: Option<&ScalarValue>, upper: Option<&ScalarValue>, reverse: bool) -> Result<ScanRange>;
+    fn build_bounds(
+        &self,
+        index: IndexId,
+        lower: Option<&ScalarValue>,
+        upper: Option<&ScalarValue>,
+        reverse: bool,
+    ) -> Result<ScanRange>;
 }
 
 /// Per-operator execution counters emitted by every query run for adaptivity and `EXPLAIN`.

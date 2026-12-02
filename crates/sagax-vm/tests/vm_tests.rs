@@ -17,7 +17,8 @@ use sagax_plan::{
 use sagax_simd::SimdTable;
 use sagax_vm::{
     BytecodeProgram, BytecodeVerifier, MemoryRowSink, PipelineDriver, PlanLowerer, ResumeInput,
-    Step, state::{ExecutionKnobs, NativeHooks},
+    Step,
+    state::{ExecutionKnobs, NativeHooks},
 };
 
 struct DualHost {
@@ -83,7 +84,12 @@ impl ReferenceHost for DualHost {
             Box::new(self.rows.iter())
         };
         Ok(iter
-            .map(|r| projection.iter().map(|fid| r[fid.0 as usize].clone()).collect())
+            .map(|r| {
+                projection
+                    .iter()
+                    .map(|fid| r[fid.0 as usize].clone())
+                    .collect()
+            })
             .collect())
     }
 
@@ -113,13 +119,16 @@ impl ReferenceHost for DualHost {
         }
         let mut out = Vec::new();
         for k in keys {
-            if let ScalarValue::String(id) = k {
-                if let Some(r) = map.get(id) {
-                    out.push((
-                        k.clone(),
-                        projection.iter().map(|fid| r[fid.0 as usize].clone()).collect(),
-                    ));
-                }
+            if let ScalarValue::String(id) = k
+                && let Some(r) = map.get(id)
+            {
+                out.push((
+                    k.clone(),
+                    projection
+                        .iter()
+                        .map(|fid| r[fid.0 as usize].clone())
+                        .collect(),
+                ));
             }
         }
         Ok(out)
@@ -173,60 +182,27 @@ fn drive_row_host(
     budget: usize,
     sink: &mut MemoryRowSink,
 ) -> Result<()> {
-    let mut page_sent = false;
+    let entries: Vec<RowEntry<'_>> = host
+        .encoded_rows
+        .iter()
+        .enumerate()
+        .map(|(i, bytes)| RowEntry {
+            key: &[],
+            value: bytes,
+            doc_id: None,
+            deleted: false,
+            version: i as u64,
+        })
+        .collect();
     let mut input: Option<ResumeInput<'_>> = None;
     loop {
         match driver.resume(input.take(), budget, sink)? {
-            Step::NeedPage(_) => {
-                if !page_sent {
-                    page_sent = true;
-                    let entries: Vec<RowEntry<'_>> = host
-                        .encoded_rows
-                        .iter()
-                        .enumerate()
-                        .map(|(i, bytes)| RowEntry {
-                            key: &[],
-                            value: bytes,
-                            doc_id: None,
-                            deleted: false,
-                            version: i as u64,
-                        })
-                        .collect();
-                    // Note: entries lifetime tied to scope, so drive directly or split pages.
-                    // Wait: we must pass ResumeInput into next `resume` call! Let's handle inside a helper.
-                    let page = RowPage {
+            Step::NeedPage(req) => {
+                if req.cursor == 0 {
+                    input = Some(ResumeInput::Page(RowPage {
                         page_id: 1,
                         entries: &entries,
-                    };
-                    match driver.resume(Some(ResumeInput::Page(page)), budget, sink)? {
-                        Step::NeedPage(_) => {}
-                        Step::Yield => {}
-                        Step::Done => return Ok(()),
-                        Step::NeedKeys(kreq) => {
-                            let pairs = host.lookup_keys(
-                                kreq.collection,
-                                &kreq.keys,
-                                &kreq.projection,
-                            )?;
-                            match driver.resume(Some(ResumeInput::Keys(pairs)), budget, sink)? {
-                                Step::Done => return Ok(()),
-                                Step::Yield | Step::NeedPage(_) => {}
-                                _ => panic!("unexpected follow-up step"),
-                            }
-                        }
-                        Step::Host(hreq) => {
-                            let extra = host.host_step(hreq.step_id, &hreq.rows)?;
-                            match driver.resume(
-                                Some(ResumeInput::HostColumns(extra)),
-                                budget,
-                                sink,
-                            )? {
-                                Step::Done => return Ok(()),
-                                Step::Yield | Step::NeedPage(_) => {}
-                                _ => panic!("unexpected follow-up step"),
-                            }
-                        }
-                    }
+                    }));
                 } else {
                     input = Some(ResumeInput::DecodedRows {
                         rows: Vec::new(),
@@ -352,7 +328,9 @@ fn interpreter_matches_reference_for_row_and_column_inputs_with_spill() {
     let prog = Arc::new(PlanLowerer::lower(&plan, &cat, &*dialect).unwrap());
 
     let reference = ReferenceEvaluator::new(&*dialect, &host);
-    let expected = reference.eval(&plan, &[ParamValue::Int64(20)], None).unwrap();
+    let expected = reference
+        .eval(&plan, &[ParamValue::Int64(20)], None)
+        .unwrap();
 
     // Run on row host with tight soft_spill_budget to force spilling and yield every 1 row.
     let ledger: Arc<dyn Ledger> = Arc::new(CappedLedger::new(64 * 1024));
@@ -522,7 +500,7 @@ fn lookup_join_and_unnest_match_reference() {
             mode: UnnestMode::List,
         },
     };
-    let uprog = Arc::new(PlanLowerer::lower(&unnest_plan, &cat, &*StandardDialect::new()).unwrap());
+    let uprog = Arc::new(PlanLowerer::lower(&unnest_plan, &cat, &StandardDialect::new()).unwrap());
     let mut udriver = PipelineDriver::new(
         uprog,
         &[],

@@ -6,9 +6,7 @@ use std::sync::Arc;
 
 use sagax_core::{Ledger, Result, ScalarValue, SpillHandle, SpillStore};
 
-use super::{
-    KeyedRow, deserialize_keyed_row, read_u32, row_approx_bytes, serialize_keyed_row,
-};
+use super::{KeyedRow, deserialize_keyed_row, row_approx_bytes, serialize_keyed_row};
 
 pub struct ExternalSort {
     ledger: Arc<dyn Ledger>,
@@ -61,7 +59,8 @@ impl ExternalSort {
     }
 
     fn spill_current_run(&mut self) -> Result<()> {
-        self.rows.sort_unstable_by(|a, b| a.sort_key.cmp(&b.sort_key));
+        self.rows
+            .sort_unstable_by(|a, b| a.sort_key.cmp(&b.sort_key));
         let mut buf = Vec::new();
         for kr in &self.rows {
             serialize_keyed_row(kr, &mut buf);
@@ -79,7 +78,8 @@ impl ExternalSort {
 
     /// Sort all rows (merging spilled runs if any) and return the ordered output rows.
     pub fn finish(mut self) -> Result<Vec<Vec<ScalarValue>>> {
-        self.rows.sort_unstable_by(|a, b| a.sort_key.cmp(&b.sort_key));
+        self.rows
+            .sort_unstable_by(|a, b| a.sort_key.cmp(&b.sort_key));
         if self.spilled_runs.is_empty() {
             let out = core::mem::take(&mut self.rows)
                 .into_iter()
@@ -179,12 +179,20 @@ pub struct BoundedTopK {
     seq: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct TopKEntry {
     sort_key: Vec<u8>,
     seq: u64,
     row: Vec<ScalarValue>,
 }
+
+impl PartialEq for TopKEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.sort_key == other.sort_key && self.seq == other.seq
+    }
+}
+
+impl Eq for TopKEntry {}
 
 impl PartialOrd for TopKEntry {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -221,11 +229,11 @@ impl BoundedTopK {
         self.seq += 1;
         if self.heap.len() < self.cap {
             self.heap.push(TopKEntry { sort_key, seq, row });
-        } else if let Some(worst) = self.heap.peek() {
-            if sort_key < worst.sort_key {
-                self.heap.pop();
-                self.heap.push(TopKEntry { sort_key, seq, row });
-            }
+        } else if let Some(worst) = self.heap.peek()
+            && sort_key < worst.sort_key
+        {
+            self.heap.pop();
+            self.heap.push(TopKEntry { sort_key, seq, row });
         }
     }
 
@@ -239,5 +247,3 @@ impl BoundedTopK {
         items.into_iter().map(|e| e.row).collect()
     }
 }
-
-/// Hash wrapper for group/join keys obeying `ScalarValue::total_cmp`.

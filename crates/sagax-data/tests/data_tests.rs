@@ -44,7 +44,10 @@ fn validity_bitmap_and_selection_compaction() {
             .push_scalar(&ScalarValue::Int64(i * 10), &mut arena)
             .unwrap();
         chunk.columns[1]
-            .push_scalar(&ScalarValue::String(format!("long_string_value_{i}")), &mut arena)
+            .push_scalar(
+                &ScalarValue::String(format!("long_string_value_{i}")),
+                &mut arena,
+            )
             .unwrap();
     }
     chunk.row_count = 5;
@@ -101,7 +104,10 @@ fn dfv_tagged_layout_staged_decode_equals_column_batch() {
     .unwrap();
     LayoutEncoder::encode_row(
         &spec,
-        &[ScalarValue::String("bob".to_owned()), ScalarValue::Int64(99)],
+        &[
+            ScalarValue::String("bob".to_owned()),
+            ScalarValue::Int64(99),
+        ],
         &mut row1,
     )
     .unwrap();

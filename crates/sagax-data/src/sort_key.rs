@@ -53,7 +53,7 @@ fn encode_non_null(val: &ScalarValue, out: &mut Vec<u8>) {
         ScalarValue::List(items) => {
             for item in items {
                 out.push(0x01);
-                Self::encode_one(item, SortDir::Asc, NullOrder::NullsFirst, out);
+                SortKeyEncoder::encode_one(item, SortDir::Asc, NullOrder::NullsFirst, out);
             }
             out.push(0x00);
         }
@@ -70,7 +70,11 @@ fn encode_f64_sortable(f: f64) -> u64 {
     if f.is_nan() {
         return u64::MAX;
     }
-    let mut bits = if f == 0.0 { 0.0f64.to_bits() } else { f.to_bits() };
+    let mut bits = if f == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        f.to_bits()
+    };
     if (bits >> 63) == 1 {
         bits = !bits;
     } else {

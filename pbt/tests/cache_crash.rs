@@ -5,12 +5,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ephyra::{Config, Source, check};
+use ephyra::{Config, Source};
 use sagax::{
     CacheConfig, CollectionId, Engine, FieldId, FileOps, OsFileOps, PlanNode, Result,
     StandardDialect,
 };
-use sagax_pbt::sample_catalog;
+use sagax_pbt::{check_source, sample_catalog};
 
 struct CrashInjectFileOps {
     inner: OsFileOps,
@@ -49,7 +49,7 @@ impl FileOps for CrashInjectFileOps {
 
 #[test]
 fn prop_cache_crash_never_loads_corrupt_record() {
-    check(&Config::default().tests(12), |g: &mut Source| {
+    check_source(&Config::default().tests(12), |g: &mut Source| {
         let dir = std::env::temp_dir().join(format!(
             "sagax_pbt_crash_{}_{}",
             std::process::id(),

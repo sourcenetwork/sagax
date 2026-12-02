@@ -3,13 +3,14 @@
 
 use std::sync::Arc;
 
-use ephyra::{Config, Source, check};
+use ephyra::{Config, Source};
 use sagax::{
     CappedLedger, ExecutionKnobs, Ledger, MemoryRowSink, MemorySpillStore, NativeHooks,
     PipelineDriver, PlanLowerer, ReferenceEvaluator, SimdTable, StandardDialect,
 };
 use sagax_pbt::{
-    SampleHost, borrow_params, drive_row_pages, gen_filter_plan, gen_rows, sample_catalog,
+    SampleHost, borrow_params, check_source, drive_row_pages, gen_filter_plan, gen_rows,
+    sample_catalog,
 };
 
 #[test]
@@ -17,7 +18,7 @@ fn prop_driver_page_cut_budget_and_cancel_safety() {
     let cat = sample_catalog(1);
     let dialect = Arc::new(StandardDialect::new());
 
-    check(&Config::default().tests(100), |g: &mut Source| {
+    check_source(&Config::default().tests(100), |g: &mut Source| {
         let rows = gen_rows(g, 24);
         let host = SampleHost::new(rows);
         let (plan, params) = gen_filter_plan(g);
@@ -25,9 +26,7 @@ fn prop_driver_page_cut_budget_and_cancel_safety() {
         let expected = ReferenceEvaluator::new(&*dialect, &host)
             .eval(&plan, &p_refs, None)
             .map_err(|e| e.to_string())?;
-        let prog = Arc::new(
-            PlanLowerer::lower(&plan, &cat, &*dialect).map_err(|e| e.to_string())?,
-        );
+        let prog = Arc::new(PlanLowerer::lower(&plan, &cat, &*dialect).map_err(|e| e.to_string())?);
 
         let page_cut = g.int(1usize..=12);
         let budget = g.int(1usize..=7);

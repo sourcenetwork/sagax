@@ -1,20 +1,20 @@
 // Expected behaviour: master plan 2.6 & 6.1 (written .sgax segment records decode back
 // identically; a single-edit mangled record never passes its digest check).
 
-use ephyra::{Config, Source, check};
+use ephyra::{Config, Source};
+use sagax::cache::{SegmentHeader, SegmentRecord};
 use sagax::{
     CollectionId, DataType, Digest32, FieldId, PlanKey, PlanNode, PlanSpec, SGAX_FORMAT_VERSION,
     StandardDialect, encode_plan,
 };
-use sagax_cache::{SegmentHeader, SegmentRecord};
-use sagax_pbt::{mangle, sample_catalog};
+use sagax_pbt::{check_source, mangle, sample_catalog};
 
 #[test]
 fn prop_sgax_file_record_roundtrip_and_tamper_rejection() {
     let cat = sample_catalog(1);
     let dialect = StandardDialect::new();
 
-    check(&Config::default().tests(120), |g: &mut Source| {
+    check_source(&Config::default().tests(120), |g: &mut Source| {
         let seg_id = g.int(1u64..=1000);
         let offset = g.int(4096u64..=65536);
         let use_mac = g.bool();
@@ -48,7 +48,13 @@ fn prop_sgax_file_record_roundtrip_and_tamper_rejection() {
         let mut plan_bytes = Vec::new();
         encode_plan(&plan, &mut plan_bytes).map_err(|e| e.to_string())?;
         let mut key_bytes = Vec::new();
-        PlanKey::write_into(&mut key_bytes, 1, Digest32::ZERO, Digest32::ZERO, &plan_bytes);
+        PlanKey::write_into(
+            &mut key_bytes,
+            1,
+            Digest32::ZERO,
+            Digest32::ZERO,
+            &plan_bytes,
+        );
         let prog = sagax::PlanLowerer::lower(&plan, &cat, &dialect).map_err(|e| e.to_string())?;
         let mut bc = Vec::new();
         prog.encode(&mut bc).map_err(|e| e.to_string())?;
@@ -64,14 +70,9 @@ fn prop_sgax_file_record_roundtrip_and_tamper_rejection() {
         let encoded = rec
             .encode(mac_key.as_ref(), enc_key.as_ref())
             .map_err(|e| e.to_string())?;
-        let decoded = SegmentRecord::decode_at(
-            &encoded,
-            seg_id,
-            offset,
-            mac_key.as_ref(),
-            enc_key.as_ref(),
-        )
-        .map_err(|e| e.to_string())?;
+        let decoded =
+            SegmentRecord::decode_at(&encoded, seg_id, offset, mac_key.as_ref(), enc_key.as_ref())
+                .map_err(|e| e.to_string())?;
 
         if decoded.plan_bytes != plan_bytes || decoded.bytecode_bytes != bc {
             return Err("record payload mismatch".to_owned());

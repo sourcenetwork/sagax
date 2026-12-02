@@ -8,6 +8,7 @@ use sagax_plan::SetOpKind;
 
 use super::{HashableKey, row_approx_bytes};
 
+/// Built-once hash join table storing contiguous rows with a 1-byte fingerprint tag per slot.
 pub struct HashJoinTable {
     rows: Vec<Vec<ScalarValue>>,
     keys: Vec<HashableKey>,
@@ -106,12 +107,15 @@ fn hash_key_slice(hk: &HashableKey) -> u64 {
     core::hash::Hasher::finish(&h)
 }
 
+/// Keyed entry list `(encoded_sort_key, row)` held per parent key during nested joins.
+pub type SortedNestEntries = RapidHashMap<HashableKey, Vec<(Vec<u8>, Vec<ScalarValue>)>>;
+
 /// Nested join child collector grouped by parent join key.
 pub struct NestJoinState {
     /// Collected child rows per key.
     pub children: RapidHashMap<HashableKey, Vec<Vec<ScalarValue>>>,
     /// Optional child sort keys `(dir, nulls)` + pre-encoded key bytes.
-    pub sorted_entries: RapidHashMap<HashableKey, Vec<(Vec<u8>, Vec<ScalarValue>)>>,
+    pub sorted_entries: SortedNestEntries,
     /// Optional per-parent limit.
     pub child_limit: Option<usize>,
 }
@@ -183,7 +187,12 @@ impl DistinctState {
         let key = if self.key_cols.is_empty() {
             HashableKey(row.clone())
         } else {
-            HashableKey(self.key_cols.iter().map(|&c| row[c as usize].clone()).collect())
+            HashableKey(
+                self.key_cols
+                    .iter()
+                    .map(|&c| row[c as usize].clone())
+                    .collect(),
+            )
         };
         if self.seen.insert(key) {
             self.rows.push(row);
@@ -320,4 +329,3 @@ impl RankFusionState {
         merged.into_iter().map(|(_, r)| r).collect()
     }
 }
-

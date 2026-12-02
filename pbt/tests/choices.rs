@@ -3,26 +3,27 @@
 
 use std::sync::Arc;
 
-use ephyra::{Config, Source, check};
+use ephyra::{Config, Source};
 use sagax::{
     CappedLedger, ExecutionKnobs, MemoryRowSink, MemorySpillStore, NativeHooks, PipelineDriver,
     PlanLowerer, SelectionMode, SimdTable, StandardDialect,
 };
-use sagax_pbt::{SampleHost, borrow_params, drive_row_pages, gen_filter_plan, gen_rows, sample_catalog};
+use sagax_pbt::{
+    SampleHost, borrow_params, check_source, drive_row_pages, gen_filter_plan, gen_rows,
+    sample_catalog,
+};
 
 #[test]
 fn prop_choices_do_not_affect_results() {
     let cat = sample_catalog(1);
     let dialect = Arc::new(StandardDialect::new());
 
-    check(&Config::default().tests(80), |g: &mut Source| {
+    check_source(&Config::default().tests(80), |g: &mut Source| {
         let rows = gen_rows(g, 40);
         let host = SampleHost::new(rows);
         let (plan, params) = gen_filter_plan(g);
         let p_refs = borrow_params(&params);
-        let prog = Arc::new(
-            PlanLowerer::lower(&plan, &cat, &*dialect).map_err(|e| e.to_string())?,
-        );
+        let prog = Arc::new(PlanLowerer::lower(&plan, &cat, &*dialect).map_err(|e| e.to_string())?);
 
         let knobs_a = ExecutionKnobs {
             chunk_cap: *g.pick(&[2usize, 7, 16, 1024]),

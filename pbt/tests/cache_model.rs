@@ -3,15 +3,15 @@
 
 use std::sync::Arc;
 
-use ephyra::{Config, Source, check};
+use ephyra::{Config, Source};
 use sagax::{
     BinaryOp, CacheConfig, CollectionId, DataType, Engine, Expr, FieldId, PlanNode, StandardDialect,
 };
-use sagax_pbt::sample_catalog;
+use sagax_pbt::{check_source, sample_catalog};
 
 #[test]
 fn prop_cache_model_bounds_and_reopen() {
-    check(&Config::default().tests(15), |g: &mut Source| {
+    check_source(&Config::default().tests(15), |g: &mut Source| {
         let dir = std::env::temp_dir().join(format!(
             "sagax_pbt_model_{}_{}",
             std::process::id(),

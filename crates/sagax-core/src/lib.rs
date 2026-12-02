@@ -17,8 +17,8 @@ pub use plugs::{
     UnlimitedLedger, std_func,
 };
 pub use types::{
-    AggregateKind, CollectionId, CostClass, DataType, Digest32, FieldId, HostStepId, IndexId,
-    JsonValue, NullOrder, ParamValue, ScalarValue, SimdTier, SortDir, SourceId, FuncId,
+    AggregateKind, CollectionId, CostClass, DataType, Digest32, FieldId, FuncId, HostStepId,
+    IndexId, JsonValue, NullOrder, ParamValue, ScalarValue, SimdTier, SortDir, SourceId,
 };
 
 /// Bytecode format version encoded into every plan key and `.sgax` record.

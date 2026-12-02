@@ -28,12 +28,8 @@ pub struct HelperTable {
     pub hash_string_view: extern "C" fn(acc: u64, view: *const StringView) -> u64,
     /// Decode an unsigned LEB128 varint from `buf[pos..len]`, storing value and advancing `*pos`.
     /// Returns `0` on ok, `1` to fall back to host decoder.
-    pub read_uvarint: extern "C" fn(
-        buf: *const u8,
-        len: usize,
-        pos: *mut usize,
-        out_val: *mut u64,
-    ) -> i32,
+    pub read_uvarint:
+        extern "C" fn(buf: *const u8, len: usize, pos: *mut usize, out_val: *mut u64) -> i32,
 }
 
 impl Default for HelperTable {
@@ -132,16 +128,14 @@ extern "C" fn helper_hash_string_view(acc: u64, view: *const StringView) -> u64 
         }
         let bytes = unsafe { (*view).as_bytes() };
         let mut h = acc ^ (bytes.len() as u64);
-        for chunk in bytes.chunks_exact(8) {
-            let v = u64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]);
+        let (chunks, tail_slice) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let v = u64::from_le_bytes(*chunk);
             h = helper_hash_mix_u64(h, v);
         }
-        let rem = bytes.len() % 8;
-        if rem > 0 {
+        if !tail_slice.is_empty() {
             let mut tail = [0u8; 8];
-            tail[..rem].copy_from_slice(&bytes[bytes.len() - rem..]);
+            tail[..tail_slice.len()].copy_from_slice(tail_slice);
             h = helper_hash_mix_u64(h, u64::from_le_bytes(tail));
         }
         h

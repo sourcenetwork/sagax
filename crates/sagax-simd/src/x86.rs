@@ -581,10 +581,10 @@ unsafe fn add_i64_avx512(a: &[i64], b: &[i64], out: &mut [i64]) {
     let mut i = 0;
     while i + 8 <= n {
         unsafe {
-            let va = _mm512_loadu_si512(a.as_ptr().add(i).cast::<i32>());
-            let vb = _mm512_loadu_si512(b.as_ptr().add(i).cast::<i32>());
+            let va = _mm512_loadu_si512(a.as_ptr().add(i).cast::<__m512i>());
+            let vb = _mm512_loadu_si512(b.as_ptr().add(i).cast::<__m512i>());
             _mm512_storeu_si512(
-                out.as_mut_ptr().add(i).cast::<i32>(),
+                out.as_mut_ptr().add(i).cast::<__m512i>(),
                 _mm512_add_epi64(va, vb),
             );
         }
@@ -599,10 +599,10 @@ unsafe fn sub_i64_avx512(a: &[i64], b: &[i64], out: &mut [i64]) {
     let mut i = 0;
     while i + 8 <= n {
         unsafe {
-            let va = _mm512_loadu_si512(a.as_ptr().add(i).cast::<i32>());
-            let vb = _mm512_loadu_si512(b.as_ptr().add(i).cast::<i32>());
+            let va = _mm512_loadu_si512(a.as_ptr().add(i).cast::<__m512i>());
+            let vb = _mm512_loadu_si512(b.as_ptr().add(i).cast::<__m512i>());
             _mm512_storeu_si512(
-                out.as_mut_ptr().add(i).cast::<i32>(),
+                out.as_mut_ptr().add(i).cast::<__m512i>(),
                 _mm512_sub_epi64(va, vb),
             );
         }
@@ -671,7 +671,7 @@ unsafe fn filter_i64_param_bitmap_avx512(
     let mut i = 0usize;
     while i + 8 <= n && (i / 64) < out_words.len() {
         let mask: u8 = unsafe {
-            let v = _mm512_loadu_si512(vals.as_ptr().add(i).cast::<i32>());
+            let v = _mm512_loadu_si512(vals.as_ptr().add(i).cast::<__m512i>());
             match op {
                 CmpKind::Eq => _mm512_cmpeq_epi64_mask(v, vp),
                 CmpKind::Ne => _mm512_cmpneq_epi64_mask(v, vp),
@@ -711,13 +711,13 @@ unsafe fn sum_i64_avx512(vals: &[i64]) -> i64 {
     let mut acc = _mm512_setzero_si512();
     while i + 8 <= n {
         unsafe {
-            let v = _mm512_loadu_si512(vals.as_ptr().add(i).cast::<i32>());
+            let v = _mm512_loadu_si512(vals.as_ptr().add(i).cast::<__m512i>());
             acc = _mm512_add_epi64(acc, v);
         }
         i += 8;
     }
     let mut tmp = [0i64; 8];
-    unsafe { _mm512_storeu_si512(tmp.as_mut_ptr().cast::<i32>(), acc) };
+    unsafe { _mm512_storeu_si512(tmp.as_mut_ptr().cast::<__m512i>(), acc) };
     tmp.into_iter()
         .fold(0i64, i64::wrapping_add)
         .wrapping_add(scalar::sum_i64(&vals[i..n]))

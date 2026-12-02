@@ -4,10 +4,13 @@ use sagax_core::{DataType, NullOrder, Result, SagaxError, ScalarValue, SortDir};
 use sagax_data::{ChunkArena, DataChunk, SelectionVector};
 use sagax_plan::{JoinKind, SinkMode, UnnestMode};
 
-use super::{BlockingSinkState, PipeStageWait, PipelineDriver, RowSink, SinkStatus, Step};
+use super::{
+    BlockingSinkState, HostStepRequest, KeysRequest, PipeStageWait, PipelineDriver, RowSink,
+    SinkStatus, Step,
+};
 use crate::blocking::{HashableKey, encode_composite_sort_key};
 use crate::bytecode::{PipelineSink, StageOp};
-use crate::interpreter::{eval_expr_chunk, eval_expr_into_arena, eval_filter_stage};
+use crate::interpreter::{eval_expr_chunk_in_arena, eval_expr_into_arena, eval_filter_stage};
 
 impl PipelineDriver {
     pub(super) fn run_chunk_through_stages(
@@ -119,7 +122,6 @@ impl PipelineDriver {
                         left_key_col,
                         kind,
                         stage_idx: idx,
-                        remaining_stages: idx + 1 < stage_len,
                     };
                     self.state.stats.steps_requested += 1;
                     return Ok(Some(Step::NeedKeys(KeysRequest {
@@ -137,14 +139,17 @@ impl PipelineDriver {
                     kind,
                 } => {
                     let rows_in = chunk.active_len();
+                    let mut eval_arena = ChunkArena::default();
                     let mut eval_keys = Vec::with_capacity(left_keys.len());
                     for lk in &left_keys {
-                        eval_keys.push(eval_expr_chunk(
+                        eval_keys.push(eval_expr_chunk_in_arena(
                             lk,
                             &chunk,
                             &self.params,
                             &*self.dialect,
                             &self.simd,
+                            &mut eval_arena,
+                            false,
                         )?);
                     }
                     let lrows = chunk_to_rows(&chunk);
@@ -156,9 +161,11 @@ impl PipelineDriver {
                     let mut out_rows = Vec::new();
                     let mut hits = 0usize;
                     let mut misses = 0usize;
-                    let table = self.join_tables[table_id as usize].as_ref().ok_or_else(|| {
-                        SagaxError::Execution("missing HashJoin build table".to_owned())
-                    })?;
+                    let table = self.join_tables[table_id as usize]
+                        .as_ref()
+                        .ok_or_else(|| {
+                            SagaxError::Execution("missing HashJoin build table".to_owned())
+                        })?;
 
                     for (pos, lrow) in lrows.into_iter().enumerate() {
                         let phys = chunk.selection.get(pos) as usize;
@@ -179,17 +186,16 @@ impl PipelineDriver {
                                     .chain(right_schema.iter().cloned())
                                     .collect();
                                 let tmp_chunk = rows_to_chunk(&[combined.clone()], &tmp_schema)?;
-                                let fv = eval_expr_chunk(
+                                let fv = eval_expr_chunk_in_arena(
                                     on,
                                     &tmp_chunk,
                                     &self.params,
                                     &*self.dialect,
                                     &self.simd,
+                                    &mut eval_arena,
+                                    false,
                                 )?;
-                                if !matches!(
-                                    unsafe { fv.get_scalar(0) },
-                                    ScalarValue::Bool(true)
-                                ) {
+                                if !matches!(unsafe { fv.get_scalar(0) }, ScalarValue::Bool(true)) {
                                     continue;
                                 }
                             }
@@ -382,14 +388,17 @@ impl PipelineDriver {
                 Ok(None)
             }
             PipelineSink::Sort { keys, .. } => {
+                let mut eval_arena = ChunkArena::default();
                 let mut key_cols = Vec::with_capacity(keys.len());
                 for k in &keys {
-                    key_cols.push(eval_expr_chunk(
+                    key_cols.push(eval_expr_chunk_in_arena(
                         &k.expr,
                         chunk,
                         &self.params,
                         &*self.dialect,
                         &self.simd,
+                        &mut eval_arena,
+                        false,
                     )?);
                 }
                 let rows = chunk_to_rows(chunk);
@@ -409,14 +418,17 @@ impl PipelineDriver {
                 Ok(None)
             }
             PipelineSink::TopK { keys, .. } => {
+                let mut eval_arena = ChunkArena::default();
                 let mut key_cols = Vec::with_capacity(keys.len());
                 for k in &keys {
-                    key_cols.push(eval_expr_chunk(
+                    key_cols.push(eval_expr_chunk_in_arena(
                         &k.expr,
                         chunk,
                         &self.params,
                         &*self.dialect,
                         &self.simd,
+                        &mut eval_arena,
+                        false,
                     )?);
                 }
                 let rows = chunk_to_rows(chunk);
@@ -441,14 +453,17 @@ impl PipelineDriver {
                 keep_group_members,
                 ..
             } => {
+                let mut eval_arena = ChunkArena::default();
                 let mut gcols = Vec::with_capacity(group_by.len());
                 for g in &group_by {
-                    gcols.push(eval_expr_chunk(
+                    gcols.push(eval_expr_chunk_in_arena(
                         g,
                         chunk,
                         &self.params,
                         &*self.dialect,
                         &self.simd,
+                        &mut eval_arena,
+                        false,
                     )?);
                 }
                 let mut acols = Vec::with_capacity(aggs.len());
@@ -457,14 +472,30 @@ impl PipelineDriver {
                         .expr
                         .as_ref()
                         .map(|e| {
-                            eval_expr_chunk(e, chunk, &self.params, &*self.dialect, &self.simd)
+                            eval_expr_chunk_in_arena(
+                                e,
+                                chunk,
+                                &self.params,
+                                &*self.dialect,
+                                &self.simd,
+                                &mut eval_arena,
+                                false,
+                            )
                         })
                         .transpose()?;
                     let filt_col = agg
                         .filter
                         .as_ref()
                         .map(|f| {
-                            eval_expr_chunk(f, chunk, &self.params, &*self.dialect, &self.simd)
+                            eval_expr_chunk_in_arena(
+                                f,
+                                chunk,
+                                &self.params,
+                                &*self.dialect,
+                                &self.simd,
+                                &mut eval_arena,
+                                false,
+                            )
                         })
                         .transpose()?;
                     acols.push((expr_col, filt_col));
@@ -502,14 +533,17 @@ impl PipelineDriver {
                 Ok(None)
             }
             PipelineSink::HashJoinBuild { right_keys, .. } => {
+                let mut eval_arena = ChunkArena::default();
                 let mut kcols = Vec::with_capacity(right_keys.len());
                 for rk in &right_keys {
-                    kcols.push(eval_expr_chunk(
+                    kcols.push(eval_expr_chunk_in_arena(
                         rk,
                         chunk,
                         &self.params,
                         &*self.dialect,
                         &self.simd,
+                        &mut eval_arena,
+                        false,
                     )?);
                 }
                 let rows = chunk_to_rows(chunk);
@@ -531,17 +565,28 @@ impl PipelineDriver {
                 child_sort,
                 ..
             } => {
-                let kcol = eval_expr_chunk(
+                let mut eval_arena = ChunkArena::default();
+                let kcol = eval_expr_chunk_in_arena(
                     &child_key,
                     chunk,
                     &self.params,
                     &*self.dialect,
                     &self.simd,
+                    &mut eval_arena,
+                    false,
                 )?;
                 let mut scols = Vec::with_capacity(child_sort.len());
                 for sk in &child_sort {
                     scols.push((
-                        eval_expr_chunk(&sk.expr, chunk, &self.params, &*self.dialect, &self.simd)?,
+                        eval_expr_chunk_in_arena(
+                            &sk.expr,
+                            chunk,
+                            &self.params,
+                            &*self.dialect,
+                            &self.simd,
+                            &mut eval_arena,
+                            false,
+                        )?,
                         sk.dir,
                         sk.nulls,
                     ));
@@ -570,12 +615,15 @@ impl PipelineDriver {
                 buf_id,
                 parent_key,
             } => {
-                let pcol = eval_expr_chunk(
+                let mut eval_arena = ChunkArena::default();
+                let pcol = eval_expr_chunk_in_arena(
                     &parent_key,
                     chunk,
                     &self.params,
                     &*self.dialect,
                     &self.simd,
+                    &mut eval_arena,
+                    false,
                 )?;
                 let rows = chunk_to_rows(chunk);
                 let state = self.nest_states[nest_id as usize].as_ref().ok_or_else(|| {
@@ -593,9 +641,8 @@ impl PipelineDriver {
                             .cloned()
                             .unwrap_or_default()
                     };
-                    let list = ScalarValue::List(
-                        children.into_iter().map(ScalarValue::List).collect(),
-                    );
+                    let list =
+                        ScalarValue::List(children.into_iter().map(ScalarValue::List).collect());
                     prow.push(list);
                     self.buffers[buf_id as usize].push(prow);
                 }
@@ -611,7 +658,9 @@ impl PipelineDriver {
                 }
                 Ok(None)
             }
-            PipelineSink::SetOpSide { set_id, is_left, .. } => {
+            PipelineSink::SetOpSide {
+                set_id, is_left, ..
+            } => {
                 let rows = chunk_to_rows(chunk);
                 let Some(st) = &mut self.set_states[set_id as usize] else {
                     return Err(SagaxError::Execution("missing SetOpState".to_owned()));
@@ -671,7 +720,8 @@ pub(super) fn fill_meta_cols(
     chunk.columns[base_col].clear();
     for entry in entries {
         let doc_id = entry.doc_id.unwrap_or(&[]);
-        chunk.columns[base_col].push_scalar(&ScalarValue::Bytes(doc_id.to_vec()), &mut chunk.arena)?;
+        chunk.columns[base_col]
+            .push_scalar(&ScalarValue::Bytes(doc_id.to_vec()), &mut chunk.arena)?;
     }
     Ok(())
 }
@@ -688,7 +738,7 @@ pub(super) fn rows_to_chunk(rows: &[Vec<ScalarValue>], schema: &[DataType]) -> R
     Ok(chunk)
 }
 
-fn chunk_to_rows(chunk: &DataChunk) -> Vec<Vec<ScalarValue>> {
+pub(super) fn chunk_to_rows(chunk: &DataChunk) -> Vec<Vec<ScalarValue>> {
     let mut rows = Vec::with_capacity(chunk.selection.len());
     for pos in 0..chunk.selection.len() {
         let phys = chunk.selection.get(pos) as usize;

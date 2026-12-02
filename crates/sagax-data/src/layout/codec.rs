@@ -1,10 +1,11 @@
 //! Row layout encoder and stream helpers.
 
-use sagax_core::{DataType, FieldId, JsonValue, Result, SagaxError, ScalarValue};
+use sagax_core::{FieldId, JsonValue, Result, SagaxError, ScalarValue};
 
-use crate::bitmap::SelectionVector;
-use crate::vector::{ColumnData, ColumnVector, DataChunk};
 use super::{FieldEncoding, LayoutEncoding, LayoutSpec, encoding_tag};
+use crate::bitmap::SelectionVector;
+use crate::string_view::StringView;
+use crate::vector::{ColumnData, ColumnVector, DataChunk};
 
 pub(super) fn read_byte(raw: &[u8], pos: &mut usize) -> Result<u8> {
     let b = *raw
@@ -77,7 +78,9 @@ pub(super) fn read_field_slice_from_stream<'a>(
             let _ = read_uvarint(raw, pos)?;
             Ok(&raw[start..*pos])
         }
-        FieldEncoding::LengthPrefixedString | FieldEncoding::LengthPrefixedBytes | FieldEncoding::JsonBytes => {
+        FieldEncoding::LengthPrefixedString
+        | FieldEncoding::LengthPrefixedBytes
+        | FieldEncoding::JsonBytes => {
             let len = read_uvarint(raw, pos)? as usize;
             let body_start = *pos;
             let end = body_start
@@ -221,10 +224,13 @@ pub(super) fn decode_field_value_raw(
             if dim == *vdim =>
         {
             if payload.len() != (dim as usize) * 4 {
-                return Err(SagaxError::Layout("invalid FixedVector byte len".to_owned()));
+                return Err(SagaxError::Layout(
+                    "invalid FixedVector byte len".to_owned(),
+                ));
             }
-            for chunk in payload.chunks_exact(4) {
-                data.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            let (chunks, _) = payload.as_chunks::<4>();
+            for chunk in chunks {
+                data.push(f32::from_le_bytes(*chunk));
             }
             col.validity.push(true);
         }

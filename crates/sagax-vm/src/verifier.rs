@@ -287,7 +287,9 @@ fn verify_pipeline(
             }
             let tid = *table_id as usize;
             if tid >= table_ready.len() {
-                return Err(SagaxError::BytecodeVerify("table_id out of range".to_owned()));
+                return Err(SagaxError::BytecodeVerify(
+                    "table_id out of range".to_owned(),
+                ));
             }
             table_ready[tid] = true;
         }
@@ -306,7 +308,9 @@ fn verify_pipeline(
             }
             let nid = *nest_id as usize;
             if nid >= nest_ready.len() {
-                return Err(SagaxError::BytecodeVerify("nest_id out of range".to_owned()));
+                return Err(SagaxError::BytecodeVerify(
+                    "nest_id out of range".to_owned(),
+                ));
             }
             nest_ready[nid] = true;
         }
@@ -441,7 +445,9 @@ fn verify_expr(expr: &ExprCode, schema: &[DataType], params: &[DataType]) -> Res
                 }
             }
             RegInst::LoadNull { dst, .. } => check_reg(*dst, expr.num_regs)?,
-            RegInst::FusedColCmpParam { dst, col, param, .. } => {
+            RegInst::FusedColCmpParam {
+                dst, col, param, ..
+            } => {
                 check_reg(*dst, expr.num_regs)?;
                 if (*col as usize) >= schema.len() || (*param as usize) >= params.len() {
                     return Err(SagaxError::BytecodeVerify(
@@ -524,7 +530,11 @@ fn verify_expr(expr: &ExprCode, schema: &[DataType], params: &[DataType]) -> Res
                     check_reg(*t, expr.num_regs)?;
                 }
             }
-            RegInst::JsonHasKey { dst, src, key_param } => {
+            RegInst::JsonHasKey {
+                dst,
+                src,
+                key_param,
+            } => {
                 check_reg(*dst, expr.num_regs)?;
                 check_reg(*src, expr.num_regs)?;
                 if (*key_param as usize) >= params.len() {

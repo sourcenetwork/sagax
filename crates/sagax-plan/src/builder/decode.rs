@@ -1,14 +1,14 @@
 //! Canonical plan binary decoder.
 
 use sagax_core::{
-    AggregateKind, CollectionId, DataType, FieldId, FuncId, HostStepId, IndexId, NullOrder,
-    Result, SagaxError, SortDir, SourceId,
+    AggregateKind, CollectionId, DataType, FieldId, FuncId, HostStepId, IndexId, NullOrder, Result,
+    SagaxError, SortDir, SourceId,
 };
 
-use super::{PLAN_FORMAT_VERSION, PLAN_MAGIC, MAX_NESTING_DEPTH};
+use super::{MAX_NESTING_DEPTH, PLAN_FORMAT_VERSION, PLAN_MAGIC, PlanBuilder};
 use crate::ir::{
-    AggSpec, BinaryOp, DistanceMetric, Expr, JoinKind, ListPredKind, PlanNode, PlanSpec,
-    SetOpKind, SinkMode, SortKeySpec, TimeUnit, UnaryOp, UnnestMode,
+    AggSpec, BinaryOp, DistanceMetric, Expr, JoinKind, ListPredKind, PlanNode, PlanSpec, SetOpKind,
+    SinkMode, SortKeySpec, TimeUnit, UnaryOp, UnnestMode,
 };
 
 /// Encode a complete [`PlanSpec`] into `out` in canonical binary form.
@@ -39,6 +39,12 @@ pub fn decode_plan(bytes: &[u8]) -> Result<PlanSpec> {
     let root = read_node(&mut cur, 0)?;
     if !cur.is_empty() {
         return Err(SagaxError::InvalidPlan(format!(
+            "trailing {} bytes after canonical plan",
+            cur.remaining()
+        )));
+    }
+    Ok(PlanSpec { param_types, root })
+}
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -125,7 +131,9 @@ fn read_data_type(cur: &mut Reader<'_>, depth: usize) -> Result<DataType> {
         7 => Ok(DataType::Json),
         8 => Ok(DataType::List(Box::new(read_data_type(cur, depth + 1)?))),
         9 => Ok(DataType::FixedVector(cur.read_u32()?)),
-        tag => Err(SagaxError::InvalidPlan(format!("unknown DataType tag {tag}"))),
+        tag => Err(SagaxError::InvalidPlan(format!(
+            "unknown DataType tag {tag}"
+        ))),
     }
 }
 
@@ -585,6 +593,8 @@ fn read_node(cur: &mut Reader<'_>, depth: usize) -> Result<PlanNode> {
             };
             Ok(PlanNode::Sink { input, mode })
         }
-        tag => Err(SagaxError::InvalidPlan(format!("unknown PlanNode tag {tag}"))),
+        tag => Err(SagaxError::InvalidPlan(format!(
+            "unknown PlanNode tag {tag}"
+        ))),
     }
 }

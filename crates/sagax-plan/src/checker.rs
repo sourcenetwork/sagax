@@ -216,7 +216,8 @@ fn check_node(
             keep_group_members,
         } => {
             let in_schema = check_node(input, params, catalog, dialect)?;
-            let mut out = Vec::with_capacity(group_by.len() + aggs.len() + usize::from(*keep_group_members));
+            let mut out =
+                Vec::with_capacity(group_by.len() + aggs.len() + usize::from(*keep_group_members));
             for g in group_by {
                 out.push(check_expr(g, &in_schema, params, dialect)?);
             }
@@ -478,10 +479,7 @@ fn expect_param_int(params: &[DataType], slot: u16, label: &str) -> Result<()> {
 }
 
 fn types_comparable(a: &DataType, b: &DataType) -> bool {
-    a == b
-        || *a == DataType::Null
-        || *b == DataType::Null
-        || (a.is_numeric() && b.is_numeric())
+    a == b || *a == DataType::Null || *b == DataType::Null || (a.is_numeric() && b.is_numeric())
 }
 
 fn check_expr(
@@ -722,7 +720,12 @@ fn check_expr(
         Expr::TupleCmp { op, left, right } => {
             if !matches!(
                 op,
-                BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+                BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
             ) {
                 return Err(SagaxError::TypeCheck(
                     "TupleCmp only supports comparison operators".to_owned(),

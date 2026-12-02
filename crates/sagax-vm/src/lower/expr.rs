@@ -120,7 +120,12 @@ impl<'a> ExprCompiler<'a> {
                     if let (Expr::Column(c), Expr::Param(p)) = (left.as_ref(), right.as_ref()) {
                         let cty = &self.schema[*c as usize];
                         let pty = &self.params[*p as usize];
-                        if cty == pty && matches!(cty, DataType::Int64 | DataType::Float64 | DataType::Timestamp) {
+                        if cty == pty
+                            && matches!(
+                                cty,
+                                DataType::Int64 | DataType::Float64 | DataType::Timestamp
+                            )
+                        {
                             let dst = self.alloc_reg(DataType::Bool);
                             self.insts.push(RegInst::FusedColCmpParam {
                                 dst,
@@ -134,7 +139,12 @@ impl<'a> ExprCompiler<'a> {
                     if let (Expr::Param(p), Expr::Column(c)) = (left.as_ref(), right.as_ref()) {
                         let cty = &self.schema[*c as usize];
                         let pty = &self.params[*p as usize];
-                        if cty == pty && matches!(cty, DataType::Int64 | DataType::Float64 | DataType::Timestamp) {
+                        if cty == pty
+                            && matches!(
+                                cty,
+                                DataType::Int64 | DataType::Float64 | DataType::Timestamp
+                            )
+                        {
                             let dst = self.alloc_reg(DataType::Bool);
                             self.insts.push(RegInst::FusedColCmpParam {
                                 dst,
@@ -145,17 +155,17 @@ impl<'a> ExprCompiler<'a> {
                             return Ok((dst, DataType::Bool));
                         }
                     }
-                    if let (Expr::Column(lc), Expr::Column(rc)) = (left.as_ref(), right.as_ref()) {
-                        if self.schema[*lc as usize] == self.schema[*rc as usize] {
-                            let dst = self.alloc_reg(DataType::Bool);
-                            self.insts.push(RegInst::FusedColCmpCol {
-                                dst,
-                                left_col: *lc,
-                                op: *op,
-                                right_col: *rc,
-                            });
-                            return Ok((dst, DataType::Bool));
-                        }
+                    if let (Expr::Column(lc), Expr::Column(rc)) = (left.as_ref(), right.as_ref())
+                        && self.schema[*lc as usize] == self.schema[*rc as usize]
+                    {
+                        let dst = self.alloc_reg(DataType::Bool);
+                        self.insts.push(RegInst::FusedColCmpCol {
+                            dst,
+                            left_col: *lc,
+                            op: *op,
+                            right_col: *rc,
+                        });
+                        return Ok((dst, DataType::Bool));
                     }
                 }
                 let (lr, lt) = self.compile(left)?;

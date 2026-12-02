@@ -18,50 +18,49 @@ impl<'a> ReferenceEvaluator<'a> {
             Expr::Column(c) => row.get(*c as usize).cloned().ok_or_else(|| {
                 SagaxError::Execution(format!("column {c} missing in row len {}", row.len()))
             }),
-            Expr::Param(p) => params.get(*p as usize).cloned().ok_or_else(|| {
-                SagaxError::Execution(format!("param {p} out of range"))
-            }),
+            Expr::Param(p) => params
+                .get(*p as usize)
+                .cloned()
+                .ok_or_else(|| SagaxError::Execution(format!("param {p} out of range"))),
             Expr::Null(_) => Ok(ScalarValue::Null),
-            Expr::Binary { op, left, right } => {
-                match op {
-                    BinaryOp::And => {
-                        let lv = self.eval_expr(left, row, params)?;
-                        if matches!(lv, ScalarValue::Bool(false)) {
-                            return Ok(ScalarValue::Bool(false));
-                        }
-                        let rv = self.eval_expr(right, row, params)?;
-                        match (lv, rv) {
-                            (ScalarValue::Bool(true), ScalarValue::Bool(true)) => {
-                                Ok(ScalarValue::Bool(true))
-                            }
-                            (_, ScalarValue::Bool(false)) => Ok(ScalarValue::Bool(false)),
-                            _ => Ok(ScalarValue::Null),
-                        }
+            Expr::Binary { op, left, right } => match op {
+                BinaryOp::And => {
+                    let lv = self.eval_expr(left, row, params)?;
+                    if matches!(lv, ScalarValue::Bool(false)) {
+                        return Ok(ScalarValue::Bool(false));
                     }
-                    BinaryOp::Or => {
-                        let lv = self.eval_expr(left, row, params)?;
-                        if matches!(lv, ScalarValue::Bool(true)) {
-                            return Ok(ScalarValue::Bool(true));
+                    let rv = self.eval_expr(right, row, params)?;
+                    match (lv, rv) {
+                        (ScalarValue::Bool(true), ScalarValue::Bool(true)) => {
+                            Ok(ScalarValue::Bool(true))
                         }
-                        let rv = self.eval_expr(right, row, params)?;
-                        match (lv, rv) {
-                            (ScalarValue::Bool(false), ScalarValue::Bool(false)) => {
-                                Ok(ScalarValue::Bool(false))
-                            }
-                            (_, ScalarValue::Bool(true)) => Ok(ScalarValue::Bool(true)),
-                            _ => Ok(ScalarValue::Null),
-                        }
-                    }
-                    _ => {
-                        let lv = self.eval_expr(left, row, params)?;
-                        let rv = self.eval_expr(right, row, params)?;
-                        if lv.is_null() || rv.is_null() {
-                            return Ok(ScalarValue::Null);
-                        }
-                        eval_binary_non_null(self.dialect, *op, &lv, &rv)
+                        (_, ScalarValue::Bool(false)) => Ok(ScalarValue::Bool(false)),
+                        _ => Ok(ScalarValue::Null),
                     }
                 }
-            }
+                BinaryOp::Or => {
+                    let lv = self.eval_expr(left, row, params)?;
+                    if matches!(lv, ScalarValue::Bool(true)) {
+                        return Ok(ScalarValue::Bool(true));
+                    }
+                    let rv = self.eval_expr(right, row, params)?;
+                    match (lv, rv) {
+                        (ScalarValue::Bool(false), ScalarValue::Bool(false)) => {
+                            Ok(ScalarValue::Bool(false))
+                        }
+                        (_, ScalarValue::Bool(true)) => Ok(ScalarValue::Bool(true)),
+                        _ => Ok(ScalarValue::Null),
+                    }
+                }
+                _ => {
+                    let lv = self.eval_expr(left, row, params)?;
+                    let rv = self.eval_expr(right, row, params)?;
+                    if lv.is_null() || rv.is_null() {
+                        return Ok(ScalarValue::Null);
+                    }
+                    eval_binary_non_null(self.dialect, *op, &lv, &rv)
+                }
+            },
             Expr::Unary { op, expr } => {
                 let v = self.eval_expr(expr, row, params)?;
                 match op {
@@ -278,7 +277,9 @@ impl<'a> ReferenceEvaluator<'a> {
                             TimeUnit::Day => 86_400_000_000_000,
                         };
                         let step = unit_ns.saturating_mul(w);
-                        Ok(ScalarValue::Timestamp(ns.div_euclid(step).saturating_mul(step)))
+                        Ok(ScalarValue::Timestamp(
+                            ns.div_euclid(step).saturating_mul(step),
+                        ))
                     }
                     other => Err(SagaxError::Execution(format!("TimeBucket on {other:?}"))),
                 }
@@ -295,9 +296,15 @@ pub fn eval_binary_non_null(
     rv: &ScalarValue,
 ) -> Result<ScalarValue> {
     match op {
-        BinaryOp::Eq => Ok(ScalarValue::Bool(dialect.equals(lv, rv, true) == Some(true))),
-        BinaryOp::Ne => Ok(ScalarValue::Bool(dialect.equals(lv, rv, true) == Some(false))),
-        BinaryOp::StrictEq => Ok(ScalarValue::Bool(dialect.equals(lv, rv, false) == Some(true))),
+        BinaryOp::Eq => Ok(ScalarValue::Bool(
+            dialect.equals(lv, rv, true) == Some(true),
+        )),
+        BinaryOp::Ne => Ok(ScalarValue::Bool(
+            dialect.equals(lv, rv, true) == Some(false),
+        )),
+        BinaryOp::StrictEq => Ok(ScalarValue::Bool(
+            dialect.equals(lv, rv, false) == Some(true),
+        )),
         BinaryOp::Lt => Ok(ScalarValue::Bool(dialect.compare(lv, rv) == Ordering::Less)),
         BinaryOp::Le => Ok(ScalarValue::Bool(
             dialect.compare(lv, rv) != Ordering::Greater,
@@ -454,9 +461,7 @@ pub fn cast_value(val: &ScalarValue, target: &sagax_core::DataType) -> Result<Sc
             .parse::<f64>()
             .map(ScalarValue::Float64)
             .map_err(|_| SagaxError::Execution(format!("cannot cast '{s}' to Float64"))),
-        (ScalarValue::String(s), DataType::Bytes) => {
-            Ok(ScalarValue::Bytes(s.as_bytes().to_vec()))
-        }
+        (ScalarValue::String(s), DataType::Bytes) => Ok(ScalarValue::Bytes(s.as_bytes().to_vec())),
         (ScalarValue::Bytes(b), DataType::String) => String::from_utf8(b.clone())
             .map(ScalarValue::String)
             .map_err(|_| SagaxError::Execution("invalid UTF-8 in cast to String".to_owned())),
@@ -469,7 +474,9 @@ pub fn cast_value(val: &ScalarValue, target: &sagax_core::DataType) -> Result<Sc
 pub(super) fn expect_i64(val: &ScalarValue) -> Result<i64> {
     match val {
         ScalarValue::Int64(i) => Ok(*i),
-        other => Err(SagaxError::Execution(format!("expected Int64, got {other:?}"))),
+        other => Err(SagaxError::Execution(format!(
+            "expected Int64, got {other:?}"
+        ))),
     }
 }
 
@@ -500,7 +507,7 @@ pub(super) fn collect_json_leaves(j: &JsonValue, out: &mut Vec<JsonValue>) {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct KeyWrap(ScalarValue);
+pub(super) struct KeyWrap(pub(super) ScalarValue);
 
 impl PartialEq for KeyWrap {
     fn eq(&self, other: &Self) -> bool {

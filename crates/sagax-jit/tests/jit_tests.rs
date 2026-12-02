@@ -43,7 +43,15 @@ fn cranelift_emits_zero_relocs_and_zero_traps_and_executes_correctly() {
     let params = [10i64, 42];
     let mut out_mask = [0u8; 4];
 
-    let rc = unsafe { f_fn(&helpers, cols.as_ptr(), 4, params.as_ptr(), out_mask.as_mut_ptr()) };
+    let rc = unsafe {
+        f_fn(
+            &helpers,
+            cols.as_ptr(),
+            4,
+            params.as_ptr(),
+            out_mask.as_mut_ptr(),
+        )
+    };
     assert_eq!(rc, 0);
     assert_eq!(out_mask, [0, 1, 0, 1]);
 

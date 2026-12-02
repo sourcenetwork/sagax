@@ -4,15 +4,9 @@
 //! ambiguous tags exist, and decode(encode(plan)) == plan by construction.
 //! `PlanBuilder` writes directly into a worker scratch buffer in one pass.
 
-use sagax_core::{
-    AggregateKind, CollectionId, DataType, FieldId, FuncId, HostStepId, IndexId, NullOrder,
-    Result, SagaxError, SortDir, SourceId,
-};
+use sagax_core::{DataType, FieldId, Result, SagaxError};
 
-use crate::ir::{
-    AggSpec, BinaryOp, DistanceMetric, Expr, JoinKind, ListPredKind, PlanNode, PlanSpec,
-    SetOpKind, SinkMode, SortKeySpec, TimeUnit, UnaryOp, UnnestMode,
-};
+use crate::ir::{Expr, PlanNode, SortKeySpec};
 
 pub(super) const PLAN_MAGIC: [u8; 4] = *b"SGPL";
 pub(super) const PLAN_FORMAT_VERSION: u8 = 1;
@@ -53,18 +47,10 @@ impl<'a> PlanBuilder<'a> {
     }
 }
 
-
 mod decode;
-pub use decode::decode_plan;
+pub use decode::{decode_plan, encode_plan};
 
 pub(super) const MAX_NESTING_DEPTH: usize = 64;
-            "trailing {} bytes after canonical plan",
-            cur.remaining()
-        )));
-    }
-    Ok(PlanSpec { param_types, root })
-}
-
 
 fn write_u16_len(out: &mut Vec<u8>, len: usize) -> Result<()> {
     let v = u16::try_from(len)
@@ -527,4 +513,3 @@ fn write_node(out: &mut Vec<u8>, node: &PlanNode) -> Result<()> {
     }
     Ok(())
 }
-

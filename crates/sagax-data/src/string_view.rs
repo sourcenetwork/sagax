@@ -184,7 +184,7 @@ impl ChunkArena {
 
     /// Clear all existing blocks while keeping the first block's capacity for reuse.
     pub fn reset(&mut self) {
-        if let Some(mut first) = self.blocks.drain(..).next() {
+        if let Some(mut first) = { self.blocks.drain(..).next() } {
             first.clear();
             self.blocks.push(first);
         }
@@ -201,10 +201,7 @@ impl ChunkArena {
             let cap = self.block_size.max(need);
             self.blocks.push(Vec::with_capacity(cap));
         }
-        let block = self
-            .blocks
-            .last_mut()
-            .unwrap_or_else(|| unreachable!());
+        let block = self.blocks.last_mut().unwrap_or_else(|| unreachable!());
         let start = block.len();
         block.extend_from_slice(bytes);
         &block[start..start + need]

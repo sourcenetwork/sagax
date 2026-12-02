@@ -30,13 +30,22 @@ pub struct MappingRelease {
 
 /// Shared executable mapping owner keeping mapped segment pages alive while any
 /// [`LoadedKernel`] or kovan guard references them.
-#[derive(Debug)]
 pub struct SegmentMapping {
     ptr: usize,
     mapped_len: usize,
     segment_id: u64,
     disk_bytes: AtomicU64,
     release_queue: Arc<ArrayQueue<MappingRelease>>,
+}
+
+impl core::fmt::Debug for SegmentMapping {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SegmentMapping")
+            .field("ptr", &self.ptr)
+            .field("mapped_len", &self.mapped_len)
+            .field("segment_id", &self.segment_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SegmentMapping {

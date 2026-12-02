@@ -4,10 +4,16 @@ use core::cmp::Ordering;
 use std::sync::Arc;
 
 use rapidhash::RapidHashSet;
-use sagax_core::{AggregateKind, Dialect, Ledger, Result, SagaxError, ScalarValue, SpillHandle, SpillStore};
+use sagax_core::{
+    AggregateKind, Dialect, Ledger, Result, SagaxError, ScalarValue, SpillHandle, SpillStore,
+};
 
-use super::{HashableKey, read_scalar, read_u32, row_approx_bytes, scalar_extra_bytes, write_scalar};
+use super::{
+    HashableKey, read_scalar, read_u32, row_approx_bytes, scalar_extra_bytes, write_scalar,
+};
 
+/// Page + offset address inside paged group storage (no raw pointers, spillable as-is).
+#[derive(Clone, Copy, Debug)]
 struct RowAddr {
     page_idx: u32,
     row_idx: u32,
@@ -246,7 +252,12 @@ impl ExternalHashGroupBy {
                     }
                     self.held_bytes += charge;
                     let new_id = self.groups.len();
-                    let accs = self.agg_kinds.iter().copied().map(Accumulator::new).collect();
+                    let accs = self
+                        .agg_kinds
+                        .iter()
+                        .copied()
+                        .map(Accumulator::new)
+                        .collect();
                     self.groups.push(GroupSlot {
                         hash,
                         key: hk,
@@ -270,21 +281,21 @@ impl ExternalHashGroupBy {
                 acc.update(v, dialect)?;
             }
         }
-        if self.keep_members {
-            if let Some(row) = full_row {
-                let row_bytes = row_approx_bytes(&row);
-                self.ledger.try_reserve(row_bytes)?;
-                self.held_bytes += row_bytes;
-                if self.pages.last().is_none_or(|p| p.len() >= 256) {
-                    self.pages.push(Vec::with_capacity(256));
-                }
-                let page_idx = (self.pages.len() - 1) as u32;
-                let row_idx = self.pages[page_idx as usize].len() as u32;
-                self.pages[page_idx as usize].push(row);
-                self.groups[gid]
-                    .member_addrs
-                    .push(RowAddr { page_idx, row_idx });
+        if self.keep_members
+            && let Some(row) = full_row
+        {
+            let row_bytes = row_approx_bytes(&row);
+            self.ledger.try_reserve(row_bytes)?;
+            self.held_bytes += row_bytes;
+            if self.pages.last().is_none_or(|p| p.len() >= 256) {
+                self.pages.push(Vec::with_capacity(256));
             }
+            let page_idx = (self.pages.len() - 1) as u32;
+            let row_idx = self.pages[page_idx as usize].len() as u32;
+            self.pages[page_idx as usize].push(row);
+            self.groups[gid]
+                .member_addrs
+                .push(RowAddr { page_idx, row_idx });
         }
         Ok(())
     }
@@ -323,7 +334,8 @@ impl ExternalHashGroupBy {
     /// Finalize groups in arrival order.
     pub fn finish(mut self, dialect: &dyn Dialect) -> Result<Vec<Vec<ScalarValue>>> {
         // Replay any spilled rows into the group table.
-        for handle in self.spilled_rows.drain(..) {
+        let spilled = core::mem::take(&mut self.spilled_rows);
+        for handle in spilled {
             let mut all = Vec::new();
             let mut offset = 0u64;
             loop {
@@ -366,7 +378,12 @@ impl ExternalHashGroupBy {
                     match self.slots[idx] {
                         None => {
                             let new_id = self.groups.len();
-                            let accs = self.agg_kinds.iter().copied().map(Accumulator::new).collect();
+                            let accs = self
+                                .agg_kinds
+                                .iter()
+                                .copied()
+                                .map(Accumulator::new)
+                                .collect();
                             self.groups.push(GroupSlot {
                                 hash,
                                 key: hk,
@@ -437,5 +454,3 @@ impl Drop for ExternalHashGroupBy {
         }
     }
 }
-
-/// Built-once hash join table storing contiguous rows with a 1-byte fingerprint tag per slot.

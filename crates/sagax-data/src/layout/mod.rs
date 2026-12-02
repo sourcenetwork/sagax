@@ -1,7 +1,3 @@
-mod codec;
-use codec::*;
-pub use codec::{LayoutEncoder, allocate_vectors_for_fields, empty_chunk_for_fields};
-
 //! Declarative row layout descriptions, staged bounds-checked decoding, and fallback handling.
 //!
 //! Supports:
@@ -10,16 +6,18 @@ pub use codec::{LayoutEncoder, allocate_vectors_for_fields, empty_chunk_for_fiel
 //! - [`LayoutEncoding::FixedTuple`]: dense tuple layout with presence bitmap and fixed/varint fields.
 //! - [`LayoutEncoding::KeyTuple`]: order-preserving index key byte tuples.
 
+mod codec;
+use codec::*;
+pub use codec::{LayoutEncoder, allocate_vectors_for_fields, empty_chunk_for_fields};
+
 use rapidhash::RapidHashMap;
 use sagax_core::{
-    CollectionId, DataType, Digest32, FieldId, HostStepId, IndexId, JsonValue, Result, SagaxError,
-    ScalarValue,
+    CollectionId, DataType, Digest32, FieldId, HostStepId, IndexId, Result, SagaxError, ScalarValue,
 };
 
 use crate::bitmap::SelectionVector;
 use crate::input::RowEntry;
-use crate::string_view::StringView;
-use crate::vector::{ColumnData, ColumnVector, DataChunk};
+use crate::vector::ColumnVector;
 
 /// Identifies what a declared layout decodes (a collection's stored values or an index's keys).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -167,10 +165,16 @@ pub(super) fn encoding_tag(enc: FieldEncoding) -> u8 {
 }
 
 /// Host-wide registry of declared layouts producing a single layout digest for plan keys.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LayoutRegistry {
     specs: RapidHashMap<LayoutId, LayoutSpec>,
     digest: Digest32,
+}
+
+impl Default for LayoutRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LayoutRegistry {
@@ -376,9 +380,7 @@ impl LayoutDecoder {
             LayoutEncoding::FixedTuple => {
                 Self::decode_fixed_tuple(spec, raw, wanted_specs, dst, arena)
             }
-            LayoutEncoding::KeyTuple => {
-                Self::decode_key_tuple(spec, raw, wanted_specs, dst, arena)
-            }
+            LayoutEncoding::KeyTuple => Self::decode_key_tuple(spec, raw, wanted_specs, dst, arena),
         };
         if res.is_err() {
             // Roll back partial column pushes on error so the row length invariant holds.
@@ -513,4 +515,3 @@ impl LayoutDecoder {
         Ok(())
     }
 }
-

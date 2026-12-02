@@ -1,8 +1,9 @@
 // Expected behaviour: master plan 2.12 & 6.1 (every available CPU tier matches scalar
 // primitive on generated vectors at every length and offset).
 
-use ephyra::{Config, Source, check};
+use ephyra::{Config, Source};
 use sagax::{CmpKind, SimdTable, SimdTier};
+use sagax_pbt::check_source;
 
 #[test]
 fn prop_simd_tiers_equal_scalar() {
@@ -18,12 +19,16 @@ fn prop_simd_tiers_equal_scalar() {
     .filter_map(SimdTable::for_tier)
     .collect();
 
-    check(&Config::default().tests(150), |g: &mut Source| {
+    check_source(&Config::default().tests(150), |g: &mut Source| {
         let len = g.int(0usize..=1035);
         let a: Vec<i64> = (0..len).map(|_| g.int(-1000i64..=1000)).collect();
         let b: Vec<i64> = (0..len).map(|_| g.int(-1000i64..=1000)).collect();
-        let fa: Vec<f32> = (0..len).map(|_| g.int(-100i32..=100) as f32 * 0.25).collect();
-        let fb: Vec<f32> = (0..len).map(|_| g.int(-100i32..=100) as f32 * 0.25).collect();
+        let fa: Vec<f32> = (0..len)
+            .map(|_| g.int(-100i32..=100) as f32 * 0.25)
+            .collect();
+        let fb: Vec<f32> = (0..len)
+            .map(|_| g.int(-100i32..=100) as f32 * 0.25)
+            .collect();
         let param = g.int(-500i64..=500);
         let ops = [
             CmpKind::Eq,

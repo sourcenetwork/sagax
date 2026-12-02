@@ -16,15 +16,17 @@ pub use engine::{
 };
 
 // Re-export core public APIs so host crates depend only on `sagax`.
-pub use sagax_cache::{CacheConfig, CacheMetrics, FileOps, OsFileOps, PlanRecord};
+pub use sagax_cache as cache;
+pub use sagax_cache::{
+    CacheConfig, CacheMetrics, FileOps, OsFileOps, PlanRecord, SegmentHeader, SegmentRecord,
+};
 pub use sagax_core::{
     AggregateKind, BYTECODE_VERSION, CODEGEN_EPOCH, CappedLedger, Catalog, CollectionId,
     CollectionSchema, CostClass, DataType, Dialect, Digest32, FieldId, FieldSchema, FuncId,
     FuncMeta, HostStepId, IndexId, IndexSchema, JobNotifier, JsonValue, KeyBounds, Ledger,
-    MemoryCatalog, MemoryGrant, MemorySpillStore, NoopNotifier, NullOrder, OpCounters,
-    ParamValue, Result, RunStats, SGAX_FORMAT_VERSION, SagaxError, ScanBound, ScanRange,
-    ScalarValue, SimdTier, SortDir, SourceId, SpillHandle, SpillStore, StandardDialect,
-    UnlimitedLedger, std_func,
+    MemoryCatalog, MemoryGrant, MemorySpillStore, NoopNotifier, NullOrder, OpCounters, ParamValue,
+    Result, RunStats, SGAX_FORMAT_VERSION, SagaxError, ScalarValue, ScanBound, ScanRange, SimdTier,
+    SortDir, SourceId, SpillHandle, SpillStore, StandardDialect, UnlimitedLedger, std_func,
 };
 pub use sagax_data::{
     ChunkArena, ColumnBatch, ColumnBufferRef, ColumnVector, DEFAULT_CHUNK_CAP, DataChunk,
@@ -32,7 +34,10 @@ pub use sagax_data::{
     LayoutId, LayoutRegistry, LayoutSpec, RowEntry, RowPage, SelectionMode, SelectionVector,
     SortKeyEncoder, StringView, TaggedPartHeader, ValidityBitmap,
 };
-pub use sagax_jit::{CodeTag, ExecutableMapping, HelperTable, JitCompiler, KernelClass, LoadMode};
+pub use sagax_jit as jit;
+pub use sagax_jit::{
+    CodeTag, ExecutableMapping, HelperTable, JitCompiler, KernelClass, LoadMode, NativeFilterTerm,
+};
 pub use sagax_plan::{
     AggSpec, BinaryOp, CanonicalPlanRef, DistanceMetric, Expr, JoinKind, ListPredKind, PlanBuilder,
     PlanKey, PlanNode, PlanSpec, ReferenceEvaluator, ReferenceHost, SetOpKind, SinkMode,

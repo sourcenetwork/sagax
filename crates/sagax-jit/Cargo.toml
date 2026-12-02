@@ -14,8 +14,7 @@ jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-native"
 [dependencies]
 sagax-core.workspace = true
 sagax-data.workspace = true
-sagax-simd.workspace = true
-sagax-vm.workspace = true
+sagax-plan.workspace = true
 blake3.workspace = true
 
 cranelift-codegen = { workspace = true, optional = true }

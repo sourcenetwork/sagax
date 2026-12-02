@@ -10,3 +10,4 @@ description = "String views, validity bitmaps, selection vectors, row layouts, c
 [dependencies]
 sagax-core.workspace = true
 rapidhash.workspace = true
+blake3.workspace = true

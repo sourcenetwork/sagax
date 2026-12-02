@@ -338,7 +338,11 @@ impl QueryCache {
         if self.ledger.try_reserve(rec.memory_bytes).is_err() {
             return;
         }
-        if self.index.insert_if_absent(rec.key.clone(), Arc::clone(&rec)).is_none() {
+        if self
+            .index
+            .insert_if_absent(rec.key.clone(), Arc::clone(&rec))
+            .is_none()
+        {
             rec.in_index.store(true, Ordering::Release);
             self.memory_used.fetch_add(need, Ordering::AcqRel);
         } else {
@@ -393,10 +397,10 @@ impl QueryCache {
         let loc = (*loc_guard).clone();
         drop(loc_guard);
 
-        if let Some(comp) = compiler {
-            if !loc.code_tag.matches(comp.tag()) {
-                return;
-            }
+        if let Some(comp) = compiler
+            && !loc.code_tag.matches(comp.tag())
+        {
+            return;
         }
         if self
             .store_busy

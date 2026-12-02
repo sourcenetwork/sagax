@@ -1,23 +1,21 @@
-mod expr;
-pub use self::expr::{cast_value, eval_binary_non_null, eval_distance, like_match};
-
 //! Executable row-at-a-time reference evaluator.
 //!
 //! Serves as the ground-truth mathematical oracle for differential testing against
 //! both the vectorized interpreter and the Cranelift native tier.
 
+mod expr;
+use self::expr::*;
+pub use self::expr::{cast_value, eval_binary_non_null, eval_distance, like_match};
+
 use core::cmp::Ordering;
 
 use rapidhash::RapidHashMap;
 use sagax_core::{
-    AggregateKind, CollectionId, Dialect, FieldId, HostStepId, IndexId, JsonValue, NullOrder,
-    ParamValue, Result, SagaxError, ScalarValue, SortDir, SourceId,
+    AggregateKind, CollectionId, Dialect, FieldId, HostStepId, IndexId, NullOrder, ParamValue,
+    Result, SagaxError, ScalarValue, SortDir, SourceId,
 };
 
-use crate::ir::{
-    BinaryOp, DistanceMetric, Expr, JoinKind, ListPredKind, PlanNode, PlanSpec, SetOpKind,
-    SinkMode, SortKeySpec, TimeUnit, UnaryOp, UnnestMode,
-};
+use crate::ir::{Expr, JoinKind, PlanNode, PlanSpec, SetOpKind, SinkMode, SortKeySpec, UnnestMode};
 
 /// Row-oriented host callback interface used exclusively by [`ReferenceEvaluator`].
 pub trait ReferenceHost {
@@ -125,9 +123,16 @@ impl<'a> ReferenceEvaluator<'a> {
                 bound_params,
                 fetch_docs,
             } => {
-                let bounds = bound_params.map(|(lo, hi)| (&params[lo as usize], &params[hi as usize]));
-                self.host
-                    .scan_index(*collection, *index, key_fields, *reverse, bounds, *fetch_docs)
+                let bounds =
+                    bound_params.map(|(lo, hi)| (&params[lo as usize], &params[hi as usize]));
+                self.host.scan_index(
+                    *collection,
+                    *index,
+                    key_fields,
+                    *reverse,
+                    bounds,
+                    *fetch_docs,
+                )
             }
             PlanNode::KeyLookup {
                 collection,
@@ -237,7 +242,9 @@ impl<'a> ReferenceEvaluator<'a> {
                     .iter()
                     .map(|r| r[*left_key_col as usize].clone())
                     .collect();
-                let fetched = self.host.lookup_keys(*right_collection, &keys, right_projection)?;
+                let fetched = self
+                    .host
+                    .lookup_keys(*right_collection, &keys, right_projection)?;
                 let mut map: RapidHashMap<KeyWrap, Vec<Vec<ScalarValue>>> = RapidHashMap::default();
                 for (k, rrow) in fetched {
                     map.entry(KeyWrap(k)).or_default().push(rrow);
@@ -268,7 +275,8 @@ impl<'a> ReferenceEvaluator<'a> {
                         }
                         (JoinKind::Left, None) => {
                             let mut combined = lrow;
-                            combined.resize(combined.len() + right_projection.len(), ScalarValue::Null);
+                            combined
+                                .resize(combined.len() + right_projection.len(), ScalarValue::Null);
                             out.push(combined);
                         }
                         (JoinKind::Semi, Some(_)) => out.push(lrow),
@@ -323,13 +331,13 @@ impl<'a> ReferenceEvaluator<'a> {
                         for rr in rrows {
                             let mut combined = lr.clone();
                             combined.extend(rr.iter().cloned());
-                            if let Some(on) = on_filter {
-                                if !matches!(
+                            if let Some(on) = on_filter
+                                && !matches!(
                                     self.eval_expr(on, &combined, params)?,
                                     ScalarValue::Bool(true)
-                                ) {
-                                    continue;
-                                }
+                                )
+                            {
+                                continue;
                             }
                             matched.push(combined);
                         }
@@ -390,15 +398,13 @@ impl<'a> ReferenceEvaluator<'a> {
                     if !child_sort.is_empty() {
                         group = self.sort_rows(group, child_sort, params)?;
                     }
-                    if let Some(lim) = child_limit {
-                        if lim >= 0 {
-                            group.truncate(lim as usize);
-                        }
+                    if let Some(lim) = child_limit
+                        && lim >= 0
+                    {
+                        group.truncate(lim as usize);
                     }
-                    let encoded_children: Vec<ScalarValue> = group
-                        .into_iter()
-                        .map(|row| ScalarValue::List(row))
-                        .collect();
+                    let encoded_children: Vec<ScalarValue> =
+                        group.into_iter().map(ScalarValue::List).collect();
                     p.push(ScalarValue::List(encoded_children));
                     out.push(p);
                 }
@@ -437,13 +443,17 @@ impl<'a> ReferenceEvaluator<'a> {
             }
             PlanNode::Distinct { input, key_cols } => {
                 let rows = self.eval_node(input, params, kept_rows)?;
-                let mut seen: rapidhash::RapidHashSet<Vec<KeyWrap>> = rapidhash::RapidHashSet::default();
+                let mut seen: rapidhash::RapidHashSet<Vec<KeyWrap>> =
+                    rapidhash::RapidHashSet::default();
                 let mut out = Vec::new();
                 for row in rows {
                     let key: Vec<KeyWrap> = if key_cols.is_empty() {
                         row.iter().cloned().map(KeyWrap).collect()
                     } else {
-                        key_cols.iter().map(|&c| KeyWrap(row[c as usize].clone())).collect()
+                        key_cols
+                            .iter()
+                            .map(|&c| KeyWrap(row[c as usize].clone()))
+                            .collect()
                     };
                     if seen.insert(key) {
                         out.push(row);
@@ -656,10 +666,10 @@ impl<'a> ReferenceEvaluator<'a> {
             for agg in aggs {
                 let mut filtered_vals = Vec::new();
                 for r in &group_rows {
-                    if let Some(f) = &agg.filter {
-                        if !matches!(self.eval_expr(f, r, params)?, ScalarValue::Bool(true)) {
-                            continue;
-                        }
+                    if let Some(f) = &agg.filter
+                        && !matches!(self.eval_expr(f, r, params)?, ScalarValue::Bool(true))
+                    {
+                        continue;
                     }
                     let v = match &agg.expr {
                         Some(e) => self.eval_expr(e, r, params)?,
@@ -746,5 +756,4 @@ impl<'a> ReferenceEvaluator<'a> {
         }
         Ok(out)
     }
-
 }

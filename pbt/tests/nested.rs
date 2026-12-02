@@ -3,20 +3,20 @@
 
 use std::sync::Arc;
 
-use ephyra::{Config, Source, check};
+use ephyra::{Config, Source};
 use sagax::{
     CappedLedger, CollectionId, ExecutionKnobs, Expr, FieldId, MemoryRowSink, MemorySpillStore,
     NativeHooks, NullOrder, PipelineDriver, PlanLowerer, PlanNode, PlanSpec, ReferenceEvaluator,
     SimdTable, SortDir, SortKeySpec, StandardDialect,
 };
-use sagax_pbt::{SampleHost, drive_row_pages, gen_rows, sample_catalog};
+use sagax_pbt::{SampleHost, check_source, drive_row_pages, gen_rows, sample_catalog};
 
 #[test]
 fn prop_nested_join_matches_reference() {
     let cat = sample_catalog(1);
     let dialect = Arc::new(StandardDialect::new());
 
-    check(&Config::default().tests(60), |g: &mut Source| {
+    check_source(&Config::default().tests(60), |g: &mut Source| {
         let rows = gen_rows(g, 16);
         let host = SampleHost::new(rows);
         let lim = g.int(0i64..=5);
@@ -52,9 +52,7 @@ fn prop_nested_join_matches_reference() {
             .eval(&plan, &p_refs, None)
             .map_err(|e| e.to_string())?;
 
-        let prog = Arc::new(
-            PlanLowerer::lower(&plan, &cat, &*dialect).map_err(|e| e.to_string())?,
-        );
+        let prog = Arc::new(PlanLowerer::lower(&plan, &cat, &*dialect).map_err(|e| e.to_string())?);
         let mut driver = PipelineDriver::new(
             prog,
             &p_refs,
@@ -71,8 +69,7 @@ fn prop_nested_join_matches_reference() {
         .map_err(|e| e.to_string())?;
         let mut sink = MemoryRowSink::new();
         let page_cut = g.int(1usize..=8);
-        drive_row_pages(&mut driver, &host, page_cut, 5, &mut sink)
-            .map_err(|e| e.to_string())?;
+        drive_row_pages(&mut driver, &host, page_cut, 5, &mut sink).map_err(|e| e.to_string())?;
 
         if sink.rows != expected {
             return Err("NestJoin mismatch against reference".to_owned());

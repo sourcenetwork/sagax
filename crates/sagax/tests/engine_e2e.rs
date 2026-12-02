@@ -274,7 +274,10 @@ fn multi_worker_concurrent_prepare_and_job_execution() {
         reverse: false,
         include_meta: false,
     };
-    ws.plan_builder(&[]).unwrap().finish_node(&plan_node).unwrap();
+    ws.plan_builder(&[])
+        .unwrap()
+        .finish_node(&plan_node)
+        .unwrap();
     let plan_bytes = Arc::new(ws.plan_bytes().to_vec());
 
     let mut workers = Vec::new();

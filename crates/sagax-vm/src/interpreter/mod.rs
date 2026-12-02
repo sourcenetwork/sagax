@@ -1,14 +1,18 @@
 //! Vectorized register-bytecode interpreter and adaptive filter evaluation.
 
-use sagax_core::{DataType, Dialect, JsonValue, Result, SagaxError, ScalarValue};
+use sagax_core::{DataType, Dialect, Result, SagaxError, ScalarValue};
 use sagax_data::vector::ColumnData;
-use sagax_data::{ChunkArena, ColumnVector, DataChunk, SelectionMode, StringView};
-use sagax_plan::reference::{cast_value, eval_binary_non_null, eval_distance, like_match};
+use sagax_data::{ChunkArena, ColumnVector, DataChunk, SelectionMode};
+use sagax_plan::reference::{cast_value, eval_distance, like_match};
 use sagax_plan::{BinaryOp, DistanceMetric, TimeUnit, UnaryOp};
-use sagax_simd::{CmpKind, SimdTable};
+use sagax_simd::SimdTable;
 
 use crate::bytecode::{ExprCode, RegInst};
 use crate::state::PipelineState;
+
+mod helpers;
+pub use helpers::eval_expr_into_arena;
+use helpers::{clone_reintern_views, eval_binary_vectors, eval_fused_col_cmp_param, is_active_row};
 
 /// Evaluate `predicates` conjunctively against `chunk`, updating `chunk.selection` in place.
 ///
@@ -125,25 +129,54 @@ pub fn eval_expr_chunk(
     dialect: &dyn Dialect,
     simd: &SimdTable,
 ) -> Result<ColumnVector> {
+    let mut scratch_arena = ChunkArena::default();
+    eval_expr_chunk_in_arena(
+        expr,
+        chunk,
+        params,
+        dialect,
+        simd,
+        &mut scratch_arena,
+        false,
+    )
+}
+
+/// Evaluate `expr` over `chunk`, allocating newly produced strings/bytes in `scratch_arena`.
+///
+/// When `copy_loaded_views` is `true`, long [`sagax_data::StringView`]s loaded from `chunk`
+/// are also copied into `scratch_arena` so the returned vector outlives `chunk.arena`.
+pub fn eval_expr_chunk_in_arena(
+    expr: &ExprCode,
+    chunk: &DataChunk,
+    params: &[ScalarValue],
+    dialect: &dyn Dialect,
+    simd: &SimdTable,
+    scratch_arena: &mut ChunkArena,
+    copy_loaded_views: bool,
+) -> Result<ColumnVector> {
     let row_count = chunk.row_count;
     let mut regs: Vec<ColumnVector> = expr
         .reg_types
         .iter()
         .map(|ty| ColumnVector::with_capacity(ty.clone(), row_count))
         .collect();
-    let mut scratch_arena = ChunkArena::default();
 
     for inst in &expr.insts {
         match inst {
             RegInst::LoadCol { dst, col } => {
-                regs[dst.0 as usize] = chunk.columns[*col as usize].clone();
-                // Copy long views only if needed? No: chunk outlives eval_expr_chunk.
+                let src = &chunk.columns[*col as usize];
+                regs[dst.0 as usize] = if copy_loaded_views {
+                    clone_reintern_views(src, scratch_arena)
+                } else {
+                    src.clone()
+                };
             }
             RegInst::LoadParam { dst, param } => {
-                let mut vec = ColumnVector::with_capacity(expr.reg_types[dst.0 as usize].clone(), row_count);
+                let mut vec =
+                    ColumnVector::with_capacity(expr.reg_types[dst.0 as usize].clone(), row_count);
                 let val = &params[*param as usize];
                 for _ in 0..row_count {
-                    vec.push_scalar(val, &mut scratch_arena)?;
+                    vec.push_scalar(val, scratch_arena)?;
                 }
                 regs[dst.0 as usize] = vec;
             }
@@ -182,7 +215,7 @@ pub fn eval_expr_chunk(
                     chunk,
                     dialect,
                     simd,
-                    &mut scratch_arena,
+                    scratch_arena,
                 )?;
                 regs[dst.0 as usize] = vec;
             }
@@ -199,7 +232,7 @@ pub fn eval_expr_chunk(
                     chunk,
                     dialect,
                     simd,
-                    &mut scratch_arena,
+                    scratch_arena,
                 )?;
                 regs[dst.0 as usize] = vec;
             }
@@ -225,18 +258,18 @@ pub fn eval_expr_chunk(
                         },
                         UnaryOp::Neg => match sv {
                             ScalarValue::Null => ScalarValue::Null,
-                            ScalarValue::Int64(i) => ScalarValue::Int64(
-                                i.checked_neg().ok_or_else(|| {
+                            ScalarValue::Int64(i) => {
+                                ScalarValue::Int64(i.checked_neg().ok_or_else(|| {
                                     SagaxError::Execution("negate overflow".to_owned())
-                                })?,
-                            ),
+                                })?)
+                            }
                             ScalarValue::Float64(f) => ScalarValue::Float64(-f),
                             other => {
                                 return Err(SagaxError::Execution(format!("NEG on {other:?}")));
                             }
                         },
                     };
-                    out.push_scalar(&res, &mut scratch_arena)?;
+                    out.push_scalar(&res, scratch_arena)?;
                 }
                 regs[dst.0 as usize] = out;
             }
@@ -259,7 +292,7 @@ pub fn eval_expr_chunk(
                         arg_buf.push(unsafe { regs[ar.0 as usize].get_scalar(row) });
                     }
                     let val = dialect.eval_scalar(*func, &arg_buf)?;
-                    out.push_scalar(&val, &mut scratch_arena)?;
+                    out.push_scalar(&val, scratch_arena)?;
                 }
                 regs[dst.0 as usize] = out;
             }
@@ -295,11 +328,11 @@ pub fn eval_expr_chunk(
                                 }
                             }
                             if matched {
-                                out.push_scalar(&ScalarValue::Bool(true), &mut scratch_arena)?;
+                                out.push_scalar(&ScalarValue::Bool(true), scratch_arena)?;
                             } else if saw_null {
                                 out.push_null();
                             } else {
-                                out.push_scalar(&ScalarValue::Bool(false), &mut scratch_arena)?;
+                                out.push_scalar(&ScalarValue::Bool(false), scratch_arena)?;
                             }
                         }
                         other => {
@@ -331,7 +364,7 @@ pub fn eval_expr_chunk(
                         (ScalarValue::String(text), ScalarValue::String(p)) => {
                             out.push_scalar(
                                 &ScalarValue::Bool(like_match(text, p, *case_insensitive)),
-                                &mut scratch_arena,
+                                scratch_arena,
                             )?;
                         }
                         (other, _) => {
@@ -361,8 +394,9 @@ pub fn eval_expr_chunk(
                             break;
                         }
                     }
-                    let val = chosen.unwrap_or_else(|| unsafe { regs[else_reg.0 as usize].get_scalar(row) });
-                    out.push_scalar(&val, &mut scratch_arena)?;
+                    let val = chosen
+                        .unwrap_or_else(|| unsafe { regs[else_reg.0 as usize].get_scalar(row) });
+                    out.push_scalar(&val, scratch_arena)?;
                 }
                 regs[dst.0 as usize] = out;
             }
@@ -376,7 +410,7 @@ pub fn eval_expr_chunk(
                     }
                     let sv = unsafe { s.get_scalar(row) };
                     let cv = cast_value(&sv, target)?;
-                    out.push_scalar(&cv, &mut scratch_arena)?;
+                    out.push_scalar(&cv, scratch_arena)?;
                 }
                 regs[dst.0 as usize] = out;
             }
@@ -392,7 +426,7 @@ pub fn eval_expr_chunk(
                         ScalarValue::Null => out.push_null(),
                         ScalarValue::Json(j) => match j.get_path(path) {
                             Some(found) => {
-                                out.push_scalar(&ScalarValue::Json(found.clone()), &mut scratch_arena)?;
+                                out.push_scalar(&ScalarValue::Json(found.clone()), scratch_arena)?;
                             }
                             None => out.push_null(),
                         },
@@ -403,7 +437,11 @@ pub fn eval_expr_chunk(
                 }
                 regs[dst.0 as usize] = out;
             }
-            RegInst::JsonHasKey { dst, src, key_param } => {
+            RegInst::JsonHasKey {
+                dst,
+                src,
+                key_param,
+            } => {
                 let s = &regs[src.0 as usize];
                 let kp = &params[*key_param as usize];
                 let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
@@ -415,7 +453,7 @@ pub fn eval_expr_chunk(
                     match (unsafe { s.get_scalar(row) }, kp) {
                         (ScalarValue::Null, _) | (_, ScalarValue::Null) => out.push_null(),
                         (ScalarValue::Json(j), ScalarValue::String(k)) => {
-                            out.push_scalar(&ScalarValue::Bool(j.has_key(k)), &mut scratch_arena)?;
+                            out.push_scalar(&ScalarValue::Bool(j.has_key(k)), scratch_arena)?;
                         }
                         (other, _) => {
                             return Err(SagaxError::Execution(format!("JsonHasKey on {other:?}")));
@@ -440,7 +478,7 @@ pub fn eval_expr_chunk(
                     match (unsafe { s.get_scalar(row) }, np) {
                         (ScalarValue::Null, _) | (_, ScalarValue::Null) => out.push_null(),
                         (ScalarValue::Json(j), ScalarValue::Json(n)) => {
-                            out.push_scalar(&ScalarValue::Bool(j.contains(n)), &mut scratch_arena)?;
+                            out.push_scalar(&ScalarValue::Bool(j.contains(n)), scratch_arena)?;
                         }
                         (other, _) => {
                             return Err(SagaxError::Execution(format!(
@@ -471,20 +509,31 @@ pub fn eval_expr_chunk(
                                 DataType::List(inner) => (**inner).clone(),
                                 _ => DataType::Null,
                             };
-                            let mut sub_chunk = DataChunk::with_schema(&[elem_ty], items.len().max(1));
+                            let mut sub_chunk =
+                                DataChunk::with_schema(&[elem_ty], items.len().max(1));
                             for item in &items {
                                 sub_chunk.columns[0].push_scalar(item, &mut sub_chunk.arena)?;
                             }
                             sub_chunk.row_count = items.len();
                             sub_chunk.selection.reset_flat(items.len());
-                            let pred_res = eval_expr_chunk(item_expr, &sub_chunk, params, dialect, simd)?;
+                            let pred_res = eval_expr_chunk_in_arena(
+                                item_expr,
+                                &sub_chunk,
+                                params,
+                                dialect,
+                                simd,
+                                scratch_arena,
+                                false,
+                            )?;
                             let mut any_true = false;
                             let mut all_true = true;
                             for i in 0..items.len() {
                                 let pv = unsafe { pred_res.get_scalar(i) };
                                 match pv {
                                     ScalarValue::Bool(true) => any_true = true,
-                                    ScalarValue::Bool(false) | ScalarValue::Null => all_true = false,
+                                    ScalarValue::Bool(false) | ScalarValue::Null => {
+                                        all_true = false
+                                    }
                                     other => {
                                         return Err(SagaxError::Execution(format!(
                                             "ListPred arm returned {other:?}"
@@ -497,7 +546,7 @@ pub fn eval_expr_chunk(
                                 1 => all_true,
                                 _ => !any_true,
                             };
-                            out.push_scalar(&ScalarValue::Bool(b), &mut scratch_arena)?;
+                            out.push_scalar(&ScalarValue::Bool(b), scratch_arena)?;
                         }
                         other => {
                             return Err(SagaxError::Execution(format!("ListPred on {other:?}")));
@@ -536,7 +585,7 @@ pub fn eval_expr_chunk(
                                 DistanceMetric::Euclidean => (simd.euclidean_f32)(va, vb),
                                 DistanceMetric::Cosine => (simd.cosine_f32)(va, vb),
                             };
-                            out.push_scalar(&ScalarValue::Float64(dist), &mut scratch_arena)?;
+                            out.push_scalar(&ScalarValue::Float64(dist), scratch_arena)?;
                         }
                     }
                     _ => {
@@ -552,7 +601,7 @@ pub fn eval_expr_chunk(
                                 (ScalarValue::FixedVector(a), ScalarValue::FixedVector(b)) => {
                                     out.push_scalar(
                                         &ScalarValue::Float64(eval_distance(*metric, &a, &b)),
-                                        &mut scratch_arena,
+                                        scratch_arena,
                                     )?;
                                 }
                                 _ => {
@@ -599,10 +648,10 @@ pub fn eval_expr_chunk(
                             break;
                         }
                     }
-                    let final_val = decided.unwrap_or_else(|| {
+                    let final_val = decided.unwrap_or({
                         ScalarValue::Bool(matches!(op, BinaryOp::Eq | BinaryOp::Le | BinaryOp::Ge))
                     });
-                    out.push_scalar(&final_val, &mut scratch_arena)?;
+                    out.push_scalar(&final_val, scratch_arena)?;
                 }
                 regs[dst.0 as usize] = out;
             }
@@ -638,7 +687,7 @@ pub fn eval_expr_chunk(
                         ScalarValue::Null => out.push_null(),
                         ScalarValue::Timestamp(ns) => {
                             let bucket = ns.div_euclid(step).saturating_mul(step);
-                            out.push_scalar(&ScalarValue::Timestamp(bucket), &mut scratch_arena)?;
+                            out.push_scalar(&ScalarValue::Timestamp(bucket), scratch_arena)?;
                         }
                         other => {
                             return Err(SagaxError::Execution(format!("TimeBucket on {other:?}")));
@@ -650,345 +699,5 @@ pub fn eval_expr_chunk(
         }
     }
 
-    let mut result = regs.swap_remove(expr.result_reg.0 as usize);
-    // Ensure any long StringView pointing into `scratch_arena` is copied into a self-contained
-    // vector when `result` leaves this function (we can intern string/bytes columns if needed).
-    if matches!(result.data, ColumnData::String(_) | ColumnData::Bytes(_)) {
-        // Note: if `result` came from `LoadCol`, its views point into the live page/chunk arena;
-        // only views created inside `scratch_arena` (e.g. dialect String functions) need keeping.
-        // For safety, copy non-inline views that came from computed functions into a persistent arena?
-        // Actually `ColumnVector::get_scalar` reads bytes immediately in callers or `DataChunk` keeps
-        // its own arena. Let's preserve safety by checking if `scratch_arena` allocated anything!
-        if scratch_arena.capacity_bytes() > 0 {
-            let mut materialized = ColumnVector::with_capacity(result.data_type.clone(), row_count);
-            let mut temp_arena = ChunkArena::default();
-            for row in 0..row_count {
-                let sv = unsafe { result.get_scalar(row) };
-                materialized.push_scalar(&sv, &mut temp_arena)?;
-            }
-            // Wait: `temp_arena` would also drop here! Instead, store long strings by keeping
-            // `JsonValue`? No, callers only ever pass `DataChunk` + `DataChunk.arena` or call
-            // `eval_expr_into_chunk`. Let's return `result` cleanly and add `eval_expr_into_arena`!
-            let _ = materialized;
-        }
-    }
-    let _ = JsonValue::Null;
-    Ok(result)
-}
-
-/// Evaluate `expr`, interning any newly computed long string/byte values into `target_arena`
-/// so they outlive `eval_expr_into_arena` safely.
-pub fn eval_expr_into_arena(
-    expr: &ExprCode,
-    chunk: &DataChunk,
-    params: &[ScalarValue],
-    dialect: &dyn Dialect,
-    simd: &SimdTable,
-    target_arena: &mut ChunkArena,
-) -> Result<ColumnVector> {
-    let mut vec = eval_expr_chunk(expr, chunk, params, dialect, simd)?;
-    if matches!(expr.result_type, DataType::String | DataType::Bytes) {
-        let needs_intern = expr.insts.iter().any(|i| {
-            matches!(
-                i,
-                RegInst::CallDialect { .. } | RegInst::Cast { .. } | RegInst::Case { .. }
-            )
-        });
-        if needs_intern {
-            // Re-evaluate dialect/cast/case scalar outputs directly into target_arena?
-            // Notice `eval_expr_chunk` dropped `scratch_arena` at return!
-            // Let's delegate to an internal evaluator that takes `&mut target_arena` directly!
-            return eval_expr_with_arena(expr, chunk, params, dialect, simd, target_arena);
-        }
-    }
-    let _ = &mut vec;
-    Ok(vec)
-}
-
-fn eval_expr_with_arena(
-    expr: &ExprCode,
-    chunk: &DataChunk,
-    params: &[ScalarValue],
-    dialect: &dyn Dialect,
-    simd: &SimdTable,
-    arena: &mut ChunkArena,
-) -> Result<ColumnVector> {
-    // Evaluate row-by-row for string-producing expressions so every computed >12B string lands
-    // directly in `arena` without ever dangling.
-    let _ = simd;
-    let row_count = chunk.row_count;
-    let mut out = ColumnVector::with_capacity(expr.result_type.clone(), row_count);
-    let mut scratch_regs: Vec<ScalarValue> = vec![ScalarValue::Null; expr.num_regs as usize];
-    let mut arg_buf = Vec::new();
-    for row in 0..row_count {
-        if !is_active_row(chunk, row) {
-            out.push_null();
-            continue;
-        }
-        for inst in &expr.insts {
-            match inst {
-                RegInst::LoadCol { dst, col } => {
-                    scratch_regs[dst.0 as usize] = unsafe { chunk.columns[*col as usize].get_scalar(row) };
-                }
-                RegInst::LoadParam { dst, param } => {
-                    scratch_regs[dst.0 as usize] = params[*param as usize].clone();
-                }
-                RegInst::LoadNull { dst, .. } => {
-                    scratch_regs[dst.0 as usize] = ScalarValue::Null;
-                }
-                RegInst::CallDialect { dst, func, args, .. } => {
-                    arg_buf.clear();
-                    for ar in args {
-                        arg_buf.push(scratch_regs[ar.0 as usize].clone());
-                    }
-                    scratch_regs[dst.0 as usize] = dialect.eval_scalar(*func, &arg_buf)?;
-                }
-                RegInst::Cast { dst, src, target } => {
-                    scratch_regs[dst.0 as usize] = cast_value(&scratch_regs[src.0 as usize], target)?;
-                }
-                RegInst::Case {
-                    dst,
-                    arms,
-                    else_reg,
-                    ..
-                } => {
-                    let mut chosen = None;
-                    for (w, t) in arms {
-                        if matches!(scratch_regs[w.0 as usize], ScalarValue::Bool(true)) {
-                            chosen = Some(scratch_regs[t.0 as usize].clone());
-                            break;
-                        }
-                    }
-                    scratch_regs[dst.0 as usize] =
-                        chosen.unwrap_or_else(|| scratch_regs[else_reg.0 as usize].clone());
-                }
-                _ => {
-                    // Any remaining instruction cannot produce a newly allocated String/Bytes.
-                    return eval_expr_chunk(expr, chunk, params, dialect, simd);
-                }
-            }
-        }
-        out.push_scalar(&scratch_regs[expr.result_reg.0 as usize], arena)?;
-    }
-    Ok(out)
-}
-
-#[inline]
-fn is_active_row(chunk: &DataChunk, row: usize) -> bool {
-    if chunk.selection.is_flat() {
-        row < chunk.selection.len()
-    } else {
-        chunk
-            .selection
-            .indices()
-            .is_some_and(|idx| idx.contains(&(row as u16)))
-    }
-}
-
-fn eval_fused_col_cmp_param(
-    col: &ColumnVector,
-    op: BinaryOp,
-    param: &ScalarValue,
-    chunk: &DataChunk,
-    simd: &SimdTable,
-) -> Result<ColumnVector> {
-    let row_count = chunk.row_count;
-    let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
-    let cmp_kind = match op {
-        BinaryOp::Eq => Some(CmpKind::Eq),
-        BinaryOp::Ne => Some(CmpKind::Ne),
-        BinaryOp::Lt => Some(CmpKind::Lt),
-        BinaryOp::Le => Some(CmpKind::Le),
-        BinaryOp::Gt => Some(CmpKind::Gt),
-        BinaryOp::Ge => Some(CmpKind::Ge),
-        _ => None,
-    };
-
-    if param.is_null() {
-        for _ in 0..row_count {
-            out.push_null();
-        }
-        return Ok(out);
-    }
-
-    match (&col.data, param, cmp_kind) {
-        (
-            ColumnData::Int64(vals) | ColumnData::Timestamp(vals),
-            ScalarValue::Int64(p) | ScalarValue::Timestamp(p),
-            Some(ck),
-        ) if col.validity.is_all_valid() && chunk.selection.is_flat() => {
-            let mut matched_idx = Vec::with_capacity(row_count);
-            (simd.filter_i64_param)(vals, ck, *p, &mut matched_idx);
-            let ColumnData::Bool(dst) = &mut out.data else {
-                unreachable!();
-            };
-            dst.resize(row_count, 0);
-            for idx in matched_idx {
-                dst[idx as usize] = 1;
-            }
-            out.validity = sagax_data::ValidityBitmap::new_all_valid(row_count);
-            Ok(out)
-        }
-        (ColumnData::Float64(vals), ScalarValue::Float64(p), Some(ck))
-            if col.validity.is_all_valid() && chunk.selection.is_flat() =>
-        {
-            let mut matched_idx = Vec::with_capacity(row_count);
-            (simd.filter_f64_param)(vals, ck, *p, &mut matched_idx);
-            let ColumnData::Bool(dst) = &mut out.data else {
-                unreachable!();
-            };
-            dst.resize(row_count, 0);
-            for idx in matched_idx {
-                dst[idx as usize] = 1;
-            }
-            out.validity = sagax_data::ValidityBitmap::new_all_valid(row_count);
-            Ok(out)
-        }
-        _ => {
-            let mut dummy_arena = ChunkArena::default();
-            for row in 0..row_count {
-                if !col.validity.is_valid(row) {
-                    out.push_null();
-                    continue;
-                }
-                let lv = unsafe { col.get_scalar(row) };
-                let ord = lv.total_cmp(param);
-                let hit = match op {
-                    BinaryOp::Eq => ord == core::cmp::Ordering::Equal,
-                    BinaryOp::Ne => ord != core::cmp::Ordering::Equal,
-                    BinaryOp::Lt => ord == core::cmp::Ordering::Less,
-                    BinaryOp::Le => ord != core::cmp::Ordering::Greater,
-                    BinaryOp::Gt => ord == core::cmp::Ordering::Greater,
-                    BinaryOp::Ge => ord != core::cmp::Ordering::Less,
-                    _ => false,
-                };
-                out.push_scalar(&ScalarValue::Bool(hit), &mut dummy_arena)?;
-            }
-            Ok(out)
-        }
-    }
-}
-
-fn eval_binary_vectors(
-    l: &ColumnVector,
-    op: BinaryOp,
-    r: &ColumnVector,
-    chunk: &DataChunk,
-    dialect: &dyn Dialect,
-    simd: &SimdTable,
-    arena: &mut ChunkArena,
-) -> Result<ColumnVector> {
-    let row_count = chunk.row_count;
-    // Fast SIMD path for flat valid Float64 arithmetic.
-    if l.validity.is_all_valid() && r.validity.is_all_valid() && chunk.selection.is_flat() {
-        if let (ColumnData::Float64(la), ColumnData::Float64(rb)) = (&l.data, &r.data) {
-            if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
-                let mut out = ColumnVector::with_capacity(DataType::Float64, row_count);
-                let ColumnData::Float64(dst) = &mut out.data else {
-                    unreachable!();
-                };
-                dst.resize(row_count, 0.0);
-                match op {
-                    BinaryOp::Add => (simd.add_f64)(la, rb, dst),
-                    BinaryOp::Sub => (simd.sub_f64)(la, rb, dst),
-                    BinaryOp::Mul => (simd.mul_f64)(la, rb, dst),
-                    _ => {}
-                }
-                out.validity = sagax_data::ValidityBitmap::new_all_valid(row_count);
-                return Ok(out);
-            }
-        }
-    }
-
-    // Fast path for StringView prefix-checked equality / comparison without full ScalarValue alloc.
-    if let (
-        ColumnData::String(ls) | ColumnData::Bytes(ls),
-        ColumnData::String(rs) | ColumnData::Bytes(rs),
-    ) = (&l.data, &r.data)
-    {
-        if matches!(
-            op,
-            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::StrictEq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-        ) {
-            let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
-            for row in 0..row_count {
-                if !is_active_row(chunk, row) || !l.validity.is_valid(row) || !r.validity.is_valid(row) {
-                    out.push_null();
-                    continue;
-                }
-                let hit = unsafe { eval_view_cmp(&ls[row], &rs[row], op) };
-                out.push_scalar(&ScalarValue::Bool(hit), arena)?;
-            }
-            return Ok(out);
-        }
-    }
-
-    let out_ty = match op {
-        BinaryOp::And
-        | BinaryOp::Or
-        | BinaryOp::Eq
-        | BinaryOp::Ne
-        | BinaryOp::StrictEq
-        | BinaryOp::Lt
-        | BinaryOp::Le
-        | BinaryOp::Gt
-        | BinaryOp::Ge => DataType::Bool,
-        _ => {
-            if l.data_type == DataType::Float64 || r.data_type == DataType::Float64 {
-                DataType::Float64
-            } else {
-                DataType::Int64
-            }
-        }
-    };
-    let mut out = ColumnVector::with_capacity(out_ty, row_count);
-    for row in 0..row_count {
-        if !is_active_row(chunk, row) {
-            out.push_null();
-            continue;
-        }
-        let lv = unsafe { l.get_scalar(row) };
-        let rv = unsafe { r.get_scalar(row) };
-        match op {
-            BinaryOp::And => {
-                if matches!(lv, ScalarValue::Bool(false)) || matches!(rv, ScalarValue::Bool(false)) {
-                    out.push_scalar(&ScalarValue::Bool(false), arena)?;
-                } else if matches!(lv, ScalarValue::Bool(true)) && matches!(rv, ScalarValue::Bool(true)) {
-                    out.push_scalar(&ScalarValue::Bool(true), arena)?;
-                } else {
-                    out.push_null();
-                }
-            }
-            BinaryOp::Or => {
-                if matches!(lv, ScalarValue::Bool(true)) || matches!(rv, ScalarValue::Bool(true)) {
-                    out.push_scalar(&ScalarValue::Bool(true), arena)?;
-                } else if matches!(lv, ScalarValue::Bool(false)) && matches!(rv, ScalarValue::Bool(false)) {
-                    out.push_scalar(&ScalarValue::Bool(false), arena)?;
-                } else {
-                    out.push_null();
-                }
-            }
-            _ => {
-                if lv.is_null() || rv.is_null() {
-                    out.push_null();
-                } else {
-                    let v = eval_binary_non_null(dialect, op, &lv, &rv)?;
-                    out.push_scalar(&v, arena)?;
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-unsafe fn eval_view_cmp(a: &StringView, b: &StringView, op: BinaryOp) -> bool {
-    match op {
-        BinaryOp::Eq | BinaryOp::StrictEq => unsafe { a.eq_bytes(b) },
-        BinaryOp::Ne => !unsafe { a.eq_bytes(b) },
-        BinaryOp::Lt => unsafe { a.cmp_bytes(b) } == core::cmp::Ordering::Less,
-        BinaryOp::Le => unsafe { a.cmp_bytes(b) } != core::cmp::Ordering::Greater,
-        BinaryOp::Gt => unsafe { a.cmp_bytes(b) } == core::cmp::Ordering::Greater,
-        BinaryOp::Ge => unsafe { a.cmp_bytes(b) } != core::cmp::Ordering::Less,
-        _ => false,
-    }
+    Ok(regs.swap_remove(expr.result_reg.0 as usize))
 }

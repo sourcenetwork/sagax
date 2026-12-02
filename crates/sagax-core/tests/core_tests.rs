@@ -47,7 +47,10 @@ fn standard_dialect_evaluates_functions_and_errors_loudly() {
     assert_ne!(dialect.digest(), Digest32::ZERO);
 
     let len = dialect
-        .eval_scalar(std_func::STR_LEN, &[ScalarValue::String("sagax".to_owned())])
+        .eval_scalar(
+            std_func::STR_LEN,
+            &[ScalarValue::String("sagax".to_owned())],
+        )
         .unwrap();
     assert_eq!(len, ScalarValue::Int64(5));
 
@@ -77,7 +80,10 @@ fn json_value_path_contains_and_order() {
         ("a".to_owned(), JsonValue::Int(10)),
         (
             "nested".to_owned(),
-            JsonValue::Array(vec![JsonValue::String("x".to_owned()), JsonValue::Bool(true)]),
+            JsonValue::Array(vec![
+                JsonValue::String("x".to_owned()),
+                JsonValue::Bool(true),
+            ]),
         ),
     ]);
     assert!(doc.has_key("nested"));

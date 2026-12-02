@@ -4,15 +4,13 @@
 use std::sync::Arc;
 use std::thread;
 
-use ephyra::{Config, Source, check};
-use sagax::{
-    CacheConfig, CollectionId, Engine, FieldId, PlanNode, StandardDialect,
-};
-use sagax_pbt::sample_catalog;
+use ephyra::{Config, Source};
+use sagax::{CacheConfig, CollectionId, Engine, FieldId, PlanNode, StandardDialect};
+use sagax_pbt::{check_source, sample_catalog};
 
 #[test]
 fn prop_cache_find_converges_to_one_record() {
-    check(&Config::default().tests(25), |g: &mut Source| {
+    check_source(&Config::default().tests(25), |g: &mut Source| {
         let num_workers = g.int(2usize..=6);
         let cfg = CacheConfig::memory()
             .max_memory(1024 * 1024)
@@ -57,7 +55,9 @@ fn prop_cache_find_converges_to_one_record() {
             return Err(format!("expected 1 index entry, got {}", m.cache.index_len));
         }
         // Any subsequent prepare hits!
-        let _ = engine.prepare(&mut ws, &plan_bytes).map_err(|e| e.to_string())?;
+        let _ = engine
+            .prepare(&mut ws, &plan_bytes)
+            .map_err(|e| e.to_string())?;
         if engine.metrics().cache.hits == 0 {
             return Err("expected hit after AddRecord job completed".to_owned());
         }

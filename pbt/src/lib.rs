@@ -294,7 +294,12 @@ impl ReferenceHost for SampleHost {
             Box::new(self.rows.iter())
         };
         Ok(iter
-            .map(|r| projection.iter().map(|fid| r[fid.0 as usize].clone()).collect())
+            .map(|r| {
+                projection
+                    .iter()
+                    .map(|fid| r[fid.0 as usize].clone())
+                    .collect()
+            })
             .collect())
     }
 
@@ -378,14 +383,11 @@ impl OwnedColumns {
                 }
                 _ => scores.push(0.0),
             }
-            match r[3] {
-                ScalarValue::Bool(b) => {
-                    active_valid[i / 8] |= 1 << (i % 8);
-                    if b {
-                        active_bits[i / 8] |= 1 << (i % 8);
-                    }
+            if let ScalarValue::Bool(b) = r[3] {
+                active_valid[i / 8] |= 1 << (i % 8);
+                if b {
+                    active_bits[i / 8] |= 1 << (i % 8);
                 }
-                _ => {}
             }
         }
         Self {
@@ -436,6 +438,21 @@ impl OwnedColumns {
     }
 }
 
+/// Run an ephyra property closure receiving `&mut Source` by driving seed + size pairs.
+pub fn check_source<F>(config: &ephyra::Config, mut prop: F) -> ephyra::Report
+where
+    F: FnMut(&mut Source) -> std::result::Result<(), String>,
+{
+    ephyra::check(
+        config,
+        |g: &mut Source| (g.int(0u64..=u64::MAX), g.int(1usize..=64)),
+        |(seed, size)| {
+            let mut src = Source::new(seed, size);
+            prop(&mut src)
+        },
+    )
+}
+
 /// Drive a `PipelineDriver` over `host.encoded` split into pages of `page_size`.
 pub fn drive_row_pages(
     driver: &mut sagax::PipelineDriver,
@@ -444,57 +461,47 @@ pub fn drive_row_pages(
     budget: usize,
     sink: &mut sagax::MemoryRowSink,
 ) -> Result<()> {
-    let mut cursor = 0usize;
     let ps = page_size.max(1);
+    let all_entries: Vec<RowEntry<'_>> = host
+        .encoded
+        .iter()
+        .enumerate()
+        .map(|(i, b)| RowEntry {
+            key: &[],
+            value: b,
+            doc_id: None,
+            deleted: false,
+            version: i as u64,
+        })
+        .collect();
+    let mut input: Option<sagax::ResumeInput<'_>> = None;
     loop {
-        match driver.resume(None, budget, sink)? {
-            sagax::Step::NeedPage(_) => {
-                if cursor >= host.encoded.len() {
-                    let step = driver.resume(
-                        Some(sagax::ResumeInput::DecodedRows {
-                            rows: Vec::new(),
-                            eof: true,
-                        }),
-                        budget,
-                        sink,
-                    )?;
-                    if matches!(step, sagax::Step::Done) {
-                        return Ok(());
-                    }
+        match driver.resume(input.take(), budget, sink)? {
+            sagax::Step::NeedPage(req) => {
+                let start = (req.cursor as usize) * ps;
+                if start >= all_entries.len() {
+                    input = Some(sagax::ResumeInput::DecodedRows {
+                        rows: Vec::new(),
+                        eof: true,
+                    });
                 } else {
-                    let end = (cursor + ps).min(host.encoded.len());
-                    let entries: Vec<RowEntry<'_>> = host.encoded[cursor..end]
-                        .iter()
-                        .enumerate()
-                        .map(|(i, b)| RowEntry {
-                            key: &[],
-                            value: b,
-                            doc_id: None,
-                            deleted: false,
-                            version: (cursor + i) as u64,
-                        })
-                        .collect();
-                    cursor = end;
-                    let step = driver.resume(
-                        Some(sagax::ResumeInput::Page(RowPage {
-                            page_id: cursor as u64,
-                            entries: &entries,
-                        })),
-                        budget,
-                        sink,
-                    )?;
-                    if matches!(step, sagax::Step::Done) {
-                        return Ok(());
-                    }
+                    let end = (start + ps).min(all_entries.len());
+                    input = Some(sagax::ResumeInput::Page(RowPage {
+                        page_id: req.cursor + 1,
+                        entries: &all_entries[start..end],
+                    }));
                 }
+            }
+            sagax::Step::NeedKeys(kreq) => {
+                let pairs = host.lookup_keys(kreq.collection, &kreq.keys, &kreq.projection)?;
+                input = Some(sagax::ResumeInput::Keys(pairs));
+            }
+            sagax::Step::Host(hreq) => {
+                let extra = host.host_step(hreq.step_id, &hreq.rows)?;
+                input = Some(sagax::ResumeInput::HostColumns(extra));
             }
             sagax::Step::Yield => {}
             sagax::Step::Done => return Ok(()),
-            other => {
-                return Err(sagax::SagaxError::Protocol(format!(
-                    "unexpected step {other:?}"
-                )));
-            }
         }
     }
 }
@@ -507,45 +514,22 @@ pub fn drive_column_batches(
     budget: usize,
     sink: &mut sagax::MemoryRowSink,
 ) -> Result<()> {
+    let _ = batch_size;
     let refs = cols.as_refs();
-    let bs = batch_size.max(1);
-    let mut cursor = 0usize;
+    let mut input: Option<sagax::ResumeInput<'_>> = None;
     loop {
-        match driver.resume(None, budget, sink)? {
-            sagax::Step::NeedPage(_) => {
-                if cursor >= cols.len {
-                    let step = driver.resume(
-                        Some(sagax::ResumeInput::DecodedRows {
-                            rows: Vec::new(),
-                            eof: true,
-                        }),
-                        budget,
-                        sink,
-                    )?;
-                    if matches!(step, sagax::Step::Done) {
-                        return Ok(());
-                    }
-                } else {
-                    let end = (cursor + bs).min(cols.len);
-                    let id_off = &cols.id_offsets[cursor..=end];
-                    let ages = &cols.ages[..end];
-                    let scores = &cols.scores[..end];
-                    // Slice using full arrays with local sub-slice helper for simplicity:
-                    // Build a local sub-batch from rows `[cursor..end]`.
-                    let _ = (id_off, ages, scores);
-                    let batch = ColumnBatch {
+        match driver.resume(input.take(), budget, sink)? {
+            sagax::Step::NeedPage(req) => {
+                if req.cursor == 0 && cols.len > 0 {
+                    input = Some(sagax::ResumeInput::Batch(ColumnBatch {
                         columns: &refs,
                         len: cols.len,
-                    };
-                    cursor = cols.len;
-                    let step = driver.resume(
-                        Some(sagax::ResumeInput::Batch(batch)),
-                        budget,
-                        sink,
-                    )?;
-                    if matches!(step, sagax::Step::Done) {
-                        return Ok(());
-                    }
+                    }));
+                } else {
+                    input = Some(sagax::ResumeInput::DecodedRows {
+                        rows: Vec::new(),
+                        eof: true,
+                    });
                 }
             }
             sagax::Step::Yield => {}

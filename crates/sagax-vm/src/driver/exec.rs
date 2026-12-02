@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use sagax_core::{FieldId, NullOrder, Result, SagaxError, ScalarValue, SortDir};
-use sagax_data::{ChunkArena, DataChunk, LayoutDecoder, LayoutId};
+use sagax_data::{DataChunk, LayoutDecoder, LayoutId};
 
+use super::stages::{chunk_to_rows, fill_meta_cols, rows_to_chunk};
 use super::{BlockingSinkState, PipeStageWait, PipelineDriver, ResumeInput, RowSink, Step};
-use super::stages::{fill_meta_cols, rows_to_chunk};
 use crate::blocking::{
     BoundedTopK, DistinctState, ExternalHashGroupBy, ExternalSort, HashJoinTable, NestJoinState,
 };
@@ -122,10 +122,7 @@ impl PipelineDriver {
             (PipelineSink::TopK { buf_id, .. }, Some(BlockingSinkState::TopK(topk, _))) => {
                 self.buffers[buf_id as usize] = topk.finish();
             }
-            (
-                PipelineSink::Aggregate { buf_id, .. },
-                Some(BlockingSinkState::Aggregate(agg)),
-            ) => {
+            (PipelineSink::Aggregate { buf_id, .. }, Some(BlockingSinkState::Aggregate(agg))) => {
                 self.buffers[buf_id as usize] = agg.finish(&*self.dialect)?;
             }
             (
@@ -181,6 +178,8 @@ impl PipelineDriver {
         }
         self.state.pipeline_idx += 1;
         self.source_eof = false;
+        self.page_cursor = 0;
+        self.pending_chunks.clear();
         self.limit_seen = 0;
         self.limit_emitted = 0;
         self.wait = PipeStageWait::Idle;
@@ -194,7 +193,9 @@ impl PipelineDriver {
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
-        let pipe = &self.program.pipelines[self.state.pipeline_idx];
+        let source = self.program.pipelines[self.state.pipeline_idx]
+            .source
+            .clone();
         let cap = self.state.knobs.chunk_cap.max(1);
         match input {
             ResumeInput::Page(page) => {
@@ -210,10 +211,19 @@ impl PipelineDriver {
                     let slice = &page.entries[start..end];
                     start = end;
 
-                    let (chunk, next_stage_idx) = self.decode_row_chunk(&pipe.source, slice)?;
+                    let (chunk, next_stage_idx) = self.decode_row_chunk(&source, slice)?;
                     if let Some(step) =
                         self.run_chunk_through_stages(chunk, next_stage_idx, budget_left, sink)?
                     {
+                        while start < page.entries.len() {
+                            let rem_end = (start + cap).min(page.entries.len());
+                            let rem_slice = &page.entries[start..rem_end];
+                            start = rem_end;
+                            let (rem_chunk, rem_next) =
+                                self.decode_row_chunk(&source, rem_slice)?;
+                            let rem_rows = chunk_to_rows(&rem_chunk);
+                            self.pending_chunks.push_back((rem_rows, rem_next));
+                        }
                         return Ok(Some(step));
                     }
                 }
@@ -225,7 +235,7 @@ impl PipelineDriver {
                     return Ok(None);
                 }
                 self.state.stats.total_rows_in += batch.len as u64;
-                let (projection, schema) = match &pipe.source {
+                let (projection, schema) = match &source {
                     PipelineSource::Scan {
                         projection, schema, ..
                     } => (projection.clone(), schema.clone()),
@@ -247,7 +257,25 @@ impl PipelineDriver {
                     let mut chunk = DataChunk::with_schema(&schema, end - start);
                     unsafe { batch.load_chunk_range(&projection, start, end, false, &mut chunk)? };
                     start = end;
-                    if let Some(step) = self.run_chunk_through_stages(chunk, 0, budget_left, sink)? {
+                    if let Some(step) =
+                        self.run_chunk_through_stages(chunk, 0, budget_left, sink)?
+                    {
+                        while start < batch.len {
+                            let rem_end = (start + cap).min(batch.len);
+                            let mut rem_chunk = DataChunk::with_schema(&schema, rem_end - start);
+                            unsafe {
+                                batch.load_chunk_range(
+                                    &projection,
+                                    start,
+                                    rem_end,
+                                    false,
+                                    &mut rem_chunk,
+                                )?
+                            };
+                            start = rem_end;
+                            let rem_rows = chunk_to_rows(&rem_chunk);
+                            self.pending_chunks.push_back((rem_rows, 0));
+                        }
                         return Ok(Some(step));
                     }
                 }
@@ -256,13 +284,21 @@ impl PipelineDriver {
             ResumeInput::DecodedRows { rows, eof } => {
                 self.source_eof = eof;
                 self.state.stats.total_rows_in += rows.len() as u64;
-                let schema = pipe.source.schema().to_vec();
+                let schema = source.schema().to_vec();
                 let mut start = 0usize;
                 while start < rows.len() {
                     let end = (start + cap).min(rows.len());
                     let chunk = rows_to_chunk(&rows[start..end], &schema)?;
                     start = end;
-                    if let Some(step) = self.run_chunk_through_stages(chunk, 0, budget_left, sink)? {
+                    if let Some(step) =
+                        self.run_chunk_through_stages(chunk, 0, budget_left, sink)?
+                    {
+                        while start < rows.len() {
+                            let rem_end = (start + cap).min(rows.len());
+                            let rem_rows = rows[start..rem_end].to_vec();
+                            start = rem_end;
+                            self.pending_chunks.push_back((rem_rows, 0));
+                        }
                         return Ok(Some(step));
                     }
                 }
@@ -272,7 +308,7 @@ impl PipelineDriver {
                 self.source_eof = true;
                 let rows: Vec<Vec<ScalarValue>> = pairs.into_iter().map(|(_, r)| r).collect();
                 self.state.stats.total_rows_in += rows.len() as u64;
-                let schema = pipe.source.schema().to_vec();
+                let schema = source.schema().to_vec();
                 let chunk = rows_to_chunk(&rows, &schema)?;
                 self.run_chunk_through_stages(chunk, 0, budget_left, sink)
             }
@@ -308,7 +344,8 @@ impl PipelineDriver {
                 let fb = self.fallback.as_deref();
 
                 // Staged decode: decode predicate fields first if there is a leading Filter and un-needed output fields!
-                if !out_cols.is_empty() && matches!(pipe.stages.first(), Some(StageOp::Filter { .. }))
+                if !out_cols.is_empty()
+                    && matches!(pipe.stages.first(), Some(StageOp::Filter { .. }))
                 {
                     let pred_fids: Vec<FieldId> = pred_cols
                         .iter()
@@ -455,5 +492,4 @@ impl PipelineDriver {
             )),
         }
     }
-
 }

@@ -3,12 +3,12 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ephyra::{Config, Source, check};
+use ephyra::{Config, Source};
 use sagax::{
     ChunkArena, DataChunk, FallbackDecoder, FieldId, LayoutDecoder, LayoutEncoder, LayoutId,
     RowEntry, ScalarValue,
 };
-use sagax_pbt::{gen_rows, mangle, sample_layout};
+use sagax_pbt::{check_source, gen_rows, mangle, sample_layout};
 
 struct CountFallback(AtomicUsize);
 impl FallbackDecoder for CountFallback {
@@ -29,7 +29,7 @@ fn prop_layout_roundtrip_and_mangled_bytes_safe() {
     let fids = [FieldId(0), FieldId(1), FieldId(2), FieldId(3)];
     let schema: Vec<_> = spec.fields.iter().map(|f| f.data_type.clone()).collect();
 
-    check(&Config::default().tests(150), |g: &mut Source| {
+    check_source(&Config::default().tests(150), |g: &mut Source| {
         let rows = gen_rows(g, 8);
         let mut encoded = Vec::with_capacity(rows.len());
         for r in &rows {

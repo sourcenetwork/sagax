@@ -79,7 +79,11 @@ impl ExecutableMapping {
 
     /// Map `code_len` bytes from a file when not on Unix (always returns `Unsupported`).
     #[cfg(not(unix))]
-    pub fn from_readonly_file(_ro_file: &File, _file_offset: u64, _code_len: usize) -> Result<Self> {
+    pub fn from_readonly_file(
+        _ro_file: &File,
+        _file_offset: u64,
+        _code_len: usize,
+    ) -> Result<Self> {
         Err(SagaxError::Unsupported(
             "file-backed executable mappings require unix".to_owned(),
         ))
@@ -103,7 +107,8 @@ impl ExecutableMapping {
         #[cfg(not(target_os = "macos"))]
         let init_prot = libc::PROT_READ | libc::PROT_WRITE;
 
-        let ptr = unsafe { libc::mmap(core::ptr::null_mut(), aligned_len, init_prot, flags, -1, 0) };
+        let ptr =
+            unsafe { libc::mmap(core::ptr::null_mut(), aligned_len, init_prot, flags, -1, 0) };
         if ptr == libc::MAP_FAILED {
             return Err(SagaxError::JitLoad(format!(
                 "mmap anonymous failed: {}",
@@ -218,7 +223,10 @@ pub fn synchronize_icache(ptr: *const u8, len: usize) {
             fn __clear_cache(start: *mut core::ffi::c_void, end: *mut core::ffi::c_void);
         }
         unsafe {
-            __clear_cache(ptr as *mut core::ffi::c_void, ptr.add(len) as *mut core::ffi::c_void);
+            __clear_cache(
+                ptr as *mut core::ffi::c_void,
+                ptr.add(len) as *mut core::ffi::c_void,
+            );
         }
         #[cfg(target_os = "linux")]
         {
@@ -256,10 +264,10 @@ pub fn probe_load_mode(dir: Option<&Path>) -> LoadMode {
 
     // On Linux, test running directly from a read-only file descriptor in `dir`.
     #[cfg(target_os = "linux")]
-    if let Some(cache_dir) = dir {
-        if try_probe_from_file(cache_dir, stub).is_ok() {
-            return LoadMode::FromFile;
-        }
+    if let Some(cache_dir) = dir
+        && try_probe_from_file(cache_dir, stub).is_ok()
+    {
+        return LoadMode::FromFile;
     }
     let _ = dir;
 

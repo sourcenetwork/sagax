@@ -3,8 +3,9 @@
 
 use core::cmp::Ordering;
 
-use ephyra::{Config, Source, check};
+use ephyra::{Config, Source};
 use sagax::{Dialect, NullOrder, ScalarValue, SortDir, SortKeyEncoder, StandardDialect};
+use sagax_pbt::check_source;
 
 fn gen_comparable_pair(g: &mut Source) -> (ScalarValue, ScalarValue) {
     match g.index(5) {
@@ -84,7 +85,7 @@ fn gen_comparable_pair(g: &mut Source) -> (ScalarValue, ScalarValue) {
 fn prop_sort_keys_match_dialect_total_order() {
     let dialect = StandardDialect::new();
 
-    check(&Config::default().tests(200), |g: &mut Source| {
+    check_source(&Config::default().tests(200), |g: &mut Source| {
         let (a, b) = gen_comparable_pair(g);
         let dir = if g.bool() { SortDir::Asc } else { SortDir::Desc };
         let nulls = if g.bool() {

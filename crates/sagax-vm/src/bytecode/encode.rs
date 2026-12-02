@@ -26,10 +26,6 @@ pub(super) fn encode_program(prog: &BytecodeProgram, out: &mut Vec<u8>) -> Resul
     Ok(())
 }
 
-        })
-    }
-}
-
 fn write_u16(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_le_bytes());
 }
@@ -619,3 +615,20 @@ fn encode_pipeline(out: &mut Vec<u8>, p: &PipelineCode) -> Result<()> {
             rf_id,
             buf_id,
             is_left,
+            id_col,
+            score_col,
+            k_param,
+        } => {
+            out.push(9);
+            write_u16(out, *rf_id);
+            write_u16(out, *buf_id);
+            out.push(u8::from(*is_left));
+            write_u16(out, *id_col);
+            write_u16(out, *score_col);
+            write_u16(out, *k_param);
+        }
+    }
+
+    write_types(out, &p.output_schema)?;
+    Ok(())
+}

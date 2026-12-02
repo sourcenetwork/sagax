@@ -8,13 +8,18 @@ use sagax_cache::{
 };
 use sagax_core::{
     CappedLedger, CollectionId, CollectionSchema, DataType, Digest32, FieldId, FieldSchema,
-    Ledger, MemoryCatalog, NoopNotifier, Result, SGAX_FORMAT_VERSION, SagaxError, StandardDialect,
+    MemoryCatalog, NoopNotifier, Result, SGAX_FORMAT_VERSION, SagaxError, StandardDialect,
 };
 use sagax_jit::JitCompiler;
 use sagax_plan::{BinaryOp, Expr, PlanKey, PlanNode, PlanSpec, encode_plan};
 use sagax_vm::PlanLowerer;
 
-fn make_test_record(cat_ver: u64, layout_d: Digest32, dialect_d: Digest32, col: u16) -> Arc<PlanRecord> {
+fn make_test_record(
+    cat_ver: u64,
+    layout_d: Digest32,
+    dialect_d: Digest32,
+    col: u16,
+) -> Arc<PlanRecord> {
     let mut cat = MemoryCatalog::new(cat_ver);
     cat.insert_collection(CollectionSchema {
         id: CollectionId(1),
@@ -59,7 +64,12 @@ fn make_test_record(cat_ver: u64, layout_d: Digest32, dialect_d: Digest32, col: 
     let prog = Arc::new(PlanLowerer::lower(&plan, &cat, &dialect).unwrap());
     let mut bc = Vec::new();
     prog.encode(&mut bc).unwrap();
-    Arc::new(PlanRecord::new(key, plan_bytes.into_boxed_slice(), prog, bc.len()))
+    Arc::new(PlanRecord::new(
+        key,
+        plan_bytes.into_boxed_slice(),
+        prog,
+        bc.len(),
+    ))
 }
 
 #[test]
@@ -155,7 +165,9 @@ fn sgax_persistence_restart_recovery_and_eviction() {
     while reopened.run_job(compiler.as_ref(), 1, layout_d, dialect_d) {}
 
     let recovered0 = reopened.lookup(key0.as_bytes()).unwrap();
-    assert!(reopened.lookup(key1.as_bytes()).is_none() || recovered0.in_index.load(Ordering::Acquire));
+    assert!(
+        reopened.lookup(key1.as_bytes()).is_none() || recovered0.in_index.load(Ordering::Acquire)
+    );
     if compiler.is_some() {
         assert!(recovered0.native_slot.load().is_some());
     }

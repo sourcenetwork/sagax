@@ -1,22 +1,18 @@
-mod expr;
-use expr::{lower_expr, stage_scan_predicates};
-
 //! Lowers a type-checked [`PlanSpec`] into a verified [`BytecodeProgram`].
 //!
 //! Cuts pipelines at blocking operators (`Sort`, `TopK`, `Aggregate`, `HashJoin` build,
 //! `NestJoin`, `Distinct`, `SetOp`, `RankFusion`), schedules predicate-only staged row
 //! decoding before output fields, and selects fused primitives when expressions match.
 
-use sagax_core::{
-    AggregateKind, BYTECODE_VERSION, Catalog, CostClass, DataType, Dialect, Result, SagaxError,
-};
-use sagax_plan::{
-    BinaryOp, Expr, JoinKind, ListPredKind, PlanNode, PlanSpec, SinkMode, SortKeySpec,
-};
+mod expr;
+use expr::{lower_expr, stage_scan_predicates};
+
+use sagax_core::{AggregateKind, BYTECODE_VERSION, Catalog, DataType, Dialect, Result, SagaxError};
+use sagax_plan::{JoinKind, PlanNode, PlanSpec, SinkMode, SortKeySpec};
 
 use crate::bytecode::{
-    BytecodeAgg, BytecodeProgram, BytecodeSortKey, ExprCode, PipelineCode, PipelineSink,
-    PipelineSource, RegId, RegInst, StageOp,
+    BytecodeAgg, BytecodeProgram, BytecodeSortKey, PipelineCode, PipelineSink, PipelineSource,
+    StageOp,
 };
 use crate::verifier::BytecodeVerifier;
 
@@ -124,7 +120,12 @@ impl<'a> LowerCtx<'a> {
         id
     }
 
-    fn finish_into(&mut self, mut open: OpenPipeline, sink: PipelineSink, out_schema: Vec<DataType>) {
+    fn finish_into(
+        &mut self,
+        mut open: OpenPipeline,
+        sink: PipelineSink,
+        out_schema: Vec<DataType>,
+    ) {
         stage_scan_predicates(&mut open);
         self.pipelines.push(PipelineCode {
             source: open.source,
@@ -145,13 +146,12 @@ impl<'a> LowerCtx<'a> {
                 let col_schema = self.catalog.collection(*collection).ok_or_else(|| {
                     SagaxError::TypeCheck(format!("unknown collection {:?}", collection))
                 })?;
-                let mut schema = Vec::with_capacity(
-                    projection.len() + if *include_meta { 3 } else { 0 },
-                );
+                let mut schema =
+                    Vec::with_capacity(projection.len() + if *include_meta { 3 } else { 0 });
                 for fid in projection {
-                    let f = col_schema.field(*fid).ok_or_else(|| {
-                        SagaxError::TypeCheck(format!("unknown field {:?}", fid))
-                    })?;
+                    let f = col_schema
+                        .field(*fid)
+                        .ok_or_else(|| SagaxError::TypeCheck(format!("unknown field {:?}", fid)))?;
                     schema.push(f.data_type.clone());
                 }
                 if *include_meta {
@@ -187,9 +187,9 @@ impl<'a> LowerCtx<'a> {
                 })?;
                 let mut schema = Vec::with_capacity(key_fields.len());
                 for fid in key_fields {
-                    let f = col_schema.field(*fid).ok_or_else(|| {
-                        SagaxError::TypeCheck(format!("unknown field {:?}", fid))
-                    })?;
+                    let f = col_schema
+                        .field(*fid)
+                        .ok_or_else(|| SagaxError::TypeCheck(format!("unknown field {:?}", fid)))?;
                     schema.push(f.data_type.clone());
                 }
                 Ok(OpenPipeline {
@@ -216,9 +216,9 @@ impl<'a> LowerCtx<'a> {
                 })?;
                 let mut schema = Vec::with_capacity(projection.len());
                 for fid in projection {
-                    let f = col_schema.field(*fid).ok_or_else(|| {
-                        SagaxError::TypeCheck(format!("unknown field {:?}", fid))
-                    })?;
+                    let f = col_schema
+                        .field(*fid)
+                        .ok_or_else(|| SagaxError::TypeCheck(format!("unknown field {:?}", fid)))?;
                     schema.push(f.data_type.clone());
                 }
                 Ok(OpenPipeline {
@@ -432,9 +432,9 @@ impl<'a> LowerCtx<'a> {
                 })?;
                 let mut right_schema = Vec::with_capacity(right_projection.len());
                 for fid in right_projection {
-                    let f = rcol.field(*fid).ok_or_else(|| {
-                        SagaxError::TypeCheck(format!("unknown field {:?}", fid))
-                    })?;
+                    let f = rcol
+                        .field(*fid)
+                        .ok_or_else(|| SagaxError::TypeCheck(format!("unknown field {:?}", fid)))?;
                     right_schema.push(f.data_type.clone());
                 }
                 if matches!(kind, JoinKind::Inner | JoinKind::Left) {
@@ -478,7 +478,12 @@ impl<'a> LowerCtx<'a> {
                 let mut left_open = self.lower_open(left)?;
                 let mut lkeys = Vec::with_capacity(left_keys.len());
                 for lk in left_keys {
-                    lkeys.push(lower_expr(lk, &left_open.schema, self.params, self.dialect)?);
+                    lkeys.push(lower_expr(
+                        lk,
+                        &left_open.schema,
+                        self.params,
+                        self.dialect,
+                    )?);
                 }
                 let mut combined = left_open.schema.clone();
                 combined.extend(right_schema.iter().cloned());
@@ -707,4 +712,3 @@ impl<'a> LowerCtx<'a> {
         Ok(out)
     }
 }
-

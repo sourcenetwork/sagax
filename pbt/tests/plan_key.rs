@@ -2,19 +2,19 @@
 // decode(encode(plan)) == plan, parameter slots exclude argument values, type checker rejects
 // single-edit ill-typed plans).
 
-use ephyra::{Config, Source, check};
+use ephyra::{Config, Source};
 use sagax::{
     BinaryOp, CollectionId, DataType, Expr, FieldId, PlanNode, PlanSpec, StandardDialect,
     TypeChecker, decode_plan, encode_plan,
 };
-use sagax_pbt::{gen_filter_plan, mangle, sample_catalog};
+use sagax_pbt::{check_source, gen_filter_plan, mangle, sample_catalog};
 
 #[test]
 fn prop_plan_key_roundtrip_injectivity_and_checker() {
     let cat = sample_catalog(1);
     let dialect = StandardDialect::new();
 
-    check(&Config::default().tests(150), |g: &mut Source| {
+    check_source(&Config::default().tests(150), |g: &mut Source| {
         let (plan, _) = gen_filter_plan(g);
         let mut bytes = Vec::new();
         encode_plan(&plan, &mut bytes).map_err(|e| e.to_string())?;

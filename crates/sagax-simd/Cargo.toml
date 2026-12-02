@@ -9,4 +9,3 @@ description = "Per-CPU-tier hand-written SIMD primitives shared by the interpret
 
 [dependencies]
 sagax-core.workspace = true
-sagax-data.workspace = true

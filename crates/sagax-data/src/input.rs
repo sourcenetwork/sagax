@@ -150,7 +150,9 @@ impl<'a> ColumnBatch<'a> {
                     SagaxError::ColumnBatch(format!("missing field {:?} in ColumnBatch", fid))
                 })?;
             let vec_out = &mut dst.columns[col_idx];
-            unsafe { load_column_slice(buf, start, end, copy_long_views, vec_out, &mut dst.arena)? };
+            unsafe {
+                load_column_slice(buf, start, end, copy_long_views, vec_out, &mut dst.arena)?
+            };
         }
         dst.row_count = count;
         dst.selection.reset_flat(count);
@@ -271,7 +273,10 @@ unsafe fn load_column_slice(
                 data,
                 validity,
             },
-            ColumnData::FixedVector { dim: vdim, data: dst },
+            ColumnData::FixedVector {
+                dim: vdim,
+                data: dst,
+            },
         ) => {
             if bdim != vdim {
                 return Err(SagaxError::ColumnBatch(format!(
@@ -317,9 +322,7 @@ fn slice_validity(bytes: &[u8], start: usize, end: usize) -> ValidityBitmap {
     for (local, global) in (start..end).enumerate() {
         let byte_idx = global / 8;
         let bit_idx = global % 8;
-        let valid = bytes
-            .get(byte_idx)
-            .is_some_and(|b| (b >> bit_idx) & 1 == 1);
+        let valid = bytes.get(byte_idx).is_some_and(|b| (b >> bit_idx) & 1 == 1);
         if !valid {
             bm.set(local, false);
         }

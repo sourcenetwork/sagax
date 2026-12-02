@@ -101,7 +101,7 @@ impl SegmentStore {
         }
 
         // Scan newest segments first so newest records enter the index first.
-        seg_files.sort_by(|a, b| b.0.cmp(&a.0));
+        seg_files.sort_by_key(|a| std::cmp::Reverse(a.0));
         let max_id = seg_files.first().map_or(0, |(id, _)| *id);
 
         let mut recovered = Vec::new();
@@ -232,11 +232,8 @@ impl SegmentStore {
         let (mapping, entry_offset) = match self.load_mode {
             LoadMode::FromFile => {
                 let ro = File::open(&path).map_err(|e| SagaxError::CacheIo(e.to_string()))?;
-                let map = ExecutableMapping::from_readonly_file(
-                    &ro,
-                    loc.code_offset,
-                    loc.code_len,
-                )?;
+                let map =
+                    ExecutableMapping::from_readonly_file(&ro, loc.code_offset, loc.code_len)?;
                 let (ptr, mlen) = map.into_raw();
                 (
                     Arc::new(SegmentMapping::new(
@@ -271,10 +268,10 @@ impl SegmentStore {
 
         if let Some(seg) = self.sealed.iter_mut().find(|s| s.id == loc.segment_id) {
             seg.mappings.push(Arc::clone(&mapping));
-        } else if let Some(act) = &mut self.active {
-            if act.id == loc.segment_id {
-                act.mappings.push(Arc::clone(&mapping));
-            }
+        } else if let Some(act) = &mut self.active
+            && act.id == loc.segment_id
+        {
+            act.mappings.push(Arc::clone(&mapping));
         }
 
         Ok(LoadedKernel {
@@ -415,9 +412,7 @@ impl SegmentStore {
                 ))
             }
             LoadMode::InterpreterOnly => {
-                return Err(SagaxError::Unsupported(
-                    "native tier disabled".to_owned(),
-                ));
+                return Err(SagaxError::Unsupported("native tier disabled".to_owned()));
             }
         };
 

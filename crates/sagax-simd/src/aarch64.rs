@@ -97,7 +97,10 @@ fn dot_f32_neon(a: &[f32], b: &[f32]) -> f64 {
         unsafe {
             let va = vld1q_f32(a.as_ptr().add(i));
             let vb = vld1q_f32(b.as_ptr().add(i));
-            let lo = vmulq_f64(vcvt_f64_f32(vget_low_f32(va)), vcvt_f64_f32(vget_low_f32(vb)));
+            let lo = vmulq_f64(
+                vcvt_f64_f32(vget_low_f32(va)),
+                vcvt_f64_f32(vget_low_f32(vb)),
+            );
             let hi = vmulq_f64(
                 vcvt_f64_f32(vget_high_f32(va)),
                 vcvt_f64_f32(vget_high_f32(vb)),

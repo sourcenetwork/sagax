@@ -18,9 +18,7 @@ use sagax_plan::{PlanBuilder, PlanKey, PlanSpec, TypeChecker, decode_plan};
 use sagax_simd::SimdTable;
 use sagax_vm::bytecode::{PipelineSink, PipelineSource, StageOp};
 use sagax_vm::state::{ExecutionKnobs, NativeHooks};
-use sagax_vm::{
-    BytecodeProgram, PipelineDriver, PlanLowerer, ResumeInput, RowSink, Step,
-};
+use sagax_vm::{BytecodeProgram, PipelineDriver, PlanLowerer, ResumeInput, RowSink, Step};
 
 /// Optional production shadow mode sampling native outputs against the interpreter.
 #[derive(Clone, Copy, Debug)]
@@ -335,12 +333,9 @@ impl Engine {
         let cat_ver = self.inner.catalog.load().version();
         let lay_dig = self.inner.layouts.load().digest();
         let dia_dig = self.inner.dialect.load().digest();
-        self.inner.cache.run_job(
-            self.inner.compiler.as_ref(),
-            cat_ver,
-            lay_dig,
-            dia_dig,
-        )
+        self.inner
+            .cache
+            .run_job(self.inner.compiler.as_ref(), cat_ver, lay_dig, dia_dig)
     }
 
     /// Return a live metrics snapshot.
@@ -396,11 +391,7 @@ impl PreparedPlan {
     ///
     /// If this handle points to a local miss record whose `AddRecord` job already placed the
     /// canonical shared record in the index, it automatically upgrades to the shared record.
-    pub fn start<'a>(
-        &mut self,
-        workspace: &Workspace,
-        params: &[ParamValue<'_>],
-    ) -> Result<QueryRun> {
+    pub fn start(&mut self, workspace: &Workspace, params: &[ParamValue<'_>]) -> Result<QueryRun> {
         let _ = workspace;
         // Upgrade kept/miss handle to shared index record if available.
         if !self.record.in_index.load(Ordering::Acquire) {
@@ -414,11 +405,7 @@ impl PreparedPlan {
         let (native_hooks, held_kernel) = self.load_native_hooks();
         let dia = Arc::clone(&*self.engine.dialect.load());
         let lay = Arc::clone(&*self.engine.layouts.load());
-        let fb = self
-            .engine
-            .fallback
-            .load()
-            .map(|g| Arc::clone(&*g));
+        let fb = self.engine.fallback.load().map(|g| Arc::clone(&*g));
 
         let driver = PipelineDriver::new(
             Arc::clone(&self.record.program),
@@ -449,33 +436,65 @@ impl PreparedPlan {
         };
         let kernel = (*guard).clone();
         drop(guard);
-
-        if let Some(comp) = &self.engine.compiler {
-            if !kernel.tag.matches(comp.tag()) {
-                return (NativeHooks::default(), None);
-            }
+        match hooks_for_kernel(&self.engine, &kernel) {
+            Some(hooks) => (hooks, Some(kernel)),
+            None => (NativeHooks::default(), None),
         }
-        let helpers_ptr = (&*self.engine.helpers as *const HelperTable).cast();
-        let mut hooks = NativeHooks {
-            helpers_ptr,
-            ..NativeHooks::default()
-        };
-        let ptr = kernel.entry_ptr();
-        unsafe {
-            match kernel.class {
-                KernelClass::MultiFilter => {
-                    hooks.multi_filter = Some(core::mem::transmute(ptr));
-                }
-                KernelClass::LayoutDecode => {
-                    hooks.layout_decode = Some(core::mem::transmute(ptr));
-                }
-                KernelClass::KeyHash => {
-                    hooks.key_hash = Some(core::mem::transmute(ptr));
-                }
-            }
-        }
-        (hooks, Some(kernel))
     }
+}
+
+fn hooks_for_kernel(engine: &EngineInner, kernel: &LoadedKernel) -> Option<NativeHooks> {
+    if let Some(comp) = &engine.compiler
+        && !kernel.tag.matches(comp.tag())
+    {
+        return None;
+    }
+    let helpers_ptr = (&*engine.helpers as *const HelperTable).cast();
+    let mut hooks = NativeHooks {
+        helpers_ptr,
+        ..NativeHooks::default()
+    };
+    let ptr = kernel.entry_ptr();
+    unsafe {
+        match kernel.class {
+            KernelClass::MultiFilter => {
+                hooks.multi_filter = Some(core::mem::transmute::<
+                    *const u8,
+                    unsafe extern "C" fn(
+                        *const std::ffi::c_void,
+                        *const *const u8,
+                        usize,
+                        *const i64,
+                        *mut u8,
+                    ) -> i32,
+                >(ptr));
+            }
+            KernelClass::LayoutDecode => {
+                hooks.layout_decode = Some(core::mem::transmute::<
+                    *const u8,
+                    unsafe extern "C" fn(
+                        *const std::ffi::c_void,
+                        *const u8,
+                        usize,
+                        *mut i64,
+                        *mut u8,
+                    ) -> i32,
+                >(ptr));
+            }
+            KernelClass::KeyHash => {
+                hooks.key_hash = Some(core::mem::transmute::<
+                    *const u8,
+                    unsafe extern "C" fn(
+                        *const std::ffi::c_void,
+                        *const i64,
+                        usize,
+                        *mut u64,
+                    ) -> i32,
+                >(ptr));
+            }
+        }
+    }
+    Some(hooks)
 }
 
 /// Active query execution state machine driven by `resume`.
@@ -499,38 +518,14 @@ impl QueryRun {
         sink: &mut dyn RowSink,
     ) -> Result<Step> {
         // Tier switch at step boundary if native code just arrived in `record.native_slot`.
-        if self._held_kernel.is_none() {
-            if let Some(guard) = self.record.native_slot.load() {
-                let kernel = (*guard).clone();
-                drop(guard);
-                let tag_ok = self
-                    .engine
-                    .compiler
-                    .as_ref()
-                    .is_none_or(|c| kernel.tag.matches(c.tag()));
-                if tag_ok {
-                    let helpers_ptr = (&*self.engine.helpers as *const HelperTable).cast();
-                    let mut hooks = NativeHooks {
-                        helpers_ptr,
-                        ..NativeHooks::default()
-                    };
-                    let ptr = kernel.entry_ptr();
-                    unsafe {
-                        match kernel.class {
-                            KernelClass::MultiFilter => {
-                                hooks.multi_filter = Some(core::mem::transmute(ptr));
-                            }
-                            KernelClass::LayoutDecode => {
-                                hooks.layout_decode = Some(core::mem::transmute(ptr));
-                            }
-                            KernelClass::KeyHash => {
-                                hooks.key_hash = Some(core::mem::transmute(ptr));
-                            }
-                        }
-                    }
-                    self.driver.set_native_hooks(hooks);
-                    self._held_kernel = Some(kernel);
-                }
+        if self._held_kernel.is_none()
+            && let Some(guard) = self.record.native_slot.load()
+        {
+            let kernel = (*guard).clone();
+            drop(guard);
+            if let Some(hooks) = hooks_for_kernel(&self.engine, &kernel) {
+                self.driver.set_native_hooks(hooks);
+                self._held_kernel = Some(kernel);
             }
         }
 
@@ -548,12 +543,11 @@ impl QueryRun {
             if total_ns >= self.engine.compile_threshold_ns
                 && self.record.in_index.load(Ordering::Acquire)
                 && self.record.native_slot.load().is_none()
+                && let Some(spec) = infer_compile_spec(&self.record.program)
             {
-                if let Some(spec) = infer_compile_spec(&self.record.program) {
-                    self.engine
-                        .cache
-                        .request_compile(Arc::clone(&self.record), spec);
-                }
+                self.engine
+                    .cache
+                    .request_compile(Arc::clone(&self.record), spec);
             }
 
             if let Some(shadow) = self.engine.shadow {
@@ -570,7 +564,9 @@ impl QueryRun {
     /// Report a shadow comparison mismatch detected by the host, disabling native code on this plan.
     pub fn report_shadow_mismatch(&self) {
         self.record.native_slot.store_none();
-        self.engine.shadow_mismatches.fetch_add(1, Ordering::Relaxed);
+        self.engine
+            .shadow_mismatches
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Access per-operator counters and run statistics.
@@ -601,12 +597,13 @@ fn infer_compile_spec(program: &BytecodeProgram) -> Option<CompileSpec> {
                 }
             }
         }
-        if let PipelineSource::Scan { schema, .. } = &pipe.source {
-            if !schema.is_empty() && schema.iter().all(|t| *t == DataType::Int64) {
-                return Some(CompileSpec::FixedDecode {
-                    num_fields: schema.len() as u16,
-                });
-            }
+        if let PipelineSource::Scan { schema, .. } = &pipe.source
+            && !schema.is_empty()
+            && schema.iter().all(|t| *t == DataType::Int64)
+        {
+            return Some(CompileSpec::FixedDecode {
+                num_fields: schema.len() as u16,
+            });
         }
         if matches!(
             pipe.sink,

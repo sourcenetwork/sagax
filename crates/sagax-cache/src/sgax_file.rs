@@ -58,7 +58,9 @@ impl SegmentHeader {
     /// Decode and verify a 64-byte segment header.
     pub fn decode(buf: &[u8], integrity_key: Option<&[u8; 32]>) -> Result<Self> {
         if buf.len() < SEGMENT_HEADER_BYTES {
-            return Err(SagaxError::CacheCorrupt("segment header truncated".to_owned()));
+            return Err(SagaxError::CacheCorrupt(
+                "segment header truncated".to_owned(),
+            ));
         }
         if buf[0..4] != SGAX_MAGIC {
             return Err(SagaxError::CacheCorrupt("bad segment magic".to_owned()));
@@ -178,7 +180,9 @@ impl SegmentRecord {
         plan_enc_key: Option<&[u8; 32]>,
     ) -> Result<Self> {
         if slice.len() < RECORD_TRAILER_BYTES {
-            return Err(SagaxError::CacheCorrupt("record trailer truncated".to_owned()));
+            return Err(SagaxError::CacheCorrupt(
+                "record trailer truncated".to_owned(),
+            ));
         }
         let digest_start = slice.len() - 32;
         let len_start = digest_start - 4;
@@ -189,11 +193,15 @@ impl SegmentRecord {
             slice[len_start + 3],
         ]) as usize;
         if body_len != len_start {
-            return Err(SagaxError::CacheCorrupt("record length mismatch".to_owned()));
+            return Err(SagaxError::CacheCorrupt(
+                "record length mismatch".to_owned(),
+            ));
         }
         let expected_digest = compute_digest(integrity_key, &slice[..digest_start]);
         if expected_digest.as_bytes() != &slice[digest_start..] {
-            return Err(SagaxError::CacheCorrupt("record digest mismatch".to_owned()));
+            return Err(SagaxError::CacheCorrupt(
+                "record digest mismatch".to_owned(),
+            ));
         }
 
         let mut pos = 0usize;
@@ -232,9 +240,7 @@ impl SegmentRecord {
                 1 => KernelClass::MultiFilter,
                 2 => KernelClass::KeyHash,
                 other => {
-                    return Err(SagaxError::CacheCorrupt(format!(
-                        "bad KernelClass {other}"
-                    )));
+                    return Err(SagaxError::CacheCorrupt(format!("bad KernelClass {other}")));
                 }
             };
             let code_offset = read_u64(body, &mut pos)?;
@@ -302,11 +308,7 @@ fn xor_plan_bytes(key: &[u8; 32], seg_id: u64, offset: u64, input: &[u8]) -> Vec
     let mut reader = h.finalize_xof();
     let mut pad = vec![0u8; input.len()];
     reader.fill(&mut pad);
-    input
-        .iter()
-        .zip(pad.iter())
-        .map(|(&a, &b)| a ^ b)
-        .collect()
+    input.iter().zip(pad.iter()).map(|(&a, &b)| a ^ b).collect()
 }
 
 fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {

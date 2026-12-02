@@ -5,8 +5,8 @@
 //! x86_64, aarch64, macOS, iOS, and wasm32.
 
 use sagax_core::{
-    AggregateKind, BYTECODE_VERSION, CollectionId, CostClass, DataType, FieldId, FuncId,
-    HostStepId, IndexId, NullOrder, Result, SagaxError, SortDir, SourceId,
+    AggregateKind, CollectionId, CostClass, DataType, FieldId, FuncId, HostStepId, IndexId,
+    NullOrder, Result, SortDir, SourceId,
 };
 use sagax_plan::{
     BinaryOp, DistanceMetric, JoinKind, SetOpKind, SinkMode, TimeUnit, UnaryOp, UnnestMode,
@@ -529,7 +529,7 @@ pub struct PipelineCode {
 /// Complete compiled bytecode program stored in cache records and `.sgax` segments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BytecodeProgram {
-    /// Bytecode format version (must match [`BYTECODE_VERSION`]).
+    /// Bytecode format version (must match [`sagax_core::BYTECODE_VERSION`]).
     pub version: u32,
     /// Declared parameter types.
     pub param_types: Vec<DataType>,
@@ -551,12 +551,10 @@ pub struct BytecodeProgram {
     pub final_schema: Vec<DataType>,
 }
 
-const BC_MAGIC: [u8; 4] = *b"SGBC";
-
 mod decode;
 mod encode;
 
-const BC_MAGIC: [u8; 4] = *b"SGBC";
+pub(super) const BC_MAGIC: [u8; 4] = *b"SGBC";
 
 impl BytecodeProgram {
     /// Serialize this program into canonical target-independent bytes.

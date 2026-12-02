@@ -1,32 +1,30 @@
-mod exec;
-mod stages;
-
 //! Resumable effect-protocol driver (`resume` -> `Step` -> host fulfilment).
 //!
 //! A call to [`PipelineDriver::resume`] runs synchronously over at most one page/batch
 //! and one row budget, drops any transient state before returning, and never awaits,
 //! locks, or performs I/O itself.
 
+mod exec;
+mod stages;
+
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use rapidhash::RapidHashMap;
+
 use sagax_core::{
-    CollectionId, DataType, Dialect, FieldId, HostStepId, IndexId, Ledger, NullOrder, ParamValue,
-    Result, RunStats, SagaxError, ScalarValue, ScanRange, SortDir, SourceId, SpillStore,
+    CollectionId, Dialect, FieldId, HostStepId, IndexId, Ledger, NullOrder, ParamValue, Result,
+    RunStats, SagaxError, ScalarValue, ScanRange, SortDir, SourceId, SpillStore,
 };
-use sagax_data::{
-    ChunkArena, ColumnBatch, DataChunk, FallbackDecoder, LayoutDecoder, LayoutId, LayoutRegistry,
-    RowPage, SelectionVector,
-};
-use sagax_plan::{JoinKind, SinkMode, UnnestMode};
+use sagax_data::{ColumnBatch, FallbackDecoder, LayoutRegistry, RowPage};
+use sagax_plan::JoinKind;
 use sagax_simd::SimdTable;
 
 use crate::blocking::{
     BoundedTopK, DistinctState, ExternalHashGroupBy, ExternalSort, HashJoinTable, HashableKey,
-    NestJoinState, RankFusionState, SetOpState, encode_composite_sort_key,
+    NestJoinState, RankFusionState, SetOpState,
 };
-use crate::bytecode::{BytecodeProgram, PipelineSink, PipelineSource, StageOp};
-use crate::interpreter::{eval_expr_chunk, eval_expr_into_arena, eval_filter_stage};
+use crate::bytecode::{BytecodeProgram, PipelineSink, PipelineSource};
 use crate::state::{ExecutionKnobs, NativeHooks, PipelineState};
 
 /// Backpressure response from the host [`RowSink`].
@@ -208,11 +206,27 @@ pub enum ResumeInput<'a> {
 
 pub(super) enum PipeStageWait {
     Idle,
-    WaitingPage { cursor: u64 },
-    WaitingKeysLookup { left_rows: Vec<Vec<ScalarValue>>, left_key_col: u16, kind: JoinKind, stage_idx: usize, remaining_stages: bool },
-    WaitingHostStep { base_rows: Vec<Vec<ScalarValue>>, stage_idx: usize },
-    DrainingEmit { pending_rows: Vec<Vec<ScalarValue>>, offset: usize },
-    DrainingBufferEmit { buf_id: u16, offset: usize },
+    WaitingPage {
+        cursor: u64,
+    },
+    WaitingKeysLookup {
+        left_rows: Vec<Vec<ScalarValue>>,
+        left_key_col: u16,
+        kind: JoinKind,
+        stage_idx: usize,
+    },
+    WaitingHostStep {
+        base_rows: Vec<Vec<ScalarValue>>,
+        stage_idx: usize,
+    },
+    DrainingEmit {
+        pending_rows: Vec<Vec<ScalarValue>>,
+        offset: usize,
+    },
+    DrainingBufferEmit {
+        buf_id: u16,
+        offset: usize,
+    },
 }
 
 pub(super) enum BlockingSinkState {
@@ -243,6 +257,8 @@ pub struct PipelineDriver {
     pub(super) active_sink: Option<BlockingSinkState>,
     pub(super) wait: PipeStageWait,
     pub(super) source_eof: bool,
+    pub(super) page_cursor: u64,
+    pub(super) pending_chunks: VecDeque<(Vec<Vec<ScalarValue>>, usize)>,
     pub(super) limit_seen: usize,
     pub(super) limit_emitted: usize,
     pub(super) soft_spill_budget: usize,
@@ -252,17 +268,17 @@ impl PipelineDriver {
     /// Construct a new driver for `program`, validating and borrowing `params` once at `start`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        pub(super) program: Arc<BytecodeProgram>,
-        pub(super) params: &[ParamValue<'_>],
-        pub(super) dialect: Arc<dyn Dialect>,
-        pub(super) layouts: Arc<LayoutRegistry>,
-        pub(super) fallback: Option<Arc<dyn FallbackDecoder>>,
-        pub(super) ledger: Arc<dyn Ledger>,
-        pub(super) spill: Arc<dyn SpillStore>,
-        pub(super) simd: SimdTable,
+        program: Arc<BytecodeProgram>,
+        params: &[ParamValue<'_>],
+        dialect: Arc<dyn Dialect>,
+        layouts: Arc<LayoutRegistry>,
+        fallback: Option<Arc<dyn FallbackDecoder>>,
+        ledger: Arc<dyn Ledger>,
+        spill: Arc<dyn SpillStore>,
+        simd: SimdTable,
         knobs: ExecutionKnobs,
         native: NativeHooks,
-        pub(super) soft_spill_budget: usize,
+        soft_spill_budget: usize,
     ) -> Result<Self> {
         if params.len() != program.param_types.len() {
             return Err(SagaxError::ParamMismatch {
@@ -296,9 +312,9 @@ impl PipelineDriver {
             .collect();
 
         Ok(Self {
-            pub(super) state: PipelineState::new(program.num_ops, knobs, native),
+            state: PipelineState::new(program.num_ops, knobs, native),
             program,
-            pub(super) params: owned_params,
+            params: owned_params,
             dialect,
             layouts,
             fallback,
@@ -310,11 +326,13 @@ impl PipelineDriver {
             nest_states,
             set_states,
             rf_states,
-            pub(super) active_sink: None,
-            pub(super) wait: PipeStageWait::Idle,
-            pub(super) source_eof: false,
-            pub(super) limit_seen: 0,
-            pub(super) limit_emitted: 0,
+            active_sink: None,
+            wait: PipeStageWait::Idle,
+            source_eof: false,
+            page_cursor: 0,
+            pending_chunks: VecDeque::new(),
+            limit_seen: 0,
+            limit_emitted: 0,
             soft_spill_budget,
         })
     }
@@ -368,9 +386,11 @@ impl PipelineDriver {
                             return Ok(Step::Yield);
                         }
                     }
-                    if self.source_eof {
-                        self.finish_current_pipeline()?;
-                        continue;
+                    if self.pending_chunks.is_empty() {
+                        if self.source_eof {
+                            self.finish_current_pipeline()?;
+                            continue;
+                        }
                     }
                 }
                 PipeStageWait::DrainingBufferEmit { buf_id, mut offset } => {
@@ -398,7 +418,6 @@ impl PipelineDriver {
                     left_key_col,
                     kind,
                     stage_idx,
-                    ..
                 } => {
                     let Some(ResumeInput::Keys(pairs)) = input.take() else {
                         return Err(SagaxError::Protocol(
@@ -459,18 +478,17 @@ impl PipelineDriver {
                     }
                     let op_idx = self.stage_op_index(stage_idx);
                     self.state.record_probe(op_idx, hits, misses);
-                    if let Some(step) = self.continue_stages_from(
-                        stage_idx + 1,
-                        out_rows,
-                        &mut budget_left,
-                        sink,
-                    )? {
+                    if let Some(step) =
+                        self.continue_stages_from(stage_idx + 1, out_rows, &mut budget_left, sink)?
+                    {
                         return Ok(step);
                     }
-                    if self.source_eof {
-                        self.finish_current_pipeline()?;
+                    if self.pending_chunks.is_empty() {
+                        if self.source_eof {
+                            self.finish_current_pipeline()?;
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 PipeStageWait::WaitingHostStep {
                     base_rows,
@@ -494,18 +512,17 @@ impl PipelineDriver {
                             b
                         })
                         .collect();
-                    if let Some(step) = self.continue_stages_from(
-                        stage_idx + 1,
-                        combined,
-                        &mut budget_left,
-                        sink,
-                    )? {
+                    if let Some(step) =
+                        self.continue_stages_from(stage_idx + 1, combined, &mut budget_left, sink)?
+                    {
                         return Ok(step);
                     }
-                    if self.source_eof {
-                        self.finish_current_pipeline()?;
+                    if self.pending_chunks.is_empty() {
+                        if self.source_eof {
+                            self.finish_current_pipeline()?;
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 PipeStageWait::WaitingPage { cursor } => {
                     let Some(inp) = input.take() else {
@@ -516,7 +533,7 @@ impl PipelineDriver {
                     match self.process_source_input(inp, cursor, &mut budget_left, sink)? {
                         Some(step) => return Ok(step),
                         None => {
-                            if self.source_eof {
+                            if self.source_eof && self.pending_chunks.is_empty() {
                                 self.finish_current_pipeline()?;
                             }
                             continue;
@@ -526,11 +543,28 @@ impl PipelineDriver {
                 PipeStageWait::Idle => {}
             }
 
+            // 1b. Drain any remaining buffered slices from an earlier oversized page/batch.
+            if !self.pending_chunks.is_empty() {
+                while let Some((rows, start_stage)) = self.pending_chunks.pop_front() {
+                    if let Some(step) =
+                        self.continue_stages_from(start_stage, rows, &mut budget_left, sink)?
+                    {
+                        return Ok(step);
+                    }
+                }
+                if self.source_eof {
+                    self.finish_current_pipeline()?;
+                    continue;
+                }
+            }
+
             // 2. Initialize pipeline sink state if starting a fresh pipeline.
             self.ensure_sink_initialized()?;
 
             // 3. Check pipeline source to emit next NeedPage or consume BlockingBuffer.
-            let source_clone = self.program.pipelines[self.state.pipeline_idx].source.clone();
+            let source_clone = self.program.pipelines[self.state.pipeline_idx]
+                .source
+                .clone();
             match source_clone {
                 PipelineSource::BlockingBuffer { buf_id, .. } => {
                     let pipe = &self.program.pipelines[self.state.pipeline_idx];
@@ -540,7 +574,9 @@ impl PipelineDriver {
                     }
                     let rows = core::mem::take(&mut self.buffers[buf_id as usize]);
                     self.source_eof = true;
-                    if let Some(step) = self.continue_stages_from(0, rows, &mut budget_left, sink)? {
+                    if let Some(step) =
+                        self.continue_stages_from(0, rows, &mut budget_left, sink)?
+                    {
                         return Ok(step);
                     }
                     self.finish_current_pipeline()?;
@@ -589,6 +625,8 @@ impl PipelineDriver {
                             }
                         }
                     }
+                    let cursor = self.page_cursor;
+                    self.page_cursor += 1;
                     let req = PageRequest {
                         pipeline_idx: self.state.pipeline_idx,
                         collection: Some(collection),
@@ -599,9 +637,9 @@ impl PipelineDriver {
                             reverse,
                             ..ScanRange::default()
                         },
-                        cursor: 0,
+                        cursor,
                     };
-                    self.wait = PipeStageWait::WaitingPage { cursor: 0 };
+                    self.wait = PipeStageWait::WaitingPage { cursor };
                     self.state.stats.steps_requested += 1;
                     return Ok(Step::NeedPage(req));
                 }
@@ -636,6 +674,8 @@ impl PipelineDriver {
                             range.upper = sagax_core::ScanBound::Included(b.clone());
                         }
                     }
+                    let cursor = self.page_cursor;
+                    self.page_cursor += 1;
                     let req = PageRequest {
                         pipeline_idx: self.state.pipeline_idx,
                         collection: Some(collection),
@@ -643,9 +683,9 @@ impl PipelineDriver {
                         source_id: None,
                         projection: key_fields,
                         range,
-                        cursor: 0,
+                        cursor,
                     };
-                    self.wait = PipeStageWait::WaitingPage { cursor: 0 };
+                    self.wait = PipeStageWait::WaitingPage { cursor };
                     self.state.stats.steps_requested += 1;
                     return Ok(Step::NeedPage(req));
                 }
@@ -661,6 +701,8 @@ impl PipelineDriver {
                             }
                         }
                     }
+                    let cursor = self.page_cursor;
+                    self.page_cursor += 1;
                     let req = PageRequest {
                         pipeline_idx: self.state.pipeline_idx,
                         collection: None,
@@ -668,9 +710,9 @@ impl PipelineDriver {
                         source_id: Some(source_id),
                         projection: Vec::new(),
                         range: ScanRange::default(),
-                        cursor: 0,
+                        cursor,
                     };
-                    self.wait = PipeStageWait::WaitingPage { cursor: 0 };
+                    self.wait = PipeStageWait::WaitingPage { cursor };
                     self.state.stats.steps_requested += 1;
                     return Ok(Step::NeedPage(req));
                 }
@@ -686,6 +728,8 @@ impl PipelineDriver {
                             }
                         }
                     }
+                    let cursor = self.page_cursor;
+                    self.page_cursor += 1;
                     let req = PageRequest {
                         pipeline_idx: self.state.pipeline_idx,
                         collection: None,
@@ -693,14 +737,13 @@ impl PipelineDriver {
                         source_id: None,
                         projection: Vec::new(),
                         range: ScanRange::default(),
-                        cursor: 0,
+                        cursor,
                     };
-                    self.wait = PipeStageWait::WaitingPage { cursor: 0 };
+                    self.wait = PipeStageWait::WaitingPage { cursor };
                     self.state.stats.steps_requested += 1;
                     return Ok(Step::NeedPage(req));
                 }
             }
         }
     }
-
 }

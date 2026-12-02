@@ -1,14 +1,16 @@
 //! Canonical bytecode deserializer.
 
 use sagax_core::{
-    AggregateKind, BYTECODE_VERSION, CollectionId, DataType, FieldId, FuncId, HostStepId,
-    IndexId, NullOrder, Result, SagaxError, SortDir, SourceId,
+    AggregateKind, BYTECODE_VERSION, CollectionId, CostClass, DataType, FieldId, FuncId,
+    HostStepId, IndexId, NullOrder, Result, SagaxError, SortDir, SourceId,
 };
-use sagax_plan::{BinaryOp, DistanceMetric, JoinKind, SetOpKind, SinkMode, TimeUnit, UnaryOp, UnnestMode};
+use sagax_plan::{
+    BinaryOp, DistanceMetric, JoinKind, SetOpKind, SinkMode, TimeUnit, UnaryOp, UnnestMode,
+};
 
 use super::{
-    BC_MAGIC, BytecodeAgg, BytecodeProgram, BytecodeSortKey, ExprCode, PipelineCode,
-    PipelineSink, PipelineSource, RegId, RegInst, StageOp,
+    BC_MAGIC, BytecodeAgg, BytecodeProgram, BytecodeSortKey, ExprCode, PipelineCode, PipelineSink,
+    PipelineSource, RegId, RegInst, StageOp,
 };
 
 pub(super) fn decode_program(bytes: &[u8]) -> Result<BytecodeProgram> {
@@ -54,24 +56,6 @@ pub(super) fn decode_program(bytes: &[u8]) -> Result<BytecodeProgram> {
     })
 }
 
-            id_col,
-            score_col,
-            k_param,
-        } => {
-            out.push(9);
-            write_u16(out, *rf_id);
-            write_u16(out, *buf_id);
-            out.push(u8::from(*is_left));
-            write_u16(out, *id_col);
-            write_u16(out, *score_col);
-            write_u16(out, *k_param);
-        }
-    }
-
-    write_types(out, &p.output_schema)?;
-    Ok(())
-}
-
 struct BcReader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -90,7 +74,9 @@ impl<'a> BcReader<'a> {
             .checked_add(n)
             .ok_or_else(|| SagaxError::BytecodeVerify("bytecode offset overflow".to_owned()))?;
         if end > self.bytes.len() {
-            return Err(SagaxError::BytecodeVerify("unexpected bytecode EOF".to_owned()));
+            return Err(SagaxError::BytecodeVerify(
+                "unexpected bytecode EOF".to_owned(),
+            ));
         }
         let s = &self.bytes[self.pos..end];
         self.pos = end;
@@ -595,9 +581,7 @@ fn decode_pipeline(r: &mut BcReader<'_>) -> Result<PipelineCode> {
                     4 => AggregateKind::Min,
                     5 => AggregateKind::Max,
                     t => {
-                        return Err(SagaxError::BytecodeVerify(format!(
-                            "bad AggregateKind {t}"
-                        )));
+                        return Err(SagaxError::BytecodeVerify(format!("bad AggregateKind {t}")));
                     }
                 };
                 let expr = if r.read_bool()? {

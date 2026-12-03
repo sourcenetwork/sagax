@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
 publish = false
+description = "SAGAX: top-level integration test suite for the sagax engine"
 
 [dev-dependencies]
 sagax = { path = "../crates/sagax" }

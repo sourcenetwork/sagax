@@ -6,7 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Core types, error enum, and host plug traits for the sagax query engine"
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/sagax-core"
+description = "SAGAX: Core types, error enum, and host plug traits for the sagax query engine"
 
 [dependencies]
 thiserror.workspace = true

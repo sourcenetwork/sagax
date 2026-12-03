@@ -5,6 +5,7 @@ name = "sagax-benches"
 version = "0.1.0"
 edition = "2024"
 publish = false
+description = "SAGAX: benchmark harness and real-life workload benchmarks for the sagax engine"
 license = "Apache-2.0"
 authors = ["Theo Mahmut Bulut <theo@source.network>"]
 

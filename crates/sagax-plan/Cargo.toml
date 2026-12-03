@@ -6,7 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Typed query plans, canonical zero-copy plan builder, plan keys, type checker, and reference evaluator"
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/sagax-plan"
+description = "SAGAX: Typed query plans, canonical zero-copy plan builder, plan keys, type checker, and reference evaluator"
 
 [dependencies]
 sagax-core.workspace = true

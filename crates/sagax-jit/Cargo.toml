@@ -6,7 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Cranelift native compilation tier, helper table, relocation/trap checker, code tags, and executable memory loader"
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/sagax-jit"
+description = "SAGAX: Cranelift native compilation tier, helper table, relocation/trap checker, code tags, and executable memory loader"
 
 [features]
 default = ["jit"]

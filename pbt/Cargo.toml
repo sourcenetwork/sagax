@@ -5,6 +5,7 @@ name = "sagax-pbt"
 version = "0.1.0"
 edition = "2024"
 publish = false
+description = "SAGAX: property-based tests (ephyra generators and dual row/column test hosts) for the sagax engine"
 license = "Apache-2.0"
 authors = ["Theo Mahmut Bulut <theo@source.network>"]
 

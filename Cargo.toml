@@ -21,6 +21,9 @@ license = "Apache-2.0"
 repository = "https://github.com/sourcenetwork/sagax"
 authors = ["Theo Mahmut Bulut <theo@source.network>"]
 description = "SAGAX: Adaptive Query Compilation Engine"
+readme = "README.md"
+keywords = ["query-engine", "jit", "vectorized", "simd", "database"]
+categories = ["database-implementations", "compilers"]
 
 [workspace.dependencies]
 kovan = "0.2.6"
@@ -29,16 +32,16 @@ kovan-queue = "0.2.6"
 rapidhash = "4.5.1"
 thiserror = "2.0.21"
 blake3 = "1.8.9"
-proptest = "1"
+proptest = "1.12.0"
 libc = "0.2.191"
 cranelift-codegen = "0.138.0"
 cranelift-frontend = "0.138.0"
 cranelift-native = "0.138.0"
 
-sagax-core = { path = "crates/sagax-core" }
-sagax-plan = { path = "crates/sagax-plan" }
-sagax-data = { path = "crates/sagax-data" }
-sagax-simd = { path = "crates/sagax-simd" }
-sagax-vm = { path = "crates/sagax-vm" }
-sagax-jit = { path = "crates/sagax-jit" }
-sagax-cache = { path = "crates/sagax-cache" }
+sagax-core = { path = "crates/sagax-core", version = "0.1.0" }
+sagax-plan = { path = "crates/sagax-plan", version = "0.1.0" }
+sagax-data = { path = "crates/sagax-data", version = "0.1.0" }
+sagax-simd = { path = "crates/sagax-simd", version = "0.1.0" }
+sagax-vm = { path = "crates/sagax-vm", version = "0.1.0" }
+sagax-jit = { path = "crates/sagax-jit", version = "0.1.0" }
+sagax-cache = { path = "crates/sagax-cache", version = "0.1.0" }

@@ -5,6 +5,7 @@ name = "sagax-e8-wasm"
 version = "0.1.0"
 edition = "2024"
 publish = false
+description = "SAGAX: WASM32 interpreter benchmark module for the Phase 0 E8 experiment"
 
 [lib]
 crate-type = ["cdylib"]

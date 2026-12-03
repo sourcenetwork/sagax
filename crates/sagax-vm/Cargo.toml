@@ -6,7 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Platform-independent register bytecode, verifier, lowerer, vectorized interpreter, blocking spill operators, and resumable effect driver"
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/sagax-vm"
+description = "SAGAX: Platform-independent register bytecode, verifier, lowerer, vectorized interpreter, blocking spill operators, and resumable effect driver"
 
 [dependencies]
 sagax-core.workspace = true

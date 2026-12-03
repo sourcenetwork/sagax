@@ -225,10 +225,11 @@ fn read_all_keyed(spill: &dyn SpillStore, handle: SpillHandle) -> Result<Vec<Key
     let mut pos = 0usize;
     while pos < all.len() {
         let hbytes = all
-            .get(pos..pos + 8)
+            .get(pos..)
+            .and_then(<[u8]>::first_chunk::<8>)
             .ok_or_else(|| SagaxError::Spill("EOF join hash".to_owned()))?;
         pos += 8;
-        let hash = u64::from_le_bytes(hbytes.try_into().unwrap());
+        let hash = u64::from_le_bytes(*hbytes);
         let klen = read_u32(&all, &mut pos)? as usize;
         let mut key = Vec::with_capacity(klen);
         for _ in 0..klen {

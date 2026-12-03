@@ -108,7 +108,11 @@ impl HashJoinTable {
             return self
                 .spiller
                 .as_mut()
-                .unwrap()
+                .ok_or_else(|| {
+                    sagax_core::SagaxError::Execution(
+                        "join table failed to enter spill mode".to_owned(),
+                    )
+                })?
                 .spill_build_row(h, &key, &row);
         }
         self.keys.push(HashableKey(key));

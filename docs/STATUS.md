@@ -73,7 +73,7 @@ Updated: 2026-12-02 (Step 3 Complete).
 - [x] Resumable `PipelineDriver` (`resume` -> `Step::{NeedPage, NeedKeys, Host, Yield, Done}`) with `pending_chunks` slice continuation and monotonically scoped `page_cursor`.
 - [x] Shapes required by document stores: nested `NestJoin` (sorted + limited child lists), `KeptInput`, `Unnest` (`List` and `Json`), JSON path/contains/has_key, distance metrics, host sources (`HostSource`, `HostStep`), lookup joins (`Inner`, `Left`, `Semi`, `Anti`), reverse scans, `OpCounters`, `RunStats`.
 - [x] Lock-free `Engine` / `Workspace` + `kovan` wait-free query cache lookup and worker-offloaded job queue (`AddRecord`, `CompileNative`, `FlushSegment`, `VerifyDiskCode`, `RetireMapping`).
-- [ ] TLA+ model of `PipelineDriver` effect protocol and `kovan` cache find-or-add protocol.
+- [x] TLA+ model of `PipelineDriver` effect protocol and `kovan` cache find-or-add protocol (`formal/tla/PipelineDriver.tla`, `CacheFindOrAdd.tla`, TLC green + red checks pass).
 
 ### Phase 4: Persistent `.sgax` Disk Cache, Recovery & Eviction
 
@@ -81,7 +81,7 @@ Updated: 2026-12-02 (Step 3 Complete).
 - [x] `.sgax` segment header, record framing, BLAKE3 content + optional keyed integrity MAC, and optional plan encryption at rest.
 - [x] Startup directory recovery, newest-first deduplication, `warm_on_open` full code digest verification, and stray file cleanup.
 - [x] Memory and disk cap eviction with generation pinning and `kovan` epoch-protected `SegmentMapping` retirement (`ArrayQueue` deferred unmap off workers).
-- [ ] TLA+ model of write, load, evict, release, and recover protocol.
+- [x] TLA+ model of write, load, evict, release, and recover protocol (`formal/tla/CacheDiskLifecycle.tla`, TLC green + red checks pass).
 - [ ] Cross-target identical bytecode digest CI assertion across `x86_64`, `aarch64`, macOS, iOS, and `wasm32`.
 
 ### Phase 5: Cranelift Native Compilation Tier
@@ -99,7 +99,8 @@ Updated: 2026-12-02 (Step 3 Complete).
 - [x] `ExternalHashGroupBy` open-addressed hash table with arrival order preservation, optional group member row storage, `CountDistinct`, `Sum`, `Avg`, `Min`, `Max`, and spill replay.
 - [x] `HashJoinTable` with 1-byte top-hash fingerprint tags and zero-alloc `probe(&[ScalarValue])`.
 - [x] `NestJoinState`, `DistinctState`, `SetOpState` (`Union`, `UnionAll`, `Intersect`, `Except`), and `RankFusionState` (reciprocal rank fusion + tiebreak).
-- [ ] TLA+ model of the spill protocol and Lean proofs of accumulator merge laws.
+- [x] TLA+ model of the spill protocol (`formal/tla/SpillProtocol.tla`, TLC green + red checks pass).
+- [ ] Lean proofs of accumulator merge laws.
 
 ### Phase 7: Hardening, Property Tests, Benchmarks & Gate
 

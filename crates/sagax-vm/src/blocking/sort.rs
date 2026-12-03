@@ -1,21 +1,30 @@
-//! Blocking sort (`ExternalSort`) and bounded top-k (`BoundedTopK`).
+//! Blocking external sort (`ExternalSort`), streaming k-way merge (`SortMergeCursor`),
+//! and ledger-accounted bounded top-k (`BoundedTopK`).
 
 use core::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 
-use sagax_core::{Ledger, Result, ScalarValue, SpillHandle, SpillStore};
+use sagax_core::{Ledger, Result, ScalarValue, SpillHandle, SpillStore, UnlimitedLedger};
 
-use super::{KeyedRow, deserialize_keyed_row, row_approx_bytes, serialize_keyed_row};
+use super::{KeyedRow, deserialize_keyed_row, read_u32, row_approx_bytes, serialize_keyed_row};
 
+const SPILL_READ_CHUNK: usize = 256 * 1024;
+
+/// External sorter supporting `Ledger` accounting, `SpillStore` k-way merge,
+/// full-key tiebreaking over prefixed sort keys, and streaming `prefix_sorted_len` group flushes.
 pub struct ExternalSort {
     ledger: Arc<dyn Ledger>,
     spill: Arc<dyn SpillStore>,
     soft_budget_bytes: usize,
     held_bytes: usize,
+    peak_held_bytes: usize,
+    spill_bytes: u64,
     rows: Vec<KeyedRow>,
     spilled_runs: Vec<SpillHandle>,
-    seq: usize,
+    has_prefix_groups: bool,
+    last_prefix: Option<Vec<u8>>,
+    completed_groups: VecDeque<Vec<ScalarValue>>,
 }
 
 impl ExternalSort {
@@ -30,43 +39,115 @@ impl ExternalSort {
             spill,
             soft_budget_bytes: soft_budget_bytes.max(1024),
             held_bytes: 0,
+            peak_held_bytes: 0,
+            spill_bytes: 0,
             rows: Vec::new(),
             spilled_runs: Vec::new(),
-            seq: 0,
+            has_prefix_groups: false,
+            last_prefix: None,
+            completed_groups: VecDeque::new(),
         }
     }
 
-    /// Push a row with its encoded sort key, spilling a sorted run if memory budget is reached.
-    pub fn push(&mut self, mut sort_key: Vec<u8>, row: Vec<ScalarValue>) -> Result<()> {
-        // Append tie-breaker sequence number to preserve input stability across merges?
-        // Wait: standard SQL sort needn't preserve input stability, or we can leave key exact.
-        let need = row_approx_bytes(&row) + sort_key.len() + 16;
-        let would_exceed = self.held_bytes + need > self.soft_budget_bytes;
-        if would_exceed && !self.rows.is_empty() {
+    /// Enable streaming group sorting when leading `prefix_sorted_len` keys are already ordered.
+    pub fn with_prefix_sorted_len(mut self, prefix_sorted_len: u16) -> Self {
+        self.has_prefix_groups = prefix_sorted_len > 0 && self.spilled_runs.is_empty();
+        self
+    }
+
+    fn reserve_bytes(&mut self, bytes: usize) -> Result<()> {
+        if self.held_bytes + bytes > self.soft_budget_bytes && !self.rows.is_empty() {
             self.spill_current_run()?;
         }
-        if self.ledger.try_reserve(need).is_err() {
+        if self.ledger.try_reserve(bytes).is_err() {
             if !self.rows.is_empty() {
                 self.spill_current_run()?;
             }
-            self.ledger.try_reserve(need)?;
+            self.ledger.try_reserve(bytes)?;
         }
-        self.held_bytes += need;
-        sort_key.reserve(0);
-        self.rows.push(KeyedRow { sort_key, row });
-        self.seq += 1;
+        self.held_bytes += bytes;
+        if self.held_bytes > self.peak_held_bytes {
+            self.peak_held_bytes = self.held_bytes;
+        }
         Ok(())
     }
 
+    /// Push a row with its encoded sort key, spilling a sorted run if budget is reached.
+    pub fn push(&mut self, sort_key: Vec<u8>, row: Vec<ScalarValue>) -> Result<()> {
+        self.push_full(&[], sort_key, Vec::new(), row)
+    }
+
+    /// Push a row with optional upstream-ordered `prefix_key`, prefixed `sort_key`, and full `tie_key`.
+    pub fn push_full(
+        &mut self,
+        prefix_key: &[u8],
+        sort_key: Vec<u8>,
+        tie_key: Vec<u8>,
+        row: Vec<ScalarValue>,
+    ) -> Result<()> {
+        if self.has_prefix_groups {
+            if let Some(prev) = &self.last_prefix
+                && prev.as_slice() != prefix_key
+            {
+                self.flush_prefix_group();
+            }
+            if self.last_prefix.as_deref() != Some(prefix_key) {
+                self.last_prefix = Some(prefix_key.to_vec());
+            }
+        }
+        let need = row_approx_bytes(&row) + sort_key.len() + tie_key.len() + 24;
+        self.reserve_bytes(need)?;
+        self.rows.push(KeyedRow {
+            sort_key,
+            tie_key,
+            row,
+        });
+        Ok(())
+    }
+
+    fn flush_prefix_group(&mut self) {
+        if self.rows.is_empty() {
+            return;
+        }
+        if !self.spilled_runs.is_empty() {
+            // Once spilled, fall back cleanly to global run merge for this boundary.
+            let _ = self.spill_current_run();
+            return;
+        }
+        self.rows.sort_unstable_by(KeyedRow::cmp_key);
+        for kr in self.rows.drain(..) {
+            self.completed_groups.push_back(kr.row);
+        }
+    }
+
+    /// Drain ready rows already sorted in earlier prefix groups (returns empty if none).
+    pub fn take_ready_prefix_rows(&mut self) -> Vec<Vec<ScalarValue>> {
+        if self.completed_groups.is_empty() || !self.spilled_runs.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.completed_groups.len());
+        while let Some(r) = self.completed_groups.pop_front() {
+            let b = row_approx_bytes(&r) + 24;
+            let rel = b.min(self.held_bytes);
+            if rel > 0 {
+                self.ledger.release(rel);
+                self.held_bytes -= rel;
+            }
+            out.push(r);
+        }
+        out
+    }
+
     fn spill_current_run(&mut self) -> Result<()> {
-        self.rows
-            .sort_unstable_by(|a, b| a.sort_key.cmp(&b.sort_key));
+        self.has_prefix_groups = false;
+        self.rows.sort_unstable_by(KeyedRow::cmp_key);
         let mut buf = Vec::new();
         for kr in &self.rows {
             serialize_keyed_row(kr, &mut buf);
         }
         let handle = self.spill.create_spill()?;
         self.spill.write_spill(handle, &buf)?;
+        self.spill_bytes = self.spill_bytes.saturating_add(buf.len() as u64);
         self.spilled_runs.push(handle);
         self.rows.clear();
         if self.held_bytes > 0 {
@@ -76,86 +157,93 @@ impl ExternalSort {
         Ok(())
     }
 
-    /// Sort all rows (merging spilled runs if any) and return the ordered output rows.
-    pub fn finish(mut self) -> Result<Vec<Vec<ScalarValue>>> {
-        self.rows
-            .sort_unstable_by(|a, b| a.sort_key.cmp(&b.sort_key));
-        if self.spilled_runs.is_empty() {
-            let out = core::mem::take(&mut self.rows)
+    /// Total bytes written to [`SpillStore`] during this sort.
+    pub fn spill_bytes(&self) -> u64 {
+        self.spill_bytes
+    }
+
+    /// Peak reserved bytes charged to [`Ledger`].
+    pub fn peak_held_bytes(&self) -> usize {
+        self.peak_held_bytes
+    }
+
+    /// Convert this sorter into a streaming k-way merge cursor releasing memory gradually.
+    pub fn into_cursor(mut self) -> Result<SortMergeCursor> {
+        if self.has_prefix_groups && self.spilled_runs.is_empty() {
+            self.flush_prefix_group();
+        } else {
+            self.rows.sort_unstable_by(KeyedRow::cmp_key);
+        }
+
+        let spill_bytes = self.spill_bytes;
+        let peak_held_bytes = self.peak_held_bytes;
+        let ledger = Arc::clone(&self.ledger);
+        let spill = Arc::clone(&self.spill);
+        let held_bytes = core::mem::take(&mut self.held_bytes);
+        let completed_groups = core::mem::take(&mut self.completed_groups);
+        let in_mem = core::mem::take(&mut self.rows);
+        let handles = core::mem::take(&mut self.spilled_runs);
+
+        if handles.is_empty() {
+            return Ok(SortMergeCursor {
+                ledger,
+                held_bytes,
+                spill_bytes,
+                peak_held_bytes,
+                prefix_ready: completed_groups,
+                in_mem_only: Some(in_mem.into_iter()),
+                streams: Vec::new(),
+                heap: BinaryHeap::new(),
+            });
+        }
+
+        let mut streams: Vec<RunStream> = Vec::with_capacity(handles.len() + 2);
+        if !completed_groups.is_empty() {
+            // Unreached when handles is empty, kept defensive.
+            let rem: Vec<KeyedRow> = completed_groups
                 .into_iter()
-                .map(|kr| kr.row)
+                .map(|row| KeyedRow {
+                    sort_key: Vec::new(),
+                    tie_key: Vec::new(),
+                    row,
+                })
                 .collect();
-            return Ok(out);
+            streams.push(RunStream::Memory(rem.into_iter()));
         }
-
-        // Load and k-way merge spilled runs together with remaining in-memory rows.
-        let mut streams: Vec<std::vec::IntoIter<KeyedRow>> =
-            Vec::with_capacity(self.spilled_runs.len() + 1);
-        if !self.rows.is_empty() {
-            streams.push(core::mem::take(&mut self.rows).into_iter());
+        if !in_mem.is_empty() {
+            streams.push(RunStream::Memory(in_mem.into_iter()));
         }
-        for handle in self.spilled_runs.drain(..) {
-            let mut all_bytes = Vec::new();
-            let mut offset = 0u64;
-            loop {
-                let chunk = self.spill.read_spill(handle, offset, 256 * 1024)?;
-                if chunk.is_empty() {
-                    break;
-                }
-                offset += chunk.len() as u64;
-                all_bytes.extend_from_slice(&chunk);
-            }
-            self.spill.drop_spill(handle);
-            let mut run_rows = Vec::new();
-            let mut pos = 0usize;
-            while pos < all_bytes.len() {
-                run_rows.push(deserialize_keyed_row(&all_bytes, &mut pos)?);
-            }
-            streams.push(run_rows.into_iter());
-        }
-
-        struct MergeEntry {
-            kr: KeyedRow,
-            stream_idx: usize,
-        }
-        impl PartialEq for MergeEntry {
-            fn eq(&self, other: &Self) -> bool {
-                self.kr.sort_key == other.kr.sort_key
-            }
-        }
-        impl Eq for MergeEntry {}
-        impl PartialOrd for MergeEntry {
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-        impl Ord for MergeEntry {
-            fn cmp(&self, other: &Self) -> Ordering {
-                // Reverse for min-heap behavior in BinaryHeap.
-                other.kr.sort_key.cmp(&self.kr.sort_key)
-            }
+        for h in handles {
+            streams.push(RunStream::Spill(SpillRunReader::new(Arc::clone(&spill), h)));
         }
 
         let mut heap = BinaryHeap::with_capacity(streams.len());
         for (idx, st) in streams.iter_mut().enumerate() {
-            if let Some(first) = st.next() {
+            if let Some(first) = st.next_row()? {
                 heap.push(MergeEntry {
                     kr: first,
                     stream_idx: idx,
                 });
             }
         }
-        let mut out = Vec::new();
-        while let Some(top) = heap.pop() {
-            out.push(top.kr.row);
-            if let Some(next) = streams[top.stream_idx].next() {
-                heap.push(MergeEntry {
-                    kr: next,
-                    stream_idx: top.stream_idx,
-                });
-            }
-        }
-        Ok(out)
+        Ok(SortMergeCursor {
+            ledger,
+            held_bytes,
+            spill_bytes,
+            peak_held_bytes,
+            prefix_ready: VecDeque::new(),
+            in_mem_only: None,
+            streams,
+            heap,
+        })
+    }
+
+    /// Sort all rows (merging spilled runs if any) and return all ordered output rows.
+    pub fn finish(self) -> Result<Vec<Vec<ScalarValue>>> {
+        let mut cursor = self.into_cursor()?;
+        let mut all = Vec::new();
+        while !cursor.next_batch(usize::MAX, &mut all)? {}
+        Ok(all)
     }
 }
 
@@ -171,79 +259,331 @@ impl Drop for ExternalSort {
     }
 }
 
-/// Bounded top-k sort holding at most `limit + offset` rows in a max-heap.
+struct SpillRunReader {
+    spill: Arc<dyn SpillStore>,
+    handle: Option<SpillHandle>,
+    offset: u64,
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+impl SpillRunReader {
+    fn new(spill: Arc<dyn SpillStore>, handle: SpillHandle) -> Self {
+        Self {
+            spill,
+            handle: Some(handle),
+            offset: 0,
+            buf: Vec::new(),
+            pos: 0,
+            eof: false,
+        }
+    }
+
+    fn fill_until(&mut self, needed: usize) -> Result<bool> {
+        while self.buf.len().saturating_sub(self.pos) < needed {
+            if self.eof {
+                return Ok(false);
+            }
+            if self.pos > 0 {
+                self.buf.drain(..self.pos);
+                self.pos = 0;
+            }
+            let Some(h) = self.handle else {
+                self.eof = true;
+                return Ok(false);
+            };
+            let chunk = self.spill.read_spill(h, self.offset, SPILL_READ_CHUNK)?;
+            if chunk.is_empty() {
+                self.eof = true;
+                self.spill.drop_spill(h);
+                self.handle = None;
+                return Ok(self.buf.len() >= needed);
+            }
+            self.offset += chunk.len() as u64;
+            self.buf.extend_from_slice(&chunk);
+        }
+        Ok(true)
+    }
+
+    fn next_row(&mut self) -> Result<Option<KeyedRow>> {
+        if !self.fill_until(4)? {
+            return Ok(None);
+        }
+        let mut tmp_pos = self.pos;
+        let payload_len = read_u32(&self.buf, &mut tmp_pos)? as usize;
+        if !self.fill_until(4 + payload_len)? {
+            return Ok(None);
+        }
+        let kr = deserialize_keyed_row(&self.buf, &mut self.pos)?;
+        Ok(Some(kr))
+    }
+}
+
+impl Drop for SpillRunReader {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            self.spill.drop_spill(h);
+        }
+    }
+}
+
+enum RunStream {
+    Memory(std::vec::IntoIter<KeyedRow>),
+    Spill(SpillRunReader),
+}
+
+impl RunStream {
+    fn next_row(&mut self) -> Result<Option<KeyedRow>> {
+        match self {
+            Self::Memory(it) => Ok(it.next()),
+            Self::Spill(reader) => reader.next_row(),
+        }
+    }
+}
+
+struct MergeEntry {
+    kr: KeyedRow,
+    stream_idx: usize,
+}
+
+impl PartialEq for MergeEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.kr.cmp_key(&other.kr) == Ordering::Equal
+    }
+}
+impl Eq for MergeEntry {}
+impl PartialOrd for MergeEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for MergeEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.kr.cmp_key(&self.kr)
+    }
+}
+
+/// Incremental resumable cursor yielding sorted rows in bounded batches.
+pub struct SortMergeCursor {
+    ledger: Arc<dyn Ledger>,
+    held_bytes: usize,
+    spill_bytes: u64,
+    peak_held_bytes: usize,
+    prefix_ready: VecDeque<Vec<ScalarValue>>,
+    in_mem_only: Option<std::vec::IntoIter<KeyedRow>>,
+    streams: Vec<RunStream>,
+    heap: BinaryHeap<MergeEntry>,
+}
+
+impl SortMergeCursor {
+    /// Total spill bytes produced during sorting.
+    pub fn spill_bytes(&self) -> u64 {
+        self.spill_bytes
+    }
+
+    /// Peak ledger reservation observed during sorting.
+    pub fn peak_held_bytes(&self) -> usize {
+        self.peak_held_bytes
+    }
+
+    /// Emit up to `budget_rows` sorted rows into `out`. Returns `true` when exhausted.
+    pub fn next_batch(
+        &mut self,
+        budget_rows: usize,
+        out: &mut Vec<Vec<ScalarValue>>,
+    ) -> Result<bool> {
+        let mut emitted = 0usize;
+        while emitted < budget_rows {
+            if let Some(row) = self.prefix_ready.pop_front() {
+                out.push(row);
+                emitted += 1;
+                continue;
+            }
+            if let Some(it) = &mut self.in_mem_only {
+                if let Some(kr) = it.next() {
+                    out.push(kr.row);
+                    emitted += 1;
+                    continue;
+                }
+                self.in_mem_only = None;
+                self.release_held();
+                return Ok(true);
+            }
+            let Some(top) = self.heap.pop() else {
+                self.release_held();
+                return Ok(true);
+            };
+            let s_idx = top.stream_idx;
+            out.push(top.kr.row);
+            emitted += 1;
+            if let Some(next) = self.streams[s_idx].next_row()? {
+                self.heap.push(MergeEntry {
+                    kr: next,
+                    stream_idx: s_idx,
+                });
+            }
+        }
+        Ok(false)
+    }
+
+    fn release_held(&mut self) {
+        if self.held_bytes > 0 {
+            self.ledger.release(self.held_bytes);
+            self.held_bytes = 0;
+        }
+    }
+}
+
+impl Drop for SortMergeCursor {
+    fn drop(&mut self) {
+        self.release_held();
+    }
+}
+
+/// Bounded top-k sort holding at most `limit + offset` rows in a max-heap, charged to [`Ledger`].
 pub struct BoundedTopK {
     cap: usize,
     offset: usize,
     heap: BinaryHeap<TopKEntry>,
     seq: u64,
+    ledger: Arc<dyn Ledger>,
+    held_bytes: usize,
+    peak_held_bytes: usize,
 }
 
 #[derive(Clone, Debug)]
 struct TopKEntry {
     sort_key: Vec<u8>,
+    tie_key: Vec<u8>,
     seq: u64,
+    approx_bytes: usize,
     row: Vec<ScalarValue>,
 }
 
 impl PartialEq for TopKEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.sort_key == other.sort_key && self.seq == other.seq
+        self.sort_key == other.sort_key && self.tie_key == other.tie_key && self.seq == other.seq
     }
 }
-
 impl Eq for TopKEntry {}
-
 impl PartialOrd for TopKEntry {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-
 impl Ord for TopKEntry {
     fn cmp(&self, other: &Self) -> Ordering {
         self.sort_key
             .cmp(&other.sort_key)
+            .then_with(|| self.tie_key.cmp(&other.tie_key))
             .then_with(|| self.seq.cmp(&other.seq))
     }
 }
 
 impl BoundedTopK {
-    /// Create a bounded top-k heap keeping `limit` rows after `offset`.
+    /// Create a bounded top-k heap using `UnlimitedLedger`.
     pub fn new(limit: usize, offset: usize) -> Self {
+        Self::new_with_ledger(limit, offset, Arc::new(UnlimitedLedger::new()))
+    }
+
+    /// Create a bounded top-k heap keeping `limit` rows after `offset`, charged to `ledger`.
+    pub fn new_with_ledger(limit: usize, offset: usize, ledger: Arc<dyn Ledger>) -> Self {
         let cap = limit.saturating_add(offset);
         Self {
             cap,
             offset,
             heap: BinaryHeap::with_capacity(cap.min(4096) + 1),
             seq: 0,
+            ledger,
+            held_bytes: 0,
+            peak_held_bytes: 0,
         }
     }
 
-    /// Offer one row with its normalized sort key.
-    pub fn push(&mut self, sort_key: Vec<u8>, row: Vec<ScalarValue>) {
+    /// Peak reserved bytes charged to [`Ledger`].
+    pub fn peak_held_bytes(&self) -> usize {
+        self.peak_held_bytes
+    }
+
+    /// Offer one row with its normalized sort key (compatibility wrapper).
+    pub fn push(&mut self, sort_key: Vec<u8>, row: Vec<ScalarValue>) -> Result<()> {
+        self.push_full(sort_key, Vec::new(), row)
+    }
+
+    /// Offer one row with optional prefix-tiebreak key.
+    pub fn push_full(
+        &mut self,
+        sort_key: Vec<u8>,
+        tie_key: Vec<u8>,
+        row: Vec<ScalarValue>,
+    ) -> Result<()> {
         if self.cap == 0 {
-            return;
+            return Ok(());
         }
         let seq = self.seq;
         self.seq += 1;
+        let approx_bytes = row_approx_bytes(&row) + sort_key.len() + tie_key.len() + 24;
         if self.heap.len() < self.cap {
-            self.heap.push(TopKEntry { sort_key, seq, row });
+            self.ledger.try_reserve(approx_bytes)?;
+            self.held_bytes += approx_bytes;
+            if self.held_bytes > self.peak_held_bytes {
+                self.peak_held_bytes = self.held_bytes;
+            }
+            self.heap.push(TopKEntry {
+                sort_key,
+                tie_key,
+                seq,
+                approx_bytes,
+                row,
+            });
         } else if let Some(worst) = self.heap.peek()
-            && sort_key < worst.sort_key
+            && (sort_key.as_slice(), tie_key.as_slice())
+                < (worst.sort_key.as_slice(), worst.tie_key.as_slice())
         {
-            self.heap.pop();
-            self.heap.push(TopKEntry { sort_key, seq, row });
+            if let Some(evicted) = self.heap.pop() {
+                let rel = evicted.approx_bytes.min(self.held_bytes);
+                if rel > 0 {
+                    self.ledger.release(rel);
+                    self.held_bytes -= rel;
+                }
+            }
+            self.ledger.try_reserve(approx_bytes)?;
+            self.held_bytes += approx_bytes;
+            if self.held_bytes > self.peak_held_bytes {
+                self.peak_held_bytes = self.held_bytes;
+            }
+            self.heap.push(TopKEntry {
+                sort_key,
+                tie_key,
+                seq,
+                approx_bytes,
+                row,
+            });
         }
+        Ok(())
     }
 
     /// Drain sorted rows skipping `offset`.
-    pub fn finish(self) -> Vec<Vec<ScalarValue>> {
-        let mut items = self.heap.into_sorted_vec();
+    pub fn finish(mut self) -> Vec<Vec<ScalarValue>> {
+        let mut items = core::mem::take(&mut self.heap).into_sorted_vec();
+        if self.held_bytes > 0 {
+            self.ledger.release(self.held_bytes);
+            self.held_bytes = 0;
+        }
         if self.offset >= items.len() {
             return Vec::new();
         }
         items.drain(0..self.offset);
         items.into_iter().map(|e| e.row).collect()
+    }
+}
+
+impl Drop for BoundedTopK {
+    fn drop(&mut self) {
+        if self.held_bytes > 0 {
+            self.ledger.release(self.held_bytes);
+            self.held_bytes = 0;
+        }
     }
 }

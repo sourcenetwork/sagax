@@ -5,13 +5,15 @@
 //! - [`HashJoinTable`] built-once store with 1-byte fingerprint slot tags.
 //! - [`NestJoinState`], [`DistinctState`], [`SetOpState`], and [`RankFusionState`].
 
+mod acc;
 mod group;
 mod join;
+mod join_spill;
 mod sort;
 
-pub use group::ExternalHashGroupBy;
+pub use group::{ExternalHashGroupBy, GroupFinalizeCursor};
 pub use join::{DistinctState, HashJoinTable, NestJoinState, RankFusionState, SetOpState};
-pub use sort::{BoundedTopK, ExternalSort};
+pub use sort::{BoundedTopK, ExternalSort, SortMergeCursor};
 
 use core::cmp::Ordering;
 
@@ -66,10 +68,47 @@ pub fn encode_composite_sort_key(
     }
 }
 
+/// Encode a fixed-prefix composite sort key (`SortKeyEncoder::encode_one_prefix`),
+/// filling `tiebreak_out` with a full exact encoded key if any variable-length value exceeded `prefix_bytes`.
+pub fn encode_prefixed_sort_key(
+    key_vals: &[ScalarValue],
+    specs: &[(SortDir, NullOrder)],
+    prefix_bytes: usize,
+    prefix_out: &mut Vec<u8>,
+    tiebreak_out: &mut Vec<u8>,
+) {
+    prefix_out.clear();
+    tiebreak_out.clear();
+    let mut needs_tiebreak = false;
+    for (v, &(dir, nulls)) in key_vals.iter().zip(specs.iter()) {
+        SortKeyEncoder::encode_one_prefix(v, dir, nulls, prefix_bytes, prefix_out);
+        if matches!(v, ScalarValue::String(s) if s.len() > prefix_bytes)
+            || matches!(v, ScalarValue::Bytes(b) if b.len() > prefix_bytes)
+        {
+            needs_tiebreak = true;
+        }
+    }
+    if needs_tiebreak {
+        for (v, &(dir, nulls)) in key_vals.iter().zip(specs.iter()) {
+            SortKeyEncoder::encode_one(v, dir, nulls, tiebreak_out);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct KeyedRow {
     pub(super) sort_key: Vec<u8>,
+    pub(super) tie_key: Vec<u8>,
     pub(super) row: Vec<ScalarValue>,
+}
+
+impl KeyedRow {
+    #[inline]
+    pub(super) fn cmp_key(&self, other: &Self) -> Ordering {
+        self.sort_key
+            .cmp(&other.sort_key)
+            .then_with(|| self.tie_key.cmp(&other.tie_key))
+    }
 }
 
 /// Binary serialization for spilled sorted runs.
@@ -334,20 +373,32 @@ fn read_json(bytes: &[u8], pos: &mut usize) -> Result<JsonValue> {
 }
 
 pub(super) fn serialize_keyed_row(kr: &KeyedRow, out: &mut Vec<u8>) {
+    let len_pos = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&(kr.sort_key.len() as u32).to_le_bytes());
     out.extend_from_slice(&kr.sort_key);
+    out.extend_from_slice(&(kr.tie_key.len() as u32).to_le_bytes());
+    out.extend_from_slice(&kr.tie_key);
     out.extend_from_slice(&(kr.row.len() as u32).to_le_bytes());
     for v in &kr.row {
         write_scalar(out, v);
     }
+    let payload_len = (out.len() - len_pos - 4) as u32;
+    out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
 }
 
 pub(super) fn deserialize_keyed_row(bytes: &[u8], pos: &mut usize) -> Result<KeyedRow> {
+    let _payload_len = read_u32(bytes, pos)?;
     let klen = read_u32(bytes, pos)? as usize;
     let key_slice = bytes
         .get(*pos..*pos + klen)
         .ok_or_else(|| SagaxError::Spill("EOF sort key".to_owned()))?;
     *pos += klen;
+    let tlen = read_u32(bytes, pos)? as usize;
+    let tie_slice = bytes
+        .get(*pos..*pos + tlen)
+        .ok_or_else(|| SagaxError::Spill("EOF sort tie_key".to_owned()))?;
+    *pos += tlen;
     let rlen = read_u32(bytes, pos)? as usize;
     let mut row = Vec::with_capacity(rlen.min(256));
     for _ in 0..rlen {
@@ -355,6 +406,7 @@ pub(super) fn deserialize_keyed_row(bytes: &[u8], pos: &mut usize) -> Result<Key
     }
     Ok(KeyedRow {
         sort_key: key_slice.to_vec(),
+        tie_key: tie_slice.to_vec(),
         row,
     })
 }

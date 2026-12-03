@@ -1,16 +1,17 @@
 # Status: sagax, a pluggable query compilation engine
 
+Root tracker: [../../status.md](../../status.md).
 Checkbox phase tracker: [../STATUS.md](../STATUS.md).
 Source plan: [sagax.md](sagax.md). Coverage annex: [coverage-defradb.md](coverage-defradb.md).
 Diagrams: [diagrams/](diagrams/README.md). Research:
-[query-compilation-2026-12](../papers/query-compilation-2026-12/JUDGEMENT.md). Updated 2026-12-02.
+[query-compilation-2026-12](../papers/query-compilation-2026-12/JUDGEMENT.md). Updated 2026-12-02 (Step 2 Checkpoint).
 Legend: done | partial | not-started.
 
 | Phase / workstream | Status | Done | Remaining |
 |---|---|---|---|
 | Plan approval | partial | Master plan, 12 diagrams, research (101 sources), and DefraDB 52-computation coverage annex complete; engine crates built against plan D1-D17 design | Formal operator signoff on open decisions D1-D17 |
 | Research: query compilation | done | 101 sources summarized, platform matrix, DefraDB code analysis, and verdict per technique | All local benchmarks in `benches/`; cross-OS & host experiments remain in Phase 0 |
-| Phase 0 (de-risk, E0 to E8) | partial | Local Linux `x86_64` checks & measurements complete for E1 (0 relocs, 0 traps), E2 (`FromFile` mode), E3 (tamper rejection), E4 (compile latency), and local cache-hit cost (`86.1 ns`) | E0/E5/E6/E7 inside `defradb.rs`/`regolith`; E1/E2 on `aarch64`, macOS Hardened Runtime, SELinux, `noexec`; E8 browser wasm |
+| Phase 0 (de-risk, E0 to E8) | partial | Local checks & empirical benchmarks complete for E1-E8 in [../decs/phase0-derisking.md](../decs/phase0-derisking.md) (chunk_cap=1024, bitmap_threshold=0.32, SSE2 i64 scalar route, Cranelift backtracking, D16/D17 wasm32, E7 baseline measured) | E0/E5/E6/E7 inside `defradb.rs`/`regolith`; E1/E2 physical `aarch64`/macOS/SELinux/`noexec`; Step 3 E7 0-alloc re-measurement |
 | Phase 1: plan, types, key, dialect, reference evaluator | partial | Built and verified (`sagax-core`, `sagax-plan`): canonical single-pass encoding, `PlanKey`, `TypeChecker`, `StandardDialect`, `ReferenceEvaluator`, unit + PBT tests pass | Lean proofs of canonical encoding |
 | Phase 2: layouts, row pages, column batches, views, vectors | partial | Built and verified (`sagax-data`): 16B `StringView`, `ChunkArena`, `ValidityBitmap`, `SelectionVector`, `DataChunk`, lent `ColumnBatch`, `DFV\x01` `LayoutRegistry`, `FallbackDecoder`, `SortKeyEncoder`, unit + PBT tests pass | Lean round-trip proofs per layout primitive |
 | Phase 3: bytecode, verifier, interpreter, SIMD, effect driver, `Engine`, `Workspace`, `kovan` cache | partial | Built and verified (`sagax-simd`, `sagax-vm`, `sagax-cache`, `sagax`): `Avx512`/`Avx2`/`Sse2`/scalar/`Neon`/`Simd128` primitives, zero-alloc filter fast paths, `PipelineDriver` with `pending_chunks`, `Engine`, `Workspace`, wait-free `kovan` cache, job queue, unit + PBT + benchmarks pass | TLA+ model of driver & find-or-add |

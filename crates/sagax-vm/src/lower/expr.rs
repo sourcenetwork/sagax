@@ -574,14 +574,26 @@ pub(super) fn lower_expr(
 fn is_fusable_type(ty: &DataType) -> bool {
     matches!(
         ty,
-        DataType::Int64 | DataType::Float64 | DataType::Timestamp
+        DataType::Int64
+            | DataType::Float64
+            | DataType::Timestamp
+            | DataType::Bool
+            | DataType::String
+            | DataType::Bytes
     )
 }
 
 fn is_cmp_op(op: BinaryOp) -> bool {
     matches!(
         op,
-        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+        BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::StrictEq
+            | BinaryOp::StrictNe
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge
     )
 }
 

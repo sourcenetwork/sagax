@@ -1,39 +1,57 @@
-//! Source decoding, sink setup, and pipeline boundary completion for [`PipelineDriver`].
+//! Pipeline sink initialization, boundary finalization, and Grace-hash outer/spilled draining.
 
 use std::sync::Arc;
 
-use sagax_core::{DataType, FieldId, NullOrder, Result, SagaxError, ScalarValue, SortDir};
-use sagax_data::vector::ColumnData;
-use sagax_data::{
-    ChunkArena, ColumnVector, DataChunk, LayoutDecoder, LayoutId, SelectionVector, StringView,
-};
+use sagax_core::{NullOrder, Result, SagaxError, ScalarValue, SortDir};
+use sagax_plan::JoinKind;
 
-use super::stages::{chunk_to_rows, fill_meta_cols, rows_to_chunk};
-use super::{BlockingSinkState, PipeStageWait, PipelineDriver, ResumeInput, RowSink, Step};
+use super::sinks::{eval_hash_join_over_table, schema_for_pipeline};
+use super::{BlockingSinkState, PipeStageWait, PipelineDriver, RowSink, Step};
 use crate::blocking::{
     BoundedTopK, DistinctState, ExternalHashGroupBy, ExternalSort, HashJoinTable, NestJoinState,
 };
 use crate::bytecode::{PipelineSink, PipelineSource, StageOp};
-use crate::interpreter::eval_filter_stage;
 
 impl PipelineDriver {
+    pub(super) fn advance_pipeline(&mut self) {
+        self.scratch.state.pipeline_idx += 1;
+        self.source_eof = false;
+        self.page_cursor = 0;
+        self.scan_rows_seen = 0;
+        self.pending_chunks.clear();
+        self.limit_seen = 0;
+        self.limit_emitted = 0;
+        self.spilled_join_part = 0;
+        self.spilled_join_nulls_done = false;
+        self.right_outer_drained = false;
+        self.scratch.pack_active = false;
+        self.scratch.pack_chunk.reset();
+        self.wait = PipeStageWait::Idle;
+    }
+
     pub(super) fn ensure_sink_initialized(&mut self) -> Result<()> {
         if self.active_sink.is_some() {
             return Ok(());
         }
-        let sink = self.program.pipelines[self.state.pipeline_idx].sink.clone();
+        let sink = self.program.pipelines[self.scratch.state.pipeline_idx]
+            .sink
+            .clone();
+        let params = &self.scratch.params;
         self.active_sink = match sink {
-            PipelineSink::Sort { keys, .. } => {
+            PipelineSink::Sort {
+                keys,
+                prefix_sorted_len,
+                ..
+            } => {
                 let specs: Vec<(SortDir, NullOrder)> =
                     keys.iter().map(|k| (k.dir, k.nulls)).collect();
-                Some(BlockingSinkState::Sort(
-                    ExternalSort::new(
-                        Arc::clone(&self.ledger),
-                        Arc::clone(&self.spill),
-                        self.soft_spill_budget,
-                    ),
-                    specs,
-                ))
+                let sorter = ExternalSort::new(
+                    Arc::clone(&self.ledger),
+                    Arc::clone(&self.spill),
+                    self.soft_spill_budget,
+                )
+                .with_prefix_sorted_len(prefix_sorted_len);
+                Some(BlockingSinkState::Sort(sorter, specs, prefix_sorted_len))
             }
             PipelineSink::TopK {
                 keys,
@@ -41,11 +59,11 @@ impl PipelineDriver {
                 offset_param,
                 ..
             } => {
-                let limit = match self.params[limit_param as usize] {
+                let limit = match params[limit_param as usize] {
                     ScalarValue::Int64(v) => v.max(0) as usize,
                     _ => return Err(SagaxError::Execution("TopK limit must be Int64".to_owned())),
                 };
-                let offset = match self.params[offset_param as usize] {
+                let offset = match params[offset_param as usize] {
                     ScalarValue::Int64(v) => v.max(0) as usize,
                     _ => {
                         return Err(SagaxError::Execution(
@@ -56,7 +74,7 @@ impl PipelineDriver {
                 let specs: Vec<(SortDir, NullOrder)> =
                     keys.iter().map(|k| (k.dir, k.nulls)).collect();
                 Some(BlockingSinkState::TopK(
-                    BoundedTopK::new(limit, offset),
+                    BoundedTopK::new_with_ledger(limit, offset, Arc::clone(&self.ledger)),
                     specs,
                 ))
             }
@@ -77,36 +95,49 @@ impl PipelineDriver {
                 )))
             }
             PipelineSink::HashJoinBuild { .. } => {
-                let width = self.program.pipelines[self.state.pipeline_idx]
+                let width = self.program.pipelines[self.scratch.state.pipeline_idx]
                     .output_schema
                     .len();
-                Some(BlockingSinkState::HashBuild(HashJoinTable::new(
+                Some(BlockingSinkState::HashBuild(HashJoinTable::new_with_spill(
                     Arc::clone(&self.ledger),
+                    Arc::clone(&self.spill),
+                    self.soft_spill_budget,
                     width,
                 )))
             }
             PipelineSink::NestJoinChild {
                 child_sort,
                 child_limit_param,
+                child_offset_param,
                 ..
             } => {
                 let limit = child_limit_param
-                    .map(|p| match self.params[p as usize] {
+                    .map(|p| match params[p as usize] {
                         ScalarValue::Int64(v) if v >= 0 => Ok(v as usize),
                         _ => Err(SagaxError::Execution(
                             "NestJoin child limit must be non-negative Int64".to_owned(),
                         )),
                     })
                     .transpose()?;
+                let offset = child_offset_param
+                    .map(|p| match params[p as usize] {
+                        ScalarValue::Int64(v) if v >= 0 => Ok(v as usize),
+                        _ => Err(SagaxError::Execution(
+                            "NestJoin child offset must be non-negative Int64".to_owned(),
+                        )),
+                    })
+                    .transpose()?
+                    .unwrap_or(0);
                 Some(BlockingSinkState::NestChild(
-                    NestJoinState::new(),
+                    NestJoinState::new_with_ledger(Arc::clone(&self.ledger)),
                     !child_sort.is_empty(),
                     limit,
+                    offset,
                 ))
             }
-            PipelineSink::Distinct { key_cols, .. } => {
-                Some(BlockingSinkState::Distinct(DistinctState::new(key_cols)))
-            }
+            PipelineSink::Distinct { key_cols, .. } => Some(BlockingSinkState::Distinct(
+                DistinctState::new_with_ledger(key_cols, Arc::clone(&self.ledger)),
+            )),
             PipelineSink::Emit { .. }
             | PipelineSink::NestJoinParent { .. }
             | PipelineSink::SetOpSide { .. }
@@ -115,35 +146,67 @@ impl PipelineDriver {
         Ok(())
     }
 
-    pub(super) fn finish_current_pipeline(&mut self) -> Result<()> {
-        let sink = self.program.pipelines[self.state.pipeline_idx].sink.clone();
+    pub(super) fn finish_current_pipeline(
+        &mut self,
+        budget_left: &mut usize,
+        sink: &mut dyn RowSink,
+    ) -> Result<Option<Step>> {
+        // 1. Flush any sparse packed batch buffered before a blocking sink.
+        self.flush_packed_blocking_chunk()?;
+
+        // 2. Drain any spilled Grace-hash join partitions or Right/Full unmatched right rows.
+        if let Some(step) = self.drain_pending_hash_join_eof(budget_left, sink)? {
+            return Ok(Some(step));
+        }
+
+        // 3. Finalize blocking sink state (Sort/Aggregate use incremental cursors yielding on budget).
+        let sink_desc = self.program.pipelines[self.scratch.state.pipeline_idx]
+            .sink
+            .clone();
         let active = self.active_sink.take();
-        match (sink, active) {
-            (PipelineSink::Sort { buf_id, .. }, Some(BlockingSinkState::Sort(sorter, _))) => {
-                self.buffers[buf_id as usize] = sorter.finish()?;
-            }
-            (PipelineSink::TopK { buf_id, .. }, Some(BlockingSinkState::TopK(topk, _))) => {
-                self.buffers[buf_id as usize] = topk.finish();
+        match (sink_desc, active) {
+            (PipelineSink::Sort { buf_id, .. }, Some(BlockingSinkState::Sort(sorter, _, _))) => {
+                let cursor = sorter.into_cursor()?;
+                self.wait = PipeStageWait::FinalizingSort { buf_id, cursor };
+                return Ok(None);
             }
             (PipelineSink::Aggregate { buf_id, .. }, Some(BlockingSinkState::Aggregate(agg))) => {
-                self.buffers[buf_id as usize] = agg.finish(&*self.dialect)?;
+                let cursor = agg.into_cursor();
+                self.wait = PipeStageWait::FinalizingAggregate { buf_id, cursor };
+                return Ok(None);
+            }
+            (PipelineSink::TopK { buf_id, .. }, Some(BlockingSinkState::TopK(topk, _))) => {
+                self.scratch
+                    .state
+                    .record_peak_memory(topk.peak_held_bytes() as u64);
+                self.scratch.buffers[buf_id as usize] = topk.finish();
             }
             (
                 PipelineSink::HashJoinBuild { table_id, .. },
                 Some(BlockingSinkState::HashBuild(mut tbl)),
             ) => {
-                tbl.seal();
+                tbl.seal()?;
+                self.scratch.state.record_spill(tbl.spill_bytes());
+                self.scratch
+                    .state
+                    .record_peak_memory(tbl.peak_held_bytes() as u64);
                 self.join_tables[table_id as usize] = Some(tbl);
             }
             (
                 PipelineSink::NestJoinChild { nest_id, .. },
-                Some(BlockingSinkState::NestChild(mut state, has_sort, limit)),
+                Some(BlockingSinkState::NestChild(mut state, has_sort, limit, offset)),
             ) => {
-                state.seal(has_sort, limit);
+                state.seal(has_sort, limit, offset);
+                self.scratch
+                    .state
+                    .record_peak_memory(state.peak_held_bytes() as u64);
                 self.nest_states[nest_id as usize] = Some(state);
             }
             (PipelineSink::Distinct { buf_id, .. }, Some(BlockingSinkState::Distinct(dist))) => {
-                self.buffers[buf_id as usize] = dist.finish();
+                self.scratch
+                    .state
+                    .record_peak_memory(dist.peak_held_bytes() as u64);
+                self.scratch.buffers[buf_id as usize] = dist.finish();
             }
             (
                 PipelineSink::SetOpSide {
@@ -155,7 +218,10 @@ impl PipelineDriver {
                 _,
             ) if !is_left => {
                 if let Some(st) = self.set_states[set_id as usize].take() {
-                    self.buffers[buf_id as usize] = st.finish(kind);
+                    self.scratch
+                        .state
+                        .record_peak_memory(st.peak_held_bytes() as u64);
+                    self.scratch.buffers[buf_id as usize] = st.finish(kind);
                 }
             }
             (
@@ -169,430 +235,173 @@ impl PipelineDriver {
                 },
                 _,
             ) if !is_left => {
-                let k = match self.params[k_param as usize] {
+                let k = match self.scratch.params[k_param as usize] {
                     ScalarValue::Int64(v) => v,
                     _ => 60,
                 };
                 if let Some(rf) = self.rf_states[rf_id as usize].take() {
-                    self.buffers[buf_id as usize] = rf.finish(id_col, score_col, k);
+                    self.scratch
+                        .state
+                        .record_peak_memory(rf.peak_held_bytes() as u64);
+                    self.scratch.buffers[buf_id as usize] = rf.finish(id_col, score_col, k);
                 }
             }
             _ => {}
         }
-        self.state.pipeline_idx += 1;
-        self.source_eof = false;
-        self.page_cursor = 0;
-        self.pending_chunks.clear();
-        self.limit_seen = 0;
-        self.limit_emitted = 0;
-        self.wait = PipeStageWait::Idle;
-        Ok(())
+        self.advance_pipeline();
+        Ok(None)
     }
 
-    pub(super) fn process_source_input(
+    fn drain_pending_hash_join_eof(
         &mut self,
-        input: ResumeInput<'_>,
-        _cursor: u64,
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
-        let source = self.program.pipelines[self.state.pipeline_idx]
-            .source
-            .clone();
-        let cap = self.state.knobs.chunk_cap.max(1);
-        match input {
-            ResumeInput::Page(page) => {
-                if page.entries.is_empty() {
-                    self.source_eof = true;
-                    return Ok(None);
-                }
-                self.state.stats.total_rows_in += page.entries.len() as u64;
-                // Process in cache-sized chunks up to `cap`.
-                let mut start = 0usize;
-                while start < page.entries.len() {
-                    let end = (start + cap).min(page.entries.len());
-                    let slice = &page.entries[start..end];
-                    start = end;
-
-                    let (chunk, next_stage_idx) = self.decode_row_chunk(&source, slice)?;
-                    if let Some(step) =
-                        self.run_chunk_through_stages(chunk, next_stage_idx, budget_left, sink)?
-                    {
-                        while start < page.entries.len() {
-                            let rem_end = (start + cap).min(page.entries.len());
-                            let rem_slice = &page.entries[start..rem_end];
-                            start = rem_end;
-                            let (rem_chunk, rem_next) =
-                                self.decode_row_chunk(&source, rem_slice)?;
-                            let rem_rows = chunk_to_rows(&rem_chunk);
-                            self.pending_chunks.push_back((rem_rows, rem_next));
-                        }
-                        return Ok(Some(step));
-                    }
-                }
-                Ok(None)
-            }
-            ResumeInput::Batch(batch) => {
-                if batch.len == 0 {
-                    self.source_eof = true;
-                    return Ok(None);
-                }
-                self.state.stats.total_rows_in += batch.len as u64;
-                let (projection, schema) = match &source {
-                    PipelineSource::Scan {
-                        projection, schema, ..
-                    } => (projection.clone(), schema.clone()),
-                    PipelineSource::IndexScan {
-                        key_fields, schema, ..
-                    } => (key_fields.clone(), schema.clone()),
-                    PipelineSource::KeyLookup {
-                        projection, schema, ..
-                    } => (projection.clone(), schema.clone()),
-                    _ => {
-                        return Err(SagaxError::Protocol(
-                            "ColumnBatch provided for non-columnar source".to_owned(),
-                        ));
-                    }
-                };
-                let mut start = 0usize;
-                while start < batch.len {
-                    let end = (start + cap).min(batch.len);
-                    let mut chunk = DataChunk::with_schema(&schema, end - start);
-                    unsafe { batch.load_chunk_range(&projection, start, end, false, &mut chunk)? };
-                    start = end;
-                    if let Some(step) =
-                        self.run_chunk_through_stages(chunk, 0, budget_left, sink)?
-                    {
-                        while start < batch.len {
-                            let rem_end = (start + cap).min(batch.len);
-                            let mut rem_chunk = DataChunk::with_schema(&schema, rem_end - start);
-                            unsafe {
-                                batch.load_chunk_range(
-                                    &projection,
-                                    start,
-                                    rem_end,
-                                    false,
-                                    &mut rem_chunk,
-                                )?
-                            };
-                            start = rem_end;
-                            let rem_rows = chunk_to_rows(&rem_chunk);
-                            self.pending_chunks.push_back((rem_rows, 0));
-                        }
-                        return Ok(Some(step));
-                    }
-                }
-                Ok(None)
-            }
-            ResumeInput::DecodedRows { rows, eof } => {
-                self.source_eof = eof;
-                self.state.stats.total_rows_in += rows.len() as u64;
-                let schema = source.schema().to_vec();
-                let mut start = 0usize;
-                while start < rows.len() {
-                    let end = (start + cap).min(rows.len());
-                    let chunk = rows_to_chunk(&rows[start..end], &schema)?;
-                    start = end;
-                    if let Some(step) =
-                        self.run_chunk_through_stages(chunk, 0, budget_left, sink)?
-                    {
-                        while start < rows.len() {
-                            let rem_end = (start + cap).min(rows.len());
-                            let rem_rows = rows[start..rem_end].to_vec();
-                            start = rem_end;
-                            self.pending_chunks.push_back((rem_rows, 0));
-                        }
-                        return Ok(Some(step));
-                    }
-                }
-                Ok(None)
-            }
-            ResumeInput::Keys(pairs) => {
-                self.source_eof = true;
-                let rows: Vec<Vec<ScalarValue>> = pairs.into_iter().map(|(_, r)| r).collect();
-                self.state.stats.total_rows_in += rows.len() as u64;
-                let schema = source.schema().to_vec();
-                let chunk = rows_to_chunk(&rows, &schema)?;
-                self.run_chunk_through_stages(chunk, 0, budget_left, sink)
-            }
-            ResumeInput::HostColumns(_) => Err(SagaxError::Protocol(
-                "unexpected HostColumns for source input".to_owned(),
-            )),
-        }
-    }
-
-    pub(super) fn decode_row_chunk(
-        &mut self,
-        source: &PipelineSource,
-        entries: &[sagax_data::RowEntry<'_>],
-    ) -> Result<(DataChunk, usize)> {
-        let pipe = &self.program.pipelines[self.state.pipeline_idx];
-        match source {
-            PipelineSource::Scan {
-                collection,
-                projection,
-                schema,
-                pred_cols,
-                out_cols,
-                include_meta,
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        let pipe = &self.program.pipelines[pipe_idx];
+        let mut found = None;
+        let mut cur_schema = pipe.source.schema().to_vec();
+        for (stage_idx, stage) in pipe.stages.iter().enumerate() {
+            if let StageOp::HashJoinProbe {
+                op_index,
+                table_id,
+                on_filter,
+                right_schema,
+                kind,
                 ..
-            } => {
-                let layout_id = LayoutId::CollectionValue(*collection);
-                let spec = self.layouts.get(layout_id).ok_or_else(|| {
-                    SagaxError::Layout(format!("no layout registered for {:?}", layout_id))
-                })?;
-                let mut chunk = DataChunk::with_schema(schema, entries.len());
-                chunk.row_count = entries.len();
-                chunk.selection.reset_flat(entries.len());
-                let fb = self.fallback.as_deref();
+            } = stage
+            {
+                let lw = cur_schema.len();
+                found = Some((
+                    stage_idx,
+                    *op_index,
+                    *table_id,
+                    on_filter.clone(),
+                    right_schema.clone(),
+                    *kind,
+                    lw,
+                ));
+                break;
+            }
+            cur_schema = schema_for_pipeline(pipe, stage_idx + 1);
+        }
+        let Some((stage_idx, op_index, table_id, on_filter, right_schema, kind, left_width)) =
+            found
+        else {
+            return Ok(None);
+        };
 
-                // Staged decode: decode predicate fields first if there is a leading Filter and un-needed output fields!
-                if !out_cols.is_empty()
-                    && matches!(pipe.stages.first(), Some(StageOp::Filter { .. }))
-                {
-                    let pred_fids: Vec<FieldId> = pred_cols
-                        .iter()
-                        .filter_map(|&c| projection.get(c as usize).copied())
-                        .collect();
-                    let mut pred_vecs: Vec<_> = pred_fids
-                        .iter()
-                        .map(|fid| {
-                            let pos = projection.iter().position(|p| p == fid).unwrap_or(0);
-                            sagax_data::ColumnVector::with_capacity(
-                                schema[pos].clone(),
-                                entries.len(),
-                            )
-                        })
-                        .collect();
-                    LayoutDecoder::decode_stage(
-                        spec,
-                        entries,
-                        &pred_fids,
-                        None,
-                        &mut pred_vecs,
-                        &mut chunk.arena,
-                        fb,
-                    )?;
-                    for (&col_idx, vec) in pred_cols.iter().zip(pred_vecs) {
-                        chunk.columns[col_idx as usize] = vec;
-                    }
-                    let StageOp::Filter {
-                        op_index,
-                        predicates,
-                    } = &pipe.stages[0]
-                    else {
-                        unreachable!();
-                    };
-                    eval_filter_stage(
-                        *op_index,
-                        predicates,
-                        &mut chunk,
-                        &self.params,
+        let is_spilled = self.join_tables[table_id as usize]
+            .as_ref()
+            .is_some_and(HashJoinTable::is_spilled);
+        if is_spilled {
+            while self.spilled_join_part < 16 {
+                let p = self.spilled_join_part;
+                self.spilled_join_part += 1;
+                let taken = {
+                    let tbl = self.join_tables[table_id as usize].as_mut().unwrap();
+                    tbl.take_spilled_partition(p)?
+                };
+                if let Some((mut local_tbl, probe_rows)) = taken {
+                    let mut left_schema = cur_schema.clone();
+                    left_schema.truncate(left_width);
+                    let (mut out_rows, hits, misses) = eval_hash_join_over_table(
+                        &mut local_tbl,
+                        &probe_rows,
+                        on_filter.as_ref(),
+                        kind,
+                        &left_schema,
+                        &right_schema,
+                        &self.scratch.params,
                         &*self.dialect,
                         &self.simd,
-                        &mut self.state,
                     )?;
-
-                    // Stage 2: decode remaining output fields ONLY for surviving rows!
-                    let out_fids: Vec<FieldId> = out_cols
-                        .iter()
-                        .filter_map(|&c| projection.get(c as usize).copied())
-                        .collect();
-                    let mut out_vecs: Vec<_> = out_fids
-                        .iter()
-                        .map(|fid| {
-                            let pos = projection.iter().position(|p| p == fid).unwrap_or(0);
-                            sagax_data::ColumnVector::with_capacity(
-                                schema[pos].clone(),
-                                chunk.selection.len(),
-                            )
-                        })
-                        .collect();
-                    LayoutDecoder::decode_stage(
-                        spec,
-                        entries,
-                        &out_fids,
-                        Some(&chunk.selection),
-                        &mut out_vecs,
-                        &mut chunk.arena,
-                        fb,
-                    )?;
-                    // Align surviving decoded columns into full row-indexed chunk slots without converting through ScalarValue.
-                    for (&col_idx, dense_vec) in out_cols.iter().zip(out_vecs) {
-                        chunk.columns[col_idx as usize] = scatter_dense_col(
-                            &dense_vec,
-                            &chunk.selection,
-                            entries.len(),
-                            schema[col_idx as usize].clone(),
-                            &mut chunk.arena,
-                        )?;
+                    if matches!(kind, JoinKind::Right | JoinKind::Full) {
+                        out_rows.extend(local_tbl.unmatched_right_rows(left_width));
                     }
-                    if *include_meta {
-                        fill_meta_cols(&mut chunk, projection.len(), entries)?;
+                    self.scratch.state.record_probe(op_index, hits, misses);
+                    self.scratch
+                        .state
+                        .record_op(op_index, probe_rows.len(), out_rows.len());
+                    if !out_rows.is_empty()
+                        && let Some(step) =
+                            self.continue_stages_from(stage_idx + 1, out_rows, budget_left, sink)?
+                    {
+                        return Ok(Some(step));
                     }
-                    return Ok((chunk, 1));
                 }
-
-                // Single-stage decode when all columns are predicate columns or no Filter leads.
-                let mut doc_vecs = sagax_data::layout::allocate_vectors_for_fields(
-                    spec,
-                    projection,
-                    entries.len(),
-                )?;
-                LayoutDecoder::decode_stage(
-                    spec,
-                    entries,
-                    projection,
-                    None,
-                    &mut doc_vecs,
-                    &mut chunk.arena,
-                    fb,
-                )?;
-                for (i, vec) in doc_vecs.into_iter().enumerate() {
-                    chunk.columns[i] = vec;
-                }
-                if *include_meta {
-                    fill_meta_cols(&mut chunk, projection.len(), entries)?;
-                }
-                Ok((chunk, 0))
             }
-            PipelineSource::IndexScan {
-                index,
-                key_fields,
-                schema,
-                ..
-            } => {
-                let layout_id = LayoutId::IndexKey(*index);
-                let spec = self.layouts.get(layout_id).ok_or_else(|| {
-                    SagaxError::Layout(format!("no layout registered for {:?}", layout_id))
-                })?;
-                let mut chunk = DataChunk::with_schema(schema, entries.len());
-                chunk.row_count = entries.len();
-                chunk.selection.reset_flat(entries.len());
-                LayoutDecoder::decode_stage(
-                    spec,
-                    entries,
-                    key_fields,
-                    None,
-                    &mut chunk.columns,
-                    &mut chunk.arena,
-                    self.fallback.as_deref(),
-                )?;
-                Ok((chunk, 0))
+            if !self.spilled_join_nulls_done {
+                self.spilled_join_nulls_done = true;
+                let (null_probe, null_right, spill_b) = {
+                    let tbl = self.join_tables[table_id as usize].as_mut().unwrap();
+                    let np = tbl.take_spilled_null_probe()?;
+                    let nr = tbl.take_spilled_null_right()?;
+                    let sb = tbl.spill_bytes();
+                    (np, nr, sb)
+                };
+                self.scratch.state.record_spill(spill_b);
+                let mut extra = Vec::new();
+                if matches!(kind, JoinKind::Left | JoinKind::Full | JoinKind::Anti) {
+                    for mut lr in null_probe {
+                        if matches!(kind, JoinKind::Left | JoinKind::Full) {
+                            lr.resize(left_width + right_schema.len(), ScalarValue::Null);
+                        }
+                        extra.push(lr);
+                    }
+                }
+                if matches!(kind, JoinKind::Right | JoinKind::Full) {
+                    for rr in null_right {
+                        let mut combined = vec![ScalarValue::Null; left_width];
+                        combined.extend(rr);
+                        extra.push(combined);
+                    }
+                }
+                if !extra.is_empty()
+                    && let Some(step) =
+                        self.continue_stages_from(stage_idx + 1, extra, budget_left, sink)?
+                {
+                    return Ok(Some(step));
+                }
             }
-            _ => Err(SagaxError::Protocol(
-                "RowPage provided for non-row-layout source".to_owned(),
-            )),
+            return Ok(None);
         }
+
+        if matches!(kind, JoinKind::Right | JoinKind::Full) && !self.right_outer_drained {
+            self.right_outer_drained = true;
+            let unmatched = self.join_tables[table_id as usize]
+                .as_ref()
+                .map_or_else(Vec::new, |t| t.unmatched_right_rows(left_width));
+            self.scratch.state.record_op(op_index, 0, unmatched.len());
+            if !unmatched.is_empty() {
+                return self.continue_stages_from(stage_idx + 1, unmatched, budget_left, sink);
+            }
+        }
+        Ok(None)
     }
-}
 
-fn scatter_slice<T: Copy>(
-    src: &[T],
-    dense_valid: &sagax_data::ValidityBitmap,
-    selection: &SelectionVector,
-    dst: &mut Vec<T>,
-    full_valid: &mut sagax_data::ValidityBitmap,
-    row_count: usize,
-    fill: T,
-) {
-    dst.resize(row_count, fill);
-    *full_valid = sagax_data::ValidityBitmap::new_all_null(row_count);
-    let sel_len = selection.len();
-    for (pos, &val) in src.iter().enumerate().take(sel_len) {
-        let r = selection.get(pos) as usize;
-        if dense_valid.is_valid(pos) {
-            dst[r] = val;
-            full_valid.set(r, true);
-        }
-    }
-}
-
-fn scatter_dense_col(
-    dense: &ColumnVector,
-    selection: &SelectionVector,
-    row_count: usize,
-    data_type: DataType,
-    arena: &mut ChunkArena,
-) -> Result<ColumnVector> {
-    let mut full = ColumnVector::with_capacity(data_type, row_count);
-    let sel_len = selection.len();
-    match &dense.data {
-        ColumnData::Bool(src) => {
-            let ColumnData::Bool(dst) = &mut full.data else {
-                unreachable!();
-            };
-            scatter_slice(
-                src,
-                &dense.validity,
-                selection,
-                dst,
-                &mut full.validity,
-                row_count,
-                0,
-            );
-            Ok(full)
-        }
-        ColumnData::Int64(src) | ColumnData::Timestamp(src) => match &mut full.data {
-            ColumnData::Int64(dst) | ColumnData::Timestamp(dst) => {
-                scatter_slice(
-                    src,
-                    &dense.validity,
-                    selection,
-                    dst,
-                    &mut full.validity,
-                    row_count,
-                    0,
-                );
-                Ok(full)
-            }
-            _ => unreachable!(),
-        },
-        ColumnData::Float64(src) => {
-            let ColumnData::Float64(dst) = &mut full.data else {
-                unreachable!();
-            };
-            scatter_slice(
-                src,
-                &dense.validity,
-                selection,
-                dst,
-                &mut full.validity,
-                row_count,
-                0.0,
-            );
-            Ok(full)
-        }
-        ColumnData::String(src) | ColumnData::Bytes(src) => {
-            let empty_view = StringView::default();
-            match &mut full.data {
-                ColumnData::String(dst) | ColumnData::Bytes(dst) => {
-                    scatter_slice(
-                        src,
-                        &dense.validity,
-                        selection,
-                        dst,
-                        &mut full.validity,
-                        row_count,
-                        empty_view,
-                    );
-                    Ok(full)
-                }
-                _ => unreachable!(),
-            }
-        }
-        _ => {
-            let mut sel_pos = 0usize;
-            for r in 0..row_count {
-                if sel_pos < sel_len && selection.get(sel_pos) as usize == r {
-                    let sv = unsafe { dense.get_scalar(sel_pos) };
-                    full.push_scalar(&sv, arena)?;
-                    sel_pos += 1;
-                } else {
-                    full.push_null();
+    pub(super) fn scan_stop_bound(&self) -> Option<usize> {
+        let pipe = &self.program.pipelines[self.scratch.state.pipeline_idx];
+        let PipelineSource::Scan {
+            limit_param: Some(lp),
+            ..
+        } = pipe.source
+        else {
+            return None;
+        };
+        let limit = match self.scratch.params.get(lp as usize) {
+            Some(ScalarValue::Int64(v)) if *v >= 0 => *v as usize,
+            _ => return None,
+        };
+        let offset = match pipe.stages.first() {
+            Some(StageOp::Limit { offset_param, .. }) => {
+                match self.scratch.params.get(*offset_param as usize) {
+                    Some(ScalarValue::Int64(v)) if *v > 0 => *v as usize,
+                    _ => 0,
                 }
             }
-            Ok(full)
-        }
+            _ => 0,
+        };
+        Some(limit.saturating_add(offset))
     }
 }

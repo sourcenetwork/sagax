@@ -1,213 +1,46 @@
-//! Resumable effect-protocol driver (`resume` -> `Step` -> host fulfilment).
-//!
-//! A call to [`PipelineDriver::resume`] runs synchronously over at most one page/batch
-//! and one row budget, drops any transient state before returning, and never awaits,
-//! locks, or performs I/O itself.
+//! Resumable bounded-budget pipeline driver with zero-alloc [`DriverScratch`] reuse.
 
+mod decode;
 mod exec;
+mod scratch;
+mod sinks;
 mod stages;
+mod types;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use rapidhash::RapidHashMap;
-
 use sagax_core::{
-    CollectionId, Dialect, FieldId, HostStepId, IndexId, Ledger, NullOrder, ParamValue, Result,
-    RunStats, SagaxError, ScalarValue, ScanRange, SortDir, SourceId, SpillStore,
+    DataType, Dialect, IndexId, KeyBounds, Ledger, NullOrder, ParamValue, Result, RunStats,
+    SagaxError, ScalarValue, ScanRange, SortDir, SpillStore,
 };
-use sagax_data::{ColumnBatch, FallbackDecoder, LayoutRegistry, RowPage};
-use sagax_plan::JoinKind;
+use sagax_data::{FallbackDecoder, LayoutRegistry};
+use sagax_plan::{JoinKind, SinkMode};
 use sagax_simd::SimdTable;
 
+pub use scratch::DriverScratch;
+use types::emit_one_slice;
+pub use types::{
+    DocIdSink, HostStepRequest, KeySink, KeysRequest, MemoryRowSink, PageRequest, ResumeInput,
+    RowSink, SinkStatus, Step,
+};
+
 use crate::blocking::{
-    BoundedTopK, DistinctState, ExternalHashGroupBy, ExternalSort, HashJoinTable, HashableKey,
-    NestJoinState, RankFusionState, SetOpState,
+    BoundedTopK, DistinctState, ExternalHashGroupBy, ExternalSort, GroupFinalizeCursor,
+    HashJoinTable, HashableKey, NestJoinState, RankFusionState, SetOpState, SortMergeCursor,
 };
 use crate::bytecode::{BytecodeProgram, PipelineSink, PipelineSource};
-use crate::state::{ExecutionKnobs, NativeHooks, PipelineState};
-
-/// Backpressure response from the host [`RowSink`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SinkStatus {
-    /// Sink accepted the value and has buffer space remaining.
-    Ok,
-    /// Sink byte buffer reached capacity; pipeline must yield so host can flush.
-    Full,
-}
-
-/// Host output sink receiving produced rows, keys, document ids, or streamed nested lists.
-pub trait RowSink {
-    /// Emit one output row of [`ScalarValue`]s.
-    fn emit_row(&mut self, row: &[ScalarValue]) -> Result<SinkStatus>;
-
-    /// Open a streamed nested child list within the current parent row (optional).
-    fn open_list(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    /// Close the current streamed nested child list (optional).
-    fn close_list(&mut self) -> Result<()> {
-        Ok(())
-    }
-}
-
-/// In-memory [`RowSink`] collecting emitted rows for tests and small queries.
-#[derive(Debug, Default)]
-pub struct MemoryRowSink {
-    /// Emitted rows.
-    pub rows: Vec<Vec<ScalarValue>>,
-    /// Optional row cap simulating sink backpressure (`Full` every `yield_every` rows).
-    pub yield_every: Option<usize>,
-    since_yield: usize,
-}
-
-impl MemoryRowSink {
-    /// Create an unbounded [`MemoryRowSink`].
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Create a [`MemoryRowSink`] returning [`SinkStatus::Full`] after every `n` rows.
-    pub fn with_yield_every(n: usize) -> Self {
-        Self {
-            rows: Vec::new(),
-            yield_every: Some(n.max(1)),
-            since_yield: 0,
-        }
-    }
-}
-
-impl RowSink for MemoryRowSink {
-    fn emit_row(&mut self, row: &[ScalarValue]) -> Result<SinkStatus> {
-        self.rows.push(row.to_vec());
-        if let Some(limit) = self.yield_every {
-            self.since_yield += 1;
-            if self.since_yield >= limit {
-                self.since_yield = 0;
-                return Ok(SinkStatus::Full);
-            }
-        }
-        Ok(SinkStatus::Ok)
-    }
-}
-
-/// Sink capturing `(key_bytes, doc_id_bytes)` entries for index upkeep/backfill.
-#[derive(Debug, Default)]
-pub struct KeySink {
-    /// Emitted `(key, doc_id)` pairs.
-    pub entries: Vec<(Vec<u8>, Vec<u8>)>,
-}
-
-impl RowSink for KeySink {
-    fn emit_row(&mut self, row: &[ScalarValue]) -> Result<SinkStatus> {
-        let key = match row.first() {
-            Some(ScalarValue::Bytes(b)) => b.clone(),
-            Some(ScalarValue::String(s)) => s.as_bytes().to_vec(),
-            _ => Vec::new(),
-        };
-        let doc_id = match row.get(1) {
-            Some(ScalarValue::Bytes(b)) => b.clone(),
-            Some(ScalarValue::String(s)) => s.as_bytes().to_vec(),
-            _ => Vec::new(),
-        };
-        self.entries.push((key, doc_id));
-        Ok(SinkStatus::Ok)
-    }
-}
-
-/// Sink capturing target document identifiers for update/delete/truncate/GC.
-#[derive(Debug, Default)]
-pub struct DocIdSink {
-    /// Matching document identifiers.
-    pub doc_ids: Vec<ScalarValue>,
-}
-
-impl RowSink for DocIdSink {
-    fn emit_row(&mut self, row: &[ScalarValue]) -> Result<SinkStatus> {
-        self.doc_ids
-            .push(row.first().cloned().unwrap_or(ScalarValue::Null));
-        Ok(SinkStatus::Ok)
-    }
-}
-
-/// Request asking the host to deliver one page of rows or column batch.
-#[derive(Clone, Debug)]
-pub struct PageRequest {
-    /// Pipeline index requesting the page.
-    pub pipeline_idx: usize,
-    /// Target collection (or `None` for `HostSource`).
-    pub collection: Option<CollectionId>,
-    /// Target index if `IndexScan`.
-    pub index: Option<IndexId>,
-    /// Host source id if `HostSource`.
-    pub source_id: Option<SourceId>,
-    /// Fields needed by the pipeline.
-    pub projection: Vec<FieldId>,
-    /// Optional ordered scan range.
-    pub range: ScanRange,
-    /// Cursor token tracking host scan progress (`0` on initial request).
-    pub cursor: u64,
-}
-
-/// Request asking the host for batched point lookups (`NeedKeys`).
-#[derive(Clone, Debug)]
-pub struct KeysRequest {
-    /// Target collection.
-    pub collection: CollectionId,
-    /// Keys to look up in a single host batch.
-    pub keys: Vec<ScalarValue>,
-    /// Fields to return per key.
-    pub projection: Vec<FieldId>,
-}
-
-/// Request asking the host to run a per-page host step (ACP, lens migration, tokenizer).
-#[derive(Clone, Debug)]
-pub struct HostStepRequest {
-    /// Registered host step id.
-    pub step_id: HostStepId,
-    /// Rows passed to the host step for this chunk.
-    pub rows: Vec<Vec<ScalarValue>>,
-}
-
-/// Effect returned by [`PipelineDriver::resume`] telling the host what to do next.
-#[derive(Debug)]
-pub enum Step {
-    /// Pipeline needs the next page of rows or column batch.
-    NeedPage(PageRequest),
-    /// Pipeline needs batched key lookups fulfilled.
-    NeedKeys(KeysRequest),
-    /// Pipeline needs a host step executed over the attached chunk rows.
-    Host(HostStepRequest),
-    /// Work budget or sink capacity reached; host should flush/yield and call `resume(None, ...)`.
-    Yield,
-    /// Query finished; all rows emitted to sink.
-    Done,
-}
-
-/// Input returned by the host in response to the preceding [`Step`].
-pub enum ResumeInput<'a> {
-    /// Row-store page bytes decoded via declared [`LayoutRegistry`].
-    Page(RowPage<'a>),
-    /// Column-store lent Arrow-compatible batch.
-    Batch(ColumnBatch<'a>),
-    /// Pre-decoded rows matching the source projection (for `HostSource`, `KeptInput`, or test hosts).
-    DecodedRows {
-        /// Rows matching source schema.
-        rows: Vec<Vec<ScalarValue>>,
-        /// `true` if this is the final page of the source.
-        eof: bool,
-    },
-    /// Keyed lookup results paired with the requested keys.
-    Keys(Vec<(ScalarValue, Vec<ScalarValue>)>),
-    /// Appended columns returned from [`Step::Host`].
-    HostColumns(Vec<Vec<ScalarValue>>),
-}
+use crate::state::{ExecutionKnobs, NativeHooks};
 
 pub(super) enum PipeStageWait {
     Idle,
     WaitingPage {
         cursor: u64,
+    },
+    WaitingIndexDocs {
+        schema: Vec<DataType>,
+        requested_keys: Vec<ScalarValue>,
     },
     WaitingKeysLookup {
         left_rows: Vec<Vec<ScalarValue>>,
@@ -216,40 +49,52 @@ pub(super) enum PipeStageWait {
         stage_idx: usize,
     },
     WaitingHostStep {
+        op_index: u16,
         base_rows: Vec<Vec<ScalarValue>>,
         stage_idx: usize,
     },
     DrainingEmit {
         pending_rows: Vec<Vec<ScalarValue>>,
         offset: usize,
+        mode: SinkMode,
+        is_nested: bool,
     },
     DrainingBufferEmit {
         buf_id: u16,
         offset: usize,
+        mode: SinkMode,
+        is_nested: bool,
+    },
+    FinalizingSort {
+        buf_id: u16,
+        cursor: SortMergeCursor,
+    },
+    FinalizingAggregate {
+        buf_id: u16,
+        cursor: GroupFinalizeCursor,
     },
 }
 
 pub(super) enum BlockingSinkState {
-    Sort(ExternalSort, Vec<(SortDir, NullOrder)>),
+    Sort(ExternalSort, Vec<(SortDir, NullOrder)>, u16),
     TopK(BoundedTopK, Vec<(SortDir, NullOrder)>),
     Aggregate(ExternalHashGroupBy),
     HashBuild(HashJoinTable),
-    NestChild(NestJoinState, bool, Option<usize>),
+    NestChild(NestJoinState, bool, Option<usize>, usize),
     Distinct(DistinctState),
 }
 
 /// Resumable pipeline state machine executing a [`BytecodeProgram`] over pages and budgets.
 pub struct PipelineDriver {
     pub(super) program: Arc<BytecodeProgram>,
-    pub(super) params: Vec<ScalarValue>,
-    pub(super) state: PipelineState,
     pub(super) dialect: Arc<dyn Dialect>,
     pub(super) layouts: Arc<LayoutRegistry>,
     pub(super) fallback: Option<Arc<dyn FallbackDecoder>>,
+    pub(super) key_bounds: Option<Arc<dyn KeyBounds>>,
     pub(super) ledger: Arc<dyn Ledger>,
     pub(super) spill: Arc<dyn SpillStore>,
     pub(super) simd: SimdTable,
-    pub(super) buffers: Vec<Vec<Vec<ScalarValue>>>,
+    pub(super) scratch: DriverScratch,
     pub(super) join_tables: Vec<Option<HashJoinTable>>,
     pub(super) nest_states: Vec<Option<NestJoinState>>,
     pub(super) set_states: Vec<Option<SetOpState>>,
@@ -258,10 +103,14 @@ pub struct PipelineDriver {
     pub(super) wait: PipeStageWait,
     pub(super) source_eof: bool,
     pub(super) page_cursor: u64,
+    pub(super) scan_rows_seen: usize,
     pub(super) pending_chunks: VecDeque<(Vec<Vec<ScalarValue>>, usize)>,
     pub(super) limit_seen: usize,
     pub(super) limit_emitted: usize,
     pub(super) soft_spill_budget: usize,
+    pub(super) spilled_join_part: usize,
+    pub(super) spilled_join_nulls_done: bool,
+    pub(super) right_outer_drained: bool,
 }
 
 impl PipelineDriver {
@@ -280,48 +129,61 @@ impl PipelineDriver {
         native: NativeHooks,
         soft_spill_budget: usize,
     ) -> Result<Self> {
-        if params.len() != program.param_types.len() {
-            return Err(SagaxError::ParamMismatch {
-                slot: 0,
-                reason: format!(
-                    "expected {} parameters, got {}",
-                    program.param_types.len(),
-                    params.len()
-                ),
-            });
-        }
-        let mut owned_params = Vec::with_capacity(params.len());
-        for (i, (p, expected)) in params.iter().zip(program.param_types.iter()).enumerate() {
-            if !p.matches_type(expected) {
-                return Err(SagaxError::ParamMismatch {
-                    slot: i as u16,
-                    reason: format!("expected {expected:?}"),
-                });
-            }
-            owned_params.push(p.to_owned());
-        }
-
-        let buffers = vec![Vec::new(); program.num_buffers as usize];
-        let join_tables = (0..program.num_join_tables).map(|_| None).collect();
-        let nest_states = (0..program.num_nest_states).map(|_| None).collect();
-        let set_states = (0..program.num_set_states)
-            .map(|_| Some(SetOpState::new()))
-            .collect();
-        let rf_states = (0..program.num_rf_states)
-            .map(|_| Some(RankFusionState::new()))
-            .collect();
-
-        Ok(Self {
-            state: PipelineState::new(program.num_ops, knobs, native),
+        Self::new_with_scratch(
             program,
-            params: owned_params,
+            params,
             dialect,
             layouts,
             fallback,
+            None,
             ledger,
             spill,
             simd,
-            buffers,
+            knobs,
+            native,
+            soft_spill_budget,
+            DriverScratch::default(),
+        )
+    }
+
+    /// Construct a driver reusing worker-owned [`DriverScratch`] and optional [`KeyBounds`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_scratch(
+        program: Arc<BytecodeProgram>,
+        params: &[ParamValue<'_>],
+        dialect: Arc<dyn Dialect>,
+        layouts: Arc<LayoutRegistry>,
+        fallback: Option<Arc<dyn FallbackDecoder>>,
+        key_bounds: Option<Arc<dyn KeyBounds>>,
+        ledger: Arc<dyn Ledger>,
+        spill: Arc<dyn SpillStore>,
+        simd: SimdTable,
+        knobs: ExecutionKnobs,
+        native: NativeHooks,
+        soft_spill_budget: usize,
+        mut scratch: DriverScratch,
+    ) -> Result<Self> {
+        scratch.prepare_for_run(&program, params, knobs, native)?;
+
+        let join_tables = (0..program.num_join_tables).map(|_| None).collect();
+        let nest_states = (0..program.num_nest_states).map(|_| None).collect();
+        let set_states = (0..program.num_set_states)
+            .map(|_| Some(SetOpState::new_with_ledger(Arc::clone(&ledger))))
+            .collect();
+        let rf_states = (0..program.num_rf_states)
+            .map(|_| Some(RankFusionState::new_with_ledger(Arc::clone(&ledger))))
+            .collect();
+
+        Ok(Self {
+            program,
+            dialect,
+            layouts,
+            fallback,
+            key_bounds,
+            ledger,
+            spill,
+            simd,
+            scratch,
             join_tables,
             nest_states,
             set_states,
@@ -330,21 +192,35 @@ impl PipelineDriver {
             wait: PipeStageWait::Idle,
             source_eof: false,
             page_cursor: 0,
+            scan_rows_seen: 0,
             pending_chunks: VecDeque::new(),
             limit_seen: 0,
             limit_emitted: 0,
             soft_spill_budget,
+            spilled_join_part: 0,
+            spilled_join_nulls_done: false,
+            right_outer_drained: false,
         })
+    }
+
+    /// Recover the reusable [`DriverScratch`] back into a worker workspace after completion.
+    pub fn into_scratch(self) -> DriverScratch {
+        self.scratch
     }
 
     /// Swap native kernel hooks at a step boundary (for mid-query tier switching).
     pub fn set_native_hooks(&mut self, hooks: NativeHooks) {
-        self.state.set_native_hooks(hooks);
+        self.scratch.state.set_native_hooks(hooks);
     }
 
     /// Borrow accumulated execution counters.
     pub fn stats(&self) -> &RunStats {
-        &self.state.stats
+        &self.scratch.state.stats
+    }
+
+    /// Borrow accumulated filter stage selectivity observations.
+    pub fn last_filter_selectivity(&self) -> &[f64] {
+        &self.scratch.state.filter_last_selectivity
     }
 
     /// Run one bounded step of the query, returning the next [`Step`] for the host to fulfil.
@@ -356,59 +232,155 @@ impl PipelineDriver {
     ) -> Result<Step> {
         let mut budget_left = budget_rows.max(1);
         loop {
-            if self.state.pipeline_idx >= self.program.pipelines.len() {
+            self.scratch
+                .state
+                .record_peak_memory(self.ledger.used_bytes() as u64);
+            if self.scratch.state.pipeline_idx >= self.program.pipelines.len() {
+                self.scratch.state.finalize_filter_stats();
                 return Ok(Step::Done);
             }
 
-            // 1. Resume any pending drain or async continuation first.
+            // 1. Resume any pending drain, blocking finalization, or async continuation first.
             match core::mem::replace(&mut self.wait, PipeStageWait::Idle) {
+                PipeStageWait::FinalizingSort { buf_id, mut cursor } => {
+                    let take = budget_left.max(64);
+                    let done =
+                        cursor.next_batch(take, &mut self.scratch.buffers[buf_id as usize])?;
+                    self.scratch
+                        .state
+                        .record_peak_memory(cursor.peak_held_bytes() as u64);
+                    if !done {
+                        self.wait = PipeStageWait::FinalizingSort { buf_id, cursor };
+                        return Ok(Step::Yield);
+                    }
+                    self.scratch.state.record_spill(cursor.spill_bytes());
+                    self.advance_pipeline();
+                    continue;
+                }
+                PipeStageWait::FinalizingAggregate { buf_id, mut cursor } => {
+                    let take = budget_left.max(64);
+                    let done = cursor.next_batch(
+                        take,
+                        &*self.dialect,
+                        &mut self.scratch.buffers[buf_id as usize],
+                    )?;
+                    self.scratch
+                        .state
+                        .record_peak_memory(cursor.peak_held_bytes() as u64);
+                    if !done {
+                        self.wait = PipeStageWait::FinalizingAggregate { buf_id, cursor };
+                        return Ok(Step::Yield);
+                    }
+                    self.scratch.state.record_spill(cursor.spill_bytes());
+                    self.advance_pipeline();
+                    continue;
+                }
                 PipeStageWait::DrainingEmit {
                     pending_rows,
                     mut offset,
+                    mode,
+                    is_nested,
                 } => {
                     while offset < pending_rows.len() {
                         if budget_left == 0 {
                             self.wait = PipeStageWait::DrainingEmit {
                                 pending_rows,
                                 offset,
+                                mode,
+                                is_nested,
                             };
                             return Ok(Step::Yield);
                         }
-                        let status = sink.emit_row(&pending_rows[offset])?;
+                        let status = emit_one_slice(sink, &pending_rows[offset], mode, is_nested)?;
                         offset += 1;
                         budget_left -= 1;
-                        self.state.stats.total_rows_out += 1;
+                        self.scratch.state.stats.total_rows_out += 1;
                         if status == SinkStatus::Full {
                             self.wait = PipeStageWait::DrainingEmit {
                                 pending_rows,
                                 offset,
+                                mode,
+                                is_nested,
                             };
                             return Ok(Step::Yield);
                         }
                     }
                     if self.pending_chunks.is_empty() && self.source_eof {
-                        self.finish_current_pipeline()?;
+                        if let Some(step) = self.finish_current_pipeline(&mut budget_left, sink)? {
+                            return Ok(step);
+                        }
                         continue;
                     }
                 }
-                PipeStageWait::DrainingBufferEmit { buf_id, mut offset } => {
-                    let buf_len = self.buffers[buf_id as usize].len();
+                PipeStageWait::DrainingBufferEmit {
+                    buf_id,
+                    mut offset,
+                    mode,
+                    is_nested,
+                } => {
+                    let buf_len = self.scratch.buffers[buf_id as usize].len();
                     while offset < buf_len {
                         if budget_left == 0 {
-                            self.wait = PipeStageWait::DrainingBufferEmit { buf_id, offset };
+                            self.wait = PipeStageWait::DrainingBufferEmit {
+                                buf_id,
+                                offset,
+                                mode,
+                                is_nested,
+                            };
                             return Ok(Step::Yield);
                         }
-                        let row = &self.buffers[buf_id as usize][offset];
-                        let status = sink.emit_row(row)?;
+                        let row = &self.scratch.buffers[buf_id as usize][offset];
+                        let status = emit_one_slice(sink, row, mode, is_nested)?;
                         offset += 1;
                         budget_left -= 1;
-                        self.state.stats.total_rows_out += 1;
+                        self.scratch.state.stats.total_rows_out += 1;
                         if status == SinkStatus::Full {
-                            self.wait = PipeStageWait::DrainingBufferEmit { buf_id, offset };
+                            self.wait = PipeStageWait::DrainingBufferEmit {
+                                buf_id,
+                                offset,
+                                mode,
+                                is_nested,
+                            };
                             return Ok(Step::Yield);
                         }
                     }
-                    self.finish_current_pipeline()?;
+                    if let Some(step) = self.finish_current_pipeline(&mut budget_left, sink)? {
+                        return Ok(step);
+                    }
+                    continue;
+                }
+                PipeStageWait::WaitingIndexDocs {
+                    schema,
+                    requested_keys,
+                } => {
+                    let Some(ResumeInput::Keys(pairs)) = input.take() else {
+                        return Err(SagaxError::Protocol(
+                            "expected ResumeInput::Keys for IndexScan fetch_docs".to_owned(),
+                        ));
+                    };
+                    let mut by_key: RapidHashMap<HashableKey, Vec<Vec<ScalarValue>>> =
+                        RapidHashMap::default();
+                    for (k, r) in pairs {
+                        by_key.entry(HashableKey(vec![k])).or_default().push(r);
+                    }
+                    let mut rows = Vec::with_capacity(requested_keys.len());
+                    for k in requested_keys {
+                        if let Some(found) = by_key.get(&HashableKey(vec![k])) {
+                            rows.extend(found.iter().cloned());
+                        }
+                    }
+                    let chunk = sinks::rows_to_chunk(&rows, &schema)?;
+                    if let Some(step) =
+                        self.run_chunk_through_stages(chunk, 0, &mut budget_left, sink)?
+                    {
+                        return Ok(step);
+                    }
+                    if self.source_eof
+                        && self.pending_chunks.is_empty()
+                        && let Some(step) = self.finish_current_pipeline(&mut budget_left, sink)?
+                    {
+                        return Ok(step);
+                    }
                     continue;
                 }
                 PipeStageWait::WaitingKeysLookup {
@@ -417,6 +389,7 @@ impl PipelineDriver {
                     kind,
                     stage_idx,
                 } => {
+                    let left_in = left_rows.len();
                     let Some(ResumeInput::Keys(pairs)) = input.take() else {
                         return Err(SagaxError::Protocol(
                             "expected ResumeInput::Keys after NeedKeys".to_owned(),
@@ -475,29 +448,34 @@ impl PipelineDriver {
                         }
                     }
                     let op_idx = self.stage_op_index(stage_idx);
-                    self.state.record_probe(op_idx, hits, misses);
+                    self.scratch.state.record_probe(op_idx, hits, misses);
+                    self.scratch
+                        .state
+                        .record_op(op_idx, left_in, out_rows.len());
                     if let Some(step) =
                         self.continue_stages_from(stage_idx + 1, out_rows, &mut budget_left, sink)?
                     {
                         return Ok(step);
                     }
-                    if self.pending_chunks.is_empty() {
-                        if self.source_eof {
-                            self.finish_current_pipeline()?;
+                    if self.pending_chunks.is_empty() && self.source_eof {
+                        if let Some(step) = self.finish_current_pipeline(&mut budget_left, sink)? {
+                            return Ok(step);
                         }
                         continue;
                     }
                 }
                 PipeStageWait::WaitingHostStep {
+                    op_index,
                     base_rows,
                     stage_idx,
                 } => {
+                    let rows_in = base_rows.len();
                     let Some(ResumeInput::HostColumns(extra)) = input.take() else {
                         return Err(SagaxError::Protocol(
                             "expected ResumeInput::HostColumns after Step::Host".to_owned(),
                         ));
                     };
-                    if extra.len() != base_rows.len() {
+                    if extra.len() != rows_in {
                         return Err(SagaxError::Protocol(
                             "HostColumns row count mismatch".to_owned(),
                         ));
@@ -510,14 +488,17 @@ impl PipelineDriver {
                             b
                         })
                         .collect();
+                    self.scratch
+                        .state
+                        .record_op(op_index, rows_in, combined.len());
                     if let Some(step) =
                         self.continue_stages_from(stage_idx + 1, combined, &mut budget_left, sink)?
                     {
                         return Ok(step);
                     }
-                    if self.pending_chunks.is_empty() {
-                        if self.source_eof {
-                            self.finish_current_pipeline()?;
+                    if self.pending_chunks.is_empty() && self.source_eof {
+                        if let Some(step) = self.finish_current_pipeline(&mut budget_left, sink)? {
+                            return Ok(step);
                         }
                         continue;
                     }
@@ -531,8 +512,12 @@ impl PipelineDriver {
                     match self.process_source_input(inp, cursor, &mut budget_left, sink)? {
                         Some(step) => return Ok(step),
                         None => {
-                            if self.source_eof && self.pending_chunks.is_empty() {
-                                self.finish_current_pipeline()?;
+                            if self.source_eof
+                                && self.pending_chunks.is_empty()
+                                && let Some(step) =
+                                    self.finish_current_pipeline(&mut budget_left, sink)?
+                            {
+                                return Ok(step);
                             }
                             continue;
                         }
@@ -551,7 +536,9 @@ impl PipelineDriver {
                     }
                 }
                 if self.source_eof {
-                    self.finish_current_pipeline()?;
+                    if let Some(step) = self.finish_current_pipeline(&mut budget_left, sink)? {
+                        return Ok(step);
+                    }
                     continue;
                 }
             }
@@ -560,24 +547,37 @@ impl PipelineDriver {
             self.ensure_sink_initialized()?;
 
             // 3. Check pipeline source to emit next NeedPage or consume BlockingBuffer.
-            let source_clone = self.program.pipelines[self.state.pipeline_idx]
+            let source_clone = self.program.pipelines[self.scratch.state.pipeline_idx]
                 .source
                 .clone();
             match source_clone {
                 PipelineSource::BlockingBuffer { buf_id, .. } => {
-                    let pipe = &self.program.pipelines[self.state.pipeline_idx];
-                    if pipe.stages.is_empty() && matches!(pipe.sink, PipelineSink::Emit { .. }) {
-                        self.wait = PipeStageWait::DrainingBufferEmit { buf_id, offset: 0 };
+                    let pipe = &self.program.pipelines[self.scratch.state.pipeline_idx];
+                    if pipe.stages.is_empty()
+                        && let PipelineSink::Emit { mode } = pipe.sink
+                    {
+                        let is_nested = pipe
+                            .output_schema
+                            .last()
+                            .is_some_and(|t| matches!(t, DataType::List(inner) if matches!(**inner, DataType::Tuple(_))));
+                        self.wait = PipeStageWait::DrainingBufferEmit {
+                            buf_id,
+                            offset: 0,
+                            mode,
+                            is_nested,
+                        };
                         continue;
                     }
-                    let rows = core::mem::take(&mut self.buffers[buf_id as usize]);
+                    let rows = core::mem::take(&mut self.scratch.buffers[buf_id as usize]);
                     self.source_eof = true;
                     if let Some(step) =
                         self.continue_stages_from(0, rows, &mut budget_left, sink)?
                     {
                         return Ok(step);
                     }
-                    self.finish_current_pipeline()?;
+                    if let Some(step) = self.finish_current_pipeline(&mut budget_left, sink)? {
+                        return Ok(step);
+                    }
                 }
                 PipelineSource::KeyLookup {
                     collection,
@@ -589,17 +589,21 @@ impl PipelineDriver {
                         match self.process_source_input(inp, 0, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
-                                self.finish_current_pipeline()?;
+                                if let Some(step) =
+                                    self.finish_current_pipeline(&mut budget_left, sink)?
+                                {
+                                    return Ok(step);
+                                }
                                 continue;
                             }
                         }
                     }
-                    let keys = match &self.params[key_param as usize] {
+                    let keys = match &self.scratch.params[key_param as usize] {
                         ScalarValue::List(items) => items.clone(),
                         single => vec![single.clone()],
                     };
                     self.wait = PipeStageWait::WaitingPage { cursor: 0 };
-                    self.state.stats.steps_requested += 1;
+                    self.scratch.state.stats.steps_requested += 1;
                     return Ok(Step::NeedKeys(KeysRequest {
                         collection,
                         keys,
@@ -616,8 +620,11 @@ impl PipelineDriver {
                         match self.process_source_input(inp, 0, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
-                                if self.source_eof {
-                                    self.finish_current_pipeline()?;
+                                if self.source_eof
+                                    && let Some(step) =
+                                        self.finish_current_pipeline(&mut budget_left, sink)?
+                                {
+                                    return Ok(step);
                                 }
                                 continue;
                             }
@@ -626,7 +633,7 @@ impl PipelineDriver {
                     let cursor = self.page_cursor;
                     self.page_cursor += 1;
                     let req = PageRequest {
-                        pipeline_idx: self.state.pipeline_idx,
+                        pipeline_idx: self.scratch.state.pipeline_idx,
                         collection: Some(collection),
                         index: None,
                         source_id: None,
@@ -638,7 +645,7 @@ impl PipelineDriver {
                         cursor,
                     };
                     self.wait = PipeStageWait::WaitingPage { cursor };
-                    self.state.stats.steps_requested += 1;
+                    self.scratch.state.stats.steps_requested += 1;
                     return Ok(Step::NeedPage(req));
                 }
                 PipelineSource::IndexScan {
@@ -653,29 +660,21 @@ impl PipelineDriver {
                         match self.process_source_input(inp, 0, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
-                                if self.source_eof {
-                                    self.finish_current_pipeline()?;
+                                if self.source_eof
+                                    && let Some(step) =
+                                        self.finish_current_pipeline(&mut budget_left, sink)?
+                                {
+                                    return Ok(step);
                                 }
                                 continue;
                             }
                         }
                     }
-                    let mut range = ScanRange {
-                        reverse,
-                        ..ScanRange::default()
-                    };
-                    if let Some((lo_p, hi_p)) = bound_params {
-                        if let ScalarValue::Bytes(b) = &self.params[lo_p as usize] {
-                            range.lower = sagax_core::ScanBound::Included(b.clone());
-                        }
-                        if let ScalarValue::Bytes(b) = &self.params[hi_p as usize] {
-                            range.upper = sagax_core::ScanBound::Included(b.clone());
-                        }
-                    }
+                    let range = self.build_index_scan_range(index, bound_params, reverse);
                     let cursor = self.page_cursor;
                     self.page_cursor += 1;
                     let req = PageRequest {
-                        pipeline_idx: self.state.pipeline_idx,
+                        pipeline_idx: self.scratch.state.pipeline_idx,
                         collection: Some(collection),
                         index: Some(index),
                         source_id: None,
@@ -684,7 +683,7 @@ impl PipelineDriver {
                         cursor,
                     };
                     self.wait = PipeStageWait::WaitingPage { cursor };
-                    self.state.stats.steps_requested += 1;
+                    self.scratch.state.stats.steps_requested += 1;
                     return Ok(Step::NeedPage(req));
                 }
                 PipelineSource::HostSource { source_id, .. } => {
@@ -692,8 +691,11 @@ impl PipelineDriver {
                         match self.process_source_input(inp, 0, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
-                                if self.source_eof {
-                                    self.finish_current_pipeline()?;
+                                if self.source_eof
+                                    && let Some(step) =
+                                        self.finish_current_pipeline(&mut budget_left, sink)?
+                                {
+                                    return Ok(step);
                                 }
                                 continue;
                             }
@@ -702,7 +704,7 @@ impl PipelineDriver {
                     let cursor = self.page_cursor;
                     self.page_cursor += 1;
                     let req = PageRequest {
-                        pipeline_idx: self.state.pipeline_idx,
+                        pipeline_idx: self.scratch.state.pipeline_idx,
                         collection: None,
                         index: None,
                         source_id: Some(source_id),
@@ -711,7 +713,7 @@ impl PipelineDriver {
                         cursor,
                     };
                     self.wait = PipeStageWait::WaitingPage { cursor };
-                    self.state.stats.steps_requested += 1;
+                    self.scratch.state.stats.steps_requested += 1;
                     return Ok(Step::NeedPage(req));
                 }
                 PipelineSource::KeptInput { .. } => {
@@ -719,8 +721,11 @@ impl PipelineDriver {
                         match self.process_source_input(inp, 0, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
-                                if self.source_eof {
-                                    self.finish_current_pipeline()?;
+                                if self.source_eof
+                                    && let Some(step) =
+                                        self.finish_current_pipeline(&mut budget_left, sink)?
+                                {
+                                    return Ok(step);
                                 }
                                 continue;
                             }
@@ -729,7 +734,7 @@ impl PipelineDriver {
                     let cursor = self.page_cursor;
                     self.page_cursor += 1;
                     let req = PageRequest {
-                        pipeline_idx: self.state.pipeline_idx,
+                        pipeline_idx: self.scratch.state.pipeline_idx,
                         collection: None,
                         index: None,
                         source_id: None,
@@ -738,10 +743,63 @@ impl PipelineDriver {
                         cursor,
                     };
                     self.wait = PipeStageWait::WaitingPage { cursor };
-                    self.state.stats.steps_requested += 1;
+                    self.scratch.state.stats.steps_requested += 1;
                     return Ok(Step::NeedPage(req));
                 }
             }
         }
+    }
+
+    fn build_index_scan_range(
+        &self,
+        index: IndexId,
+        bound_params: Option<(u16, u16)>,
+        reverse: bool,
+    ) -> ScanRange {
+        let mut range = ScanRange {
+            reverse,
+            ..ScanRange::default()
+        };
+        let Some((lo_p, hi_p)) = bound_params else {
+            return range;
+        };
+        let lo_val = &self.scratch.params[lo_p as usize];
+        let hi_val = &self.scratch.params[hi_p as usize];
+
+        if let Some(kb) = &self.key_bounds {
+            let lo_param = (!lo_val.is_null()).then(|| [scalar_as_param(lo_val)]);
+            let hi_param = (!hi_val.is_null()).then(|| [scalar_as_param(hi_val)]);
+            if let Ok(built) = kb.build_composite_bounds(
+                index,
+                lo_param.as_ref().map(|a| a.as_slice()),
+                true,
+                hi_param.as_ref().map(|a| a.as_slice()),
+                true,
+                reverse,
+            ) {
+                return built;
+            }
+        }
+
+        if let ScalarValue::Bytes(b) = lo_val {
+            range.lower = sagax_core::ScanBound::Included(b.clone());
+        }
+        if let ScalarValue::Bytes(b) = hi_val {
+            range.upper = sagax_core::ScanBound::Included(b.clone());
+        }
+        range
+    }
+}
+
+fn scalar_as_param<'a>(v: &'a ScalarValue) -> ParamValue<'a> {
+    match v {
+        ScalarValue::Null => ParamValue::Null,
+        ScalarValue::Bool(b) => ParamValue::Bool(*b),
+        ScalarValue::Int64(i) => ParamValue::Int64(*i),
+        ScalarValue::Float64(f) => ParamValue::Float64(*f),
+        ScalarValue::Timestamp(t) => ParamValue::Timestamp(*t),
+        ScalarValue::String(s) => ParamValue::String(s.as_str()),
+        ScalarValue::Bytes(b) => ParamValue::Bytes(b.as_slice()),
+        _ => ParamValue::Null,
     }
 }

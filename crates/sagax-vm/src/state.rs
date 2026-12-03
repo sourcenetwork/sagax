@@ -54,7 +54,7 @@ impl Default for ExecutionKnobs {
         Self {
             chunk_cap: DEFAULT_CHUNK_CAP,
             compact_threshold: 0.25,
-            bitmap_threshold: 0.35,
+            bitmap_threshold: 0.32,
             selection_mode: SelectionMode::Indices,
         }
     }
@@ -71,6 +71,10 @@ pub struct PipelineState {
     pub filter_orders: Vec<Vec<usize>>,
     /// Per-predicate drop counts used to reorder non-fallible filter parts.
     pub filter_drops: Vec<Vec<u64>>,
+    /// Per-predicate evaluation counts used for selectivity weighting and telemetry.
+    pub filter_evals: Vec<Vec<u64>>,
+    /// Most recent observed selectivity (`rows_out / rows_in`) per operator slot.
+    pub filter_last_selectivity: Vec<f64>,
     /// Execution tuning knobs.
     pub knobs: ExecutionKnobs,
     /// Currently attached native kernel hooks (updated whenever a tier switch occurs at a step).
@@ -89,6 +93,7 @@ impl PipelineState {
                 probe_misses: 0,
             })
             .collect();
+        let n = num_ops as usize;
         Self {
             pipeline_idx: 0,
             stats: RunStats {
@@ -102,11 +107,57 @@ impl PipelineState {
                 fallback_decodes: 0,
                 filter_stats: Vec::new(),
             },
-            filter_orders: vec![Vec::new(); num_ops as usize],
-            filter_drops: vec![Vec::new(); num_ops as usize],
+            filter_orders: vec![Vec::new(); n],
+            filter_drops: vec![Vec::new(); n],
+            filter_evals: vec![Vec::new(); n],
+            filter_last_selectivity: vec![1.0; n],
             knobs,
             native,
         }
+    }
+
+    /// Reset all counters and scratch vectors in place for reuse without heap allocations.
+    pub fn reset_for_program(&mut self, num_ops: u16, knobs: ExecutionKnobs, native: NativeHooks) {
+        self.pipeline_idx = 0;
+        self.knobs = knobs;
+        self.native = native;
+
+        let n = num_ops as usize;
+        if self.stats.operators.len() > n {
+            self.stats.operators.truncate(n);
+        }
+        for (idx, op) in self.stats.operators.iter_mut().enumerate() {
+            op.op_index = idx as u16;
+            op.rows_in = 0;
+            op.rows_out = 0;
+            op.probe_hits = 0;
+            op.probe_misses = 0;
+        }
+        while self.stats.operators.len() < n {
+            let op_index = self.stats.operators.len() as u16;
+            self.stats.operators.push(OpCounters {
+                op_index,
+                rows_in: 0,
+                rows_out: 0,
+                probe_hits: 0,
+                probe_misses: 0,
+            });
+        }
+
+        self.stats.total_rows_in = 0;
+        self.stats.total_rows_out = 0;
+        self.stats.steps_requested = 0;
+        self.stats.spill_bytes = 0;
+        self.stats.peak_memory_bytes = 0;
+        self.stats.elapsed_cycles = 0;
+        self.stats.fallback_decodes = 0;
+        self.stats.filter_stats.clear();
+
+        reset_nested_vec(&mut self.filter_orders, n);
+        reset_nested_vec(&mut self.filter_drops, n);
+        reset_nested_vec(&mut self.filter_evals, n);
+        self.filter_last_selectivity.clear();
+        self.filter_last_selectivity.resize(n, 1.0);
     }
 
     /// Record operator input/output row counts.
@@ -127,8 +178,54 @@ impl PipelineState {
         }
     }
 
+    /// Accumulate rows decoded via the host `FallbackDecoder`.
+    #[inline]
+    pub fn record_fallback(&mut self, count: u64) {
+        self.stats.fallback_decodes = self.stats.fallback_decodes.saturating_add(count);
+    }
+
+    /// Accumulate bytes written to [`sagax_core::SpillStore`].
+    #[inline]
+    pub fn record_spill(&mut self, bytes: u64) {
+        self.stats.spill_bytes = self.stats.spill_bytes.saturating_add(bytes);
+    }
+
+    /// Update observed peak reserved bytes against [`sagax_core::Ledger`].
+    #[inline]
+    pub fn record_peak_memory(&mut self, bytes: u64) {
+        if bytes > self.stats.peak_memory_bytes {
+            self.stats.peak_memory_bytes = bytes;
+        }
+    }
+
+    /// Populate `stats.filter_stats` from accumulated per-predicate evaluation/drop counts.
+    pub fn finalize_filter_stats(&mut self) {
+        self.stats.filter_stats.clear();
+        let mut pred_slot = 0u16;
+        for (evals, drops) in self.filter_evals.iter().zip(self.filter_drops.iter()) {
+            for (&ev, &dr) in evals.iter().zip(drops.iter()) {
+                if ev > 0 {
+                    self.stats.filter_stats.push((pred_slot, ev, dr));
+                }
+                pred_slot = pred_slot.saturating_add(1);
+            }
+        }
+    }
+
     /// Swap active native kernel hooks at a step boundary.
     pub fn set_native_hooks(&mut self, native: NativeHooks) {
         self.native = native;
+    }
+}
+
+fn reset_nested_vec<T>(outer: &mut Vec<Vec<T>>, target_len: usize) {
+    if outer.len() > target_len {
+        outer.truncate(target_len);
+    }
+    for v in outer.iter_mut() {
+        v.clear();
+    }
+    while outer.len() < target_len {
+        outer.push(Vec::new());
     }
 }

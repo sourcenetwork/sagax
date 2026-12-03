@@ -1,0 +1,254 @@
+//! Public sinks, step control enums, request descriptors, and resume input handles.
+
+use sagax_core::{
+    CollectionId, FieldId, HostStepId, IndexId, Result, ScalarValue, ScanRange, SourceId,
+};
+use sagax_data::RowPage;
+use sagax_plan::SinkMode;
+
+/// Backpressure response from the host [`RowSink`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SinkStatus {
+    /// Sink accepted the value and has buffer space remaining.
+    Ok,
+    /// Sink byte buffer reached capacity; pipeline must yield so host can flush.
+    Full,
+}
+
+/// Host output sink receiving produced rows, keys, document ids, or streamed nested lists.
+pub trait RowSink {
+    /// Emit one output row of [`ScalarValue`]s.
+    fn emit_row(&mut self, row: &[ScalarValue]) -> Result<SinkStatus>;
+
+    /// Open a streamed nested child list within the current parent row (optional).
+    fn open_list(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Close the current streamed nested child list (optional).
+    fn close_list(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// In-memory [`RowSink`] collecting emitted rows for tests and small queries.
+#[derive(Debug, Default)]
+pub struct MemoryRowSink {
+    /// Emitted rows.
+    pub rows: Vec<Vec<ScalarValue>>,
+    /// Optional row cap simulating sink backpressure (`Full` every `yield_every` rows).
+    pub yield_every: Option<usize>,
+    since_yield: usize,
+}
+
+impl MemoryRowSink {
+    /// Create an unbounded [`MemoryRowSink`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a [`MemoryRowSink`] returning [`SinkStatus::Full`] after every `n` rows.
+    pub fn with_yield_every(n: usize) -> Self {
+        Self {
+            rows: Vec::new(),
+            yield_every: Some(n.max(1)),
+            since_yield: 0,
+        }
+    }
+}
+
+impl RowSink for MemoryRowSink {
+    fn emit_row(&mut self, row: &[ScalarValue]) -> Result<SinkStatus> {
+        self.rows.push(row.to_vec());
+        if let Some(limit) = self.yield_every {
+            self.since_yield += 1;
+            if self.since_yield >= limit {
+                self.since_yield = 0;
+                return Ok(SinkStatus::Full);
+            }
+        }
+        Ok(SinkStatus::Ok)
+    }
+}
+
+/// Sink capturing `(key_bytes, doc_id_bytes)` entries for index upkeep/backfill,
+/// supporting optional `max_bytes` backpressure (`SinkStatus::Full`).
+#[derive(Debug, Default)]
+pub struct KeySink {
+    /// Emitted `(key, doc_id)` pairs.
+    pub entries: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Optional per-batch byte threshold before returning `SinkStatus::Full`.
+    pub max_bytes: Option<usize>,
+    batch_bytes: usize,
+}
+
+impl KeySink {
+    /// Create a byte-bounded [`KeySink`].
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max_bytes: Some(max_bytes.max(1)),
+            batch_bytes: 0,
+        }
+    }
+}
+
+impl RowSink for KeySink {
+    fn emit_row(&mut self, row: &[ScalarValue]) -> Result<SinkStatus> {
+        let key = match row.first() {
+            Some(ScalarValue::Bytes(b)) => b.clone(),
+            Some(ScalarValue::String(s)) => s.as_bytes().to_vec(),
+            _ => Vec::new(),
+        };
+        let doc_id = match row.get(1) {
+            Some(ScalarValue::Bytes(b)) => b.clone(),
+            Some(ScalarValue::String(s)) => s.as_bytes().to_vec(),
+            _ => Vec::new(),
+        };
+        let added = key.len() + doc_id.len() + 16;
+        self.entries.push((key, doc_id));
+        if let Some(limit) = self.max_bytes {
+            self.batch_bytes += added;
+            if self.batch_bytes >= limit {
+                self.batch_bytes = 0;
+                return Ok(SinkStatus::Full);
+            }
+        }
+        Ok(SinkStatus::Ok)
+    }
+}
+
+/// Sink capturing target document identifiers for update/delete/truncate/GC,
+/// supporting optional `max_bytes` backpressure (`SinkStatus::Full`).
+#[derive(Debug, Default)]
+pub struct DocIdSink {
+    /// Matching document identifiers.
+    pub doc_ids: Vec<ScalarValue>,
+    /// Optional per-batch byte threshold before returning `SinkStatus::Full`.
+    pub max_bytes: Option<usize>,
+    batch_bytes: usize,
+}
+
+impl DocIdSink {
+    /// Create a byte-bounded [`DocIdSink`].
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            doc_ids: Vec::new(),
+            max_bytes: Some(max_bytes.max(1)),
+            batch_bytes: 0,
+        }
+    }
+}
+
+impl RowSink for DocIdSink {
+    fn emit_row(&mut self, row: &[ScalarValue]) -> Result<SinkStatus> {
+        let id = row.first().cloned().unwrap_or(ScalarValue::Null);
+        let added = match &id {
+            ScalarValue::Bytes(b) => b.len(),
+            ScalarValue::String(s) => s.len(),
+            _ => 16,
+        };
+        self.doc_ids.push(id);
+        if let Some(limit) = self.max_bytes {
+            self.batch_bytes += added;
+            if self.batch_bytes >= limit {
+                self.batch_bytes = 0;
+                return Ok(SinkStatus::Full);
+            }
+        }
+        Ok(SinkStatus::Ok)
+    }
+}
+
+/// Request asking the host to deliver one page of rows or column batch.
+#[derive(Clone, Debug)]
+pub struct PageRequest {
+    /// Pipeline index requesting the page.
+    pub pipeline_idx: usize,
+    /// Target collection (or `None` for `HostSource`).
+    pub collection: Option<CollectionId>,
+    /// Target index if `IndexScan`.
+    pub index: Option<IndexId>,
+    /// Host source id if `HostSource`.
+    pub source_id: Option<SourceId>,
+    /// Fields needed by the pipeline.
+    pub projection: Vec<FieldId>,
+    /// Index/scan key range bounds.
+    pub range: ScanRange,
+    /// Host pagination cursor / token passed back on next request.
+    pub cursor: u64,
+}
+
+/// Request asking the host to perform a batched point lookup of `keys`.
+#[derive(Clone, Debug)]
+pub struct KeysRequest {
+    /// Target collection.
+    pub collection: CollectionId,
+    /// Keys to look up.
+    pub keys: Vec<ScalarValue>,
+    /// Fields to project from matched rows.
+    pub projection: Vec<FieldId>,
+}
+
+/// Request asking the host to run a host step (ACP, lens migration, tokenizer) over rows.
+#[derive(Clone, Debug)]
+pub struct HostStepRequest {
+    /// Step identifier declared in `PlanNode::HostStep`.
+    pub step_id: HostStepId,
+    /// Input rows to process.
+    pub rows: Vec<Vec<ScalarValue>>,
+}
+
+/// Control returned from [`PipelineDriver::resume`].
+#[derive(Clone, Debug)]
+pub enum Step {
+    /// Pipeline needs the next page of rows or column batch.
+    NeedPage(PageRequest),
+    /// Pipeline needs batched key lookups fulfilled.
+    NeedKeys(KeysRequest),
+    /// Pipeline needs a host step executed over the attached chunk rows.
+    Host(HostStepRequest),
+    /// Work budget or sink capacity reached; host should flush/yield and call `resume(None, ...)`.
+    Yield,
+    /// Query finished; all rows emitted to sink.
+    Done,
+}
+
+/// Input returned by the host in response to the preceding [`Step`].
+pub enum ResumeInput<'a> {
+    /// Row-store page bytes decoded via declared [`LayoutRegistry`].
+    Page(RowPage<'a>),
+    /// Column-store lent Arrow-compatible batch.
+    Batch(sagax_data::ColumnBatch<'a>),
+    /// Pre-decoded rows matching the source projection (for `HostSource`, `KeptInput`, or test hosts).
+    DecodedRows {
+        /// Rows matching source schema.
+        rows: Vec<Vec<ScalarValue>>,
+        /// `true` if this is the final page of the source.
+        eof: bool,
+    },
+    /// Keyed lookup results paired with the requested keys.
+    Keys(Vec<(ScalarValue, Vec<ScalarValue>)>),
+    /// Appended columns returned from [`Step::Host`].
+    HostColumns(Vec<Vec<ScalarValue>>),
+}
+
+pub(super) fn emit_one_slice(
+    sink: &mut dyn RowSink,
+    row: &[ScalarValue],
+    mode: SinkMode,
+    is_nested: bool,
+) -> Result<SinkStatus> {
+    if is_nested && matches!(mode, SinkMode::Rows) {
+        sink.open_list()?;
+        let res = sink.emit_row(row);
+        sink.close_list()?;
+        return res;
+    }
+    match mode {
+        SinkMode::Rows | SinkMode::IndexKeys => sink.emit_row(row),
+        SinkMode::DocIds => sink.emit_row(core::slice::from_ref(
+            row.first().unwrap_or(&ScalarValue::Null),
+        )),
+    }
+}

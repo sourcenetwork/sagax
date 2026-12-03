@@ -19,11 +19,11 @@ pub fn sse2_table() -> SimdTable {
         add_f64: add_f64_entry,
         sub_f64: sub_f64_entry,
         mul_f64: mul_f64_entry,
-        filter_i64_param: filter_i64_param_entry,
+        filter_i64_param: scalar::filter_i64_param,
         filter_f64_param: filter_f64_param_entry,
         filter_i64_param_bitmap: filter_i64_param_bitmap_entry,
         filter_f64_param_bitmap: filter_f64_param_bitmap_entry,
-        filter_i64_col: filter_i64_col_entry,
+        filter_i64_col: scalar::filter_i64_col,
         filter_f64_col: filter_f64_col_entry,
         filter_i64_selected: scalar::filter_i64_selected,
         filter_f64_selected: scalar::filter_f64_selected,
@@ -65,9 +65,6 @@ fn sub_f64_entry(a: &[f64], b: &[f64], out: &mut [f64]) {
 fn mul_f64_entry(a: &[f64], b: &[f64], out: &mut [f64]) {
     unsafe { mul_f64_sse2(a, b, out) }
 }
-fn filter_i64_param_entry(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Vec<u16>) {
-    unsafe { filter_i64_param_sse2(vals, op, param, out_idx) }
-}
 fn filter_f64_param_entry(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Vec<u16>) {
     unsafe { filter_f64_param_sse2(vals, op, param, out_idx) }
 }
@@ -76,9 +73,6 @@ fn filter_i64_param_bitmap_entry(vals: &[i64], op: CmpKind, param: i64, out_word
 }
 fn filter_f64_param_bitmap_entry(vals: &[f64], op: CmpKind, param: f64, out_words: &mut [u64]) {
     unsafe { filter_f64_param_bitmap_sse2(vals, op, param, out_words) }
-}
-fn filter_i64_col_entry(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>) {
-    unsafe { filter_i64_col_sse2(a, op, b, out_idx) }
 }
 fn filter_f64_col_entry(a: &[f64], op: CmpKind, b: &[f64], out_idx: &mut Vec<u16>) {
     unsafe { filter_f64_col_sse2(a, op, b, out_idx) }
@@ -299,31 +293,6 @@ unsafe fn cmp_mask2_i64_sse2(v: __m128i, p: __m128i, op: CmpKind) -> u32 {
 }
 
 #[target_feature(enable = "sse2")]
-unsafe fn filter_i64_param_sse2(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Vec<u16>) {
-    out_idx.clear();
-    let n = vals.len().min(u16::MAX as usize);
-    let vp = _mm_set1_epi64x(param);
-    let mut i = 0usize;
-    while i + 2 <= n {
-        let mut mask = unsafe {
-            let v = _mm_loadu_si128(vals.as_ptr().add(i).cast::<__m128i>());
-            cmp_mask2_i64_sse2(v, vp, op)
-        };
-        while mask != 0 {
-            let lane = mask.trailing_zeros() as usize;
-            out_idx.push((i + lane) as u16);
-            mask &= mask - 1;
-        }
-        i += 2;
-    }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        if scalar::cmp_i64_op(v, param, op) {
-            out_idx.push((i + off) as u16);
-        }
-    }
-}
-
-#[target_feature(enable = "sse2")]
 unsafe fn filter_i64_param_bitmap_sse2(
     vals: &[i64],
     op: CmpKind,
@@ -352,31 +321,6 @@ unsafe fn filter_i64_param_bitmap_sse2(
         }
         if scalar::cmp_i64_op(v, param, op) {
             out_words[w] |= 1u64 << (idx % 64);
-        }
-    }
-}
-
-#[target_feature(enable = "sse2")]
-unsafe fn filter_i64_col_sse2(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>) {
-    out_idx.clear();
-    let n = a.len().min(b.len()).min(u16::MAX as usize);
-    let mut i = 0usize;
-    while i + 2 <= n {
-        let mut mask = unsafe {
-            let va = _mm_loadu_si128(a.as_ptr().add(i).cast::<__m128i>());
-            let vb = _mm_loadu_si128(b.as_ptr().add(i).cast::<__m128i>());
-            cmp_mask2_i64_sse2(va, vb, op)
-        };
-        while mask != 0 {
-            let lane = mask.trailing_zeros() as usize;
-            out_idx.push((i + lane) as u16);
-            mask &= mask - 1;
-        }
-        i += 2;
-    }
-    for idx in i..n {
-        if scalar::cmp_i64_op(a[idx], b[idx], op) {
-            out_idx.push(idx as u16);
         }
     }
 }

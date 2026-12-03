@@ -1,16 +1,19 @@
-//! Streaming stage execution and sink feeding for [`PipelineDriver`].
+//! Streaming stage execution, vectorized hash join probe, sparse packing, and zero-alloc sink feeding.
 
-use sagax_core::{DataType, NullOrder, Result, SagaxError, ScalarValue, SortDir};
-use sagax_data::{ChunkArena, DataChunk, SelectionVector};
-use sagax_plan::{JoinKind, SinkMode, UnnestMode};
+use sagax_core::{DataType, Result, SagaxError, ScalarValue};
+use sagax_data::{ChunkArena, DataChunk};
+use sagax_plan::{JoinKind, UnnestMode, tokenize_text};
 
-use super::{
-    BlockingSinkState, HostStepRequest, KeysRequest, PipeStageWait, PipelineDriver, RowSink,
-    SinkStatus, Step,
+use super::sinks::{
+    chunk_to_rows, chunk_to_rows_range, collect_leaves, eval_hash_join_over_table, rows_to_chunk,
+    schema_for_pipeline, unnest_col_type,
 };
-use crate::blocking::{HashableKey, encode_composite_sort_key};
-use crate::bytecode::{PipelineSink, StageOp};
-use crate::interpreter::{eval_expr_chunk_in_arena, eval_filter_stage};
+use super::{
+    HostStepRequest, KeysRequest, PipeStageWait, PipelineDriver, RowSink, SinkStatus, Step,
+    emit_one_slice,
+};
+use crate::bytecode::{PipelineSink, RegInst, StageOp};
+use crate::interpreter::{eval_expr_chunk_in_arena, eval_filter_stage_with_scratch};
 
 impl PipelineDriver {
     pub(super) fn run_chunk_through_stages(
@@ -20,30 +23,32 @@ impl PipelineDriver {
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
-        let stage_len = self.program.pipelines[self.state.pipeline_idx].stages.len();
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        let stage_len = self.program.pipelines[pipe_idx].stages.len();
         let mut idx = start_stage;
         while idx < stage_len {
-            let stage = self.program.pipelines[self.state.pipeline_idx].stages[idx].clone();
+            let stage = self.program.pipelines[pipe_idx].stages[idx].clone();
             match stage {
                 StageOp::Filter {
                     op_index,
                     predicates,
                 } => {
-                    eval_filter_stage(
+                    eval_filter_stage_with_scratch(
                         op_index,
                         &predicates,
                         &mut chunk,
-                        &self.params,
+                        &self.scratch.params,
                         &*self.dialect,
                         &self.simd,
-                        &mut self.state,
+                        &mut self.scratch.state,
+                        &mut self.scratch.filter_scratch,
+                        &mut self.scratch.param_tables,
                     )?;
                     if chunk.selection.is_empty() {
                         return Ok(None);
                     }
-                    // Compact sparse chunk before costly downstream stages.
                     let density = chunk.active_len() as f64 / chunk.row_count.max(1) as f64;
-                    if density < self.state.knobs.compact_threshold && idx + 1 < stage_len {
+                    if density < self.scratch.state.knobs.compact_threshold && idx + 1 < stage_len {
                         let schema: Vec<DataType> =
                             chunk.columns.iter().map(|c| c.data_type.clone()).collect();
                         let mut compacted = DataChunk::with_schema(&schema, chunk.active_len());
@@ -54,24 +59,56 @@ impl PipelineDriver {
                 StageOp::Project { op_index, exprs } => {
                     let rows_in = chunk.active_len();
                     let re_intern = chunk.arena.capacity_bytes() > 0;
-                    let out_schema: Vec<DataType> =
-                        exprs.iter().map(|e| e.result_type.clone()).collect();
-                    let mut next = DataChunk::with_schema(&out_schema, chunk.row_count);
+                    self.scratch.schema_buf.clear();
+                    self.scratch
+                        .schema_buf
+                        .extend(exprs.iter().map(|e| e.result_type.clone()));
+                    self.scratch
+                        .proj_chunk
+                        .reset_for_schema(&self.scratch.schema_buf, chunk.row_count);
+                    let mut next = core::mem::take(&mut self.scratch.proj_chunk);
                     next.row_count = chunk.row_count;
-                    next.selection = chunk.selection.clone();
+                    next.selection.set_indices(&[]);
+                    if chunk.selection.is_flat() {
+                        next.selection.reset_flat(chunk.row_count);
+                    } else if let Some(words) = chunk.selection.bitmap_words() {
+                        next.selection.set_from_bitmap(words, chunk.row_count);
+                    } else if let Some(indices) = chunk.selection.indices() {
+                        next.selection.set_indices(indices);
+                    }
+
+                    // Fast zero-alloc column forward when an expression is plain `LoadCol(c)`.
+                    let mut moved_from: Vec<bool> = vec![false; chunk.columns.len()];
                     for (ci, expr) in exprs.iter().enumerate() {
+                        if let [RegInst::LoadCol { dst, col }] = expr.insts.as_slice()
+                            && *dst == expr.result_reg
+                            && !re_intern
+                            && let Some(used_flag) = moved_from.get_mut(*col as usize)
+                            && !*used_flag
+                        {
+                            *used_flag = true;
+                            core::mem::swap(
+                                &mut next.columns[ci],
+                                &mut chunk.columns[*col as usize],
+                            );
+                            continue;
+                        }
                         next.columns[ci] = eval_expr_chunk_in_arena(
                             expr,
                             &chunk,
-                            &self.params,
+                            &self.scratch.params,
                             &*self.dialect,
                             &self.simd,
                             &mut next.arena,
                             re_intern,
                         )?;
                     }
+                    // Restore `chunk` into `proj_chunk` slot so allocations remain pooled cleanly.
+                    self.scratch.proj_chunk = chunk;
                     chunk = next;
-                    self.state.record_op(op_index, rows_in, chunk.active_len());
+                    self.scratch
+                        .state
+                        .record_op(op_index, rows_in, chunk.active_len());
                 }
                 StageOp::Limit {
                     op_index,
@@ -79,27 +116,33 @@ impl PipelineDriver {
                     offset_param,
                 } => {
                     let rows_in = chunk.active_len();
-                    let limit = match self.params[limit_param as usize] {
+                    let limit = match self.scratch.params[limit_param as usize] {
                         ScalarValue::Int64(v) => v,
                         _ => -1,
                     };
-                    let offset = match self.params[offset_param as usize] {
+                    let offset = match self.scratch.params[offset_param as usize] {
                         ScalarValue::Int64(v) => v.max(0) as usize,
                         _ => 0,
                     };
-                    let mut kept = Vec::new();
+                    self.scratch.filter_scratch.indices.clear();
                     for pos in 0..chunk.selection.len() {
                         if limit >= 0 && self.limit_emitted >= limit as usize {
                             break;
                         }
                         if self.limit_seen >= offset {
-                            kept.push(chunk.selection.get(pos));
+                            self.scratch
+                                .filter_scratch
+                                .indices
+                                .push(chunk.selection.get(pos));
                             self.limit_emitted += 1;
                         }
                         self.limit_seen += 1;
                     }
-                    chunk.selection.set_indices(&kept);
-                    self.state.record_op(op_index, rows_in, kept.len());
+                    let kept_len = self.scratch.filter_scratch.indices.len();
+                    chunk
+                        .selection
+                        .set_indices(&self.scratch.filter_scratch.indices);
+                    self.scratch.state.record_op(op_index, rows_in, kept_len);
                     if limit >= 0 && self.limit_emitted >= limit as usize {
                         self.source_eof = true;
                     }
@@ -125,7 +168,7 @@ impl PipelineDriver {
                         kind,
                         stage_idx: idx,
                     };
-                    self.state.stats.steps_requested += 1;
+                    self.scratch.state.stats.steps_requested += 1;
                     return Ok(Some(Step::NeedKeys(KeysRequest {
                         collection: right_collection,
                         keys,
@@ -147,7 +190,7 @@ impl PipelineDriver {
                         eval_keys.push(eval_expr_chunk_in_arena(
                             lk,
                             &chunk,
-                            &self.params,
+                            &self.scratch.params,
                             &*self.dialect,
                             &self.simd,
                             &mut eval_arena,
@@ -155,90 +198,54 @@ impl PipelineDriver {
                         )?);
                     }
                     let lrows = chunk_to_rows(&chunk);
-                    let mut combined_schema: Vec<DataType> =
-                        chunk.columns.iter().map(|c| c.data_type.clone()).collect();
-                    if matches!(
-                        kind,
-                        JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
-                    ) {
-                        combined_schema.extend(right_schema.iter().cloned());
-                    }
-                    let mut out_rows = Vec::new();
-                    let mut hits = 0usize;
-                    let mut misses = 0usize;
-                    let table = self.join_tables[table_id as usize]
-                        .as_ref()
-                        .ok_or_else(|| {
-                            SagaxError::Execution("missing HashJoin build table".to_owned())
-                        })?;
-
+                    let mut probe_pairs = Vec::with_capacity(lrows.len());
                     for (pos, lrow) in lrows.into_iter().enumerate() {
                         let phys = chunk.selection.get(pos) as usize;
                         let key: Vec<ScalarValue> = eval_keys
                             .iter()
                             .map(|kv| unsafe { kv.get_scalar(phys) })
                             .collect();
-                        let candidates = table.probe(&key);
-                        let mut matched = Vec::new();
-                        for rrow in candidates {
-                            let mut combined = lrow.clone();
-                            combined.extend(rrow.iter().cloned());
-                            if let Some(on) = &on_filter {
-                                let tmp_schema: Vec<DataType> = chunk
-                                    .columns
-                                    .iter()
-                                    .map(|c| c.data_type.clone())
-                                    .chain(right_schema.iter().cloned())
-                                    .collect();
-                                let tmp_chunk = rows_to_chunk(&[combined.clone()], &tmp_schema)?;
-                                let fv = eval_expr_chunk_in_arena(
-                                    on,
-                                    &tmp_chunk,
-                                    &self.params,
-                                    &*self.dialect,
-                                    &self.simd,
-                                    &mut eval_arena,
-                                    false,
-                                )?;
-                                if !matches!(unsafe { fv.get_scalar(0) }, ScalarValue::Bool(true)) {
-                                    continue;
-                                }
-                            }
-                            matched.push(combined);
-                        }
-                        if matched.is_empty() {
-                            misses += 1;
-                        } else {
-                            hits += 1;
-                        }
-                        match kind {
-                            JoinKind::Inner | JoinKind::Right => out_rows.extend(matched),
-                            JoinKind::Left | JoinKind::Full => {
-                                if matched.is_empty() {
-                                    let mut combined = lrow;
-                                    combined.resize(
-                                        combined.len() + table.right_width(),
-                                        ScalarValue::Null,
-                                    );
-                                    out_rows.push(combined);
-                                } else {
-                                    out_rows.extend(matched);
-                                }
-                            }
-                            JoinKind::Semi => {
-                                if !matched.is_empty() {
-                                    out_rows.push(lrow);
-                                }
-                            }
-                            JoinKind::Anti => {
-                                if matched.is_empty() {
-                                    out_rows.push(lrow);
-                                }
-                            }
-                        }
+                        probe_pairs.push((key, lrow));
                     }
-                    self.state.record_probe(op_index, hits, misses);
-                    self.state.record_op(op_index, rows_in, out_rows.len());
+
+                    let left_schema: Vec<DataType> =
+                        chunk.columns.iter().map(|c| c.data_type.clone()).collect();
+                    let mut combined_schema = left_schema.clone();
+                    if matches!(
+                        kind,
+                        JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
+                    ) {
+                        combined_schema.extend(right_schema.iter().cloned());
+                    }
+
+                    let table = self.join_tables[table_id as usize]
+                        .as_mut()
+                        .ok_or_else(|| {
+                            SagaxError::Execution("missing HashJoin build table".to_owned())
+                        })?;
+                    if table.is_spilled() {
+                        for (key, lrow) in probe_pairs {
+                            table.spill_probe_row(key, lrow)?;
+                        }
+                        self.scratch.state.record_op(op_index, rows_in, 0);
+                        return Ok(None);
+                    }
+
+                    let (out_rows, hits, misses) = eval_hash_join_over_table(
+                        table,
+                        &probe_pairs,
+                        on_filter.as_ref(),
+                        kind,
+                        &left_schema,
+                        &right_schema,
+                        &self.scratch.params,
+                        &*self.dialect,
+                        &self.simd,
+                    )?;
+                    self.scratch.state.record_probe(op_index, hits, misses);
+                    self.scratch
+                        .state
+                        .record_op(op_index, rows_in, out_rows.len());
                     chunk = rows_to_chunk(&out_rows, &combined_schema)?;
                     if chunk.selection.is_empty() {
                         return Ok(None);
@@ -252,11 +259,7 @@ impl PipelineDriver {
                     let rows_in = chunk.active_len();
                     let mut schema: Vec<DataType> =
                         chunk.columns.iter().map(|c| c.data_type.clone()).collect();
-                    schema[col_idx as usize] = match &schema[col_idx as usize] {
-                        DataType::List(inner) => (**inner).clone(),
-                        DataType::Json => DataType::Json,
-                        _ => DataType::Null,
-                    };
+                    schema[col_idx as usize] = unnest_col_type(mode, &schema[col_idx as usize]);
                     let in_rows = chunk_to_rows(&chunk);
                     let mut out_rows = Vec::new();
                     for row in in_rows {
@@ -277,28 +280,65 @@ impl PipelineDriver {
                                     out_rows.push(r);
                                 }
                             }
+                            (UnnestMode::Tokens, ScalarValue::String(s)) => {
+                                for tok in tokenize_text(s) {
+                                    let mut r = row.clone();
+                                    r[col_idx as usize] = ScalarValue::String(tok);
+                                    out_rows.push(r);
+                                }
+                            }
+                            (UnnestMode::Tokens, ScalarValue::List(items)) => {
+                                for item in items {
+                                    if let ScalarValue::String(s) = item {
+                                        for tok in tokenize_text(s) {
+                                            let mut r = row.clone();
+                                            r[col_idx as usize] = ScalarValue::String(tok);
+                                            out_rows.push(r);
+                                        }
+                                    }
+                                }
+                            }
+                            (UnnestMode::Tokens, ScalarValue::Json(j)) => {
+                                let mut leaves = Vec::new();
+                                collect_leaves(j, &mut leaves);
+                                for leaf in leaves {
+                                    if let sagax_core::JsonValue::String(s) = leaf {
+                                        for tok in tokenize_text(&s) {
+                                            let mut r = row.clone();
+                                            r[col_idx as usize] = ScalarValue::String(tok);
+                                            out_rows.push(r);
+                                        }
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                     }
-                    self.state.record_op(op_index, rows_in, out_rows.len());
+                    self.scratch
+                        .state
+                        .record_op(op_index, rows_in, out_rows.len());
                     chunk = rows_to_chunk(&out_rows, &schema)?;
                     if chunk.selection.is_empty() {
                         return Ok(None);
                     }
                 }
-                StageOp::HostStep { step_id, .. } => {
+                StageOp::HostStep {
+                    op_index, step_id, ..
+                } => {
                     let rows = chunk_to_rows(&chunk);
                     self.wait = PipeStageWait::WaitingHostStep {
+                        op_index,
                         base_rows: rows.clone(),
                         stage_idx: idx,
                     };
-                    self.state.stats.steps_requested += 1;
+                    self.scratch.state.stats.steps_requested += 1;
                     return Ok(Some(Step::Host(HostStepRequest { step_id, rows })));
                 }
             }
             idx += 1;
         }
-        self.feed_chunk_to_sink(&chunk, budget_left, sink)
+
+        self.feed_chunk_to_sink(chunk, budget_left, sink)
     }
 
     pub(super) fn continue_stages_from(
@@ -308,398 +348,132 @@ impl PipelineDriver {
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
-        let pipe = &self.program.pipelines[self.state.pipeline_idx];
+        let pipe = &self.program.pipelines[self.scratch.state.pipeline_idx];
         let schema = if start_stage == 0 {
             pipe.source.schema().to_vec()
         } else {
-            self.schema_before_stage(start_stage)
+            schema_for_pipeline(pipe, start_stage)
         };
         let chunk = rows_to_chunk(&rows, &schema)?;
         self.run_chunk_through_stages(chunk, start_stage, budget_left, sink)
     }
 
-    pub(super) fn schema_before_stage(&self, stage_idx: usize) -> Vec<DataType> {
-        let pipe = &self.program.pipelines[self.state.pipeline_idx];
-        let mut schema = pipe.source.schema().to_vec();
-        for st in pipe.stages.iter().take(stage_idx) {
-            match st {
-                StageOp::Filter { .. } | StageOp::Limit { .. } => {}
-                StageOp::Project { exprs, .. } => {
-                    schema = exprs.iter().map(|e| e.result_type.clone()).collect();
-                }
-                StageOp::LookupJoin {
-                    right_schema, kind, ..
-                }
-                | StageOp::HashJoinProbe {
-                    right_schema, kind, ..
-                } => {
-                    if matches!(
-                        kind,
-                        JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
-                    ) {
-                        schema.extend(right_schema.iter().cloned());
-                    }
-                }
-                StageOp::Unnest { col_idx, .. } => {
-                    schema[*col_idx as usize] = match &schema[*col_idx as usize] {
-                        DataType::List(inner) => (**inner).clone(),
-                        DataType::Json => DataType::Json,
-                        other => other.clone(),
-                    };
-                }
-                StageOp::HostStep { output_cols, .. } => {
-                    schema.extend(output_cols.iter().cloned());
-                }
-            }
+    pub(super) fn flush_packed_blocking_chunk(&mut self) -> Result<()> {
+        if !self.scratch.pack_active || self.scratch.pack_chunk.active_len() == 0 {
+            self.scratch.pack_active = false;
+            self.scratch.pack_chunk.reset();
+            return Ok(());
         }
-        schema
+        let packed = core::mem::take(&mut self.scratch.pack_chunk);
+        self.scratch.pack_active = false;
+        let pipe_sink = self.program.pipelines[self.scratch.state.pipeline_idx]
+            .sink
+            .clone();
+        self.feed_blocking_sink_inner(&packed, pipe_sink)?;
+        self.scratch.pack_chunk = packed;
+        self.scratch.pack_chunk.reset();
+        Ok(())
     }
 
-    pub(super) fn feed_chunk_to_sink(
+    fn feed_chunk_to_sink(
         &mut self,
-        chunk: &DataChunk,
+        chunk: DataChunk,
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
-        let pipe_sink = self.program.pipelines[self.state.pipeline_idx].sink.clone();
-        match pipe_sink {
-            PipelineSink::Emit { mode } => {
-                let rows = chunk_to_rows(chunk);
-                let mut emitted = 0usize;
-                for (idx, row) in rows.iter().enumerate() {
-                    if *budget_left == 0 {
-                        self.wait = PipeStageWait::DrainingEmit {
-                            pending_rows: rows,
-                            offset: idx,
-                        };
-                        return Ok(Some(Step::Yield));
-                    }
-                    let status = match mode {
-                        SinkMode::Rows | SinkMode::IndexKeys => sink.emit_row(row)?,
-                        SinkMode::DocIds => {
-                            let id = row.first().cloned().unwrap_or(ScalarValue::Null);
-                            sink.emit_row(&[id])?
-                        }
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        let pipe_sink = self.program.pipelines[pipe_idx].sink.clone();
+        if let PipelineSink::Emit { mode } = pipe_sink {
+            let is_nested = self.program.pipelines[pipe_idx]
+                .output_schema
+                .last()
+                .is_some_and(
+                    |t| matches!(t, DataType::List(inner) if matches!(**inner, DataType::Tuple(_))),
+                );
+            let active_len = chunk.selection.len();
+            for pos in 0..active_len {
+                if *budget_left == 0 {
+                    let pending_rows = chunk_to_rows_range(&chunk, pos);
+                    self.wait = PipeStageWait::DrainingEmit {
+                        pending_rows,
+                        offset: 0,
+                        mode,
+                        is_nested,
                     };
-                    *budget_left -= 1;
-                    self.state.stats.total_rows_out += 1;
-                    emitted += 1;
-                    if status == SinkStatus::Full {
-                        self.wait = PipeStageWait::DrainingEmit {
-                            pending_rows: rows,
-                            offset: idx + 1,
-                        };
-                        return Ok(Some(Step::Yield));
-                    }
+                    self.scratch.chunk = chunk;
+                    self.scratch.chunk.reset();
+                    return Ok(Some(Step::Yield));
                 }
-                let _ = emitted;
-                Ok(None)
-            }
-            PipelineSink::Sort { keys, .. } => {
-                let mut eval_arena = ChunkArena::default();
-                let mut key_cols = Vec::with_capacity(keys.len());
-                for k in &keys {
-                    key_cols.push(eval_expr_chunk_in_arena(
-                        &k.expr,
-                        chunk,
-                        &self.params,
-                        &*self.dialect,
-                        &self.simd,
-                        &mut eval_arena,
-                        false,
-                    )?);
+                let phys = chunk.selection.get(pos) as usize;
+                self.scratch.emit_row_buf.clear();
+                for col in &chunk.columns {
+                    self.scratch
+                        .emit_row_buf
+                        .push(unsafe { col.get_scalar(phys) });
                 }
-                let rows = chunk_to_rows(chunk);
-                let Some(BlockingSinkState::Sort(sorter, specs)) = &mut self.active_sink else {
-                    return Err(SagaxError::Execution("missing Sort state".to_owned()));
-                };
-                let mut key_buf = Vec::new();
-                for (pos, row) in rows.into_iter().enumerate() {
-                    let phys = chunk.selection.get(pos) as usize;
-                    let kvals: Vec<ScalarValue> = key_cols
-                        .iter()
-                        .map(|kv| unsafe { kv.get_scalar(phys) })
-                        .collect();
-                    encode_composite_sort_key(&kvals, specs, &mut key_buf);
-                    sorter.push(key_buf.clone(), row)?;
-                }
-                Ok(None)
-            }
-            PipelineSink::TopK { keys, .. } => {
-                let mut eval_arena = ChunkArena::default();
-                let mut key_cols = Vec::with_capacity(keys.len());
-                for k in &keys {
-                    key_cols.push(eval_expr_chunk_in_arena(
-                        &k.expr,
-                        chunk,
-                        &self.params,
-                        &*self.dialect,
-                        &self.simd,
-                        &mut eval_arena,
-                        false,
-                    )?);
-                }
-                let rows = chunk_to_rows(chunk);
-                let Some(BlockingSinkState::TopK(topk, specs)) = &mut self.active_sink else {
-                    return Err(SagaxError::Execution("missing TopK state".to_owned()));
-                };
-                let mut key_buf = Vec::new();
-                for (pos, row) in rows.into_iter().enumerate() {
-                    let phys = chunk.selection.get(pos) as usize;
-                    let kvals: Vec<ScalarValue> = key_cols
-                        .iter()
-                        .map(|kv| unsafe { kv.get_scalar(phys) })
-                        .collect();
-                    encode_composite_sort_key(&kvals, specs, &mut key_buf);
-                    topk.push(key_buf.clone(), row);
-                }
-                Ok(None)
-            }
-            PipelineSink::Aggregate {
-                group_by,
-                aggs,
-                keep_group_members,
-                ..
-            } => {
-                let mut eval_arena = ChunkArena::default();
-                let mut gcols = Vec::with_capacity(group_by.len());
-                for g in &group_by {
-                    gcols.push(eval_expr_chunk_in_arena(
-                        g,
-                        chunk,
-                        &self.params,
-                        &*self.dialect,
-                        &self.simd,
-                        &mut eval_arena,
-                        false,
-                    )?);
-                }
-                let mut acols = Vec::with_capacity(aggs.len());
-                for agg in &aggs {
-                    let expr_col = agg
-                        .expr
-                        .as_ref()
-                        .map(|e| {
-                            eval_expr_chunk_in_arena(
-                                e,
-                                chunk,
-                                &self.params,
-                                &*self.dialect,
-                                &self.simd,
-                                &mut eval_arena,
-                                false,
-                            )
-                        })
-                        .transpose()?;
-                    let filt_col = agg
-                        .filter
-                        .as_ref()
-                        .map(|f| {
-                            eval_expr_chunk_in_arena(
-                                f,
-                                chunk,
-                                &self.params,
-                                &*self.dialect,
-                                &self.simd,
-                                &mut eval_arena,
-                                false,
-                            )
-                        })
-                        .transpose()?;
-                    acols.push((expr_col, filt_col));
-                }
-                let full_rows = if keep_group_members {
-                    Some(chunk_to_rows(chunk))
-                } else {
-                    None
-                };
-                let Some(BlockingSinkState::Aggregate(agg_state)) = &mut self.active_sink else {
-                    return Err(SagaxError::Execution("missing Aggregate state".to_owned()));
-                };
-                for pos in 0..chunk.selection.len() {
-                    let phys = chunk.selection.get(pos) as usize;
-                    let key: Vec<ScalarValue> = gcols
-                        .iter()
-                        .map(|gc| unsafe { gc.get_scalar(phys) })
-                        .collect();
-                    let mut agg_inputs = Vec::with_capacity(acols.len());
-                    for (expr_c, filt_c) in &acols {
-                        let pass = filt_c.as_ref().is_none_or(|fc| {
-                            matches!(unsafe { fc.get_scalar(phys) }, ScalarValue::Bool(true))
-                        });
-                        if !pass {
-                            agg_inputs.push(None);
-                        } else if let Some(ec) = expr_c {
-                            agg_inputs.push(Some(unsafe { ec.get_scalar(phys) }));
-                        } else {
-                            agg_inputs.push(Some(ScalarValue::Int64(1)));
-                        }
-                    }
-                    let fr = full_rows.as_ref().map(|r| r[pos].clone());
-                    agg_state.push(key, &agg_inputs, fr, &*self.dialect)?;
-                }
-                Ok(None)
-            }
-            PipelineSink::HashJoinBuild { right_keys, .. } => {
-                let mut eval_arena = ChunkArena::default();
-                let mut kcols = Vec::with_capacity(right_keys.len());
-                for rk in &right_keys {
-                    kcols.push(eval_expr_chunk_in_arena(
-                        rk,
-                        chunk,
-                        &self.params,
-                        &*self.dialect,
-                        &self.simd,
-                        &mut eval_arena,
-                        false,
-                    )?);
-                }
-                let rows = chunk_to_rows(chunk);
-                let Some(BlockingSinkState::HashBuild(tbl)) = &mut self.active_sink else {
-                    return Err(SagaxError::Execution("missing HashBuild state".to_owned()));
-                };
-                for (pos, row) in rows.into_iter().enumerate() {
-                    let phys = chunk.selection.get(pos) as usize;
-                    let key: Vec<ScalarValue> = kcols
-                        .iter()
-                        .map(|kc| unsafe { kc.get_scalar(phys) })
-                        .collect();
-                    tbl.push_build_row(key, row)?;
-                }
-                Ok(None)
-            }
-            PipelineSink::NestJoinChild {
-                child_key,
-                child_sort,
-                ..
-            } => {
-                let mut eval_arena = ChunkArena::default();
-                let kcol = eval_expr_chunk_in_arena(
-                    &child_key,
-                    chunk,
-                    &self.params,
-                    &*self.dialect,
-                    &self.simd,
-                    &mut eval_arena,
-                    false,
-                )?;
-                let mut scols = Vec::with_capacity(child_sort.len());
-                for sk in &child_sort {
-                    scols.push((
-                        eval_expr_chunk_in_arena(
-                            &sk.expr,
-                            chunk,
-                            &self.params,
-                            &*self.dialect,
-                            &self.simd,
-                            &mut eval_arena,
-                            false,
-                        )?,
-                        sk.dir,
-                        sk.nulls,
-                    ));
-                }
-                let specs: Vec<(SortDir, NullOrder)> =
-                    child_sort.iter().map(|s| (s.dir, s.nulls)).collect();
-                let rows = chunk_to_rows(chunk);
-                let Some(BlockingSinkState::NestChild(state, _, _)) = &mut self.active_sink else {
-                    return Err(SagaxError::Execution("missing NestChild state".to_owned()));
-                };
-                let mut key_buf = Vec::new();
-                for (pos, row) in rows.into_iter().enumerate() {
-                    let phys = chunk.selection.get(pos) as usize;
-                    let k = unsafe { kcol.get_scalar(phys) };
-                    let svals: Vec<ScalarValue> = scols
-                        .iter()
-                        .map(|(c, _, _)| unsafe { c.get_scalar(phys) })
-                        .collect();
-                    encode_composite_sort_key(&svals, &specs, &mut key_buf);
-                    state.push_child(k, key_buf.clone(), row);
-                }
-                Ok(None)
-            }
-            PipelineSink::NestJoinParent {
-                nest_id,
-                buf_id,
-                parent_key,
-            } => {
-                let mut eval_arena = ChunkArena::default();
-                let pcol = eval_expr_chunk_in_arena(
-                    &parent_key,
-                    chunk,
-                    &self.params,
-                    &*self.dialect,
-                    &self.simd,
-                    &mut eval_arena,
-                    false,
-                )?;
-                let rows = chunk_to_rows(chunk);
-                let state = self.nest_states[nest_id as usize].as_ref().ok_or_else(|| {
-                    SagaxError::Execution("missing NestJoinChild state".to_owned())
-                })?;
-                for (pos, mut prow) in rows.into_iter().enumerate() {
-                    let phys = chunk.selection.get(pos) as usize;
-                    let pk = unsafe { pcol.get_scalar(phys) };
-                    let children = if pk.is_null() {
-                        Vec::new()
-                    } else {
-                        state
-                            .children
-                            .get(&HashableKey(vec![pk]))
-                            .cloned()
-                            .unwrap_or_default()
+                let status = emit_one_slice(sink, &self.scratch.emit_row_buf, mode, is_nested)?;
+                *budget_left -= 1;
+                self.scratch.state.stats.total_rows_out += 1;
+                if status == SinkStatus::Full {
+                    let pending_rows = chunk_to_rows_range(&chunk, pos + 1);
+                    self.wait = PipeStageWait::DrainingEmit {
+                        pending_rows,
+                        offset: 0,
+                        mode,
+                        is_nested,
                     };
-                    let list =
-                        ScalarValue::List(children.into_iter().map(ScalarValue::List).collect());
-                    prow.push(list);
-                    self.buffers[buf_id as usize].push(prow);
+                    self.scratch.chunk = chunk;
+                    self.scratch.chunk.reset();
+                    return Ok(Some(Step::Yield));
                 }
-                Ok(None)
             }
-            PipelineSink::Distinct { .. } => {
-                let rows = chunk_to_rows(chunk);
-                let Some(BlockingSinkState::Distinct(dist)) = &mut self.active_sink else {
-                    return Err(SagaxError::Execution("missing Distinct state".to_owned()));
-                };
-                for row in rows {
-                    dist.push(row);
-                }
-                Ok(None)
-            }
-            PipelineSink::SetOpSide {
-                set_id, is_left, ..
-            } => {
-                let rows = chunk_to_rows(chunk);
-                let Some(st) = &mut self.set_states[set_id as usize] else {
-                    return Err(SagaxError::Execution("missing SetOpState".to_owned()));
-                };
-                for row in rows {
-                    st.push(is_left, row);
-                }
-                Ok(None)
-            }
-            PipelineSink::RankFusionSide { rf_id, is_left, .. } => {
-                let rows = chunk_to_rows(chunk);
-                let Some(rf) = &mut self.rf_states[rf_id as usize] else {
-                    return Err(SagaxError::Execution("missing RankFusionState".to_owned()));
-                };
-                for row in rows {
-                    rf.push(is_left, row);
-                }
-                Ok(None)
-            }
+            self.scratch.chunk = chunk;
+            self.scratch.chunk.reset();
+            return Ok(None);
         }
+
+        // Cross-chunk sparse packing before blocking operators.
+        let active = chunk.active_len();
+        if active == 0 {
+            return Ok(None);
+        }
+        let cap = self.scratch.state.knobs.chunk_cap.max(1);
+        let density = active as f64 / chunk.row_count.max(1) as f64;
+        if density < self.scratch.state.knobs.compact_threshold {
+            if !self.scratch.pack_active {
+                self.scratch.schema_buf.clear();
+                self.scratch
+                    .schema_buf
+                    .extend(chunk.columns.iter().map(|c| c.data_type.clone()));
+                self.scratch
+                    .pack_chunk
+                    .reset_for_schema(&self.scratch.schema_buf, cap);
+                self.scratch.pack_active = true;
+            }
+            chunk.compact_into(&mut self.scratch.pack_chunk, true)?;
+            if self.scratch.pack_chunk.row_count >= cap {
+                self.flush_packed_blocking_chunk()?;
+            }
+            return Ok(None);
+        }
+        if self.scratch.pack_active {
+            self.flush_packed_blocking_chunk()?;
+        }
+        let res = self.feed_blocking_sink_inner(&chunk, pipe_sink);
+        self.scratch.chunk = chunk;
+        self.scratch.chunk.reset();
+        res.map(|()| None)
     }
 
     pub(super) fn stage_lookup_right_width(&self, stage_idx: usize) -> usize {
-        match &self.program.pipelines[self.state.pipeline_idx].stages[stage_idx] {
+        match &self.program.pipelines[self.scratch.state.pipeline_idx].stages[stage_idx] {
             StageOp::LookupJoin { right_schema, .. } => right_schema.len(),
             _ => 0,
         }
     }
 
     pub(super) fn stage_op_index(&self, stage_idx: usize) -> u16 {
-        match &self.program.pipelines[self.state.pipeline_idx].stages[stage_idx] {
+        match &self.program.pipelines[self.scratch.state.pipeline_idx].stages[stage_idx] {
             StageOp::Filter { op_index, .. }
             | StageOp::Project { op_index, .. }
             | StageOp::Limit { op_index, .. }
@@ -708,71 +482,5 @@ impl PipelineDriver {
             | StageOp::Unnest { op_index, .. }
             | StageOp::HostStep { op_index, .. } => *op_index,
         }
-    }
-}
-
-pub(super) fn fill_meta_cols(
-    chunk: &mut DataChunk,
-    base_col: usize,
-    entries: &[sagax_data::RowEntry<'_>],
-) -> Result<()> {
-    let mut arena = ChunkArena::default();
-    for entry in entries {
-        let doc_id = entry.doc_id.unwrap_or(&[]).to_vec();
-        chunk.columns[base_col].push_scalar(&ScalarValue::Bytes(doc_id), &mut arena)?;
-        chunk.columns[base_col + 1].push_scalar(&ScalarValue::Bool(entry.deleted), &mut arena)?;
-        chunk.columns[base_col + 2]
-            .push_scalar(&ScalarValue::Int64(entry.version as i64), &mut arena)?;
-    }
-    // Intern long doc_id views into `chunk.arena`.
-    chunk.columns[base_col].clear();
-    for entry in entries {
-        let doc_id = entry.doc_id.unwrap_or(&[]);
-        chunk.columns[base_col]
-            .push_scalar(&ScalarValue::Bytes(doc_id.to_vec()), &mut chunk.arena)?;
-    }
-    Ok(())
-}
-
-pub(super) fn rows_to_chunk(rows: &[Vec<ScalarValue>], schema: &[DataType]) -> Result<DataChunk> {
-    let mut chunk = DataChunk::with_schema(schema, rows.len().max(1));
-    for row in rows {
-        for (col, val) in chunk.columns.iter_mut().zip(row.iter()) {
-            col.push_scalar(val, &mut chunk.arena)?;
-        }
-    }
-    chunk.row_count = rows.len();
-    chunk.selection = SelectionVector::new_flat(rows.len());
-    Ok(chunk)
-}
-
-pub(super) fn chunk_to_rows(chunk: &DataChunk) -> Vec<Vec<ScalarValue>> {
-    let mut rows = Vec::with_capacity(chunk.selection.len());
-    for pos in 0..chunk.selection.len() {
-        let phys = chunk.selection.get(pos) as usize;
-        let row: Vec<ScalarValue> = chunk
-            .columns
-            .iter()
-            .map(|c| unsafe { c.get_scalar(phys) })
-            .collect();
-        rows.push(row);
-    }
-    rows
-}
-
-fn collect_leaves(j: &sagax_core::JsonValue, out: &mut Vec<sagax_core::JsonValue>) {
-    use sagax_core::JsonValue;
-    match j {
-        JsonValue::Array(items) => {
-            for item in items {
-                collect_leaves(item, out);
-            }
-        }
-        JsonValue::Object(entries) => {
-            for (_, v) in entries {
-                collect_leaves(v, out);
-            }
-        }
-        leaf => out.push(leaf.clone()),
     }
 }

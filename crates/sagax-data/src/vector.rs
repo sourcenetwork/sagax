@@ -410,7 +410,23 @@ pub struct DataChunk {
     pub arena: ChunkArena,
 }
 
+impl Default for DataChunk {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 impl DataChunk {
+    /// Construct an empty [`DataChunk`] with zero columns.
+    pub fn empty() -> Self {
+        Self {
+            columns: Vec::new(),
+            selection: SelectionVector::new_flat(0),
+            row_count: 0,
+            arena: ChunkArena::default(),
+        }
+    }
+
     /// Construct an empty [`DataChunk`] matching `schema` with preallocated vector capacity `cap`.
     pub fn with_schema(schema: &[DataType], cap: usize) -> Self {
         let columns = schema
@@ -423,6 +439,29 @@ impl DataChunk {
             row_count: 0,
             arena: ChunkArena::default(),
         }
+    }
+
+    /// Reset for `schema`, reusing existing column allocations when `schema` matches.
+    pub fn reset_for_schema(&mut self, schema: &[DataType], cap: usize) {
+        let same = self.columns.len() == schema.len()
+            && self
+                .columns
+                .iter()
+                .zip(schema.iter())
+                .all(|(col, ty)| &col.data_type == ty);
+        if same {
+            self.reset();
+            return;
+        }
+        self.columns.clear();
+        self.columns.extend(
+            schema
+                .iter()
+                .map(|ty| ColumnVector::with_capacity(ty.clone(), cap)),
+        );
+        self.selection.reset_flat(0);
+        self.row_count = 0;
+        self.arena.reset();
     }
 
     /// Clear every column, selection vector, and chunk arena while keeping allocations for reuse.

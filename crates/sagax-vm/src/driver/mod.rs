@@ -90,7 +90,7 @@ pub(super) enum BlockingSinkState {
 
 /// Resumable pipeline state machine executing a [`BytecodeProgram`] over pages and budgets.
 ///
-/// The program `Arc` stays here and the execution state lives in [`DriverCore`], whose methods
+/// The program `Arc` stays here and the execution state lives in `DriverCore`, whose methods
 /// take the program by reference: no worker writes the shared reference count per chunk.
 pub struct PipelineDriver {
     program: Arc<BytecodeProgram>,

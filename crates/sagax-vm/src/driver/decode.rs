@@ -535,7 +535,7 @@ impl DriverCore {
                     }
                     if *include_meta && pred_has_meta {
                         fill_meta_cols(
-                            &mut self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                            self.scratch.pools.chunk(pipe_idx, Slot::Source),
                             projection.len(),
                             entries,
                         )?;
@@ -553,7 +553,7 @@ impl DriverCore {
                     eval_filter_stage_with_scratch(
                         *op_index,
                         predicates,
-                        &mut self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                        self.scratch.pools.chunk(pipe_idx, Slot::Source),
                         &self.scratch.params,
                         &*self.dialect,
                         &self.simd,
@@ -606,7 +606,7 @@ impl DriverCore {
                     }
                     if *include_meta && !pred_has_meta {
                         fill_meta_cols(
-                            &mut self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                            self.scratch.pools.chunk(pipe_idx, Slot::Source),
                             projection.len(),
                             entries,
                         )?;
@@ -632,7 +632,7 @@ impl DriverCore {
                 {
                     if *include_meta {
                         fill_meta_cols(
-                            &mut self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                            self.scratch.pools.chunk(pipe_idx, Slot::Source),
                             projection.len(),
                             entries,
                         )?;
@@ -668,7 +668,7 @@ impl DriverCore {
                 }
                 if *include_meta {
                     fill_meta_cols(
-                        &mut self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                        self.scratch.pools.chunk(pipe_idx, Slot::Source),
                         projection.len(),
                         entries,
                     )?;

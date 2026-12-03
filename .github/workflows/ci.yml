@@ -92,3 +92,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: just package
 
+  no-arrow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: extractions/setup-just@v4
+      - run: just no-arrow

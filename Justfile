@@ -81,4 +81,13 @@ bench:
 bench-datafusion *args:
     cd benches/datafusion && cargo bench {{args}}
 
-gate: fmt clippy doc test wasm
+# Arrow and DataFusion stay out of every sagax dependency graph; only benches/datafusion may hold them.
+no-arrow:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if grep -HnE '^name = "(arrow|datafusion|parquet)' Cargo.lock pbt/Cargo.lock benches/Cargo.lock; then
+        echo "error: Arrow or DataFusion is in a sagax dependency graph; it may only appear under benches/datafusion" >&2
+        exit 1
+    fi
+
+gate: fmt clippy doc test wasm no-arrow

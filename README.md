@@ -118,6 +118,25 @@ just tla     # run TLC model checks
 just pbt     # extended property-based fuzz suite
 ```
 
+## References
+
+The full 101-source architecture survey is collected in [docs/papers/query-compilation-2026-12/README.md](docs/papers/query-compilation-2026-12/README.md), with technique verdicts summarized in [JUDGEMENT.md](docs/papers/query-compilation-2026-12/JUDGEMENT.md). Key papers that shaped the engine design:
+
+1. Boncz, Zukowski, and Nes, "[MonetDB/X100: Hyper-Pipelining Query Execution](https://www.cidrdb.org/cidr2005/papers/P19.pdf)," in *Proc. CIDR*, 2005.
+2. Karpathiotakis, Alagiannis, and Ailamaki, "[Fast Queries Over Heterogeneous Data Through Engine Customization](https://www.vldb.org/pvldb/vol9/p972-karpathiotakis.pdf)," *Proc. VLDB Endow.*, vol. 9, no. 12, 2016.
+3. Menon, Mowry, and Pavlo, "[Relaxed Operator Fusion for In-Memory Databases: Making Compilation, Vectorization, and Prefetching Work Together At Last](https://www.vldb.org/pvldb/vol11/p1-menon.pdf)," *Proc. VLDB Endow.*, vol. 11, no. 1, 2017.
+4. Kersten, Leis, Kemper, Neumann, Pavlo, and Boncz, "[Everything You Always Wanted to Know About Compiled and Vectorized Queries But Were Afraid to Ask](https://www.vldb.org/pvldb/vol11/p2209-kersten.pdf)," *Proc. VLDB Endow.*, vol. 11, no. 13, 2018.
+5. Kohn, Leis, and Neumann, "[Adaptive Execution of Compiled Queries](https://db.in.tum.de/~leis/papers/adaptiveexecution.pdf)," in *Proc. IEEE ICDE*, pp. 197–208, 2018.
+6. Ngom, Menon, Butrovich, Ma, Lim, Mowry, and Pavlo, "[Filter Representation in Vectorized Query Execution](https://www.pdl.cmu.edu/PDL-FTP/Database/ngom-damon2021.pdf)," in *Proc. DaMoN*, 2021.
+7. Behm et al., "[Photon: A Fast Query Engine for Lakehouse Systems](https://people.eecs.berkeley.edu/~matei/papers/2022/sigmod_photon.pdf)," in *Proc. ACM SIGMOD*, 2022.
+8. Pedreira et al., "[Velox: Meta's Unified Execution Engine](https://www.vldb.org/pvldb/vol15/p3372-pedreira.pdf)," *Proc. VLDB Endow.*, vol. 15, no. 12, 2022.
+9. Kuiper and Muehleisen, "[These Rows Are Made for Sorting and That's Just What We'll Do](https://ir.cwi.nl/pub/33316/33316.pdf)," in *Proc. IEEE ICDE*, 2023.
+10. Engelke and Schwarz, "[Compile-Time Analysis of Compiler Frameworks for Query Compilation](https://home.cit.tum.de/~engelke/pubs/2403-cgo.pdf)," in *Proc. IEEE/ACM CGO*, pp. 233–244, 2024, doi: 10.1109/CGO57630.2024.10444856.
+11. Kuiper, Boncz, and Muehleisen, "[Robust External Hash Aggregation in the Solid State Age](https://ir.cwi.nl/pub/34106/34106.pdf)," in *Proc. IEEE ICDE*, 2024.
+12. Birler, Schmidt, Fent, and Neumann, "[Simple, Efficient, and Robust Hash Tables for Join Processing](https://db.in.tum.de/~birler/papers/hashtable.pdf)," in *Proc. DaMoN*, 2024.
+13. Qiao and Zhang, "[Data Chunk Compaction in Vectorized Execution](https://yimingqiao.github.io/files/data-chunk-compaction-sigmod25.pdf)," in *Proc. ACM SIGMOD*, 2025, doi: 10.1145/3709676.
+14. Govindaraju, Shen, Chinta, Fernando, Pfeil, Polychroniou, and Chainani, "[FastCompose: Eliminating Compilation Cold Starts in Query Execution with Composition](https://www.vldb.org/pvldb/vol19/p3996-govindaraju.pdf)," *Proc. VLDB Endow.*, vol. 19, no. 12, pp. 3996–4008, 2026.
+
 ## License
 
 [Apache-2.0](LICENSE)

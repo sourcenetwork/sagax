@@ -67,8 +67,8 @@ another; specs are written ahead.
 |---|---|---|---|
 | 0 | done | 662b71d to 996e6c6 | Results fixed, not speed. In-repo benches on a loaded machine: all lines inside the run-to-run spread except `dfv_row_pages` at 1% and 10% selectivity, min 5 to 9% slower, cause not found; to be measured again on an idle machine before phase 1 numbers are read |
 | 1 | spec written; steps 1 to 3 in progress; steps 8 and 13 wait for the operator (continuation contract, engine handle lifetimes) | | |
-| 2 | spec in progress | | |
-| 3 | spec in progress | | |
+| 2 | spec written; waits for phase 1 | | |
+| 3 | spec written (with 2); the long string key form waits for the operator | | |
 | 4 | not started | | |
 | 5 | not started | | |
 | 6 | spec in progress | | |

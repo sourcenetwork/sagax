@@ -21,3 +21,8 @@ Log for [../plans/performance-conformance.md](../plans/performance-conformance.m
 | 2026-12-03 | Phase 7 Q1: the decoder stops matching once every wanted field is found but still walks the frames to the end, so a malformed tail keeps today's result; stopping the walk is decided after it is measured | maintainer | no change of results without the operator |
 | 2026-12-03 | Phase 7 Q2 and Q4: one fallback call per failing row for both stages' fields; rows longer than `u32::MAX` bytes go to the fallback | maintainer | views already cap lengths at `u32` |
 | 2026-12-03 | Phase 7 Q3: opaque fields as one host step per page become phase 7b | maintainer | 2.3 specifies it; not built today |
+| 2026-12-04 | Phase 2: `RowSink::emit_chunk` becomes the one output call and `emit_row` is removed; a host that wants rows iterates borrowed cells of the chunk | maintainer | 2.3 copy table "Output: sagax hands the sink views"; DefraDB's sink changes with PR 3850 |
+| 2026-12-04 | Phase 2 Q2: spill stays a synchronous plug inside `resume`; a spill step in the effect protocol is its own item after phase 5 | maintainer | deferral, written down; section 5 |
+| 2026-12-04 | Phase 2 Q3: a `Workspace` keeps the last run's pages, charged while kept, up to a builder value | maintainer | 2.12 "buffers come from the `Workspace`"; the one-row gate |
+| 2026-12-04 | Phase 2 Q5: a List-typed sort key and Json, List and Tuple kept columns still build owned values; recorded in STATUS.md and closed with the nested-results item | maintainer | deferral, written down |
+| 2026-12-04 | Phase 2 Q1 (row budget at output) follows the phase 1 continuation contract once the operator has decided it | maintainer | with a held chunk nothing is copied at a yield, so the two specs must agree |

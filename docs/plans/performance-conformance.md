@@ -66,9 +66,9 @@ another; specs are written ahead.
 | # | State | Commit | Numbers |
 |---|---|---|---|
 | 0 | done | 662b71d to 996e6c6 | Results fixed, not speed. In-repo benches on a loaded machine: all lines inside the run-to-run spread except `dfv_row_pages` at 1% and 10% selectivity, min 5 to 9% slower, cause not found; to be measured again on an idle machine before phase 1 numbers are read |
-| 1 | spec written; steps 1 to 3 in progress; steps 8 and 13 wait for the operator (continuation contract, engine handle lifetimes) | | |
+| 1 | spec written and decided; steps 1 to 3 in progress | | |
 | 2 | spec written; waits for phase 1 | | |
-| 3 | spec written (with 2); the long string key form waits for the operator | | |
+| 3 | spec being revised: key holds a prefix, ties settled on full values | | |
 | 4 | not started | | |
 | 5 | not started | | |
 | 6 | spec in progress | | |
@@ -82,11 +82,13 @@ Baseline (comparison crate, 100M rows): not measured yet.
 Not implemented until decided. Each is listed with its closest plan text in the audit, list 3.
 
 - Promotion of Int64 to Float64 inside a primitive (mixed-type compare and arithmetic).
-- An API to combine per-worker partial aggregates or sorted runs when the host runs one plan on
-  several workers. The host owns the threads either way; today the comparison crate does the
-  combine in harness code.
 - Late materialization, a runtime filter from join build to probe-side scan, partitioned or radix
   join and aggregate.
+
+Decided by the operator (2026-12-04), so in scope: functions that merge per-worker partial
+aggregates and sorted runs when a host runs one plan on several workers. The host owns every
+thread and chooses the worker that calls them; sagax starts none. Sorted runs are specified with
+phase 3, partial aggregates with phase 5.
 
 Treated as specified, so in scope: a division and remainder primitive (2.12 "arithmetic"),
 string and IN primitives (2.12 "one primitive per part"), a kernel gate per input form (Phase 5

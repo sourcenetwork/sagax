@@ -128,7 +128,7 @@ struct HeldChunk { start: usize, end: usize, slot: ChunkSlot, next_stage: usize,
 
 - Required by the cache design, kept: the record's reference count (prepare, drop), its use counters at run end, the job push for a plan not in the index, once per record the native flag and the compile push.
 - Removed without changing the design: per-chunk program `Arc` clones and per-run clones of program, dialect, layouts, fallback, key bounds, ledger, spill and record (the run reads them through the record and engine it already holds; the record pins the dialect and layout snapshots whose digests its key names, set once when the record is made); global `next_tick` (a job advances `QueryCache::epoch` in `run_job`; a worker stores the epoch it reads into its own record's `last_used_tick`, so coldest-first trimming keeps working); global `hits` and `misses` (counted in the `Workspace`, open question 5); `infer_engine_compile_spec` runs only after `compile_requested` and the load mode allow a request.
-- The `Arc<EngineInner>` clones in prepare and start remain until open question 6 is answered.
+- The `Arc<EngineInner>` clones in prepare and start go in step 13: `PreparedPlan<'e>` and `QueryRun<'e, 'p>` borrow the `Engine`, and an owned `KeptPlan` serves plans a host keeps (operator, 2026-12-04).
 
 ### Rejected
 
@@ -177,7 +177,7 @@ Each step leaves the tree compiling with `just gate`, `just pbt`, `just tla` and
 10. Lent storage types: `Buf<T>`, lent `ValidityBitmap` (`lend`, `word`, `abi`), all `ColumnData` match sites (sagax-data vector.rs, input.rs, layout codec.rs and dfv1.rs; sagax-vm interpreter, sinks.rs, group_fast.rs, decode.rs; tests; comparison crate sinks.rs), still owned everywhere. Formal: Lean `ValidityWindow`.
 11. Native validity ABI: `MultiFilter` reads validity by byte at `(row + bit_offset)`, not by word (sagax-jit/src/compiler/filter.rs:92-139), signature in `hooks_for_kernel` and `try_eval_native_multi_filter` passes `(ptr, bit_offset)` pairs; bump the codegen epoch so cached code is compiled again. `jit_tests.rs:70` updated.
 12. Lent batches in place: `ColumnBatch::bind_range` with once-per-batch UTF-8 check; `process_staged_batch` and the non-staged batch path bind predicate and output columns; held chunks rebind on a verified input; delete the removed `ColumnBatch` functions. Formal: Lean `Utf8Split`; the model's lent rule now also covers batches.
-13. Shared writes per query: record pins snapshots; epoch from `run_job`; hit and miss counters per the answer to question 5; question 6 if approved.
+13. Shared writes per query: record pins snapshots; epoch from `run_job`; hit and miss counters in the `Workspace`; handles borrow the engine (question 6, approved).
 
 ## Tests
 
@@ -226,6 +226,8 @@ proofs/tla/PipelineDriver.tla today models one row stream without pages, chunks 
 - Owned rows for NeedKeys, Host, Unnest and probe stages (phase 4), for blocking output and `emit_row` with strings (phase 2), DFV long-value copies and the fallback decoder's owned rows (phase 7), hand-written scalar-operand primitives (phase 6), ledger grants for the pools (phase 9).
 
 ## Open questions for the operator
+
+Decided (see ../../decs/performance-conformance_DECS.md): the continuation contract above (the host passes the page again) and question 6 (handles borrow the engine, an owned handle for kept plans) by the operator on 2026-12-04; questions 1 to 5 as recommended, by the maintainer.
 
 1. Arrow arrays carry a bit offset for validity and Bool values. 2.3 says a host built on Arrow "lends its buffers as they are"; `ColumnBufferRef` has no offset field, so a sliced Arrow array at a bit offset that is not a multiple of 8 cannot be lent as it is. Recommended: add `validity_offset: u8` (and `bits_offset` for Bool) to `ColumnBufferRef`; the lent bitmap already reads any offset. It only touches column-store hosts.
 2. Bool columns are one byte per row inside sagax, so a lent Arrow Bool column is unpacked per chunk. Is that a change of form the copy table allows, or must sagax read packed Bool bits in place? Recommended: allowed now (it is a transform); revisit with phase 6 primitives.

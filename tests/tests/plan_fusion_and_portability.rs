@@ -2,10 +2,13 @@ mod common;
 
 use std::sync::Arc;
 
+use proptest::prelude::*;
 use sagax::{
-    BinaryOp, CacheConfig, CodeTag, CollectionId, DataType, Engine, ExecutableMapping, Expr,
-    FieldId, JitCompiler, NativeFilterTerm, NativeTermKind, PlanLowerer, PlanNode, PlanSpec,
-    ReferenceEvaluator,
+    BinaryOp, CacheConfig, CodeTag, CollectionId, CollectionSchema, DataType, Engine,
+    ExecutableMapping, Expr, FieldEncoding, FieldId, FieldSchema, JitCompiler, LayoutEncoder,
+    LayoutEncoding, LayoutField, LayoutId, LayoutRegistry, LayoutSpec, MemoryCatalog,
+    MemoryRowSink, NativeFilterTerm, NativeTermKind, ParamValue, PlanLowerer, PlanNode, PlanSpec,
+    ReferenceEvaluator, ResumeInput, RowEntry, RowPage, ScalarValue, StandardDialect, Step,
 };
 use sagax_vm::RegInst;
 use sagax_vm::bytecode::StageOp;
@@ -210,4 +213,185 @@ fn compiled_binary_is_pic_portable_across_addresses_and_rejects_mismatched_tags(
         .unwrap();
     let _ = CodeTag::decode;
     assert!(!eng.load_mode_reason().is_empty());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn eval_single_doc_matches_pipeline_driver_on_dfv1_rows(
+        rows in prop::collection::vec((prop::option::of(-100i64..200), prop::option::of("[a-z]{1,8}")), 1..20),
+        threshold in -50i64..150,
+    ) {
+        let mut catalog = MemoryCatalog::new(1);
+        catalog.insert_collection(CollectionSchema {
+            id: CollectionId(9),
+            name: "users".to_owned(),
+            fields: vec![
+                FieldSchema {
+                    id: FieldId(1),
+                    name: "age".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: true,
+                },
+                FieldSchema {
+                    id: FieldId(2),
+                    name: "name".to_owned(),
+                    data_type: DataType::String,
+                    nullable: true,
+                },
+            ],
+        });
+        let spec_layout = LayoutSpec {
+            id: LayoutId::CollectionValue(CollectionId(9)),
+            encoding: LayoutEncoding::DefraDfv1(vec!["age".to_owned(), "name".to_owned()]),
+            fields: vec![
+                LayoutField {
+                    field_id: FieldId(1),
+                    wire_tag: 1,
+                    data_type: DataType::Int64,
+                    encoding: FieldEncoding::DefraCborScalar,
+                },
+                LayoutField {
+                    field_id: FieldId(2),
+                    wire_tag: 2,
+                    data_type: DataType::String,
+                    encoding: FieldEncoding::DefraCborScalar,
+                },
+            ],
+        };
+        let mut layouts = LayoutRegistry::new();
+        layouts.register(spec_layout.clone());
+        let eng = Engine::builder()
+            .catalog(Arc::new(catalog))
+            .dialect(Arc::new(StandardDialect::default()))
+            .layouts(Arc::new(layouts))
+            .cache(CacheConfig::memory().max_memory(1024 * 1024).build().unwrap())
+            .build()
+            .unwrap();
+
+        let fast_plan = PlanSpec {
+            param_types: vec![DataType::Int64, DataType::String],
+            root: PlanNode::Filter {
+                input: Box::new(PlanNode::Scan {
+                    collection: CollectionId(9),
+                    projection: vec![FieldId(1), FieldId(2)],
+                    reverse: false,
+                    include_meta: false,
+                }),
+                predicates: vec![
+                    Expr::Binary {
+                        op: BinaryOp::Gt,
+                        left: Box::new(Expr::Column(0)),
+                        right: Box::new(Expr::Param(0)),
+                    },
+                    Expr::Binary {
+                        op: BinaryOp::Ne,
+                        left: Box::new(Expr::Column(1)),
+                        right: Box::new(Expr::Param(1)),
+                    },
+                ],
+            },
+        };
+        let fallback_plan = PlanSpec {
+            param_types: vec![DataType::Int64, DataType::Int64],
+            root: PlanNode::Limit {
+                input: Box::new(PlanNode::Filter {
+                    input: Box::new(PlanNode::Scan {
+                        collection: CollectionId(9),
+                        projection: vec![FieldId(1)],
+                        reverse: false,
+                        include_meta: false,
+                    }),
+                    predicates: vec![Expr::Binary {
+                        op: BinaryOp::Ge,
+                        left: Box::new(Expr::Column(0)),
+                        right: Box::new(Expr::Param(1)),
+                    }],
+                }),
+                limit_param: 0,
+                offset_param: 1,
+            },
+        };
+
+        let mut fast_bytes = Vec::new();
+        sagax::encode_plan(&fast_plan, &mut fast_bytes).unwrap();
+        let mut fb_bytes = Vec::new();
+        sagax::encode_plan(&fallback_plan, &mut fb_bytes).unwrap();
+
+        let mut ws = eng.workspace();
+        let mut prep_fast = eng.prepare(&mut ws, &fast_bytes).unwrap();
+        let mut prep_fb = eng.prepare(&mut ws, &fb_bytes).unwrap();
+
+        for (i, (age, name)) in rows.into_iter().enumerate() {
+            let mut raw = Vec::new();
+            LayoutEncoder::encode_row(
+                &spec_layout,
+                &[
+                    age.map_or(ScalarValue::Null, ScalarValue::Int64),
+                    name.map_or(ScalarValue::Null, ScalarValue::String),
+                ],
+                &mut raw,
+            )
+            .unwrap();
+            let entry = RowEntry {
+                key: &[],
+                value: &raw,
+                doc_id: None,
+                deleted: false,
+                version: (i + 1) as u64,
+            };
+
+            let params = [ParamValue::Int64(threshold), ParamValue::String("skip")];
+            let got = prep_fast.eval_single_doc(&mut ws, &params, &entry).unwrap();
+
+            let mut run = prep_fast.start_in_workspace(&mut ws, &params).unwrap();
+            let mut sink = MemoryRowSink::default();
+            let mut fed = false;
+            let mut inp = None;
+            loop {
+                match run.resume(inp.take(), 1024, &mut sink).unwrap() {
+                    Step::NeedPage(_) => {
+                        let ents: &[RowEntry<'_>] = if !fed {
+                            fed = true;
+                            std::slice::from_ref(&entry)
+                        } else {
+                            &[]
+                        };
+                        inp = Some(ResumeInput::Page(RowPage { page_id: 1, entries: ents }));
+                    }
+                    Step::Yield => {}
+                    Step::Done => break,
+                    Step::NeedKeys(_) | Step::Host(_) => unreachable!(),
+                }
+            }
+            run.recycle_into(&mut ws);
+            prop_assert_eq!(got, !sink.rows.is_empty());
+
+            // Also check Limit plan (uses fallback driver path cleanly).
+            let fb_params = [ParamValue::Int64(1), ParamValue::Int64(0)];
+            let got_fb = prep_fb.eval_single_doc(&mut ws, &fb_params, &entry).unwrap();
+            let mut run_fb = prep_fb.start_in_workspace(&mut ws, &fb_params).unwrap();
+            let mut sink_fb = MemoryRowSink::default();
+            let mut fed_fb = false;
+            let mut inp_fb = None;
+            loop {
+                match run_fb.resume(inp_fb.take(), 1024, &mut sink_fb).unwrap() {
+                    Step::NeedPage(_) => {
+                        let ents: &[RowEntry<'_>] = if !fed_fb {
+                            fed_fb = true;
+                            std::slice::from_ref(&entry)
+                        } else {
+                            &[]
+                        };
+                        inp_fb = Some(ResumeInput::Page(RowPage { page_id: 1, entries: ents }));
+                    }
+                    Step::Yield => {}
+                    Step::Done => break,
+                    Step::NeedKeys(_) | Step::Host(_) => unreachable!(),
+                }
+            }
+            run_fb.recycle_into(&mut ws);
+            prop_assert_eq!(got_fb, !sink_fb.rows.is_empty());
+        }
+    }
 }

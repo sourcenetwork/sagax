@@ -11,6 +11,7 @@
 
 mod dissemination;
 pub mod engine;
+mod single_doc;
 
 pub use engine::{
     Engine, Engine as SagaxEngine, EngineBuilder, EngineMetricsSnapshot, PreparedPlan, QueryRun,

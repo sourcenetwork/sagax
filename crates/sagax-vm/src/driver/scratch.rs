@@ -42,6 +42,7 @@ pub struct DriverScratch {
     pub(super) agg_inputs: Vec<Option<ScalarValue>>,
     pub(super) pre_hashes: Vec<u64>,
     pub(super) last_program_ptr: usize,
+    pub(super) last_single_prog_ptr: usize,
     pub(super) proj_arcs: Vec<Arc<[FieldId]>>,
     pub(super) empty_proj: Arc<[FieldId]>,
 }
@@ -79,6 +80,7 @@ impl Default for DriverScratch {
             agg_inputs: Vec::new(),
             pre_hashes: Vec::new(),
             last_program_ptr: 0,
+            last_single_prog_ptr: 0,
             proj_arcs: Vec::new(),
             empty_proj: Arc::from([]),
         }
@@ -139,6 +141,7 @@ impl DriverScratch {
             self.buffers.push(Vec::new());
         }
 
+        self.last_single_prog_ptr = 0;
         let prog_ptr = (program as *const BytecodeProgram) as usize;
         if self.last_program_ptr != prog_ptr {
             self.last_program_ptr = prog_ptr;

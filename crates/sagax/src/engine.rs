@@ -50,7 +50,7 @@ pub(super) struct EngineInner {
     pub(super) catalog: Atom<Arc<dyn Catalog>>,
     pub(super) dialect: Atom<Arc<dyn Dialect>>,
     pub(super) layouts: Atom<Arc<LayoutRegistry>>,
-    fallback: AtomOption<Arc<dyn FallbackDecoder>>,
+    pub(super) fallback: AtomOption<Arc<dyn FallbackDecoder>>,
     key_bounds: AtomOption<Arc<dyn KeyBounds>>,
     ledger: Arc<dyn Ledger>,
     spill: Arc<dyn SpillStore>,
@@ -58,7 +58,7 @@ pub(super) struct EngineInner {
     pub(super) simd: SimdTable,
     compiler: Option<JitCompiler>,
     helpers: Box<HelperTable>,
-    knobs: ExecutionKnobs,
+    pub(super) knobs: ExecutionKnobs,
     soft_spill_budget: usize,
     compile_threshold_ns: u64,
     pub(super) force_jit_multi_filter: bool,
@@ -451,7 +451,7 @@ impl Engine {
 pub struct Workspace {
     plan_scratch: Vec<u8>,
     key_scratch: Vec<u8>,
-    scratch: Option<DriverScratch>,
+    pub(super) scratch: Option<DriverScratch>,
     _not_send: PhantomData<*mut ()>,
 }
 
@@ -488,8 +488,8 @@ impl Default for Workspace {
 /// Reusable handle to a lowered and (optionally) natively compiled plan.
 #[derive(Clone)]
 pub struct PreparedPlan {
-    engine: Arc<EngineInner>,
-    record: Arc<PlanRecord>,
+    pub(super) engine: Arc<EngineInner>,
+    pub(super) record: Arc<PlanRecord>,
 }
 
 impl PreparedPlan {

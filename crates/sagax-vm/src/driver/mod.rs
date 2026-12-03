@@ -3,6 +3,7 @@
 mod decode;
 mod exec;
 mod scratch;
+mod single_row;
 mod sinks;
 mod stages;
 mod types;
@@ -20,6 +21,7 @@ use sagax_plan::{JoinKind, SinkMode};
 use sagax_simd::SimdTable;
 
 pub use scratch::DriverScratch;
+pub use single_row::eval_single_row_filter;
 use types::emit_one_slice;
 pub use types::{
     DocIdSink, HostStepRequest, KeySink, KeysRequest, MemoryRowSink, PageRequest, ResumeInput,

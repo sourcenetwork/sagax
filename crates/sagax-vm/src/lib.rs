@@ -18,7 +18,7 @@ pub use bytecode::{
 };
 pub use driver::{
     DocIdSink, DriverScratch, HostStepRequest, KeySink, KeysRequest, MemoryRowSink, PageRequest,
-    PipelineDriver, ResumeInput, RowSink, SinkStatus, Step,
+    PipelineDriver, ResumeInput, RowSink, SinkStatus, Step, eval_single_row_filter,
 };
 pub use lower::PlanLowerer;
 pub use state::{NativeHooks, PipelineState};

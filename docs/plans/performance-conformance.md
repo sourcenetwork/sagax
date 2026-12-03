@@ -75,7 +75,29 @@ another; specs are written ahead.
 | 7 | spec written | | |
 | 8 | not started | | |
 
-Baseline (comparison crate, 100M rows): not measured yet.
+Baseline, comparison crate at e1487f3 (phase 0 in, no speed work), 2026-12-04: 100M order rows,
+1M customer rows, pages of 8,192 rows, 5 samples per row, medians, release with lto, one codegen
+unit, `target-cpu=native`, mimalloc; Xeon W-2295, 36 threads. Every row agreed with the other
+engine on row count and checksum. Ratio is the other engine's median over sagax's (above 1 means
+sagax is faster). Peak resident memory of the whole run: 34.1 GiB; wall time 56:42.
+
+| Query | Threads | DataFusion (s) | sagax interpreter (s) | Ratio | sagax with native code loaded (s) | Ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| filter | 1 | 0.621 | 2.156 | 0.29x | 2.612 | 0.24x |
+| filter | 36 | 0.050 | 0.146 | 0.34x | 0.162 | 0.31x |
+| groupby | 1 | 0.782 | 6.595 | 0.12x | no kernel for this plan | |
+| groupby | 36 | 0.060 | 0.366 | 0.16x | no kernel for this plan | |
+| join | 1 | 2.660 | 70.897 | 0.04x | 71.329 | 0.04x |
+| join | 36 | 0.668 | 6.176 | 0.11x | 6.142 | 0.11x |
+| sort | 1 | 44.266 | 189.849 | 0.23x | no kernel for this plan | |
+| sort | 36 | 6.572 | 13.640 | 0.48x | no kernel for this plan | |
+| topk | 1 | 0.107 | 2.695 | 0.04x | no kernel for this plan | |
+| topk | 36 | 0.016 | 0.189 | 0.09x | no kernel for this plan | |
+
+What this run is not: the machine was a desktop in use, and a compile on other cores overlapped
+the filter, groupby and one-thread join rows for some minutes, so those rows carry more noise than
+their min to max spread shows. Allocations and bytes copied per run are not in the table yet. The
+run is repeated on an idle machine before any phase's gain is read against it.
 
 ## Needs the operator: the plan neither specifies nor rejects these
 

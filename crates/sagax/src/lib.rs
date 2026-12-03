@@ -12,7 +12,8 @@
 pub mod engine;
 
 pub use engine::{
-    Engine, EngineBuilder, EngineMetricsSnapshot, PreparedPlan, QueryRun, ShadowConfig, Workspace,
+    Engine, Engine as SagaxEngine, EngineBuilder, EngineMetricsSnapshot, PreparedPlan, QueryRun,
+    ShadowConfig, Workspace,
 };
 
 // Re-export core public APIs so host crates depend only on `sagax`.

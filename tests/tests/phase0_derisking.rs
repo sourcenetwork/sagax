@@ -89,5 +89,16 @@ fn three_way_smoke_with_forced_native_multi_filter() {
     };
     let rows = common::assert_three_way_parity(&fx, &spec, &[sagax::ParamValue::Int64(15)]);
     assert_eq!(rows.len(), 17);
-    let _ = Arc::strong_count(&fx.catalog);
+    let eng_alias: sagax::SagaxEngine = sagax::SagaxEngine::builder()
+        .catalog(Arc::clone(&fx.catalog) as Arc<dyn sagax::Catalog>)
+        .dialect(Arc::clone(&fx.dialect) as Arc<dyn sagax::Dialect>)
+        .cache(
+            sagax::CacheConfig::memory()
+                .max_memory(1024 * 1024)
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .unwrap();
+    let _ws_alias = eng_alias.workspace();
 }

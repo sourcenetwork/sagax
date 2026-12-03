@@ -60,7 +60,8 @@ impl PipelineDriver {
                 ..
             } => {
                 let limit = match params[limit_param as usize] {
-                    ScalarValue::Int64(v) => v.max(0) as usize,
+                    // A negative limit keeps every row, as in the reference evaluator.
+                    ScalarValue::Int64(v) => usize::try_from(v).unwrap_or(usize::MAX),
                     _ => return Err(SagaxError::Execution("TopK limit must be Int64".to_owned())),
                 };
                 let offset = match params[offset_param as usize] {

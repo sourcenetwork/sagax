@@ -1,0 +1,204 @@
+//! Mid-batch yields of a lent column batch must neither lose, repeat, nor reorder rows.
+
+mod common;
+
+use std::sync::Arc;
+
+use sagax::{
+    BinaryOp, CacheConfig, CollectionId, CollectionSchema, DataType, Engine, Expr, FieldId,
+    FieldSchema, MemoryCatalog, MemoryRowSink, NullOrder, ParamValue, PlanNode, PlanSpec,
+    ReferenceEvaluator, ResumeInput, RowSink, ScalarValue, SortDir, SortKeySpec, StandardDialect,
+    Step,
+};
+use sagax_data::{ColumnBatch, ColumnBufferRef};
+
+const N: usize = 5000;
+
+fn catalog() -> Arc<MemoryCatalog> {
+    let mut catalog = MemoryCatalog::new(1);
+    catalog.insert_collection(CollectionSchema {
+        id: CollectionId(1),
+        name: "T".to_owned(),
+        fields: [1u32, 2]
+            .into_iter()
+            .map(|i| FieldSchema {
+                id: FieldId(i),
+                name: format!("c{i}"),
+                data_type: DataType::Int64,
+                nullable: false,
+            })
+            .collect(),
+    });
+    Arc::new(catalog)
+}
+
+fn engine() -> Engine {
+    Engine::builder()
+        .catalog(catalog() as Arc<dyn sagax::Catalog>)
+        .dialect(Arc::new(StandardDialect::new()))
+        .cache(
+            CacheConfig::memory()
+                .max_memory(4 * 1024 * 1024)
+                .build()
+                .unwrap(),
+        )
+        .compile_threshold_ns(u64::MAX)
+        .build()
+        .unwrap()
+}
+
+fn data() -> (Vec<i64>, Vec<i64>) {
+    let ids: Vec<i64> = (0..N as i64).collect();
+    let vs = ids.iter().map(|i| (i * 7) % 100).collect();
+    (ids, vs)
+}
+
+fn expected(spec: &PlanSpec, params: &[ParamValue<'_>]) -> Vec<Vec<ScalarValue>> {
+    let (ids, vs) = data();
+    let mut host = common::FixtureHost::default();
+    host.col_schemas
+        .insert(CollectionId(1), vec![FieldId(1), FieldId(2)]);
+    host.collections.insert(
+        CollectionId(1),
+        ids.iter()
+            .zip(&vs)
+            .map(|(a, b)| vec![ScalarValue::Int64(*a), ScalarValue::Int64(*b)])
+            .collect(),
+    );
+    ReferenceEvaluator::new(&StandardDialect::new(), &host)
+        .eval(spec, params, None)
+        .unwrap()
+}
+
+fn scan() -> PlanNode {
+    PlanNode::Scan {
+        collection: CollectionId(1),
+        projection: vec![FieldId(1), FieldId(2)],
+        reverse: false,
+        include_meta: false,
+    }
+}
+
+fn filtered() -> PlanNode {
+    PlanNode::Filter {
+        input: Box::new(scan()),
+        predicates: vec![Expr::Binary {
+            op: BinaryOp::Lt,
+            left: Box::new(Expr::Column(1)),
+            right: Box::new(Expr::Param(0)),
+        }],
+    }
+}
+
+/// One lent batch of `N` rows, then end of input; every other resume continues without input.
+fn run_batch(spec: &PlanSpec, params: &[ParamValue<'_>], budget: usize, sink: &mut dyn RowSink) {
+    let (ids, vs) = data();
+    let cols = [
+        (
+            FieldId(1),
+            ColumnBufferRef::Int64 {
+                values: &ids,
+                validity: &[],
+            },
+        ),
+        (
+            FieldId(2),
+            ColumnBufferRef::Int64 {
+                values: &vs,
+                validity: &[],
+            },
+        ),
+    ];
+    let eng = engine();
+    let mut ws = eng.workspace();
+    let bytes = common::encode_spec(spec);
+    let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
+    let mut run = prep.start_in_workspace(&mut ws, params).unwrap();
+    let mut sent = false;
+    let mut input = None;
+    for _ in 0..1_000_000 {
+        match run.resume(input.take(), budget, sink).unwrap() {
+            Step::NeedPage(_) if !sent => {
+                sent = true;
+                input = Some(ResumeInput::Batch(ColumnBatch {
+                    columns: &cols,
+                    len: N,
+                }));
+            }
+            Step::NeedPage(_) => {
+                input = Some(ResumeInput::DecodedRows {
+                    rows: Vec::new(),
+                    eof: true,
+                });
+            }
+            Step::Yield => {}
+            Step::Done => return,
+            other => panic!("unexpected step {other:?}"),
+        }
+    }
+    panic!("did not finish");
+}
+
+fn check_batch(spec: PlanSpec, params: &[ParamValue<'_>]) {
+    let want = expected(&spec, params);
+    for budget in [7usize, 100, 4096] {
+        let mut sink = MemoryRowSink::default();
+        run_batch(&spec, params, budget, &mut sink);
+        assert_eq!(sink.rows, want, "small budget {budget}");
+    }
+    for every in [1usize, 37, 1500] {
+        let mut sink = MemoryRowSink::with_yield_every(every);
+        run_batch(&spec, params, 4096, &mut sink);
+        assert_eq!(sink.rows, want, "sink full every {every}");
+    }
+}
+
+fn spec(root: PlanNode) -> PlanSpec {
+    PlanSpec {
+        param_types: vec![DataType::Int64],
+        root,
+    }
+}
+
+#[test]
+fn lent_batch_resumes_remainder_staged_filter_path() {
+    // Predicate column 1 is not projected out: exercises the staged path with a dropped column.
+    let root = PlanNode::Project {
+        input: Box::new(filtered()),
+        exprs: vec![Expr::Column(0)],
+    };
+    check_batch(spec(root), &[ParamValue::Int64(50)]);
+}
+
+#[test]
+fn lent_batch_resumes_remainder_plain_project_path() {
+    let root = PlanNode::Project {
+        input: Box::new(scan()),
+        exprs: vec![Expr::Column(1), Expr::Column(0)],
+    };
+    check_batch(spec(root), &[ParamValue::Int64(0)]);
+}
+
+#[test]
+fn lent_batch_resumes_remainder_with_blocking_sink() {
+    let root = PlanNode::Sort {
+        input: Box::new(PlanNode::Project {
+            input: Box::new(filtered()),
+            exprs: vec![Expr::Column(1), Expr::Column(0)],
+        }),
+        keys: vec![
+            SortKeySpec {
+                expr: Expr::Column(0),
+                dir: SortDir::Desc,
+                nulls: NullOrder::NullsLast,
+            },
+            SortKeySpec {
+                expr: Expr::Column(1),
+                dir: SortDir::Asc,
+                nulls: NullOrder::NullsFirst,
+            },
+        ],
+        prefix_sorted_len: 0,
+    };
+    check_batch(spec(root), &[ParamValue::Int64(50)]);
+}

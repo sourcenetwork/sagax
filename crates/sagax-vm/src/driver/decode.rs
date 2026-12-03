@@ -302,7 +302,9 @@ impl PipelineDriver {
             ..
         } = &prog.pipelines[pipe_idx].source
         else {
-            unreachable!();
+            return Err(SagaxError::Execution(
+                "staged batch requires a Scan source".to_owned(),
+            ));
         };
 
         self.scratch.pred_fids.clear();
@@ -331,10 +333,15 @@ impl PipelineDriver {
                 op_index,
                 predicates,
             } => (*op_index, predicates.as_slice()),
-            _ => unreachable!(),
+            _ => {
+                return Err(SagaxError::Execution(
+                    "staged batch requires a leading Filter stage".to_owned(),
+                ));
+            }
         };
 
         let mut start = 0usize;
+        let mut step = None;
         while start < max_take {
             let end = (start + cap).min(max_take);
             self.scratch.chunk.reset_for_schema(schema, end - start);
@@ -401,12 +408,36 @@ impl PipelineDriver {
                 }
             }
             start = end;
-            let chunk = core::mem::take(&mut self.scratch.chunk);
-            if let Some(step) = self.run_chunk_through_stages(chunk, 1, budget_left, sink)? {
-                return Ok(Some(step));
+            if step.is_some() {
+                // vertexia: lent columns are boxed into rows to outlive the borrow; a zero-copy
+                // resume needs a retained batch handle.
+                let chunk = &self.scratch.chunk;
+                let rows: Vec<Vec<ScalarValue>> = (0..chunk.selection.len())
+                    .map(|pos| {
+                        let phys = chunk.selection.get(pos) as usize;
+                        chunk
+                            .columns
+                            .iter()
+                            .enumerate()
+                            .map(|(ci, c)| {
+                                if out_cols.contains(&(ci as u16)) {
+                                    unsafe { c.get_scalar(phys) }
+                                } else {
+                                    ScalarValue::Null
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                if !rows.is_empty() {
+                    self.pending_chunks.push_back((rows, 1));
+                }
+                continue;
             }
+            let chunk = core::mem::take(&mut self.scratch.chunk);
+            step = self.run_chunk_through_stages(chunk, 1, budget_left, sink)?;
         }
-        Ok(None)
+        Ok(step)
     }
 
     fn decode_page_as_rows(
@@ -497,7 +528,9 @@ impl PipelineDriver {
                         predicates,
                     } = &self.program.pipelines[pipe_idx].stages[0]
                     else {
-                        unreachable!();
+                        return Err(SagaxError::Execution(
+                            "staged decode requires a leading Filter stage".to_owned(),
+                        ));
                     };
                     eval_filter_stage_with_scratch(
                         *op_index,

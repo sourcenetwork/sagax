@@ -84,10 +84,14 @@ impl PipelineDriver {
                     }
 
                     // Fast zero-alloc column forward when an expression is plain `LoadCol(c)`.
+                    // Claim first, evaluate the rest against the intact input, then move: a
+                    // forwarded column may be read again by a later expression.
                     self.scratch.proj_moved_from.clear();
                     self.scratch
                         .proj_moved_from
                         .resize(chunk.columns.len(), false);
+                    self.scratch.proj_forward.clear();
+                    self.scratch.proj_forward.resize(exprs.len(), false);
                     for (ci, expr) in exprs.iter().enumerate() {
                         if let [RegInst::LoadCol { dst, col }] = expr.insts.as_slice()
                             && *dst == expr.result_reg
@@ -97,10 +101,11 @@ impl PipelineDriver {
                             && !*used_flag
                         {
                             *used_flag = true;
-                            core::mem::swap(
-                                &mut next.columns[ci],
-                                &mut chunk.columns[*col as usize],
-                            );
+                            self.scratch.proj_forward[ci] = true;
+                        }
+                    }
+                    for (ci, expr) in exprs.iter().enumerate() {
+                        if self.scratch.proj_forward[ci] {
                             continue;
                         }
                         next.columns[ci] = eval_expr_chunk_in_arena(
@@ -112,6 +117,16 @@ impl PipelineDriver {
                             &mut next.arena,
                             re_intern,
                         )?;
+                    }
+                    for (ci, expr) in exprs.iter().enumerate() {
+                        if let [RegInst::LoadCol { col, .. }] = expr.insts.as_slice()
+                            && self.scratch.proj_forward[ci]
+                        {
+                            core::mem::swap(
+                                &mut next.columns[ci],
+                                &mut chunk.columns[*col as usize],
+                            );
+                        }
                     }
                     // Restore `chunk` into `proj_chunk` slot so allocations remain pooled cleanly.
                     self.scratch.proj_chunk = chunk;

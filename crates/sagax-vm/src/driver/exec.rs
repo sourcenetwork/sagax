@@ -171,7 +171,7 @@ impl PipelineDriver {
                 return Ok(None);
             }
             (PipelineSink::Aggregate { buf_id, .. }, Some(BlockingSinkState::Aggregate(agg))) => {
-                let cursor = agg.into_cursor();
+                let cursor = agg.into_cursor()?;
                 self.wait = PipeStageWait::FinalizingAggregate { buf_id, cursor };
                 return Ok(None);
             }
@@ -309,7 +309,11 @@ impl PipelineDriver {
                 let p = self.spilled_join_part;
                 self.spilled_join_part += 1;
                 let taken = {
-                    let tbl = self.join_tables[table_id as usize].as_mut().unwrap();
+                    let tbl = self.join_tables[table_id as usize]
+                        .as_mut()
+                        .ok_or_else(|| {
+                            SagaxError::Execution("missing HashJoin build table".to_owned())
+                        })?;
                     tbl.take_spilled_partition(p)?
                 };
                 if let Some((mut local_tbl, probe_rows)) = taken {
@@ -344,7 +348,11 @@ impl PipelineDriver {
             if !self.spilled_join_nulls_done {
                 self.spilled_join_nulls_done = true;
                 let (null_probe, null_right, spill_b) = {
-                    let tbl = self.join_tables[table_id as usize].as_mut().unwrap();
+                    let tbl = self.join_tables[table_id as usize]
+                        .as_mut()
+                        .ok_or_else(|| {
+                            SagaxError::Execution("missing HashJoin build table".to_owned())
+                        })?;
                     let np = tbl.take_spilled_null_probe()?;
                     let nr = tbl.take_spilled_null_right()?;
                     let sb = tbl.spill_bytes();

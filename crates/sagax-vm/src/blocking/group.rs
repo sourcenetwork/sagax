@@ -373,11 +373,11 @@ impl ExternalHashGroupBy {
     }
 
     /// Convert aggregator into an incremental finalize cursor yielding `budget_rows` groups at a time.
-    pub fn into_cursor(mut self) -> GroupFinalizeCursor {
+    pub fn into_cursor(mut self) -> Result<GroupFinalizeCursor> {
         if self.partition_mode {
-            let _ = self.spill_all_groups();
+            self.spill_all_groups()?;
         }
-        GroupFinalizeCursor {
+        Ok(GroupFinalizeCursor {
             agg_kinds: core::mem::take(&mut self.agg_kinds),
             keep_members: self.keep_members,
             is_ungrouped: self.is_ungrouped,
@@ -394,12 +394,12 @@ impl ExternalHashGroupBy {
             cur_partition_groups: Vec::new().into_iter(),
             cur_partition_pages: Vec::new(),
             emitted_any: false,
-        }
+        })
     }
 
     /// Finalize all groups at once (preserving arrival order when unspilled).
     pub fn finish(self, dialect: &dyn Dialect) -> Result<Vec<Vec<ScalarValue>>> {
-        let mut cur = self.into_cursor();
+        let mut cur = self.into_cursor()?;
         let mut all = Vec::new();
         while !cur.next_batch(usize::MAX, dialect, &mut all)? {}
         Ok(all)
@@ -522,10 +522,11 @@ impl GroupFinalizeCursor {
                     .ok_or_else(|| SagaxError::Spill("EOF part kind".to_owned()))?;
                 pos += 1;
                 let h_bytes = all
-                    .get(pos..pos + 8)
+                    .get(pos..)
+                    .and_then(<[u8]>::first_chunk::<8>)
                     .ok_or_else(|| SagaxError::Spill("EOF part hash".to_owned()))?;
                 pos += 8;
-                let hash = u64::from_le_bytes(h_bytes.try_into().unwrap());
+                let hash = u64::from_le_bytes(*h_bytes);
                 if kind == 2 {
                     let klen = read_u32(&all, &mut pos)? as usize;
                     let mut mkey = Vec::with_capacity(klen);

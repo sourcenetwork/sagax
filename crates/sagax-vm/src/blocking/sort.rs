@@ -89,7 +89,7 @@ impl ExternalSort {
             if let Some(prev) = &self.last_prefix
                 && prev.as_slice() != prefix_key
             {
-                self.flush_prefix_group();
+                self.flush_prefix_group()?;
             }
             if self.last_prefix.as_deref() != Some(prefix_key) {
                 self.last_prefix = Some(prefix_key.to_vec());
@@ -105,19 +105,19 @@ impl ExternalSort {
         Ok(())
     }
 
-    fn flush_prefix_group(&mut self) {
+    fn flush_prefix_group(&mut self) -> Result<()> {
         if self.rows.is_empty() {
-            return;
+            return Ok(());
         }
         if !self.spilled_runs.is_empty() {
             // Once spilled, fall back cleanly to global run merge for this boundary.
-            let _ = self.spill_current_run();
-            return;
+            return self.spill_current_run();
         }
         self.rows.sort_unstable_by(KeyedRow::cmp_key);
         for kr in self.rows.drain(..) {
             self.completed_groups.push_back(kr.row);
         }
+        Ok(())
     }
 
     /// Drain ready rows already sorted in earlier prefix groups (returns empty if none).
@@ -170,7 +170,7 @@ impl ExternalSort {
     /// Convert this sorter into a streaming k-way merge cursor releasing memory gradually.
     pub fn into_cursor(mut self) -> Result<SortMergeCursor> {
         if self.has_prefix_groups && self.spilled_runs.is_empty() {
-            self.flush_prefix_group();
+            self.flush_prefix_group()?;
         } else {
             self.rows.sort_unstable_by(KeyedRow::cmp_key);
         }

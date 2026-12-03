@@ -8,6 +8,7 @@
 //!   touching memory only and never blocking, locking, or mutating the shared index.
 //! - Background threads call [`Engine::run_job`] to insert records, compile native
 //!   kernels, persist `.sgax` segments, verify disk code, and unmap retired segments.
+//! - Hosts can `use sagax::prelude::*;` to import the whole public surface at once, see [`prelude`].
 
 mod dissemination;
 pub mod engine;
@@ -57,3 +58,35 @@ pub use sagax_vm::{
     KeysRequest, MemoryRowSink, PageRequest, PipelineDriver, PlanLowerer, ResumeInput, RowSink,
     SinkStatus, Step, state::ExecutionKnobs, state::NativeHooks,
 };
+
+/// Re-exports the crate's entire public surface for a single glob import.
+///
+/// It is defined as the crate root itself, so it never drifts from it.
+///
+/// ```
+/// use sagax::prelude::*;
+///
+/// let _engine: Option<SagaxEngine> = None;
+/// let _cache: Option<CacheConfig> = None;
+/// let _registry = LayoutRegistry::new();
+/// let _catalog = MemoryCatalog::new(1);
+/// let _sink = MemoryRowSink::new();
+/// let _knobs = ExecutionKnobs::default();
+/// let _table: Option<SimdTable> = None;
+/// assert_eq!(DataType::Int64, DataType::Int64);
+/// assert_eq!(CmpKind::Eq as u8, 0);
+/// assert!(matches!(LoadMode::Copied, LoadMode::Copied));
+/// assert!(matches!(
+///     PlanNode::Scan {
+///         collection: CollectionId(1),
+///         projection: vec![FieldId(0)],
+///         reverse: false,
+///         include_meta: false,
+///     },
+///     PlanNode::Scan { .. }
+/// ));
+/// assert!(matches!(Expr::Column(0), Expr::Column(0)));
+/// ```
+pub mod prelude {
+    pub use crate::*;
+}

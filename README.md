@@ -29,11 +29,7 @@ Run a filtered query against a worker's `Workspace`:
 
 ```rust
 use std::sync::Arc;
-use sagax::{
-    BinaryOp, CacheConfig, CollectionId, CollectionSchema, DataType, Expr, FieldEncoding,
-    FieldId, FieldSchema, LayoutEncoding, LayoutField, LayoutId, LayoutRegistry, LayoutSpec,
-    MemoryCatalog, MemoryRowSink, ParamValue, PlanNode, SagaxEngine, StandardDialect,
-};
+use sagax::prelude::*;
 
 let mut catalog = MemoryCatalog::new(1);
 catalog.insert_collection(CollectionSchema {

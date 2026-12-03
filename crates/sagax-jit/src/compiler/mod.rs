@@ -115,9 +115,14 @@ impl JitCompiler {
             flag_builder
                 .set("enable_verifier", verifier)
                 .map_err(|e| SagaxError::JitRejected(e.to_string()))?;
+            // Emit strictly position-independent baseline-ISA machine code so compiled
+            // binaries run cleanly anywhere at any ASLR/virtual address on the architecture.
+            flag_builder
+                .set("is_pic", "true")
+                .map_err(|e| SagaxError::JitRejected(e.to_string()))?;
             let flags = settings::Flags::new(flag_builder);
-            let isa_builder =
-                cranelift_native::builder().map_err(|e| SagaxError::Unsupported(e.to_owned()))?;
+            let isa_builder = cranelift_native::builder_with_options(false)
+                .map_err(|e| SagaxError::Unsupported(e.to_owned()))?;
             let isa = isa_builder
                 .finish(flags.clone())
                 .map_err(|e| SagaxError::JitRejected(e.to_string()))?;

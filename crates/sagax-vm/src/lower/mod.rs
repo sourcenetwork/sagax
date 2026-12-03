@@ -8,7 +8,23 @@ mod expr;
 use expr::{lower_expr, stage_scan_predicates};
 
 use sagax_core::{AggregateKind, BYTECODE_VERSION, Catalog, DataType, Dialect, Result, SagaxError};
-use sagax_plan::{JoinKind, PlanNode, PlanSpec, SinkMode, SortKeySpec, TypeChecker, UnnestMode};
+use sagax_plan::{
+    BinaryOp, Expr, JoinKind, PlanNode, PlanSpec, SinkMode, SortKeySpec, TypeChecker, UnnestMode,
+};
+
+fn flatten_and_conjuncts<'b>(expr: &'b Expr, out: &mut Vec<&'b Expr>) {
+    match expr {
+        Expr::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => {
+            flatten_and_conjuncts(left, out);
+            flatten_and_conjuncts(right, out);
+        }
+        other => out.push(other),
+    }
+}
 
 use crate::bytecode::{
     BytecodeAgg, BytecodeProgram, BytecodeSortKey, PipelineCode, PipelineSink, PipelineSource,
@@ -262,19 +278,59 @@ impl<'a> LowerCtx<'a> {
             }),
             PlanNode::Filter { input, predicates } => {
                 let mut open = self.lower_open(input)?;
-                let mut lowered = Vec::with_capacity(predicates.len());
+                let mut flat = Vec::with_capacity(predicates.len());
                 for p in predicates {
+                    flatten_and_conjuncts(p, &mut flat);
+                }
+                let mut lowered = Vec::with_capacity(flat.len());
+                for p in flat {
                     lowered.push(lower_expr(p, &open.schema, self.params, self.dialect)?);
                 }
-                let op_index = self.next_op();
-                open.stages.push(StageOp::Filter {
-                    op_index,
-                    predicates: lowered,
-                });
+                if let Some(StageOp::Filter {
+                    predicates: prev, ..
+                }) = open.stages.last_mut()
+                {
+                    prev.extend(lowered);
+                } else {
+                    let op_index = self.next_op();
+                    open.stages.push(StageOp::Filter {
+                        op_index,
+                        predicates: lowered,
+                    });
+                }
                 Ok(open)
             }
             PlanNode::Project { input, exprs } => {
                 let mut open = self.lower_open(input)?;
+                let is_identity = exprs.len() == open.schema.len()
+                    && exprs
+                        .iter()
+                        .enumerate()
+                        .all(|(i, e)| matches!(e, Expr::Column(c) if usize::from(*c) == i));
+                if is_identity {
+                    return Ok(open);
+                }
+                if let Some(StageOp::Project {
+                    exprs: prev_exprs, ..
+                }) = open.stages.last_mut()
+                    && exprs
+                        .iter()
+                        .all(|e| matches!(e, Expr::Column(c) if usize::from(*c) < prev_exprs.len()))
+                {
+                    let mut fused = Vec::with_capacity(exprs.len());
+                    let mut next_schema = Vec::with_capacity(exprs.len());
+                    for e in exprs {
+                        let Expr::Column(c) = e else {
+                            unreachable!();
+                        };
+                        let picked = prev_exprs[usize::from(*c)].clone();
+                        next_schema.push(picked.result_type.clone());
+                        fused.push(picked);
+                    }
+                    *prev_exprs = fused;
+                    open.schema = next_schema;
+                    return Ok(open);
+                }
                 let mut lowered = Vec::with_capacity(exprs.len());
                 let mut next_schema = Vec::with_capacity(exprs.len());
                 for e in exprs {

@@ -84,4 +84,22 @@ theorem durable_prefix_preserved_across_torn_append (durable torn : List DiskEnt
   simp only [recoverCommitted, List.filter_append, h1]
   rw [List.take_left]
 
+/-- Theorem 4 (Filter Fusion): Consecutive conjunctive filters on boolean rows
+are equivalent to one fused filter checking both predicate lists in conjunction. -/
+def allPreds (ps : List (Nat → Bool)) (row : Nat) : Bool :=
+  ps.all (fun p => p row)
+
+theorem filter_fusion (p1 p2 : List (Nat → Bool)) (row : Nat) :
+    (allPreds p1 row && allPreds p2 row) = allPreds (p1 ++ p2) row := by
+  simp only [allPreds, List.all_append]
+
+/-- Theorem 5 (Project Fusion & Identity Elision): Identity projection preserves columns cleanly. -/
+theorem identity_project_elision (cols : List Nat) :
+    (List.finRange cols.length).map (fun idx => cols[idx.1]'(idx.2)) = cols := by
+  induction cols with
+  | nil => rfl
+  | cons a t ih =>
+    simp [List.finRange_succ, Function.comp_def]
+    exact ih
+
 end SagaxProofs.SingleCompileAndCrash

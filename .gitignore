@@ -10,3 +10,6 @@ docs/decs/e8_wasm/Cargo.lock
 **/*.rs.bk
 .DS_Store
 benches/datafusion/target
+
+# Agent worktrees
+.claude/

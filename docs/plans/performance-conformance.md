@@ -1,0 +1,91 @@
+# Plan: performance by conformance to the master plan
+
+Parent: [sagax.md](sagax.md). Evidence: [performance-conformance-audit.md](performance-conformance-audit.md).
+Decisions taken while running it: [../decs/performance-conformance_DECS.md](../decs/performance-conformance_DECS.md).
+
+## Problem
+
+The first like-for-like runs against a columnar engine (`benches/datafusion`, provisional, 1M and
+10M rows) show sagax 3x to 50x behind at one thread on five analytical queries. A warm filter run
+allocates per chunk. The audit of 2026-12-03 read sections 2.3, 2.4, 2.5, 2.9, 2.12 and 5 of the
+master plan against the code and found that every large per-row or per-chunk cost sits where the
+code does something other than what the plan specifies. No magnitude in the audit is measured.
+
+The operator's direction (2026-12-03): fix all of it in the crates; zero copy and zero allocation
+on every hot path; sagax defines no threading; never diverge from the master plan; the comparison
+stays a pure like-for-like on analytical queries at 100M rows; DefraDB stays the primary consumer
+and its row-page path must gain, never regress; no Arrow crate anywhere outside
+`benches/datafusion`.
+
+## Approach
+
+Make the code do what the plan already says. Nothing here adds a mechanism the plan rejects. Each
+phase names the plan text it restores, ships with tests that fail before it, and reports
+before-and-after numbers from `benches` (in-repo) and `benches/datafusion` (comparison), plus
+allocation counts. A phase is done when the gate, the property suites and the comparison crate's
+tests are green and the numbers are recorded in the status table.
+
+Two structures carry most phases and are designed first:
+
+- Borrowed columns: a lent column batch is read in place (2.3). The interpreter's primitives take
+  slices and a selection, so a chunk can point at the host's buffers for the length of one
+  `resume`.
+- The kept-row store: rows an operator keeps across pages are copies of the kept columns in pages
+  addressed by page number and offset (2.3 copy table, 2.12 group table), charged to the ledger in
+  blocks (2.9). Sort, top-k, join build, group members, rows pending after a yield and blocking
+  output all use it. Output leaves as chunks of at most 1,024 rows of views (2.3, 2.12).
+
+## Phases
+
+| # | Phase | Plan text restored | Spec |
+|---|---|---|---|
+| 0 | Correctness defects from the audit (rows lost mid-batch, partial `emit_chunk`, one hash function per table, native fixed decode, swallowed spill errors, panics) | 2.4, 2.5 "both tiers are the same function" | brief only |
+| 1 | Scan and filter path: lent columns and validity read in place; pooled chunks; no second copy of survivors; arguments borrowed; registers and parameter tables per run, not per chunk; scan bounds once per scan; continuation inside a page without copying its rest | 2.3 columns, copy table; 2.4 | [perf/1-scan-path.md](perf/1-scan-path.md) |
+| 2 | Kept-row store and output: blocking results and pending rows as kept columns; output as chunks of views; row budget honoured without falling back to owned rows | 2.3 copy table "rows kept", "output"; 5 | [perf/2-kept-rows-and-output.md](perf/2-kept-rows-and-output.md) |
+| 3 | Sort and top-k on the store: one byte-string key per row from the dialect encoder, prefix for long strings, std sort over keys, bounded heap for top-k, budgeted finish | 2.12 keys, hashing and sorting; 2.4 long internal work | same file as 2 |
+| 4 | Join: rows stored together, slot directory with one-byte tag, one hash primitive per column, vectorized probe, packed chunks before the probe, output in chunks | 2.12 | [perf/4-join-and-group.md](perf/4-join-and-group.md) |
+| 5 | Group: open addressing with the hash beside the slot, keys and accumulators in pages, vectorized update for every key shape, arrival order | 2.12 | same file as 4 |
+| 6 | Primitives: selection-aware compare and arithmetic on every CPU tier; string equality, prefix, LIKE and IN over views; fused shapes; bitmap or selection chosen from the previous chunk | 2.12 primitives, vectors | [perf/6-primitives.md](perf/6-primitives.md) |
+| 7 | Row decode: one walk per stage, stop when the wanted fields are found, long values stay in the page (DFV1, tagged, fixed, key tuple) | 2.3 rows | [perf/7-row-decode.md](perf/7-row-decode.md) |
+| 8 | Native tier: a kernel class is compiled only where it is measured faster, per input form; generated code calls the shared primitives; compile policy from running averages; calls count | 2.5, 2.12 compiling, Phase 5 gate | [perf/8-native-tier.md](perf/8-native-tier.md) |
+| 9 | Ledger: grants in blocks per run from the `Workspace`, charged before the allocation, nothing shared written per row | 2.9, 5 | folded into 2 |
+
+Order of implementation: 0, 1, 2, 3, 7, 6, 4, 5, 8. Phase 7 moves up because row decode is the
+first cost on DefraDB's path. Phases touch the same driver files, so they are implemented one after
+another; specs are written ahead.
+
+## Status
+
+| # | State | Commit | Numbers |
+|---|---|---|---|
+| 0 | in progress | | |
+| 1 | spec in progress | | |
+| 2 | spec in progress | | |
+| 3 | spec in progress | | |
+| 4 | not started | | |
+| 5 | not started | | |
+| 6 | spec in progress | | |
+| 7 | spec in progress | | |
+| 8 | not started | | |
+
+Baseline (comparison crate, 100M rows): not measured yet.
+
+## Needs the operator: the plan neither specifies nor rejects these
+
+Not implemented until decided. Each is listed with its closest plan text in the audit, list 3.
+
+- Promotion of Int64 to Float64 inside a primitive (mixed-type compare and arithmetic).
+- An API to combine per-worker partial aggregates or sorted runs when the host runs one plan on
+  several workers. The host owns the threads either way; today the comparison crate does the
+  combine in harness code.
+- Late materialization, a runtime filter from join build to probe-side scan, partitioned or radix
+  join and aggregate.
+
+Treated as specified, so in scope: a division and remainder primitive (2.12 "arithmetic"),
+string and IN primitives (2.12 "one primitive per part"), a kernel gate per input form (Phase 5
+gate), ledger grants in blocks (2.9).
+
+## Deferred, named by the master plan
+
+Prefetch probing, racing primitive versions against a timer, execution on dictionary or
+run-length columns, sorted `NeedKeys` requests.

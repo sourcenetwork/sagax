@@ -501,6 +501,20 @@ impl BoundedTopK {
         }
     }
 
+    /// Return `true` if a row with `(sort_key, tie_key)` would be admitted into this bounded heap.
+    #[inline]
+    pub fn would_accept(&self, sort_key: &[u8], tie_key: &[u8]) -> bool {
+        if self.cap == 0 {
+            return false;
+        }
+        if self.heap.len() < self.cap {
+            return true;
+        }
+        self.heap.peek().is_some_and(|worst| {
+            (sort_key, tie_key) < (worst.sort_key.as_slice(), worst.tie_key.as_slice())
+        })
+    }
+
     /// Peak reserved bytes charged to [`Ledger`].
     pub fn peak_held_bytes(&self) -> usize {
         self.peak_held_bytes

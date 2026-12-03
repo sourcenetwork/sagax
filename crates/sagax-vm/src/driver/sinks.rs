@@ -2,7 +2,7 @@
 
 use sagax_core::{DataType, Dialect, NullOrder, Result, SagaxError, ScalarValue, SortDir};
 use sagax_data::vector::ColumnData;
-use sagax_data::{ChunkArena, DataChunk, SelectionVector};
+use sagax_data::{ChunkArena, ColumnVector, DataChunk, SelectionVector};
 use sagax_plan::{JoinKind, UnnestMode};
 use sagax_simd::SimdTable;
 
@@ -80,19 +80,27 @@ impl PipelineDriver {
                         false,
                     )?);
                 }
-                let rows = chunk_to_rows(chunk);
                 let Some(BlockingSinkState::TopK(topk, specs)) = &mut self.active_sink else {
                     return Err(SagaxError::Execution("missing TopK state".to_owned()));
                 };
                 let mut key_buf = Vec::new();
                 let mut tie_buf = Vec::new();
-                for (pos, row) in rows.into_iter().enumerate() {
+                let mut kvals = Vec::with_capacity(key_cols.len());
+                for pos in 0..chunk.selection.len() {
                     let phys = chunk.selection.get(pos) as usize;
-                    let kvals: Vec<ScalarValue> = key_cols
-                        .iter()
-                        .map(|kv| unsafe { kv.get_scalar(phys) })
-                        .collect();
+                    kvals.clear();
+                    for kv in &key_cols {
+                        kvals.push(unsafe { kv.get_scalar(phys) });
+                    }
                     encode_prefixed_sort_key(&kvals, specs, 24, &mut key_buf, &mut tie_buf);
+                    if !topk.would_accept(&key_buf, &tie_buf) {
+                        continue;
+                    }
+                    let row: Vec<ScalarValue> = chunk
+                        .columns
+                        .iter()
+                        .map(|c| unsafe { c.get_scalar(phys) })
+                        .collect();
                     topk.push_full(key_buf.clone(), tie_buf.clone(), row)?;
                 }
                 Ok(())
@@ -150,13 +158,68 @@ impl PipelineDriver {
                         .transpose()?;
                     acols.push((expr_col, filt_col));
                 }
+                let Some(BlockingSinkState::Aggregate(agg_state)) = &mut self.active_sink else {
+                    return Err(SagaxError::Execution("missing Aggregate state".to_owned()));
+                };
+
+                if gcols.is_empty() && !keep_group_members {
+                    return agg_state.push_ungrouped_chunk(chunk, &acols, &*self.dialect);
+                }
+
+                if gcols.len() == 1 && !keep_group_members {
+                    let mut agg_inputs = Vec::with_capacity(acols.len());
+                    let gcol = &gcols[0];
+                    if let ColumnData::String(views) = &gcol.data {
+                        for pos in 0..chunk.selection.len() {
+                            let phys = chunk.selection.get(pos) as usize;
+                            fill_agg_inputs(&acols, phys, &mut agg_inputs);
+                            let key = if gcol.validity.is_valid(phys) {
+                                let bytes = unsafe { views[phys].as_bytes() };
+                                Some(core::str::from_utf8(bytes).map_err(|_| {
+                                    SagaxError::Execution("invalid UTF-8 group key".to_owned())
+                                })?)
+                            } else {
+                                None
+                            };
+                            agg_state.push_str_key_fast(key, &agg_inputs, &*self.dialect)?;
+                        }
+                        return Ok(());
+                    }
+                    if let ColumnData::Int64(vals) | ColumnData::Timestamp(vals) = &gcol.data {
+                        let is_ts = matches!(&gcol.data, ColumnData::Timestamp(_));
+                        let mut pre_hashes: Vec<u64> = Vec::new();
+                        let used_native_hash = !is_ts
+                            && chunk.selection.is_flat()
+                            && gcol.validity.is_all_valid()
+                            && ExternalHashGroupBy::hash_i64_batch(
+                                &vals[..chunk.row_count],
+                                &self.scratch.state.native,
+                                &mut pre_hashes,
+                            );
+                        for pos in 0..chunk.selection.len() {
+                            let phys = chunk.selection.get(pos) as usize;
+                            fill_agg_inputs(&acols, phys, &mut agg_inputs);
+                            let (key, ph) = if gcol.validity.is_valid(phys) {
+                                (Some(vals[phys]), used_native_hash.then(|| pre_hashes[phys]))
+                            } else {
+                                (None, None)
+                            };
+                            agg_state.push_i64_key_fast(
+                                key,
+                                is_ts,
+                                ph,
+                                &agg_inputs,
+                                &*self.dialect,
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                }
+
                 let full_rows = if keep_group_members {
                     Some(chunk_to_rows(chunk))
                 } else {
                     None
-                };
-                let Some(BlockingSinkState::Aggregate(agg_state)) = &mut self.active_sink else {
-                    return Err(SagaxError::Execution("missing Aggregate state".to_owned()));
                 };
 
                 // Optional NativeHooks::key_hash fast path for single `Int64`/`Timestamp` group key.
@@ -174,25 +237,14 @@ impl PipelineDriver {
                     );
                 }
 
+                let mut agg_inputs = Vec::with_capacity(acols.len());
                 for pos in 0..chunk.selection.len() {
                     let phys = chunk.selection.get(pos) as usize;
                     let key: Vec<ScalarValue> = gcols
                         .iter()
                         .map(|gc| unsafe { gc.get_scalar(phys) })
                         .collect();
-                    let mut agg_inputs = Vec::with_capacity(acols.len());
-                    for (expr_c, filt_c) in &acols {
-                        let pass = filt_c.as_ref().is_none_or(|fc| {
-                            matches!(unsafe { fc.get_scalar(phys) }, ScalarValue::Bool(true))
-                        });
-                        if !pass {
-                            agg_inputs.push(None);
-                        } else if let Some(ec) = expr_c {
-                            agg_inputs.push(Some(unsafe { ec.get_scalar(phys) }));
-                        } else {
-                            agg_inputs.push(Some(ScalarValue::Int64(1)));
-                        }
-                    }
+                    fill_agg_inputs(&acols, phys, &mut agg_inputs);
                     let fr = full_rows.as_ref().map(|r| r[pos].clone());
                     if used_native_hash {
                         agg_state.push_with_hash(
@@ -576,5 +628,25 @@ pub(super) fn collect_leaves(j: &sagax_core::JsonValue, out: &mut Vec<sagax_core
             }
         }
         leaf => out.push(leaf.clone()),
+    }
+}
+
+fn fill_agg_inputs(
+    acols: &[(Option<ColumnVector>, Option<ColumnVector>)],
+    phys: usize,
+    out: &mut Vec<Option<ScalarValue>>,
+) {
+    out.clear();
+    for (expr_c, filt_c) in acols {
+        let pass = filt_c
+            .as_ref()
+            .is_none_or(|fc| matches!(unsafe { fc.get_scalar(phys) }, ScalarValue::Bool(true)));
+        if !pass {
+            out.push(None);
+        } else if let Some(ec) = expr_c {
+            out.push(Some(unsafe { ec.get_scalar(phys) }));
+        } else {
+            out.push(Some(ScalarValue::Int64(1)));
+        }
     }
 }

@@ -17,34 +17,34 @@ const NUM_PARTITIONS: usize = 16;
 const SPILL_READ_CHUNK: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug)]
-struct RowAddr {
+pub(super) struct RowAddr {
     page_idx: u32,
     row_idx: u32,
 }
 
 #[derive(Clone, Debug)]
-struct GroupSlot {
-    hash: u64,
-    key: HashableKey,
-    accs: Vec<Accumulator>,
-    member_addrs: Vec<RowAddr>,
+pub(super) struct GroupSlot {
+    pub(super) hash: u64,
+    pub(super) key: HashableKey,
+    pub(super) accs: Vec<Accumulator>,
+    pub(super) member_addrs: Vec<RowAddr>,
 }
 
 /// External open-addressed hash aggregation storing paged group keys and member rows.
 pub struct ExternalHashGroupBy {
-    agg_kinds: Vec<AggregateKind>,
-    keep_members: bool,
+    pub(super) agg_kinds: Vec<AggregateKind>,
+    pub(super) keep_members: bool,
     is_ungrouped: bool,
-    ledger: Arc<dyn Ledger>,
+    pub(super) ledger: Arc<dyn Ledger>,
     spill: Arc<dyn SpillStore>,
-    held_bytes: usize,
-    peak_held_bytes: usize,
+    pub(super) held_bytes: usize,
+    pub(super) peak_held_bytes: usize,
     spill_bytes: u64,
     soft_budget: usize,
-    slots: Vec<Option<usize>>,
-    groups: Vec<GroupSlot>,
+    pub(super) slots: Vec<Option<usize>>,
+    pub(super) groups: Vec<GroupSlot>,
     pages: Vec<Vec<Vec<ScalarValue>>>,
-    partition_mode: bool,
+    pub(super) partition_mode: bool,
     partition_spills: Vec<Option<SpillHandle>>,
 }
 
@@ -113,7 +113,7 @@ impl ExternalHashGroupBy {
         core::hash::Hasher::finish(&h)
     }
 
-    fn reserve(&mut self, bytes: usize) -> Result<bool> {
+    pub(super) fn reserve(&mut self, bytes: usize) -> Result<bool> {
         if bytes == 0 {
             return Ok(true);
         }
@@ -134,7 +134,7 @@ impl ExternalHashGroupBy {
         }
     }
 
-    fn try_rehash(&mut self, new_cap: usize) -> Result<bool> {
+    pub(super) fn try_rehash(&mut self, new_cap: usize) -> Result<bool> {
         let old_bytes = self.slots.len() * core::mem::size_of::<Option<usize>>();
         let new_bytes = new_cap * core::mem::size_of::<Option<usize>>();
         let extra = new_bytes.saturating_sub(old_bytes);
@@ -282,7 +282,7 @@ impl ExternalHashGroupBy {
         Ok(h)
     }
 
-    fn spill_raw_record(
+    pub(super) fn spill_raw_record(
         &mut self,
         hash: u64,
         hk: &HashableKey,
@@ -347,7 +347,7 @@ impl ExternalHashGroupBy {
         Ok(())
     }
 
-    fn spill_all_groups(&mut self) -> Result<()> {
+    pub(super) fn spill_all_groups(&mut self) -> Result<()> {
         self.partition_mode = true;
         let groups = core::mem::take(&mut self.groups);
         let pages = core::mem::take(&mut self.pages);

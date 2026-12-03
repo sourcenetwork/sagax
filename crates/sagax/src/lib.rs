@@ -33,10 +33,10 @@ pub use sagax_core::{
     SortDir, SourceId, SpillHandle, SpillStore, StandardDialect, UnlimitedLedger, std_func,
 };
 pub use sagax_data::{
-    ChunkArena, ColumnBatch, ColumnBufferRef, ColumnVector, DEFAULT_CHUNK_CAP, DataChunk,
-    FallbackDecoder, FieldEncoding, LayoutDecoder, LayoutEncoder, LayoutEncoding, LayoutField,
-    LayoutId, LayoutRegistry, LayoutSpec, RowEntry, RowPage, SelectionMode, SelectionVector,
-    SortKeyEncoder, StringView, TaggedPartHeader, ValidityBitmap,
+    ChunkArena, ColumnBatch, ColumnBufferRef, ColumnData, ColumnVector, DEFAULT_CHUNK_CAP,
+    DataChunk, FallbackDecoder, FieldEncoding, LayoutDecoder, LayoutEncoder, LayoutEncoding,
+    LayoutField, LayoutId, LayoutRegistry, LayoutSpec, RowEntry, RowPage, SelectionMode,
+    SelectionVector, SortKeyEncoder, StringView, TaggedPartHeader, ValidityBitmap,
 };
 pub use sagax_jit as jit;
 pub use sagax_jit::{

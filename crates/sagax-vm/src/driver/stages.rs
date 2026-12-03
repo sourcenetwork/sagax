@@ -2,7 +2,7 @@
 
 use sagax_core::{DataType, Result, SagaxError, ScalarValue};
 use sagax_data::{ChunkArena, DataChunk};
-use sagax_plan::{JoinKind, UnnestMode, tokenize_text};
+use sagax_plan::{JoinKind, SinkMode, UnnestMode, tokenize_text};
 
 use super::sinks::{
     chunk_to_rows, chunk_to_rows_range, collect_leaves, eval_hash_join_over_table, rows_to_chunk,
@@ -406,6 +406,17 @@ impl PipelineDriver {
                     |t| matches!(t, DataType::List(inner) if matches!(**inner, DataType::Tuple(_))),
                 );
             let active_len = chunk.selection.len();
+            if !is_nested
+                && mode == SinkMode::Rows
+                && active_len <= *budget_left
+                && let Some(emitted) = sink.emit_chunk(&chunk)?
+            {
+                *budget_left -= emitted;
+                self.scratch.state.stats.total_rows_out += emitted as u64;
+                self.scratch.chunk = chunk;
+                self.scratch.chunk.reset();
+                return Ok(None);
+            }
             for pos in 0..active_len {
                 if *budget_left == 0 {
                     let pending_rows = chunk_to_rows_range(&chunk, pos);

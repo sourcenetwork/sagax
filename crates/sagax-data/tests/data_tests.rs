@@ -299,3 +299,175 @@ fn sort_key_encoder_preserves_total_order() {
     SortKeyEncoder::encode_one(&s2, SortDir::Desc, NullOrder::NullsLast, &mut k2);
     assert!(k2 < k1);
 }
+
+#[test]
+fn defra_dfv1_roundtrip_staged_and_fallback() {
+    let names = vec![
+        "name".to_owned(),
+        "age".to_owned(),
+        "score".to_owned(),
+        "active".to_owned(),
+        "bio".to_owned(),
+        "note".to_owned(),
+    ];
+    let spec = LayoutSpec {
+        id: LayoutId::CollectionValue(CollectionId(2)),
+        encoding: LayoutEncoding::DefraDfv1(names),
+        fields: vec![
+            LayoutField {
+                field_id: FieldId(0),
+                wire_tag: 1,
+                data_type: DataType::String,
+                encoding: FieldEncoding::DefraCborScalar,
+            },
+            LayoutField {
+                field_id: FieldId(1),
+                wire_tag: 2,
+                data_type: DataType::Int64,
+                encoding: FieldEncoding::DefraCborScalar,
+            },
+            LayoutField {
+                field_id: FieldId(2),
+                wire_tag: 3,
+                data_type: DataType::Float64,
+                encoding: FieldEncoding::DefraCborScalar,
+            },
+            LayoutField {
+                field_id: FieldId(3),
+                wire_tag: 4,
+                data_type: DataType::Bool,
+                encoding: FieldEncoding::DefraCborScalar,
+            },
+            LayoutField {
+                field_id: FieldId(4),
+                wire_tag: 5,
+                data_type: DataType::String,
+                encoding: FieldEncoding::DefraCborScalar,
+            },
+            LayoutField {
+                field_id: FieldId(5),
+                wire_tag: 6,
+                data_type: DataType::Int64,
+                encoding: FieldEncoding::DefraCborScalar,
+            },
+        ],
+    };
+
+    let rows_vals = [
+        vec![
+            ScalarValue::String("Alice".to_owned()),
+            ScalarValue::Int64(-42),
+            ScalarValue::Float64(3.5),
+            ScalarValue::Bool(true),
+            ScalarValue::String("a long biography exceeding twelve inline bytes".to_owned()),
+            ScalarValue::Null,
+        ],
+        vec![
+            ScalarValue::String("Bob".to_owned()),
+            ScalarValue::Int64(100_000),
+            ScalarValue::Float64(-1.25),
+            ScalarValue::Bool(false),
+            ScalarValue::String("short".to_owned()),
+            ScalarValue::Int64(99),
+        ],
+    ];
+    let mut encoded = Vec::new();
+    for vals in &rows_vals {
+        let mut buf = Vec::new();
+        LayoutEncoder::encode_row(&spec, vals, &mut buf).unwrap();
+        encoded.push(buf);
+    }
+    let entries: Vec<RowEntry<'_>> = encoded
+        .iter()
+        .enumerate()
+        .map(|(i, buf)| RowEntry {
+            key: &[],
+            value: buf.as_slice(),
+            doc_id: None,
+            deleted: false,
+            version: i as u64,
+        })
+        .collect();
+
+    // Staged decode: predicate checks [age, active]; survivor [0] decodes [name, bio, note]
+    let pred_wanted = [FieldId(1), FieldId(3)];
+    let mut pred_chunk =
+        sagax_data::layout::empty_chunk_for_fields(&spec, &pred_wanted, 4).unwrap();
+    LayoutDecoder::decode_stage(
+        &spec,
+        &entries,
+        &pred_wanted,
+        None,
+        &mut pred_chunk.columns,
+        &mut pred_chunk.arena,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        unsafe { pred_chunk.columns[0].get_scalar(0) },
+        ScalarValue::Int64(-42)
+    );
+    assert_eq!(
+        unsafe { pred_chunk.columns[0].get_scalar(1) },
+        ScalarValue::Int64(100_000)
+    );
+    assert_eq!(
+        unsafe { pred_chunk.columns[1].get_scalar(0) },
+        ScalarValue::Bool(true)
+    );
+
+    let mut sel = sagax_data::SelectionVector::new_flat(1);
+    sel.set_indices(&[0]);
+    let out_wanted = [FieldId(0), FieldId(2), FieldId(4), FieldId(5)];
+    let mut out_chunk = sagax_data::layout::empty_chunk_for_fields(&spec, &out_wanted, 4).unwrap();
+    LayoutDecoder::decode_stage(
+        &spec,
+        &entries,
+        &out_wanted,
+        Some(&sel),
+        &mut out_chunk.columns,
+        &mut out_chunk.arena,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        unsafe { out_chunk.columns[0].get_scalar(0) },
+        ScalarValue::String("Alice".to_owned())
+    );
+    assert_eq!(
+        unsafe { out_chunk.columns[1].get_scalar(0) },
+        ScalarValue::Float64(3.5)
+    );
+    assert_eq!(
+        unsafe { out_chunk.columns[2].get_scalar(0) },
+        ScalarValue::String("a long biography exceeding twelve inline bytes".to_owned())
+    );
+    assert_eq!(
+        unsafe { out_chunk.columns[3].get_scalar(0) },
+        ScalarValue::Null
+    );
+
+    // Fallback check when blob is non-DFV01 legacy payload
+    let legacy = [RowEntry {
+        key: &[],
+        value: b"legacy-cbor",
+        doc_id: None,
+        deleted: false,
+        version: 2,
+    }];
+    let mut fb_chunk = sagax_data::layout::empty_chunk_for_fields(&spec, &[FieldId(1)], 2).unwrap();
+    LayoutDecoder::decode_stage(
+        &spec,
+        &legacy,
+        &[FieldId(1)],
+        None,
+        &mut fb_chunk.columns,
+        &mut fb_chunk.arena,
+        Some(&LegacyFallback),
+    )
+    .unwrap();
+    assert_eq!(
+        unsafe { fb_chunk.columns[0].get_scalar(0) },
+        ScalarValue::Int64(777)
+    );
+}

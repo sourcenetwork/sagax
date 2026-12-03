@@ -540,3 +540,236 @@ fn lookup_join_and_unnest_match_reference() {
         vec![vec![ScalarValue::Int64(10)], vec![ScalarValue::Int64(20)]]
     );
 }
+
+#[test]
+fn direct_chunk_sink_topk_and_fast_groupby_paths() {
+    use sagax_data::vector::ColumnData;
+    use sagax_vm::blocking::BoundedTopK;
+    use sagax_vm::{RowSink, SinkStatus};
+
+    struct ChunkCountSink {
+        chunk_calls: usize,
+        rows_out: Vec<i64>,
+    }
+    impl RowSink for ChunkCountSink {
+        fn emit_chunk(&mut self, chunk: &sagax_data::DataChunk) -> Result<Option<usize>> {
+            self.chunk_calls += 1;
+            let ColumnData::Int64(vals) = &chunk.columns[0].data else {
+                return Ok(None);
+            };
+            for pos in 0..chunk.selection.len() {
+                let phys = chunk.selection.get(pos) as usize;
+                self.rows_out.push(vals[phys]);
+            }
+            Ok(Some(chunk.selection.len()))
+        }
+        fn emit_row(&mut self, _row: &[ScalarValue]) -> Result<SinkStatus> {
+            panic!("emit_chunk should bypass emit_row");
+        }
+    }
+
+    let mut topk = BoundedTopK::new(2, 0);
+    assert!(topk.would_accept(&[0, 5], &[]));
+    topk.push(vec![0, 5], vec![ScalarValue::Int64(5)]).unwrap();
+    topk.push(vec![0, 2], vec![ScalarValue::Int64(2)]).unwrap();
+    assert!(!topk.would_accept(&[0, 9], &[]));
+    assert!(topk.would_accept(&[0, 1], &[]));
+    topk.push(vec![0, 1], vec![ScalarValue::Int64(1)]).unwrap();
+    let kept = topk.finish();
+    assert_eq!(
+        kept,
+        vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]]
+    );
+
+    let cat = test_catalog();
+    let dialect = Arc::new(StandardDialect::new());
+    let rows = vec![
+        vec![
+            ScalarValue::String("u1".to_owned()),
+            ScalarValue::Int64(25),
+            ScalarValue::String("eng".to_owned()),
+        ],
+        vec![
+            ScalarValue::String("u2".to_owned()),
+            ScalarValue::Int64(35),
+            ScalarValue::String("eng".to_owned()),
+        ],
+        vec![
+            ScalarValue::String("u3".to_owned()),
+            ScalarValue::Int64(45),
+            ScalarValue::String("sales".to_owned()),
+        ],
+    ];
+    let host = DualHost::new(rows);
+    let mut layouts = LayoutRegistry::new();
+    layouts.register(host.layout.clone());
+    let layouts = Arc::new(layouts);
+
+    let scan_plan = PlanSpec {
+        param_types: vec![],
+        root: PlanNode::Scan {
+            collection: CollectionId(1),
+            projection: vec![FieldId(1)],
+            reverse: false,
+            include_meta: false,
+        },
+    };
+    let prog = Arc::new(PlanLowerer::lower(&scan_plan, &cat, &*dialect).unwrap());
+    let mut driver = PipelineDriver::new(
+        prog,
+        &[],
+        Arc::clone(&dialect) as Arc<dyn sagax_core::Dialect>,
+        Arc::clone(&layouts),
+        None,
+        Arc::new(sagax_core::UnlimitedLedger::new()),
+        Arc::new(MemorySpillStore::new()),
+        SimdTable::detect(sagax_core::SimdTier::Scalar),
+        ExecutionKnobs::default(),
+        NativeHooks::default(),
+        1024 * 1024,
+    )
+    .unwrap();
+    let mut csink = ChunkCountSink {
+        chunk_calls: 0,
+        rows_out: Vec::new(),
+    };
+    let entries: Vec<RowEntry<'_>> = host
+        .encoded_rows
+        .iter()
+        .map(|b| RowEntry {
+            key: &[],
+            value: b.as_slice(),
+            doc_id: None,
+            deleted: false,
+            version: 1,
+        })
+        .collect();
+    assert!(matches!(
+        driver.resume(None, 100, &mut csink).unwrap(),
+        Step::NeedPage(_)
+    ));
+    let step = driver
+        .resume(
+            Some(ResumeInput::Page(RowPage {
+                page_id: 0,
+                entries: &entries,
+            })),
+            100,
+            &mut csink,
+        )
+        .unwrap();
+    assert!(matches!(step, Step::NeedPage(_)));
+    let done = driver
+        .resume(
+            Some(ResumeInput::Page(RowPage {
+                page_id: 1,
+                entries: &[],
+            })),
+            100,
+            &mut csink,
+        )
+        .unwrap();
+    assert!(matches!(done, Step::Done));
+    assert_eq!(csink.chunk_calls, 1);
+    assert_eq!(csink.rows_out, vec![25, 35, 45]);
+
+    let reference = ReferenceEvaluator::new(&*dialect, &host);
+
+    // Ungrouped COUNT/SUM/AVG vectorized fast path vs ReferenceEvaluator
+    let ungrouped_plan = PlanSpec {
+        param_types: vec![],
+        root: PlanNode::Aggregate {
+            input: Box::new(PlanNode::Scan {
+                collection: CollectionId(1),
+                projection: vec![FieldId(1)],
+                reverse: false,
+                include_meta: false,
+            }),
+            group_by: vec![],
+            aggs: vec![
+                AggSpec {
+                    kind: AggregateKind::Count,
+                    expr: None,
+                    filter: None,
+                },
+                AggSpec {
+                    kind: AggregateKind::Sum,
+                    expr: Some(Expr::Column(0)),
+                    filter: None,
+                },
+                AggSpec {
+                    kind: AggregateKind::Avg,
+                    expr: Some(Expr::Column(0)),
+                    filter: None,
+                },
+            ],
+            keep_group_members: false,
+        },
+    };
+    let ref_rows = reference.eval(&ungrouped_plan, &[], None).unwrap();
+    let uprog = Arc::new(PlanLowerer::lower(&ungrouped_plan, &cat, &*dialect).unwrap());
+    let mut udrv = PipelineDriver::new(
+        uprog,
+        &[],
+        Arc::clone(&dialect) as Arc<dyn sagax_core::Dialect>,
+        Arc::clone(&layouts),
+        None,
+        Arc::new(sagax_core::UnlimitedLedger::new()),
+        Arc::new(MemorySpillStore::new()),
+        SimdTable::detect(sagax_core::SimdTier::Avx512),
+        ExecutionKnobs::default(),
+        NativeHooks::default(),
+        1024 * 1024,
+    )
+    .unwrap();
+    let mut usink = MemoryRowSink::new();
+    drive_row_host(&mut udrv, &host, 100, &mut usink).unwrap();
+    assert_eq!(usink.rows, ref_rows);
+
+    // Single UTF-8 GroupBy borrowed-key fast path vs ReferenceEvaluator
+    let grouped_plan = PlanSpec {
+        param_types: vec![],
+        root: PlanNode::Sort {
+            input: Box::new(PlanNode::Aggregate {
+                input: Box::new(PlanNode::Scan {
+                    collection: CollectionId(1),
+                    projection: vec![FieldId(0), FieldId(2)],
+                    reverse: false,
+                    include_meta: false,
+                }),
+                group_by: vec![Expr::Column(1)],
+                aggs: vec![AggSpec {
+                    kind: AggregateKind::Count,
+                    expr: None,
+                    filter: None,
+                }],
+                keep_group_members: false,
+            }),
+            keys: vec![SortKeySpec {
+                expr: Expr::Column(0),
+                dir: SortDir::Asc,
+                nulls: NullOrder::NullsLast,
+            }],
+            prefix_sorted_len: 0,
+        },
+    };
+    let g_ref = reference.eval(&grouped_plan, &[], None).unwrap();
+    let gprog = Arc::new(PlanLowerer::lower(&grouped_plan, &cat, &*dialect).unwrap());
+    let mut gdrv = PipelineDriver::new(
+        gprog,
+        &[],
+        Arc::clone(&dialect) as Arc<dyn sagax_core::Dialect>,
+        Arc::clone(&layouts),
+        None,
+        Arc::new(sagax_core::UnlimitedLedger::new()),
+        Arc::new(MemorySpillStore::new()),
+        SimdTable::detect(sagax_core::SimdTier::Avx512),
+        ExecutionKnobs::default(),
+        NativeHooks::default(),
+        1024 * 1024,
+    )
+    .unwrap();
+    let mut gsink = MemoryRowSink::new();
+    drive_row_host(&mut gdrv, &host, 100, &mut gsink).unwrap();
+    assert_eq!(gsink.rows, g_ref);
+}

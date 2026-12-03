@@ -19,6 +19,13 @@ pub enum SinkStatus {
 
 /// Host output sink receiving produced rows, keys, document ids, or streamed nested lists.
 pub trait RowSink {
+    /// Optional vectorized chunk fast path receiving a filtered/projected batch without boxing
+    /// [`ScalarValue`]s. Return `Ok(Some(rows_emitted))` when handled directly, or `Ok(None)` to
+    /// fall back to [`RowSink::emit_row`].
+    fn emit_chunk(&mut self, _chunk: &sagax_data::DataChunk) -> Result<Option<usize>> {
+        Ok(None)
+    }
+
     /// Emit one output row of [`ScalarValue`]s.
     fn emit_row(&mut self, row: &[ScalarValue]) -> Result<SinkStatus>;
 

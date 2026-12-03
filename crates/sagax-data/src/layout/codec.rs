@@ -2,7 +2,10 @@
 
 use sagax_core::{FieldId, JsonValue, Result, SagaxError, ScalarValue};
 
-use super::{FieldEncoding, LayoutEncoding, LayoutSpec, encoding_tag};
+use super::{
+    FieldEncoding, LayoutEncoding, LayoutSpec, decode_cbor_scalar_into, encode_defra_dfv1,
+    encoding_tag,
+};
 use crate::bitmap::SelectionVector;
 use crate::string_view::StringView;
 use crate::vector::{ColumnData, ColumnVector, DataChunk};
@@ -142,6 +145,9 @@ pub(super) fn read_field_range_from_stream(
             }
             Ok((start, *pos))
         }
+        FieldEncoding::DefraCborScalar => Err(SagaxError::Layout(
+            "DefraCborScalar is only valid inside DefraDfv1".to_owned(),
+        )),
     }
 }
 
@@ -284,6 +290,9 @@ pub(super) fn decode_field_value_raw(
         }
         (FieldEncoding::SelfDescribingScalar, _) => {
             decode_self_describing_scalar(payload, col, arena)?;
+        }
+        (FieldEncoding::DefraCborScalar, _) => {
+            decode_cbor_scalar_into(payload, col, arena)?;
         }
         _ => {
             return Err(SagaxError::Layout(format!(
@@ -645,6 +654,9 @@ impl LayoutEncoder {
                 for (field, val) in spec.fields.iter().zip(values.iter()) {
                     encode_field_payload(field.encoding, val, true, out)?;
                 }
+            }
+            LayoutEncoding::DefraDfv1(names) => {
+                encode_defra_dfv1(spec, names, values, out)?;
             }
         }
         Ok(())

@@ -7,8 +7,10 @@
 //! - [`LayoutEncoding::KeyTuple`]: order-preserving index key byte tuples.
 
 mod codec;
+mod dfv1;
 use codec::*;
 pub use codec::{LayoutEncoder, allocate_vectors_for_fields, empty_chunk_for_fields};
+use dfv1::{decode_cbor_scalar_into, decode_defra_dfv1, encode_defra_dfv1};
 
 use rapidhash::RapidHashMap;
 use sagax_core::{
@@ -59,6 +61,8 @@ pub enum FieldEncoding {
     OpaqueHostStep(HostStepId),
     /// Varint element count followed by self-describing scalar elements (length-framed in streams).
     List,
+    /// DefraDB `DFV\x01` LWW/counter CBOR scalar field payload.
+    DefraCborScalar,
 }
 
 /// Description of one declared field in a [`LayoutSpec`].
@@ -94,6 +98,8 @@ pub enum LayoutEncoding {
     FixedTuple,
     /// Concatenated non-null or tagged index key fields.
     KeyTuple,
+    /// Native DefraDB `DFV\x01` document layout mapping `spec.fields[i]` to `names[i]`.
+    DefraDfv1(Vec<String>),
 }
 
 /// Complete declarative layout specification for one collection value or index key.
@@ -133,6 +139,14 @@ impl LayoutSpec {
             }
             LayoutEncoding::KeyTuple => {
                 h.update(&[2]);
+            }
+            LayoutEncoding::DefraDfv1(names) => {
+                h.update(&[3]);
+                h.update(&(names.len() as u32).to_le_bytes());
+                for n in names {
+                    h.update(&(n.len() as u32).to_le_bytes());
+                    h.update(n.as_bytes());
+                }
             }
         }
         h.update(&(self.fields.len() as u32).to_le_bytes());
@@ -220,6 +234,7 @@ pub(super) fn encoding_tag(enc: FieldEncoding) -> u8 {
         FieldEncoding::FixedFloat32Vec(_) => 11,
         FieldEncoding::OpaqueHostStep(_) => 12,
         FieldEncoding::List => 13,
+        FieldEncoding::DefraCborScalar => 14,
     }
 }
 
@@ -311,6 +326,7 @@ pub struct DecodeScratch {
     wanted_indices: Vec<usize>,
     slices: Vec<Option<(FieldEncoding, usize, usize)>>,
     wanted_matched: Vec<Option<(FieldEncoding, usize, usize)>>,
+    pub(super) dfv1_matched: Vec<Option<(u8, usize, usize)>>,
 }
 
 impl DecodeScratch {
@@ -456,6 +472,9 @@ impl LayoutDecoder {
             }
             LayoutEncoding::FixedTuple => Self::decode_fixed_tuple(spec, raw, dst, arena, scratch),
             LayoutEncoding::KeyTuple => Self::decode_key_tuple(spec, raw, dst, arena, scratch),
+            LayoutEncoding::DefraDfv1(names) => {
+                decode_defra_dfv1(spec, names, raw, dst, arena, scratch)
+            }
         };
         if res.is_err() {
             for col in dst.iter_mut() {

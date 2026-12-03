@@ -20,7 +20,7 @@ pub use layout::{
 };
 pub use sort_key::SortKeyEncoder;
 pub use string_view::{ChunkArena, StringView};
-pub use vector::{ColumnVector, DataChunk};
+pub use vector::{ColumnData, ColumnVector, DataChunk};
 
 /// Default chunk size in rows, keeping working vectors inside L1/L2 CPU cache.
 pub const DEFAULT_CHUNK_CAP: usize = 1024;

@@ -393,6 +393,11 @@ impl FileOps for OsFileOps {
             if rc == 0 {
                 f.sync_all()
                     .map_err(|e| SagaxError::CacheIo(e.to_string()))?;
+                if let Some(parent) = path.parent()
+                    && let Ok(dir) = File::open(parent)
+                {
+                    let _ = dir.sync_all();
+                }
                 return Ok(());
             }
             if rc != libc::EOPNOTSUPP && rc != libc::EINVAL {
@@ -411,6 +416,11 @@ impl FileOps for OsFileOps {
             }
             f.sync_all()
                 .map_err(|e| SagaxError::CacheIo(e.to_string()))?;
+            if let Some(parent) = path.parent()
+                && let Ok(dir) = File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
             Ok(())
         }
 
@@ -421,6 +431,11 @@ impl FileOps for OsFileOps {
                 .map_err(|e| SagaxError::CacheIo(e.to_string()))?;
             f.sync_all()
                 .map_err(|e| SagaxError::CacheIo(e.to_string()))?;
+            if let Some(parent) = path.parent()
+                && let Ok(dir) = File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
             Ok(())
         }
     }

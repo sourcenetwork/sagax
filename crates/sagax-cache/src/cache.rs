@@ -11,39 +11,22 @@ use std::time::Instant;
 
 use kovan_map::HopscotchMap;
 use kovan_queue::array_queue::ArrayQueue;
-use sagax_core::{DataType, JobNotifier, Ledger, Result};
-use sagax_jit::compiler::{NativeFilterTerm, NativeKeyKind, NativeTermKind, TaggedDecodeSpec};
+use sagax_core::{JobNotifier, Ledger, Result};
 use sagax_jit::{
     CompiledKernel, ExecutableMapping, JitCompiler, LoadMode, probe_load_mode_with_reason,
 };
-use sagax_plan::{BinaryOp, PlanKey};
-use sagax_vm::bytecode::{PipelineSink, PipelineSource, StageOp};
-use sagax_vm::{BytecodeProgram, RegInst};
+use sagax_plan::PlanKey;
+use sagax_vm::BytecodeProgram;
 
 use crate::config::CacheConfig;
 use crate::dissemination::{
     PlanArtifact, PlanDisseminationCallback, PlanEventKind, artifact_from_record,
     emit_imported_event, emit_record_event,
 };
+pub use crate::heuristic::{CompileSpec, infer_compile_spec_for_program, infer_multi_filter_terms};
 use crate::record::{LoadedKernel, MappingRelease, PlanRecord, SegmentMapping};
 use crate::sgax_file::{FileOps, OsFileOps};
 use crate::store::{RecoveredRecord, SegmentStore};
-
-/// Compilation hint telling the background compiler which kernel shape to compile.
-#[derive(Clone, Debug)]
-pub enum CompileSpec {
-    /// Compile a multi-part filter kernel (`Int64`, `Float64`, `Bool`, `StringView`).
-    MultiFilter(Vec<NativeFilterTerm>),
-    /// Compile a fixed-width row decode kernel.
-    FixedDecode {
-        /// Number of `i64` fields.
-        num_fields: u16,
-    },
-    /// Compile a `TaggedPartList` varint+fixed-i64 decode kernel.
-    TaggedDecode(TaggedDecodeSpec),
-    /// Compile a multi-column key hash kernel.
-    KeyHash(Vec<NativeKeyKind>),
-}
 
 /// Bounded job unit queued onto the cache's lock-free `ArrayQueue`.
 #[derive(Debug)]
@@ -109,117 +92,6 @@ pub struct CacheMetrics {
     pub avg_compile_ns_by_class: [u64; 3],
     /// Diagnostic reason for resolved [`LoadMode`].
     pub load_mode_reason: &'static str,
-}
-
-/// Extract the first `Filter` stage's operator index and native terms if eligible.
-pub fn infer_multi_filter_terms(program: &BytecodeProgram) -> Option<(u16, Vec<NativeFilterTerm>)> {
-    for pipe in &program.pipelines {
-        let src_schema = pipe.source.schema();
-        for stage in &pipe.stages {
-            if let StageOp::Filter {
-                op_index,
-                predicates,
-            } = stage
-            {
-                if predicates.is_empty() || predicates.len() > 32 {
-                    continue;
-                }
-                let mut terms = Vec::with_capacity(predicates.len());
-                let mut eligible = true;
-                for pred in predicates {
-                    if let [RegInst::FusedColCmpParam { col, op, param, .. }] =
-                        pred.insts.as_slice()
-                        && let Some(kind) = src_schema.get(*col as usize).and_then(dtype_to_term)
-                        && matches!(
-                            op,
-                            BinaryOp::Eq
-                                | BinaryOp::StrictEq
-                                | BinaryOp::Ne
-                                | BinaryOp::StrictNe
-                                | BinaryOp::Lt
-                                | BinaryOp::Le
-                                | BinaryOp::Gt
-                                | BinaryOp::Ge
-                        )
-                    {
-                        terms.push(NativeFilterTerm {
-                            col_idx: *col,
-                            op: *op,
-                            param_idx: *param,
-                            kind,
-                        });
-                    } else {
-                        eligible = false;
-                        break;
-                    }
-                }
-                if eligible && !terms.is_empty() {
-                    return Some((*op_index, terms));
-                }
-            }
-            if !matches!(stage, StageOp::Filter { .. }) {
-                break;
-            }
-        }
-    }
-    None
-}
-
-/// Choose the highest-value [`CompileSpec`] for `program` under the Phase 0 E5 ship policy.
-pub fn infer_compile_spec_for_program(
-    program: &BytecodeProgram,
-    is_avx512: bool,
-    force_jit_multi_filter: bool,
-) -> Option<CompileSpec> {
-    if let Some((_, terms)) = infer_multi_filter_terms(program) {
-        let all_i64 = terms.iter().all(|t| t.kind == NativeTermKind::Int64);
-        let ship_multi_filter = force_jit_multi_filter || !is_avx512 || !all_i64 || terms.len() > 4;
-        if ship_multi_filter {
-            return Some(CompileSpec::MultiFilter(terms));
-        }
-    }
-    for pipe in &program.pipelines {
-        if let PipelineSource::Scan { schema, .. } = &pipe.source
-            && !schema.is_empty()
-            && schema.iter().all(|t| *t == DataType::Int64)
-        {
-            return Some(CompileSpec::FixedDecode {
-                num_fields: schema.len() as u16,
-            });
-        }
-        if let PipelineSink::HashJoinBuild { right_keys, .. } = &pipe.sink
-            && !right_keys.is_empty()
-        {
-            let kinds: Option<Vec<NativeKeyKind>> = right_keys
-                .iter()
-                .map(|e| dtype_to_key(&e.result_type))
-                .collect();
-            if let Some(k) = kinds {
-                return Some(CompileSpec::KeyHash(k));
-            }
-        }
-    }
-    None
-}
-
-fn dtype_to_term(dt: &DataType) -> Option<NativeTermKind> {
-    match dt {
-        DataType::Int64 | DataType::Timestamp => Some(NativeTermKind::Int64),
-        DataType::Float64 => Some(NativeTermKind::Float64),
-        DataType::Bool => Some(NativeTermKind::Bool),
-        DataType::String => Some(NativeTermKind::StringView),
-        _ => None,
-    }
-}
-
-fn dtype_to_key(dt: &DataType) -> Option<NativeKeyKind> {
-    match dt {
-        DataType::Int64 | DataType::Timestamp => Some(NativeKeyKind::Int64),
-        DataType::Float64 => Some(NativeKeyKind::Float64),
-        DataType::Bool => Some(NativeKeyKind::Bool),
-        DataType::String => Some(NativeKeyKind::StringView),
-        _ => None,
-    }
 }
 
 /// Single shared query cache owned by an `Engine`.
@@ -434,6 +306,38 @@ impl QueryCache {
         }
     }
 
+    /// Synchronously coalesce concurrent misses onto one canonical [`PlanRecord`] in `index`
+    /// so every worker thread shares the same `compile_requested` / `native_slot` state immediately.
+    pub fn register_or_get(&self, rec: Arc<PlanRecord>) -> Arc<PlanRecord> {
+        if let Some(existing) = self.index.get(rec.key.as_bytes()) {
+            return existing;
+        }
+        let need = rec.memory_bytes as u64;
+        if need > self.config.max_memory {
+            let _ = self.submit_add(Arc::clone(&rec));
+            return rec;
+        }
+        if self.ledger.try_reserve(rec.memory_bytes).is_err() {
+            let _ = self.submit_add(Arc::clone(&rec));
+            return rec;
+        }
+        match self
+            .index
+            .insert_if_absent(rec.key.clone(), Arc::clone(&rec))
+        {
+            None => {
+                rec.in_index.store(true, Ordering::Release);
+                self.memory_used.fetch_add(need, Ordering::AcqRel);
+                let _ = self.submit_add(Arc::clone(&rec));
+                rec
+            }
+            Some(existing) => {
+                self.ledger.release(rec.memory_bytes);
+                existing
+            }
+        }
+    }
+
     /// Queue a newly lowered record to be inserted into the shared index by a job.
     pub fn submit_add(&self, record: Arc<PlanRecord>) -> bool {
         if self.jobs.push(CacheJob::AddRecord(record)).is_ok() {
@@ -448,6 +352,10 @@ impl QueryCache {
     /// Request native compilation for `record` if no request is already in flight.
     pub fn request_compile(&self, record: Arc<PlanRecord>, spec: CompileSpec) -> bool {
         if self.load_mode == LoadMode::InterpreterOnly {
+            return false;
+        }
+        let record = self.index.get(record.key.as_bytes()).unwrap_or(record);
+        if record.native_slot.load().is_some() {
             return false;
         }
         if !record.try_claim_compile() {
@@ -633,13 +541,21 @@ impl QueryCache {
     }
 
     fn insert_with_memory_bound(&self, rec: Arc<PlanRecord>) {
-        let need = rec.memory_bytes as u64;
+        let already_in_index = rec.in_index.load(Ordering::Acquire);
+        let need = if already_in_index {
+            0
+        } else {
+            rec.memory_bytes as u64
+        };
         if need > self.config.max_memory {
             return;
         }
         while self.memory_used.load(Ordering::Acquire) + need > self.config.max_memory {
             let mut coldest: Option<(PlanKey, u64)> = None;
             for entry in self.index.iter() {
+                if already_in_index && entry.0.as_bytes() == rec.key.as_bytes() {
+                    continue;
+                }
                 let tick = entry.1.last_used_tick.load(Ordering::Relaxed);
                 if coldest.as_ref().is_none_or(|(_, ct)| tick < *ct) {
                     coldest = Some((entry.0.clone(), tick));
@@ -662,7 +578,7 @@ impl QueryCache {
             }
         }
 
-        if self.index.contains_key(rec.key.as_bytes()) {
+        if already_in_index || self.index.contains_key(rec.key.as_bytes()) {
             return;
         }
         if self.ledger.try_reserve(rec.memory_bytes).is_err() {
@@ -787,6 +703,10 @@ impl QueryCache {
         spec: CompileSpec,
         compiler: Option<&JitCompiler>,
     ) {
+        let record = self.index.get(record.key.as_bytes()).unwrap_or(record);
+        if record.native_slot.load().is_some() {
+            return;
+        }
         if let Some(loc_guard) = record.disk_loc.load() {
             let loc = (*loc_guard).clone();
             drop(loc_guard);
@@ -804,6 +724,9 @@ impl QueryCache {
         let Some(comp) = compiler else {
             return;
         };
+        if !record.try_start_compile() {
+            return;
+        }
 
         let t0 = Instant::now();
         let compiled = match &spec {

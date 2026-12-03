@@ -172,6 +172,8 @@ pub struct PlanRecord {
     pub in_index: AtomicBool,
     /// Flag set by the first worker requesting native compilation (or permanently on rejection/I/O error).
     pub compile_requested: AtomicBool,
+    /// Single-flight gate set before invoking the native JIT compiler so a plan compiles at most once.
+    pub compile_started: AtomicBool,
     /// Cumulative number of query executions.
     pub use_count: AtomicU64,
     /// Cumulative number of rows processed in the interpreter.
@@ -203,6 +205,7 @@ impl PlanRecord {
             memory_bytes,
             in_index: AtomicBool::new(false),
             compile_requested: AtomicBool::new(false),
+            compile_started: AtomicBool::new(false),
             use_count: AtomicU64::new(0),
             rows_processed: AtomicU64::new(0),
             interp_cost_ns: AtomicU64::new(0),
@@ -230,5 +233,12 @@ impl PlanRecord {
     /// Release the compile request flag (only when a job queue push dropped the request).
     pub fn release_compile_claim(&self) {
         self.compile_requested.store(false, Ordering::Release);
+    }
+
+    /// Claim the exclusive compile execution slot so only one job ever invokes the JIT compiler.
+    pub fn try_start_compile(&self) -> bool {
+        self.compile_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 }

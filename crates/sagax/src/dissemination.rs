@@ -152,13 +152,9 @@ impl Engine {
             enc_bc.len(),
         ));
 
-        self.inner.cache.submit_add(Arc::clone(&rec));
-        if enqueue_compile
-            && let Some(cspec) = infer_engine_compile_spec(&self.inner, &program)
-            && rec.try_claim_compile()
-            && !self.inner.cache.request_compile(Arc::clone(&rec), cspec)
-        {
-            rec.release_compile_claim();
+        let rec = self.inner.cache.register_or_get(rec);
+        if enqueue_compile && let Some(cspec) = infer_engine_compile_spec(&self.inner, &program) {
+            let _ = self.inner.cache.request_compile(rec, cspec);
         }
         self.inner
             .cache

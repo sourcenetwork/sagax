@@ -33,6 +33,7 @@ Updated: 2026-12-03 (All In-Repo Code, Tests, TLA+ & Lean 4 Proofs Verified & Pu
 - TLC red in [proofs/tla/](proofs/tla/) (invariant violations caught, exit `12`): `PipelineDriver` (`RowSequenceValid`), `CacheFindOrAdd` (`NoDuplicateEntries`), `CacheDiskLifecycle` (`UnmapSafety`), `SpillProtocol` (`LedgerBounded`)
 - Lean 4.36.0 in [proofs/lean/](proofs/lean/) (`lake build`): `Build completed successfully (12 jobs)`, `0` warnings, `0` `sorry`s (`CanonicalPlan`, `LayoutRoundtrip`, `AccumulatorLaws`, `SortKeyOrder`)
 - Code hygiene: max lines per `.rs` in `crates/*/src/` = `998` (`<= 1,000`); `0` `std::sync::{Mutex, RwLock}`, `todo!()`, `unimplemented!()`; `0` em/en-dashes
+- **Step 7 (Hardening + `LD_PRELOAD` Crash Recovery + Single-Compile Dedup + `DFV\x01` + `TopK`/`GroupFast` + PINC)**: Added synchronous `register_or_get` & `compile_started` gate (16-worker concurrent test: `compiles == 1`), Linux `LD_PRELOAD` `power_cut.c` interposer tests (`_exit(137)` on torn writes `1B/17B/256B`, pre/post-`fdatasync`, corrupt unsynced code, mid-segment allocation, 4-round multi-crash recovery), `DFV\x01` zero-copy codec, `RowSink::emit_chunk`, `TopK` early reject, `group_fast`, `proptest` PBT, 3 new Lean 4.36.0 modules (`lake build` 20 jobs, 0 `sorry`), and 6 TLC-checked TLA+ specs (green + red).
 
 ## Out-of-Repo / Environment Boundaries
 

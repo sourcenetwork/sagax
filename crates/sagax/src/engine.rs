@@ -412,7 +412,7 @@ impl Engine {
             prog,
             bc_buf.len(),
         ));
-        self.inner.cache.submit_add(Arc::clone(&rec));
+        let rec = self.inner.cache.register_or_get(rec);
 
         Ok(PreparedPlan {
             engine: Arc::clone(&self.inner),
@@ -456,6 +456,17 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    /// Allocate a standalone worker-local scratch workspace (`!Send + !Sync`) suitable
+    /// for thread-local reuse without an [`Engine`] reference.
+    pub fn new() -> Self {
+        Self {
+            plan_scratch: Vec::with_capacity(1024),
+            key_scratch: Vec::with_capacity(1024),
+            scratch: Some(DriverScratch::default()),
+            _not_send: PhantomData,
+        }
+    }
+
     /// Obtain a [`PlanBuilder`] writing canonical plan bytes directly into this workspace's
     /// scratch buffer, reusing its heap allocation.
     pub fn plan_builder(&mut self, param_types: &[DataType]) -> Result<PlanBuilder<'_>> {
@@ -465,6 +476,12 @@ impl Workspace {
     /// Borrow the most recently built canonical plan bytes.
     pub fn plan_bytes(&self) -> &[u8] {
         &self.plan_scratch
+    }
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

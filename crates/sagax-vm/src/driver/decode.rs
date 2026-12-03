@@ -590,12 +590,10 @@ impl PipelineDriver {
                     return Ok(1);
                 }
 
-                // Native fixed-i64 / tagged-i64 LayoutDecode fast path when available.
+                // Native tagged-i64 LayoutDecode fast path when available. FixedTuple rows carry a presence
+                // bitmap the native kernels do not read, so they stay on the interpreter decoder.
                 let can_native = self.scratch.state.native.layout_decode.is_some()
-                    && matches!(
-                        spec.encoding,
-                        LayoutEncoding::FixedTuple | LayoutEncoding::TaggedPartList(_)
-                    )
+                    && matches!(spec.encoding, LayoutEncoding::TaggedPartList(_))
                     && !projection.is_empty()
                     && schema[..projection.len()]
                         .iter()

@@ -3,7 +3,7 @@
 use sagax_core::DataType;
 use sagax_jit::compiler::{NativeFilterTerm, NativeKeyKind, NativeTermKind, TaggedDecodeSpec};
 use sagax_plan::BinaryOp;
-use sagax_vm::bytecode::{PipelineSink, PipelineSource, StageOp};
+use sagax_vm::bytecode::{PipelineSink, StageOp};
 use sagax_vm::{BytecodeProgram, RegInst};
 
 /// Compilation hint telling the background compiler which kernel shape to compile.
@@ -90,14 +90,9 @@ pub fn infer_compile_spec_for_program(
         }
     }
     for pipe in &program.pipelines {
-        if let PipelineSource::Scan { schema, .. } = &pipe.source
-            && !schema.is_empty()
-            && schema.iter().all(|t| *t == DataType::Int64)
-        {
-            return Some(CompileSpec::FixedDecode {
-                num_fields: schema.len() as u16,
-            });
-        }
+        // No FixedDecode here: that kernel reads bare back-to-back i64 words, which no registered
+        // layout encoding produces (FixedTuple rows start with a presence bitmap), so choosing it
+        // from the plan alone would return wrong values.
         if let PipelineSink::HashJoinBuild { right_keys, .. } = &pipe.sink
             && !right_keys.is_empty()
         {

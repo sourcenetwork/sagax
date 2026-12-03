@@ -9,3 +9,4 @@ docs/decs/e8_wasm/Cargo.lock
 **/*.cwasm
 **/*.rs.bk
 .DS_Store
+benches/datafusion/target

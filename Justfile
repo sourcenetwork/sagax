@@ -78,4 +78,7 @@ pbt:
 bench:
     cargo bench --manifest-path benches/Cargo.toml
 
+bench-datafusion *args:
+    cd benches/datafusion && cargo bench {{args}}
+
 gate: fmt clippy doc test wasm

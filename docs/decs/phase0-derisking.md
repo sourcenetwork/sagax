@@ -145,14 +145,17 @@ Injected `312` fault cases against a live compiled `.sgax` segment file:
 
 ## E7: One-Document (1-Row) Hot Cache Hit Allocations & Latency
 
-### Before Optimization (Baseline `phase0_alloc`)
+### Before vs After Step 3 Optimization (`phase0_alloc`)
 
-| Call | p50 / Avg Latency | Heap Allocations | Allocated Bytes | Root Causes Identified |
+| Call | p50 / Avg Latency | Heap Allocations | Allocated Bytes | Notes |
 |---|---|---|---|---|
-| `PlanBuilder` + `Engine::prepare` (hit) | `171.3 ns` | `1.00 / iter` | `64.0 B` | Double-borrow (`&mut ws` vs `canon.as_bytes()`) forced caller `Vec` copy |
-| Full 1-row hot hit (`prepare + start + resume + drop`) | `2,295.2 ns` | `51.00 / iter` | `2,052.0 B` | `PipelineDriver` vecs (`buffers`, `ops`, `chunks`), `OwnedParams`, `DataChunk`, `ColumnVector` allocated per run instead of reused from `Workspace` |
+| Baseline: `PlanBuilder` + `Engine::prepare` (hit) | `171.3 ns` | `1.00 / iter` | `64.0 B` | Temporary `Vec` copy due to `&mut ws` borrow conflict |
+| Baseline: Full 1-row hit (`prepare + start + resume + drop`) | `2,295.2 ns` | `51.00 / iter` | `2,052.0 B` | Fresh `PipelineDriver`, `DataChunk`, `ColumnVector`, `PageRequest`, `StageOp` clones |
+| Legacy API post-Step 3 (`prepare + start + resume`) | `2,433.7 ns` | `36.00 / iter` | `3,448.0 B` | Backwards-compatible non-recycling API |
+| **After: `ws.plan_builder` + `prepare_workspace` (hit)** | **`134.4 ns`** | **`0.00 / iter`** | **`0.0 B`** | Single-pass scratch plan bytes + wait-free `kovan` lookup |
+| **After: Full 1-row hit (`prepare_workspace + start_in_workspace + resume + recycle_into`)** | **`1,743.8 ns`** | **`0.00 / iter`** | **`0.0 B`** | **`DriverScratch`, pooled chunks/columns, cached `Arc<[FieldId]>` `PageRequest`, zero clones on hot stages** |
 
-**Action for Step 3**: Add `Engine::prepare_workspace(&self, ws: &mut Workspace) -> Result<PreparedPlan>`, add `PlanBuilder::new_with_key_header` (D15), and pool `DriverScratch` inside `Workspace` (`start_in_workspace`) to target **0 heap allocations / 0 bytes** on 1-row hot hits (re-measured after Step 3).
+**Outcome**: Warm 1-row hot hits execute end-to-end with **zero heap allocations (`0 allocs`, `0 B`)** enforced directly by `benches/benches/phase0_alloc.rs`.
 
 ---
 

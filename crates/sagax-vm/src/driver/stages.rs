@@ -23,19 +23,20 @@ impl PipelineDriver {
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
+        let prog = std::sync::Arc::clone(&self.program);
         let pipe_idx = self.scratch.state.pipeline_idx;
-        let stage_len = self.program.pipelines[pipe_idx].stages.len();
+        let stages = &prog.pipelines[pipe_idx].stages;
+        let stage_len = stages.len();
         let mut idx = start_stage;
         while idx < stage_len {
-            let stage = self.program.pipelines[pipe_idx].stages[idx].clone();
-            match stage {
+            match &stages[idx] {
                 StageOp::Filter {
                     op_index,
                     predicates,
                 } => {
                     eval_filter_stage_with_scratch(
-                        op_index,
-                        &predicates,
+                        *op_index,
+                        predicates,
                         &mut chunk,
                         &self.scratch.params,
                         &*self.dialect,
@@ -45,13 +46,18 @@ impl PipelineDriver {
                         &mut self.scratch.param_tables,
                     )?;
                     if chunk.selection.is_empty() {
+                        self.scratch.chunk = chunk;
+                        self.scratch.chunk.reset();
                         return Ok(None);
                     }
                     let density = chunk.active_len() as f64 / chunk.row_count.max(1) as f64;
                     if density < self.scratch.state.knobs.compact_threshold && idx + 1 < stage_len {
-                        let schema: Vec<DataType> =
-                            chunk.columns.iter().map(|c| c.data_type.clone()).collect();
-                        let mut compacted = DataChunk::with_schema(&schema, chunk.active_len());
+                        self.scratch.schema_buf.clear();
+                        self.scratch
+                            .schema_buf
+                            .extend(chunk.columns.iter().map(|c| c.data_type.clone()));
+                        let mut compacted =
+                            DataChunk::with_schema(&self.scratch.schema_buf, chunk.active_len());
                         chunk.compact_into(&mut compacted, true)?;
                         chunk = compacted;
                     }
@@ -78,12 +84,16 @@ impl PipelineDriver {
                     }
 
                     // Fast zero-alloc column forward when an expression is plain `LoadCol(c)`.
-                    let mut moved_from: Vec<bool> = vec![false; chunk.columns.len()];
+                    self.scratch.proj_moved_from.clear();
+                    self.scratch
+                        .proj_moved_from
+                        .resize(chunk.columns.len(), false);
                     for (ci, expr) in exprs.iter().enumerate() {
                         if let [RegInst::LoadCol { dst, col }] = expr.insts.as_slice()
                             && *dst == expr.result_reg
                             && !re_intern
-                            && let Some(used_flag) = moved_from.get_mut(*col as usize)
+                            && let Some(used_flag) =
+                                self.scratch.proj_moved_from.get_mut(*col as usize)
                             && !*used_flag
                         {
                             *used_flag = true;
@@ -108,7 +118,7 @@ impl PipelineDriver {
                     chunk = next;
                     self.scratch
                         .state
-                        .record_op(op_index, rows_in, chunk.active_len());
+                        .record_op(*op_index, rows_in, chunk.active_len());
                 }
                 StageOp::Limit {
                     op_index,
@@ -116,11 +126,11 @@ impl PipelineDriver {
                     offset_param,
                 } => {
                     let rows_in = chunk.active_len();
-                    let limit = match self.scratch.params[limit_param as usize] {
+                    let limit = match self.scratch.params[*limit_param as usize] {
                         ScalarValue::Int64(v) => v,
                         _ => -1,
                     };
-                    let offset = match self.scratch.params[offset_param as usize] {
+                    let offset = match self.scratch.params[*offset_param as usize] {
                         ScalarValue::Int64(v) => v.max(0) as usize,
                         _ => 0,
                     };
@@ -142,11 +152,13 @@ impl PipelineDriver {
                     chunk
                         .selection
                         .set_indices(&self.scratch.filter_scratch.indices);
-                    self.scratch.state.record_op(op_index, rows_in, kept_len);
+                    self.scratch.state.record_op(*op_index, rows_in, kept_len);
                     if limit >= 0 && self.limit_emitted >= limit as usize {
                         self.source_eof = true;
                     }
                     if chunk.selection.is_empty() {
+                        self.scratch.chunk = chunk;
+                        self.scratch.chunk.reset();
                         return Ok(None);
                     }
                 }
@@ -160,19 +172,19 @@ impl PipelineDriver {
                     let rows = chunk_to_rows(&chunk);
                     let keys: Vec<ScalarValue> = rows
                         .iter()
-                        .map(|r| r[left_key_col as usize].clone())
+                        .map(|r| r[*left_key_col as usize].clone())
                         .collect();
                     self.wait = PipeStageWait::WaitingKeysLookup {
                         left_rows: rows,
-                        left_key_col,
-                        kind,
+                        left_key_col: *left_key_col,
+                        kind: *kind,
                         stage_idx: idx,
                     };
                     self.scratch.state.stats.steps_requested += 1;
                     return Ok(Some(Step::NeedKeys(KeysRequest {
-                        collection: right_collection,
+                        collection: *right_collection,
                         keys,
-                        projection: right_projection,
+                        projection: right_projection.clone(),
                     })));
                 }
                 StageOp::HashJoinProbe {
@@ -186,7 +198,7 @@ impl PipelineDriver {
                     let rows_in = chunk.active_len();
                     let mut eval_arena = ChunkArena::default();
                     let mut eval_keys = Vec::with_capacity(left_keys.len());
-                    for lk in &left_keys {
+                    for lk in left_keys {
                         eval_keys.push(eval_expr_chunk_in_arena(
                             lk,
                             &chunk,
@@ -212,13 +224,13 @@ impl PipelineDriver {
                         chunk.columns.iter().map(|c| c.data_type.clone()).collect();
                     let mut combined_schema = left_schema.clone();
                     if matches!(
-                        kind,
+                        *kind,
                         JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
                     ) {
                         combined_schema.extend(right_schema.iter().cloned());
                     }
 
-                    let table = self.join_tables[table_id as usize]
+                    let table = self.join_tables[*table_id as usize]
                         .as_mut()
                         .ok_or_else(|| {
                             SagaxError::Execution("missing HashJoin build table".to_owned())
@@ -227,7 +239,7 @@ impl PipelineDriver {
                         for (key, lrow) in probe_pairs {
                             table.spill_probe_row(key, lrow)?;
                         }
-                        self.scratch.state.record_op(op_index, rows_in, 0);
+                        self.scratch.state.record_op(*op_index, rows_in, 0);
                         return Ok(None);
                     }
 
@@ -235,17 +247,17 @@ impl PipelineDriver {
                         table,
                         &probe_pairs,
                         on_filter.as_ref(),
-                        kind,
+                        *kind,
                         &left_schema,
-                        &right_schema,
+                        right_schema,
                         &self.scratch.params,
                         &*self.dialect,
                         &self.simd,
                     )?;
-                    self.scratch.state.record_probe(op_index, hits, misses);
+                    self.scratch.state.record_probe(*op_index, hits, misses);
                     self.scratch
                         .state
-                        .record_op(op_index, rows_in, out_rows.len());
+                        .record_op(*op_index, rows_in, out_rows.len());
                     chunk = rows_to_chunk(&out_rows, &combined_schema)?;
                     if chunk.selection.is_empty() {
                         return Ok(None);
@@ -259,15 +271,15 @@ impl PipelineDriver {
                     let rows_in = chunk.active_len();
                     let mut schema: Vec<DataType> =
                         chunk.columns.iter().map(|c| c.data_type.clone()).collect();
-                    schema[col_idx as usize] = unnest_col_type(mode, &schema[col_idx as usize]);
+                    schema[*col_idx as usize] = unnest_col_type(*mode, &schema[*col_idx as usize]);
                     let in_rows = chunk_to_rows(&chunk);
                     let mut out_rows = Vec::new();
                     for row in in_rows {
-                        match (mode, &row[col_idx as usize]) {
+                        match (*mode, &row[*col_idx as usize]) {
                             (UnnestMode::List, ScalarValue::List(items)) => {
                                 for item in items {
                                     let mut r = row.clone();
-                                    r[col_idx as usize] = item.clone();
+                                    r[*col_idx as usize] = item.clone();
                                     out_rows.push(r);
                                 }
                             }
@@ -276,14 +288,14 @@ impl PipelineDriver {
                                 collect_leaves(j, &mut leaves);
                                 for leaf in leaves {
                                     let mut r = row.clone();
-                                    r[col_idx as usize] = ScalarValue::Json(leaf);
+                                    r[*col_idx as usize] = ScalarValue::Json(leaf);
                                     out_rows.push(r);
                                 }
                             }
                             (UnnestMode::Tokens, ScalarValue::String(s)) => {
                                 for tok in tokenize_text(s) {
                                     let mut r = row.clone();
-                                    r[col_idx as usize] = ScalarValue::String(tok);
+                                    r[*col_idx as usize] = ScalarValue::String(tok);
                                     out_rows.push(r);
                                 }
                             }
@@ -292,7 +304,7 @@ impl PipelineDriver {
                                     if let ScalarValue::String(s) = item {
                                         for tok in tokenize_text(s) {
                                             let mut r = row.clone();
-                                            r[col_idx as usize] = ScalarValue::String(tok);
+                                            r[*col_idx as usize] = ScalarValue::String(tok);
                                             out_rows.push(r);
                                         }
                                     }
@@ -305,7 +317,7 @@ impl PipelineDriver {
                                     if let sagax_core::JsonValue::String(s) = leaf {
                                         for tok in tokenize_text(&s) {
                                             let mut r = row.clone();
-                                            r[col_idx as usize] = ScalarValue::String(tok);
+                                            r[*col_idx as usize] = ScalarValue::String(tok);
                                             out_rows.push(r);
                                         }
                                     }
@@ -316,7 +328,7 @@ impl PipelineDriver {
                     }
                     self.scratch
                         .state
-                        .record_op(op_index, rows_in, out_rows.len());
+                        .record_op(*op_index, rows_in, out_rows.len());
                     chunk = rows_to_chunk(&out_rows, &schema)?;
                     if chunk.selection.is_empty() {
                         return Ok(None);
@@ -327,12 +339,15 @@ impl PipelineDriver {
                 } => {
                     let rows = chunk_to_rows(&chunk);
                     self.wait = PipeStageWait::WaitingHostStep {
-                        op_index,
+                        op_index: *op_index,
                         base_rows: rows.clone(),
                         stage_idx: idx,
                     };
                     self.scratch.state.stats.steps_requested += 1;
-                    return Ok(Some(Step::Host(HostStepRequest { step_id, rows })));
+                    return Ok(Some(Step::Host(HostStepRequest {
+                        step_id: *step_id,
+                        rows,
+                    })));
                 }
             }
             idx += 1;

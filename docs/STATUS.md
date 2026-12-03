@@ -3,7 +3,7 @@
 Root tracker: [../status.md](../status.md).
 Master plan: [plans/sagax.md](plans/sagax.md).
 Summary table: [plans/STATUS.md](plans/STATUS.md).
-Updated: 2026-12-02 (Step 2 Checkpoint).
+Updated: 2026-12-02 (Step 3 Complete).
 
 ---
 
@@ -14,9 +14,9 @@ Updated: 2026-12-02 (Step 2 Checkpoint).
 - [x] `crates/sagax-data`: 16-byte `StringView` (inline <= 12B prefix + heap/arena pointer), `ChunkArena`, `ValidityBitmap`, `SelectionVector`, `DataChunk` (`reset_for_schema`), `ColumnBatch` / `ColumnBufferRef`, declarative `LayoutRegistry` (`TaggedPartList` for `DFV\x01`, `FixedTuple`, `KeyTuple`) with staged decode + `FallbackDecoder`, and order-preserving `SortKeyEncoder`.
 - [x] `crates/sagax-simd`: per-CPU-tier dispatch (`SimdTable::detect`, `SimdTier::{Scalar, Sse2, Avx2, Avx512, Neon, Simd128}`) for `i64`/`f64` arithmetic, flat/bitmap filters (with SSE2 `i64` routed to scalar per E5), reductions, bitmap logical ops, and `f32` embedding distance (`dot`, `euclidean`, `cosine`).
 - [x] `crates/sagax-vm`: target-independent bytecode + serializer + full `BytecodeVerifier` (def-before-use + cross-pipeline schemas), `PlanLowerer` (staged decode scheduling, fused ops, pipeline cutting), vectorized interpreter (`bitmap_threshold=0.32`, `PreparedParamTables` for `InList`/`Like`, `Dialect::eval_vector`, adaptive filter reordering, SIMD dispatch, `NativeHooks::multi_filter`), streaming blocking operators (`ExternalSort` k-way merge, `BoundedTopK`, 16-partition `ExternalHashGroupBy`, Grace-hash `HashJoinTable`, `NestJoinState`, `DistinctState`, `SetOpState`, `RankFusionState`), and resumable `PipelineDriver` with `DriverScratch`.
-- [x] `crates/sagax-jit`: Cranelift `0.138.0` tier (`MultiFilter`, `KeyHash`, `FixedDecode`), hard zero-relocation and zero-trap-site compile gate, `CodeTag`, `HelperTable` (`catch_unwind` FFI guards), platform executable `LoadMode` probe (`FromFile`, `Copied`, `InterpreterOnly`), icache sync, and optional `jit` feature (`--no-default-features` verified).
-- [x] `crates/sagax-cache`: `kovan` wait-free query cache (`HopscotchMap`, `Atom`, `AtomOption`, `ArrayQueue`), `.sgax` segment file store with optional BLAKE3 keyed MAC + XChaCha-style encrypted plan storage, startup recovery, torn-record rejection, and coldest-record eviction bounded by `max_memory` and `max_bytes`.
-- [x] `crates/sagax`: unified top-level facade (`Engine`, `EngineBuilder`, `Workspace`, `PreparedPlan`, `QueryRun`, `ShadowConfig`, `EngineMetricsSnapshot`, re-exports of all workspace crate APIs).
+- [x] `crates/sagax-jit`: Cranelift `0.138.0` tier (`MultiFilter` over `Int64`/`Float64`/`Bool`/`StringView` + null bitmaps, multi-column `KeyHash`, `FixedDecode`, `TaggedPartList` varint decode + fallback guard), `opt_level=speed` + `regalloc_algorithm=backtracking`, hard zero-relocation and zero-trap-site compile gate, full `CodeTag` (`flags.iter()`), `HelperTable` (`catch_unwind` FFI guards + `cmp_canon_f64`), `SegmentReservation` (`PROT_NONE` + `MAP_FIXED`), optional `mlock`, Linux `aarch64` `sys_membarrier` (`SYNC_CORE` + expedited fallback), `probe_load_mode_with_reason`, and zero-warning `--target wasm32-unknown-unknown --no-default-features`.
+- [x] `crates/sagax-cache`: `kovan` wait-free query cache (`HopscotchMap`, `Atom`, `AtomOption`, `ArrayQueue`), `.sgax` segment file store with `0o700`/`0o600` perms, `posix_fallocate` (+ zero-chunk fallback), BLAKE3 keyed MAC + encrypted plan storage, lazy `VerifyDiskCode`, stale-tag background recompilation, hottest-first compile priority, batched `write_batch` (1 `sync_file`/segment), `Copied` ledger release tracking, and carry-over segment eviction.
+- [x] `crates/sagax`: unified top-level facade (`Engine`, `EngineBuilder` with `.key_bounds`/`.shadow`/`.force_jit_multi_filter`, zero-alloc `Workspace` / `prepare_workspace` / `start_in_workspace` / `recycle_into`, `PreparedPlan`, `QueryRun` with bidirectional step-boundary tier switch & active `ShadowConfig`, `EngineMetricsSnapshot`, re-exports of all workspace crate APIs).
 - [x] Top-level workspace dependencies normalized once in [Cargo.toml](../Cargo.toml) on latest compatible versions:
   - `kovan 0.2.6`, `kovan-map 0.2.6`, `kovan-queue 0.2.6`
   - `cranelift-codegen 0.138.0`, `cranelift-frontend 0.138.0`, `cranelift-native 0.138.0`
@@ -33,7 +33,7 @@ Updated: 2026-12-02 (Step 2 Checkpoint).
 - [x] **E3 (local)**: verified torn, zeroed, reordered, and bit-flipped `.sgax` segment records are rejected by digest checks (`sagax-cache`, `pbt/cache_crash`, `pbt/sgax_file`).
 - [x] **E4 (local)**: measured plan lowering + Cranelift compile latency (`59.7 us` to `173.1 us` on host; cold `Engine::prepare` `2.88 us`).
 - [x] **E5 (local matrix)**: benchmarked `SimdTier` x86_64 sweeps (`Scalar`, `Sse2`, `Avx2`, `Avx512`) vs Cranelift native kernels and locked `bitmap_threshold = 0.32`, SSE2 `i64` scalar fallback, and Phase 5 ship policy ([decs/phase0-derisking.md](decs/phase0-derisking.md)).
-- [x] **E7 (baseline)**: measured `benches/benches/phase0_alloc.rs` baseline allocations (`prepare_hit_only` 1 alloc / 64B, `full_1row_hit` 51 allocs / 2052B) to drive Step 3 zero-alloc `Workspace` redesign.
+- [x] **E7 (in-repo zero-alloc)**: eliminated all warm hot-hit heap allocations via `Workspace` scratch pooling (`ws_prepare_hit_only` `134.4 ns` / `0.00 allocs`, `0.0 B`; `ws_full_1row_hit` `1,743.8 ns` / `0.00 allocs`, `0.0 B` vs baseline `51 allocs` / `2,052 B`).
 - [x] **E8 (local headless runtimes)**: benchmarked `Node.js v26.13.1`, `wasmtime 47.0.3`, `wasm-opt 130` with `wasm32 +simd128` (locked D16 Interpreter-only on wasm32, D17 `opt-level=3 +simd128`).
 - [ ] **E0**: profile `defradb.rs` (`query_e2e`, `filter`, `document_read`) in host repo to split parse/decode/await/eval breakdown (requires `defradb.rs` workspace).
 - [ ] **E1 (aarch64)**: run zero-reloc / zero-trap verification on Linux `aarch64` / macOS `arm64`.

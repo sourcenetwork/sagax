@@ -17,9 +17,17 @@ pub struct NativeHooks {
     /// Opaque helper-table pointer passed as first argument to every native kernel.
     pub helpers_ptr: *const c_void,
     /// Optional compiled multi-part filter kernel:
-    /// `fn(helpers: *const c_void, col_ptrs: *const *const u8, len: usize, param_ptrs: *const i64, out_mask: *mut u8) -> i32`.
+    /// `fn(helpers: *const c_void, col_ptrs: *const *const u8, valid_ptrs: *const *const u64, len: usize, param_words: *const u64, out_mask: *mut u8) -> i32`.
+    #[allow(clippy::type_complexity)]
     pub multi_filter: Option<
-        unsafe extern "C" fn(*const c_void, *const *const u8, usize, *const i64, *mut u8) -> i32,
+        unsafe extern "C" fn(
+            *const c_void,
+            *const *const u8,
+            *const *const u64,
+            usize,
+            *const u64,
+            *mut u8,
+        ) -> i32,
     >,
     /// Pipeline operator index whose predicates match [`NativeHooks::multi_filter`].
     pub multi_filter_op: Option<u16>,
@@ -28,8 +36,17 @@ pub struct NativeHooks {
     pub layout_decode:
         Option<unsafe extern "C" fn(*const c_void, *const u8, usize, *mut i64, *mut u8) -> i32>,
     /// Optional compiled multi-column key hash kernel:
-    /// `fn(helpers: *const c_void, vals_ptr: *const i64, len: usize, out_hashes: *mut u64) -> i32`.
-    pub key_hash: Option<unsafe extern "C" fn(*const c_void, *const i64, usize, *mut u64) -> i32>,
+    /// `fn(helpers: *const c_void, col_ptrs: *const *const u8, valid_ptrs: *const *const u64, len: usize, out_hashes: *mut u64) -> i32`.
+    #[allow(clippy::type_complexity)]
+    pub key_hash: Option<
+        unsafe extern "C" fn(
+            *const c_void,
+            *const *const u8,
+            *const *const u64,
+            usize,
+            *mut u64,
+        ) -> i32,
+    >,
 }
 
 // SAFETY: Function pointers and immutable HelperTable pointer are process-global and `Send + Sync`.

@@ -111,12 +111,12 @@ fn main() {
     let p_refs = [ParamValue::Int64(18)];
     let mut sink = NoAllocSink::default();
 
-    // Warmup one full run.
+    // Warmup one full run using workspace scratch recycling.
     for _ in 0..20 {
         let pb = ws.plan_builder(&[DataType::Int64]).expect("pb");
-        let plan_bytes = pb.finish_node(&plan_root).expect("finish").as_bytes().to_vec();
-        let mut prepared = engine.prepare(&mut ws, &plan_bytes).expect("prep");
-        let mut run = prepared.start(&ws, &p_refs).expect("start");
+        let _ = pb.finish_node(&plan_root).expect("finish");
+        let mut prepared = engine.prepare_workspace(&mut ws).expect("prep");
+        let mut run = prepared.start_in_workspace(&mut ws, &p_refs).expect("start");
         let mut inp = Some(ResumeInput::Batch(sagax::ColumnBatch {
             columns: &cols,
             len: 1,
@@ -133,35 +133,20 @@ fn main() {
                 _ => {}
             }
         }
+        run.recycle_into(&mut ws);
     }
 
-    // Measure `prepare` alone vs full `prepare + start + resume + drop`.
     let iters = 1_000u64;
+
+    // 1. Legacy API measurement (pre-optimization baseline path for comparison).
     let plan_bytes_copy = {
         let pb = ws.plan_builder(&[DataType::Int64]).expect("pb");
         pb.finish_node(&plan_root).expect("finish").as_bytes().to_vec()
     };
-
     ALLOC_OPS.store(0, Ordering::SeqCst);
     ALLOC_BYTES.store(0, Ordering::SeqCst);
     COUNTING.store(true, Ordering::SeqCst);
-    let t0 = Instant::now();
-    for _ in 0..iters {
-        let mut tmp_buf = Vec::with_capacity(64);
-        let pb = sagax::PlanBuilder::new(&mut tmp_buf, &[DataType::Int64]).expect("pb");
-        let canon = pb.finish_node(&plan_root).expect("finish");
-        let prepared = engine.prepare(&mut ws, canon.as_bytes()).expect("prep");
-        black_box(prepared);
-    }
-    let dt_prep = t0.elapsed();
-    COUNTING.store(false, Ordering::SeqCst);
-    let prep_ops = ALLOC_OPS.load(Ordering::SeqCst);
-    let prep_bytes = ALLOC_BYTES.load(Ordering::SeqCst);
-
-    ALLOC_OPS.store(0, Ordering::SeqCst);
-    ALLOC_BYTES.store(0, Ordering::SeqCst);
-    COUNTING.store(true, Ordering::SeqCst);
-    let t1 = Instant::now();
+    let t_legacy = Instant::now();
     for _ in 0..iters {
         let mut prepared = engine.prepare(&mut ws, &plan_bytes_copy).expect("prep");
         let mut run = prepared.start(&ws, &p_refs).expect("start");
@@ -184,23 +169,84 @@ fn main() {
         }
         black_box(run);
     }
+    let dt_legacy = t_legacy.elapsed();
+    COUNTING.store(false, Ordering::SeqCst);
+    let legacy_ops = ALLOC_OPS.load(Ordering::SeqCst);
+    let legacy_bytes = ALLOC_BYTES.load(Ordering::SeqCst);
+
+    // 2. Zero-alloc Workspace path: `plan_builder -> prepare_workspace -> start_in_workspace -> resume -> recycle_into`.
+    ALLOC_OPS.store(0, Ordering::SeqCst);
+    ALLOC_BYTES.store(0, Ordering::SeqCst);
+    COUNTING.store(true, Ordering::SeqCst);
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let pb = ws.plan_builder(&[DataType::Int64]).expect("pb");
+        let _ = pb.finish_node(&plan_root).expect("finish");
+        let prepared = engine.prepare_workspace(&mut ws).expect("prep_ws");
+        black_box(prepared);
+    }
+    let dt_prep = t0.elapsed();
+    COUNTING.store(false, Ordering::SeqCst);
+    let prep_ops = ALLOC_OPS.load(Ordering::SeqCst);
+    let prep_bytes = ALLOC_BYTES.load(Ordering::SeqCst);
+
+    ALLOC_OPS.store(0, Ordering::SeqCst);
+    ALLOC_BYTES.store(0, Ordering::SeqCst);
+    COUNTING.store(true, Ordering::SeqCst);
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        let pb = ws.plan_builder(&[DataType::Int64]).expect("pb");
+        let _ = pb.finish_node(&plan_root).expect("finish");
+        let mut prepared = engine.prepare_workspace(&mut ws).expect("prep_ws");
+        let mut run = prepared
+            .start_in_workspace(&mut ws, &p_refs)
+            .expect("start_ws");
+        let mut inp = Some(ResumeInput::Batch(sagax::ColumnBatch {
+            columns: &cols,
+            len: 1,
+        }));
+        loop {
+            match run.resume(inp.take(), 64, &mut sink).expect("resume") {
+                Step::NeedPage(_) => {
+                    inp = Some(ResumeInput::DecodedRows {
+                        rows: Vec::new(),
+                        eof: true,
+                    });
+                }
+                Step::Yield => {}
+                Step::Done => break,
+                other => panic!("unexpected step {other:?}"),
+            }
+        }
+        run.recycle_into(&mut ws);
+    }
     let dt_full = t1.elapsed();
     COUNTING.store(false, Ordering::SeqCst);
     let full_ops = ALLOC_OPS.load(Ordering::SeqCst);
     let full_bytes = ALLOC_BYTES.load(Ordering::SeqCst);
 
-    println!("=== E7 Baseline (BEFORE Stage 3 DriverScratch Optimization) ===");
+    println!("=== E7 Allocation Verification (Workspace Scratch Recycling) ===");
     println!(
-        "E7 prepare_hit_only : {:.1} ns/iter | allocs/iter = {:.2} | bytes/iter = {:.1}",
+        "E7 legacy_1row_hit    : {:.1} ns/iter | allocs/iter = {:.2} | bytes/iter = {:.1}",
+        dt_legacy.as_secs_f64() * 1e9 / (iters as f64),
+        legacy_ops as f64 / (iters as f64),
+        legacy_bytes as f64 / (iters as f64),
+    );
+    println!(
+        "E7 ws_prepare_hit_only: {:.1} ns/iter | allocs/iter = {:.2} | bytes/iter = {:.1}",
         dt_prep.as_secs_f64() * 1e9 / (iters as f64),
         prep_ops as f64 / (iters as f64),
         prep_bytes as f64 / (iters as f64),
     );
     println!(
-        "E7 full_1row_hit    : {:.1} ns/iter | allocs/iter = {:.2} | bytes/iter = {:.1} | sink_hits={}",
+        "E7 ws_full_1row_hit   : {:.1} ns/iter | allocs/iter = {:.2} | bytes/iter = {:.1} | sink_hits={}",
         dt_full.as_secs_f64() * 1e9 / (iters as f64),
         full_ops as f64 / (iters as f64),
         full_bytes as f64 / (iters as f64),
         sink.hits,
     );
+    assert_eq!(prep_ops, 0, "prepare_workspace hit must perform 0 allocs");
+    assert_eq!(prep_bytes, 0, "prepare_workspace hit must allocate 0 bytes");
+    assert_eq!(full_ops, 0, "warm 1-row hot hit must perform 0 allocs");
+    assert_eq!(full_bytes, 0, "warm 1-row hot hit must allocate 0 bytes");
 }

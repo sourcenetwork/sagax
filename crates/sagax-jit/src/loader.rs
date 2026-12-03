@@ -1,7 +1,11 @@
 //! Platform executable memory loader supporting `FromFile` and `Copied` modes,
-//! startup probing, and cross-core instruction-cache coherence on `aarch64`.
+//! single-VMA segment reservations, startup probing, optional `mlock`, and
+//! cross-core instruction-cache coherence on `aarch64`.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(all(feature = "jit", target_os = "linux"))]
+use std::fs::OpenOptions;
+#[cfg(all(feature = "jit", target_os = "linux"))]
 use std::io::Write;
 use std::path::Path;
 
@@ -32,6 +36,154 @@ pub fn os_page_size() -> u32 {
     }
 }
 
+/// Contiguous `PROT_NONE` virtual address space reservation for one `.sgax` segment
+/// so subsequent `MAP_FIXED` file-backed code slices share a single VMA budget.
+#[derive(Debug)]
+pub struct SegmentReservation {
+    #[cfg(unix)]
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: Virtual address reservation owns `[ptr..ptr+len)` exclusively until dropped.
+unsafe impl Send for SegmentReservation {}
+unsafe impl Sync for SegmentReservation {}
+
+impl SegmentReservation {
+    /// Reserve `len` bytes (rounded up to OS page size) with `PROT_NONE`.
+    #[cfg(unix)]
+    pub fn reserve(len: usize) -> Result<Self> {
+        let aligned_len = align_up(len.max(1), os_page_size() as usize);
+        let ptr = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                aligned_len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(SagaxError::JitLoad(format!(
+                "mmap(PROT_NONE) reservation failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(Self {
+            ptr: ptr.cast::<u8>(),
+            len: aligned_len,
+        })
+    }
+
+    /// Unsupported on non-Unix targets.
+    #[cfg(not(unix))]
+    pub fn reserve(len: usize) -> Result<Self> {
+        let _ = len;
+        Err(SagaxError::Unsupported(
+            "virtual reservations require unix".to_owned(),
+        ))
+    }
+
+    /// Reserved length in bytes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if reservation is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Map `code_len` bytes from `ro_file` at `file_offset` into this reservation at `reserve_offset`.
+    #[cfg(unix)]
+    pub fn map_readonly_file_at(
+        &self,
+        ro_file: &File,
+        file_offset: u64,
+        reserve_offset: usize,
+        code_len: usize,
+        lock_memory: bool,
+    ) -> Result<ExecutableMapping> {
+        use std::os::fd::AsRawFd;
+        let page = os_page_size() as usize;
+        if code_len == 0 {
+            return Err(SagaxError::JitLoad("empty executable mapping".to_owned()));
+        }
+        if !reserve_offset.is_multiple_of(page) {
+            return Err(SagaxError::JitLoad(
+                "unaligned reserve_offset for segment reservation".to_owned(),
+            ));
+        }
+        let aligned_len = align_up(code_len, page);
+        let Some(end) = reserve_offset.checked_add(aligned_len) else {
+            return Err(SagaxError::JitLoad(
+                "segment reservation offset overflow".to_owned(),
+            ));
+        };
+        if end > self.len {
+            return Err(SagaxError::JitLoad(
+                "mapping exceeds segment virtual reservation".to_owned(),
+            ));
+        }
+        let target = unsafe { self.ptr.add(reserve_offset) };
+        let ptr = unsafe {
+            libc::mmap(
+                target.cast::<libc::c_void>(),
+                aligned_len,
+                libc::PROT_READ | libc::PROT_EXEC,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                ro_file.as_raw_fd(),
+                file_offset as libc::off_t,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(SagaxError::JitLoad(format!(
+                "mmap(MAP_FIXED, PROT_READ|PROT_EXEC) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        if lock_memory && unsafe { libc::mlock(ptr, aligned_len) } != 0 {
+            unsafe { libc::munmap(ptr, aligned_len) };
+            return Err(SagaxError::JitLoad(format!(
+                "mlock failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        synchronize_icache(ptr.cast::<u8>(), code_len);
+        Ok(ExecutableMapping {
+            ptr: ptr.cast::<u8>(),
+            len: aligned_len,
+            mode: LoadMode::FromFile,
+        })
+    }
+
+    /// Unsupported on non-Unix targets.
+    #[cfg(not(unix))]
+    pub fn map_readonly_file_at(
+        &self,
+        _ro_file: &File,
+        _file_offset: u64,
+        _reserve_offset: usize,
+        _code_len: usize,
+        _lock_memory: bool,
+    ) -> Result<ExecutableMapping> {
+        Err(SagaxError::Unsupported(
+            "file-backed executable mappings require unix".to_owned(),
+        ))
+    }
+}
+
+impl Drop for SegmentReservation {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe { libc::munmap(self.ptr.cast::<libc::c_void>(), self.len) };
+            self.ptr = core::ptr::null_mut();
+        }
+    }
+}
+
 /// Active executable mapping owning a region of RX memory (`munmap` on drop).
 #[derive(Debug)]
 pub struct ExecutableMapping {
@@ -46,8 +198,18 @@ unsafe impl Sync for ExecutableMapping {}
 
 impl ExecutableMapping {
     /// Map `code_len` bytes starting at `file_offset` from a read-only descriptor `ro_file` as RX.
-    #[cfg(unix)]
     pub fn from_readonly_file(ro_file: &File, file_offset: u64, code_len: usize) -> Result<Self> {
+        Self::from_readonly_file_with_lock(ro_file, file_offset, code_len, false)
+    }
+
+    /// Map `code_len` bytes from `ro_file` as RX, optionally calling `mlock`.
+    #[cfg(unix)]
+    pub fn from_readonly_file_with_lock(
+        ro_file: &File,
+        file_offset: u64,
+        code_len: usize,
+        lock_memory: bool,
+    ) -> Result<Self> {
         use std::os::fd::AsRawFd;
         if code_len == 0 {
             return Err(SagaxError::JitLoad("empty executable mapping".to_owned()));
@@ -69,6 +231,13 @@ impl ExecutableMapping {
                 std::io::Error::last_os_error()
             )));
         }
+        if lock_memory && unsafe { libc::mlock(ptr, aligned_len) } != 0 {
+            unsafe { libc::munmap(ptr, aligned_len) };
+            return Err(SagaxError::JitLoad(format!(
+                "mlock failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
         synchronize_icache(ptr as *const u8, code_len);
         Ok(Self {
             ptr: ptr.cast::<u8>(),
@@ -79,10 +248,11 @@ impl ExecutableMapping {
 
     /// Map `code_len` bytes from a file when not on Unix (always returns `Unsupported`).
     #[cfg(not(unix))]
-    pub fn from_readonly_file(
+    pub fn from_readonly_file_with_lock(
         _ro_file: &File,
         _file_offset: u64,
         _code_len: usize,
+        _lock_memory: bool,
     ) -> Result<Self> {
         Err(SagaxError::Unsupported(
             "file-backed executable mappings require unix".to_owned(),
@@ -90,8 +260,13 @@ impl ExecutableMapping {
     }
 
     /// Allocate anonymous executable memory, copy `code` into it, and mark it RX.
-    #[cfg(unix)]
     pub fn from_copied_bytes(code: &[u8]) -> Result<Self> {
+        Self::from_copied_bytes_with_lock(code, false)
+    }
+
+    /// Allocate anonymous executable memory, copy `code`, mark RX, and optionally `mlock`.
+    #[cfg(unix)]
+    pub fn from_copied_bytes_with_lock(code: &[u8], lock_memory: bool) -> Result<Self> {
         if code.is_empty() {
             return Err(SagaxError::JitLoad("empty code slice".to_owned()));
         }
@@ -148,6 +323,14 @@ impl ExecutableMapping {
             }
         }
 
+        if lock_memory && unsafe { libc::mlock(ptr, aligned_len) } != 0 {
+            unsafe { libc::munmap(ptr, aligned_len) };
+            return Err(SagaxError::JitLoad(format!(
+                "mlock failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
         synchronize_icache(ptr.cast::<u8>(), code.len());
         Ok(Self {
             ptr: ptr.cast::<u8>(),
@@ -158,7 +341,7 @@ impl ExecutableMapping {
 
     /// Unsupported on non-Unix targets.
     #[cfg(not(unix))]
-    pub fn from_copied_bytes(_code: &[u8]) -> Result<Self> {
+    pub fn from_copied_bytes_with_lock(_code: &[u8], _lock_memory: bool) -> Result<Self> {
         Err(SagaxError::Unsupported(
             "copied executable mappings require unix".to_owned(),
         ))
@@ -230,10 +413,27 @@ pub fn synchronize_icache(ptr: *const u8, len: usize) {
         }
         #[cfg(target_os = "linux")]
         {
-            // Issue sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0) on Linux aarch64 if supported.
+            // Prefer MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE (Linux 5.10+) for cross-core
+            // instruction-stream serialization, falling back to PRIVATE_EXPEDITED on older kernels.
             const MEMBARRIER_CMD_PRIVATE_EXPEDITED: libc::c_long = 8;
             const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: libc::c_long = 16;
+            const MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE: libc::c_long = 32;
+            const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: libc::c_long = 64;
             unsafe {
+                let reg_sync = libc::syscall(
+                    libc::SYS_membarrier,
+                    MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
+                    0,
+                );
+                if reg_sync == 0
+                    && libc::syscall(
+                        libc::SYS_membarrier,
+                        MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE,
+                        0,
+                    ) == 0
+                {
+                    return;
+                }
                 let _ = libc::syscall(
                     libc::SYS_membarrier,
                     MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
@@ -250,32 +450,61 @@ pub fn synchronize_icache(ptr: *const u8, len: usize) {
 }
 
 /// Probe which [`LoadMode`] the configured directory and OS security policy allow.
-///
-/// Tries `FromFile` on Linux when `dir` is provided, falling back to `Copied`, and
-/// returning `InterpreterOnly` if executable memory is blocked (or on iOS / wasm32).
 pub fn probe_load_mode(dir: Option<&Path>) -> LoadMode {
-    if !cfg!(feature = "jit") || cfg!(target_os = "ios") || cfg!(target_arch = "wasm32") {
-        return LoadMode::InterpreterOnly;
+    probe_load_mode_with_reason(dir).0
+}
+
+/// Probe [`LoadMode`] and return a human-readable diagnostic reason describing why that mode
+/// was selected.
+pub fn probe_load_mode_with_reason(dir: Option<&Path>) -> (LoadMode, &'static str) {
+    if !cfg!(feature = "jit") {
+        return (LoadMode::InterpreterOnly, "jit feature disabled");
+    }
+    if cfg!(target_os = "ios") {
+        return (
+            LoadMode::InterpreterOnly,
+            "iOS blocks unsigned writable/executable JIT pages",
+        );
+    }
+    if cfg!(target_arch = "wasm32") {
+        return (
+            LoadMode::InterpreterOnly,
+            "wasm32 target uses interpreter-only execution",
+        );
     }
 
     let Some(stub) = probe_return_42_stub() else {
-        return LoadMode::InterpreterOnly;
+        return (
+            LoadMode::InterpreterOnly,
+            "architecture has no native return-42 probe stub",
+        );
     };
 
-    // On Linux, test running directly from a read-only file descriptor in `dir`.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "jit", target_os = "linux"))]
     if let Some(cache_dir) = dir
         && try_probe_from_file(cache_dir, stub).is_ok()
     {
-        return LoadMode::FromFile;
+        return (
+            LoadMode::FromFile,
+            "Linux read-only file-backed RX mmap succeeded",
+        );
     }
+    #[cfg(not(all(feature = "jit", target_os = "linux")))]
     let _ = dir;
 
+    #[cfg(feature = "jit")]
     if try_probe_copied(stub).is_ok() {
-        return LoadMode::Copied;
+        return (
+            LoadMode::Copied,
+            "anonymous RX mmap succeeded (file-backed unavailable or skipped)",
+        );
     }
 
-    LoadMode::InterpreterOnly
+    let _ = stub;
+    (
+        LoadMode::InterpreterOnly,
+        "executable memory blocked by OS security policy (e.g. W^X/SELinux)",
+    )
 }
 
 fn probe_return_42_stub() -> Option<&'static [u8]> {
@@ -295,7 +524,7 @@ fn probe_return_42_stub() -> Option<&'static [u8]> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "jit", target_os = "linux"))]
 fn try_probe_from_file(dir: &Path, stub: &[u8]) -> Result<()> {
     let path = dir.join(".sgax_probe.tmp");
     let page = os_page_size() as usize;
@@ -325,6 +554,7 @@ fn try_probe_from_file(dir: &Path, stub: &[u8]) -> Result<()> {
     }
 }
 
+#[cfg(feature = "jit")]
 fn try_probe_copied(stub: &[u8]) -> Result<()> {
     let mapping = ExecutableMapping::from_copied_bytes(stub)?;
     let fn_ptr: extern "C" fn() -> i32 = unsafe { core::mem::transmute(mapping.as_ptr()) };
@@ -336,6 +566,7 @@ fn try_probe_copied(stub: &[u8]) -> Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn align_up(n: usize, align: usize) -> usize {
     let a = align.max(1);
     (n + a - 1) & !(a - 1)

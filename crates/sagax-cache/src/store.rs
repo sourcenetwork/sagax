@@ -1,7 +1,8 @@
 //! `.sgax` segment storage engine: pre-allocated segment creation, batch writes,
-//! crash-safe backward recovery, and bounded eviction.
+//! single-VMA virtual reservations, crash-safe backward recovery, and carry-over eviction.
 
 use core::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use std::sync::Arc;
 use kovan_queue::array_queue::ArrayQueue;
 use sagax_core::{Ledger, Result, SGAX_FORMAT_VERSION, SagaxError};
 use sagax_jit::loader::os_page_size;
-use sagax_jit::{CompiledKernel, ExecutableMapping, LoadMode};
+use sagax_jit::{CompiledKernel, ExecutableMapping, LoadMode, SegmentReservation};
 
 use crate::config::CacheConfig;
 use crate::record::{DiskCodeLoc, LoadedKernel, MappingRelease, PlanRecord, SegmentMapping};
@@ -27,6 +28,7 @@ struct ActiveSegment {
     record_cursor: u64,
     mappings: Vec<Arc<SegmentMapping>>,
     records_written: Vec<Arc<PlanRecord>>,
+    reservation: Option<SegmentReservation>,
 }
 
 /// Sealed read-only `.sgax` segment awaiting eviction when disk cap is reached.
@@ -37,6 +39,7 @@ struct SealedSegment {
     size: u64,
     mappings: Vec<Arc<SegmentMapping>>,
     records: Vec<Arc<PlanRecord>>,
+    reservation: Option<SegmentReservation>,
 }
 
 /// Recovered record read from disk during startup scan.
@@ -46,6 +49,12 @@ pub struct RecoveredRecord {
     pub record: SegmentRecord,
     /// Optional disk native code location (not yet verified/mapped unless `warm_on_open`).
     pub disk_loc: Option<DiskCodeLoc>,
+}
+
+/// Extracted hot entry saved prior to segment unlink for carry-over into the next segment.
+struct CarryOverItem {
+    record: Arc<PlanRecord>,
+    kernel: CompiledKernel,
 }
 
 /// Disk segment manager owned exclusively by background jobs.
@@ -59,8 +68,11 @@ pub struct SegmentStore {
     allocated_bytes: Arc<AtomicU64>,
     active: Option<ActiveSegment>,
     sealed: Vec<SealedSegment>,
+    retiring_reservations: Vec<(u64, usize, SegmentReservation)>,
     next_seg_id: u64,
     stray_files: u64,
+    evicted_segments: u64,
+    carried_over_records: u64,
     page_size: u64,
 }
 
@@ -96,6 +108,7 @@ impl SegmentStore {
             if let Some(seg_id) = parse_segment_filename(fname) {
                 seg_files.push((seg_id, path));
             } else {
+                // Never delete unrecognized user/stray files; count metric cleanly.
                 stray_files += 1;
             }
         }
@@ -174,12 +187,18 @@ impl SegmentStore {
                 }
             }
 
+            let reservation = if load_mode == LoadMode::FromFile && len > page_size {
+                SegmentReservation::reserve((len - page_size) as usize).ok()
+            } else {
+                None
+            };
             sealed.push(SealedSegment {
                 id: seg_id,
                 path,
                 size: len,
                 mappings: Vec::new(),
                 records: Vec::new(),
+                reservation,
             });
         }
 
@@ -198,17 +217,57 @@ impl SegmentStore {
                 allocated_bytes,
                 active: None,
                 sealed,
+                retiring_reservations: Vec::new(),
                 next_seg_id: max_id + 1,
                 stray_files,
+                evicted_segments: 0,
+                carried_over_records: 0,
                 page_size,
             },
             recovered,
         ))
     }
 
+    /// Register a recovered `PlanRecord` onto its owning sealed segment for clean eviction tracking.
+    pub fn register_recovered_record(&mut self, seg_id: u64, rec: Arc<PlanRecord>) {
+        if let Some(seg) = self.sealed.iter_mut().find(|s| s.id == seg_id) {
+            seg.records.push(rec);
+        }
+    }
+
+    /// Notify the store that one deferred mapping from `segment_id` was unmapped, releasing any
+    /// retired `SegmentReservation` once all live mappings in that segment have drained.
+    pub fn notify_mapping_released(&mut self, segment_id: u64) {
+        if segment_id == 0 {
+            return;
+        }
+        let mut idx = 0;
+        while idx < self.retiring_reservations.len() {
+            if self.retiring_reservations[idx].0 == segment_id {
+                self.retiring_reservations[idx].1 =
+                    self.retiring_reservations[idx].1.saturating_sub(1);
+                if self.retiring_reservations[idx].1 == 0 {
+                    let _ = self.retiring_reservations.swap_remove(idx);
+                    continue;
+                }
+            }
+            idx += 1;
+        }
+    }
+
     /// Number of unrecognized non-`.sgax` files found in the cache directory at startup.
     pub fn stray_files(&self) -> u64 {
         self.stray_files
+    }
+
+    /// Total segments evicted since open.
+    pub fn evicted_segments(&self) -> u64 {
+        self.evicted_segments
+    }
+
+    /// Total hot records carried forward across segment evictions.
+    pub fn carried_over_records(&self) -> u64 {
+        self.carried_over_records
     }
 
     /// Load and verify a kernel from `loc` on disk, mapping or copying it into executable memory.
@@ -229,42 +288,25 @@ impl SegmentStore {
             ));
         }
 
-        let (mapping, entry_offset) = match self.load_mode {
-            LoadMode::FromFile => {
-                let ro = File::open(&path).map_err(|e| SagaxError::CacheIo(e.to_string()))?;
-                let map =
-                    ExecutableMapping::from_readonly_file(&ro, loc.code_offset, loc.code_len)?;
-                let (ptr, mlen) = map.into_raw();
-                (
-                    Arc::new(SegmentMapping::new(
-                        ptr,
-                        mlen,
-                        loc.segment_id,
-                        Arc::clone(&self.release_queue),
-                    )),
-                    0,
-                )
-            }
-            LoadMode::Copied => {
-                ledger.try_reserve(align_up_u64(loc.code_len as u64, self.page_size) as usize)?;
-                let map = ExecutableMapping::from_copied_bytes(&code_bytes)?;
-                let (ptr, mlen) = map.into_raw();
-                (
-                    Arc::new(SegmentMapping::new(
-                        ptr,
-                        mlen,
-                        0,
-                        Arc::clone(&self.release_queue),
-                    )),
-                    0,
-                )
-            }
-            LoadMode::InterpreterOnly => {
-                return Err(SagaxError::Unsupported(
-                    "executable loading disabled".to_owned(),
-                ));
-            }
-        };
+        let reservation = self
+            .sealed
+            .iter()
+            .find(|s| s.id == loc.segment_id)
+            .and_then(|s| s.reservation.as_ref())
+            .or_else(|| {
+                self.active
+                    .as_ref()
+                    .filter(|a| a.id == loc.segment_id)
+                    .and_then(|a| a.reservation.as_ref())
+            });
+        let mapping = self.map_or_copy_code(
+            &path,
+            loc.segment_id,
+            loc.code_offset,
+            &code_bytes,
+            reservation,
+            ledger,
+        )?;
 
         if let Some(seg) = self.sealed.iter_mut().find(|s| s.id == loc.segment_id) {
             seg.mappings.push(Arc::clone(&mapping));
@@ -276,43 +318,49 @@ impl SegmentStore {
 
         Ok(LoadedKernel {
             mapping,
-            entry_offset,
+            entry_offset: 0,
             code_len: loc.code_len,
             tag: loc.code_tag.clone(),
             class: loc.kernel_class,
         })
     }
 
-    /// Persist a batch of newly compiled kernels + their records into the active `.sgax` segment,
-    /// syncing, mapping executable pages, and returning loaded kernels.
+    /// Persist a batch of newly compiled kernels + their records into `.sgax` segments,
+    /// syncing once per segment touched and returning loaded kernels.
     pub fn write_batch(
         &mut self,
         batch: &[(Arc<PlanRecord>, CompiledKernel)],
         ledger: &dyn Ledger,
+        live_keys: &dyn Fn(&[u8]) -> bool,
     ) -> Result<Vec<(Arc<PlanRecord>, LoadedKernel)>> {
         if batch.is_empty() {
             return Ok(Vec::new());
         }
         let mut results = Vec::with_capacity(batch.len());
+        let mut touched_paths: HashSet<PathBuf> = HashSet::new();
         for (rec, kernel) in batch {
-            let loaded = self.write_single(rec, kernel, ledger)?;
+            let (path, loaded) = self.write_single_no_sync(rec, kernel, ledger, live_keys)?;
+            touched_paths.insert(path);
             results.push((Arc::clone(rec), loaded));
+        }
+        for path in touched_paths {
+            self.file_ops.sync_file(&path)?;
         }
         Ok(results)
     }
 
-    fn write_single(
+    fn write_single_no_sync(
         &mut self,
         rec: &Arc<PlanRecord>,
         kernel: &CompiledKernel,
         ledger: &dyn Ledger,
-    ) -> Result<LoadedKernel> {
+        live_keys: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<(PathBuf, LoadedKernel)> {
         let mut bc_bytes = Vec::new();
         rec.program.encode(&mut bc_bytes)?;
         let code_aligned = align_up_u64(kernel.code.len() as u64, self.page_size);
         let code_digest = compute_digest(self.config.integrity_key.as_ref(), &kernel.code);
 
-        // Estimate record size conservatively before fixing exact `record_offset`.
         let dummy_rec = SegmentRecord {
             segment_id: 0,
             record_offset: 0,
@@ -334,18 +382,76 @@ impl SegmentStore {
             )?
             .len() as u64;
 
-        self.ensure_space(code_aligned + estimated_rec_len)?;
+        let carry_items = self.ensure_space(code_aligned + estimated_rec_len, live_keys)?;
+        if !carry_items.is_empty() {
+            for item in carry_items {
+                if let Ok((_, lk)) = self.write_raw_into_active(&item.record, &item.kernel, ledger)
+                {
+                    item.record.native_slot.store_some(lk);
+                    self.carried_over_records += 1;
+                }
+            }
+        }
+        // Re-check active segment space after carry-over writes.
+        let still_fits = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.code_cursor + code_aligned + estimated_rec_len <= a.record_cursor);
+        if !still_fits {
+            let _ = self.ensure_space(code_aligned + estimated_rec_len, live_keys)?;
+        }
+
+        let (path, loaded) = self.write_raw_into_active(rec, kernel, ledger)?;
+        Ok((path, loaded))
+    }
+
+    fn write_raw_into_active(
+        &mut self,
+        rec: &Arc<PlanRecord>,
+        kernel: &CompiledKernel,
+        ledger: &dyn Ledger,
+    ) -> Result<(PathBuf, LoadedKernel)> {
+        let mut bc_bytes = Vec::new();
+        rec.program.encode(&mut bc_bytes)?;
+        let code_aligned = align_up_u64(kernel.code.len() as u64, self.page_size);
+        let code_digest = compute_digest(self.config.integrity_key.as_ref(), &kernel.code);
+
+        let dummy_rec = SegmentRecord {
+            segment_id: 0,
+            record_offset: 0,
+            plan_key: rec.key.clone(),
+            plan_bytes: rec.plan_bytes.to_vec(),
+            bytecode_bytes: bc_bytes.clone(),
+            native: Some(crate::sgax_file::SegmentNativeRef {
+                tag: kernel.tag.clone(),
+                class: kernel.class,
+                code_offset: 0,
+                code_len: kernel.code.len() as u32,
+                code_digest,
+            }),
+        };
+        let rec_len = dummy_rec
+            .encode(
+                self.config.integrity_key.as_ref(),
+                self.config.plan_encryption_key.as_ref(),
+            )?
+            .len() as u64;
+
         let act = self
             .active
             .as_mut()
             .ok_or_else(|| SagaxError::CacheIo("no active segment".to_owned()))?;
+        if act.code_cursor + code_aligned + rec_len > act.record_cursor {
+            return Err(SagaxError::CacheIo(
+                "record does not fit inside active segment".to_owned(),
+            ));
+        }
 
         let code_offset = act.code_cursor;
-        let rec_offset = act.record_cursor - estimated_rec_len;
+        let rec_offset = act.record_cursor - rec_len;
         let seg_id = act.id;
         let path = act.path.clone();
 
-        // Pad code to full pages so adjacent pages are never partially overwritten.
         let mut padded_code = vec![0u8; code_aligned as usize];
         padded_code[..kernel.code.len()].copy_from_slice(&kernel.code);
 
@@ -370,7 +476,6 @@ impl SegmentStore {
 
         self.file_ops.write_at(&path, code_offset, &padded_code)?;
         self.file_ops.write_at(&path, rec_offset, &rec_bytes)?;
-        self.file_ops.sync_file(&path)?;
 
         act.code_cursor += code_aligned;
         act.record_cursor = rec_offset;
@@ -387,67 +492,133 @@ impl SegmentStore {
         };
         rec.disk_loc.store_some(loc);
 
-        let mapping = match self.load_mode {
+        let mapping = self.map_or_copy_code(
+            &path,
+            seg_id,
+            code_offset,
+            &kernel.code,
+            self.active.as_ref().and_then(|a| a.reservation.as_ref()),
+            ledger,
+        )?;
+        if let Some(a) = &mut self.active {
+            a.mappings.push(Arc::clone(&mapping));
+        }
+
+        Ok((
+            path,
+            LoadedKernel {
+                mapping,
+                entry_offset: 0,
+                code_len: kernel.code.len(),
+                tag: kernel.tag.clone(),
+                class: kernel.class,
+            },
+        ))
+    }
+
+    fn map_or_copy_code(
+        &self,
+        path: &PathBuf,
+        seg_id: u64,
+        code_offset: u64,
+        code_bytes: &[u8],
+        reservation: Option<&SegmentReservation>,
+        ledger: &dyn Ledger,
+    ) -> Result<Arc<SegmentMapping>> {
+        match self.load_mode {
             LoadMode::FromFile => {
-                let ro = File::open(&path).map_err(|e| SagaxError::CacheIo(e.to_string()))?;
-                let map =
-                    ExecutableMapping::from_readonly_file(&ro, code_offset, kernel.code.len())?;
+                let ro = File::open(path).map_err(|e| SagaxError::CacheIo(e.to_string()))?;
+                let map = match reservation {
+                    Some(res) if code_offset >= self.page_size => {
+                        let res_off = (code_offset - self.page_size) as usize;
+                        match res.map_readonly_file_at(
+                            &ro,
+                            code_offset,
+                            res_off,
+                            code_bytes.len(),
+                            self.config.lock_memory,
+                        ) {
+                            Ok(m) => m,
+                            Err(_) => ExecutableMapping::from_readonly_file_with_lock(
+                                &ro,
+                                code_offset,
+                                code_bytes.len(),
+                                self.config.lock_memory,
+                            )?,
+                        }
+                    }
+                    _ => ExecutableMapping::from_readonly_file_with_lock(
+                        &ro,
+                        code_offset,
+                        code_bytes.len(),
+                        self.config.lock_memory,
+                    )?,
+                };
                 let (ptr, mlen) = map.into_raw();
-                Arc::new(SegmentMapping::new(
+                Ok(Arc::new(SegmentMapping::new(
                     ptr,
                     mlen,
                     seg_id,
                     Arc::clone(&self.release_queue),
-                ))
+                )))
             }
             LoadMode::Copied => {
-                ledger.try_reserve(code_aligned as usize)?;
-                let map = ExecutableMapping::from_copied_bytes(&kernel.code)?;
+                let aligned = align_up_u64(code_bytes.len() as u64, self.page_size) as usize;
+                ledger.try_reserve(aligned)?;
+                let map = match ExecutableMapping::from_copied_bytes_with_lock(
+                    code_bytes,
+                    self.config.lock_memory,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        ledger.release(aligned);
+                        return Err(e);
+                    }
+                };
                 let (ptr, mlen) = map.into_raw();
-                Arc::new(SegmentMapping::new(
+                Ok(Arc::new(SegmentMapping::new_with_copied(
                     ptr,
                     mlen,
                     0,
+                    aligned,
                     Arc::clone(&self.release_queue),
-                ))
+                )))
             }
-            LoadMode::InterpreterOnly => {
-                return Err(SagaxError::Unsupported("native tier disabled".to_owned()));
-            }
-        };
-
-        act.mappings.push(Arc::clone(&mapping));
-
-        Ok(LoadedKernel {
-            mapping,
-            entry_offset: 0,
-            code_len: kernel.code.len(),
-            tag: kernel.tag.clone(),
-            class: kernel.class,
-        })
+            LoadMode::InterpreterOnly => Err(SagaxError::Unsupported(
+                "executable loading disabled".to_owned(),
+            )),
+        }
     }
 
-    fn ensure_space(&mut self, needed: u64) -> Result<()> {
+    fn ensure_space(
+        &mut self,
+        needed: u64,
+        live_keys: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<Vec<CarryOverItem>> {
         let fits = self
             .active
             .as_ref()
             .is_some_and(|a| a.code_cursor + needed <= a.record_cursor);
         if fits {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if let Some(old_act) = self.active.take() {
+            let _ = self.file_ops.sync_file(&old_act.path);
             self.sealed.push(SealedSegment {
                 id: old_act.id,
                 path: old_act.path,
                 size: self.config.segment_size as u64,
                 mappings: old_act.mappings,
                 records: old_act.records_written,
+                reservation: old_act.reservation,
             });
         }
 
         let seg_size = self.config.segment_size as u64;
+        let mut carried = Vec::new();
         while self.allocated_bytes.load(Ordering::Acquire) + seg_size > self.config.max_bytes {
-            self.evict_oldest_segment()?;
+            let extra = self.evict_oldest_segment(seg_size / 2, live_keys)?;
+            carried.extend(extra);
         }
 
         let seg_id = self.next_seg_id;
@@ -466,6 +637,11 @@ impl SegmentStore {
         self.file_ops.sync_file(&path)?;
         self.allocated_bytes.fetch_add(seg_size, Ordering::AcqRel);
 
+        let reservation = if self.load_mode == LoadMode::FromFile && seg_size > self.page_size {
+            SegmentReservation::reserve((seg_size - self.page_size) as usize).ok()
+        } else {
+            None
+        };
         self.active = Some(ActiveSegment {
             id: seg_id,
             path,
@@ -473,21 +649,70 @@ impl SegmentStore {
             record_cursor: seg_size,
             mappings: Vec::new(),
             records_written: Vec::new(),
+            reservation,
         });
-        Ok(())
+        Ok(carried)
     }
 
-    /// Evict the oldest sealed segment: clear dropped records' native slots, mark unlinked disk
-    /// bytes on live mappings, unlink the file, and reclaim bytes once mappings drain.
-    fn evict_oldest_segment(&mut self) -> Result<()> {
+    /// Evict the oldest sealed segment, saving up to `carry_budget_bytes` of hottest live
+    /// records into memory first so they are carried forward into the new segment.
+    fn evict_oldest_segment(
+        &mut self,
+        carry_budget_bytes: u64,
+        live_keys: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<Vec<CarryOverItem>> {
         if self.sealed.is_empty() {
             return Err(SagaxError::CacheIo(
                 "disk cap reached with no sealed segment to evict".to_owned(),
             ));
         }
-        let oldest = self.sealed.remove(0);
+        let mut oldest = self.sealed.remove(0);
+
+        // Identify hottest live records inside `oldest` worth carrying forward.
+        let mut hot_candidates: Vec<(u64, Arc<PlanRecord>, DiskCodeLoc)> = Vec::new();
         for rec in &oldest.records {
-            // Clear native_slot if it still points into this retiring segment.
+            if !live_keys(rec.key.as_bytes()) {
+                continue;
+            }
+            if let Some(loc_g) = rec.disk_loc.load()
+                && loc_g.segment_id == oldest.id
+            {
+                let uses = rec.use_count.load(Ordering::Relaxed);
+                if uses > 0 {
+                    hot_candidates.push((uses, Arc::clone(rec), (*loc_g).clone()));
+                }
+            }
+        }
+        hot_candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+        let mut carried = Vec::new();
+        let mut used_carry = 0u64;
+        for (_, rec, loc) in hot_candidates {
+            let aligned = align_up_u64(loc.code_len as u64, self.page_size);
+            let est = aligned + rec.plan_bytes.len() as u64 + 128;
+            if used_carry + est > carry_budget_bytes {
+                continue;
+            }
+            if let Ok(code) = self
+                .file_ops
+                .read_at(&oldest.path, loc.code_offset, loc.code_len)
+            {
+                let digest = compute_digest(self.config.integrity_key.as_ref(), &code);
+                if digest == loc.code_digest {
+                    carried.push(CarryOverItem {
+                        record: rec,
+                        kernel: CompiledKernel {
+                            class: loc.kernel_class,
+                            tag: loc.code_tag,
+                            code,
+                        },
+                    });
+                    used_carry += est;
+                }
+            }
+        }
+
+        for rec in &oldest.records {
             let should_clear = rec
                 .native_slot
                 .load()
@@ -499,15 +724,25 @@ impl SegmentStore {
             }
         }
         let _ = self.file_ops.remove_file(&oldest.path);
+        let live_map_count = oldest
+            .mappings
+            .iter()
+            .filter(|m| m.segment_id() == oldest.id)
+            .count();
+        if let Some(res) = oldest.reservation.take()
+            && live_map_count > 0
+        {
+            self.retiring_reservations
+                .push((oldest.id, live_map_count, res));
+        }
         if let Some(last_map) = oldest.mappings.last() {
-            // Attach the segment's byte size to one mapping so when the last mapping drops and
-            // is unmapped by a job, `allocated_bytes` drops atomically.
             last_map.mark_unlinked_disk_bytes(oldest.size);
         } else {
             self.allocated_bytes
                 .fetch_sub(oldest.size, Ordering::AcqRel);
         }
-        Ok(())
+        self.evicted_segments += 1;
+        Ok(carried)
     }
 }
 

@@ -2,7 +2,7 @@
 // and fixed-decode kernels produce identical results to the interpreter and reference).
 
 use ephyra::{Config, Source};
-use sagax::jit::NativeFilterTerm;
+use sagax::jit::{NativeFilterTerm, NativeTermKind};
 use sagax::{BinaryOp, ExecutableMapping, HelperTable, JitCompiler};
 use sagax_pbt::check_source;
 
@@ -35,11 +35,13 @@ fn prop_native_filter_and_decode_equal_reference() {
                 col_idx: 0,
                 op: op0,
                 param_idx: 0,
+                kind: NativeTermKind::Int64,
             },
             NativeFilterTerm {
                 col_idx: 1,
                 op: op1,
                 param_idx: 1,
+                kind: NativeTermKind::Int64,
             },
         ];
         let kernel = comp
@@ -48,19 +50,22 @@ fn prop_native_filter_and_decode_equal_reference() {
         let map = ExecutableMapping::from_copied_bytes(&kernel.code).map_err(|e| e.to_string())?;
         let f_fn: unsafe extern "C" fn(
             *const HelperTable,
-            *const *const i64,
+            *const *const u8,
+            *const *const u64,
             usize,
-            *const i64,
+            *const u64,
             *mut u8,
         ) -> i32 = unsafe { core::mem::transmute(map.as_ptr()) };
 
-        let cols = [col0.as_ptr(), col1.as_ptr()];
-        let params = [p0, p1];
+        let cols = [col0.as_ptr().cast::<u8>(), col1.as_ptr().cast::<u8>()];
+        let valids = [core::ptr::null::<u64>(); 2];
+        let params = [p0 as u64, p1 as u64];
         let mut mask = vec![0u8; len];
         let rc = unsafe {
             f_fn(
                 &helpers,
                 cols.as_ptr(),
+                valids.as_ptr(),
                 len,
                 params.as_ptr(),
                 mask.as_mut_ptr(),

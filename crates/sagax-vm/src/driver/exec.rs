@@ -257,8 +257,18 @@ impl PipelineDriver {
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
+        if self.join_tables.is_empty() {
+            return Ok(None);
+        }
         let pipe_idx = self.scratch.state.pipeline_idx;
         let pipe = &self.program.pipelines[pipe_idx];
+        if !pipe
+            .stages
+            .iter()
+            .any(|s| matches!(s, StageOp::HashJoinProbe { .. }))
+        {
+            return Ok(None);
+        }
         let mut found = None;
         let mut cur_schema = pipe.source.schema().to_vec();
         for (stage_idx, stage) in pipe.stages.iter().enumerate() {

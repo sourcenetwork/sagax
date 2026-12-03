@@ -44,9 +44,9 @@ impl PipelineDriver {
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
-        let source = self.program.pipelines[self.scratch.state.pipeline_idx]
-            .source
-            .clone();
+        let prog = std::sync::Arc::clone(&self.program);
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        let source = &prog.pipelines[pipe_idx].source;
         let cap = self.scratch.state.knobs.chunk_cap.max(1);
         let stop_after = self.scan_stop_bound();
 
@@ -73,9 +73,9 @@ impl PipelineDriver {
                     key_fields,
                     schema,
                     ..
-                } = &source
+                } = source
                 {
-                    let rows = self.decode_page_as_rows(&source, &page.entries[..max_take])?;
+                    let rows = self.decode_page_as_rows(source, &page.entries[..max_take])?;
                     self.scratch.state.stats.total_rows_in += rows.len() as u64;
                     let keys: Vec<ScalarValue> = rows
                         .iter()
@@ -101,7 +101,7 @@ impl PipelineDriver {
                     let slice = &slice_entries[start..end];
                     start = end;
 
-                    let next_stage_idx = self.decode_row_chunk_into_scratch(&source, slice)?;
+                    let next_stage_idx = self.decode_row_chunk_into_scratch(source, slice)?;
                     let chunk = core::mem::take(&mut self.scratch.chunk);
                     if let Some(step) =
                         self.run_chunk_through_stages(chunk, next_stage_idx, budget_left, sink)?
@@ -110,8 +110,7 @@ impl PipelineDriver {
                             let rem_end = (start + cap).min(slice_entries.len());
                             let rem_slice = &slice_entries[start..rem_end];
                             start = rem_end;
-                            let rem_next =
-                                self.decode_row_chunk_into_scratch(&source, rem_slice)?;
+                            let rem_next = self.decode_row_chunk_into_scratch(source, rem_slice)?;
                             let rem_rows = chunk_to_rows(&self.scratch.chunk);
                             self.pending_chunks.push_back((rem_rows, rem_next));
                         }
@@ -137,7 +136,7 @@ impl PipelineDriver {
                 self.scratch.state.stats.total_rows_in += max_take as u64;
 
                 let can_staged = matches!(
-                    &source,
+                    source,
                     PipelineSource::Scan {
                         out_cols,
                         pred_cols,
@@ -146,7 +145,7 @@ impl PipelineDriver {
                         ..
                     } if !out_cols.is_empty()
                         && matches!(
-                            self.program.pipelines[self.scratch.state.pipeline_idx].stages.first(),
+                            prog.pipelines[pipe_idx].stages.first(),
                             Some(StageOp::Filter { .. })
                         )
                         && pred_cols.iter().all(|&c| (c as usize) < projection.len())
@@ -156,16 +155,16 @@ impl PipelineDriver {
                     return self.process_staged_batch(batch, max_take, cap, budget_left, sink);
                 }
 
-                let (projection, schema) = match &source {
+                let (projection, schema) = match source {
                     PipelineSource::Scan {
                         projection, schema, ..
-                    } => (projection.clone(), schema.clone()),
+                    } => (projection.as_slice(), schema.as_slice()),
                     PipelineSource::IndexScan {
                         key_fields, schema, ..
-                    } => (key_fields.clone(), schema.clone()),
+                    } => (key_fields.as_slice(), schema.as_slice()),
                     PipelineSource::KeyLookup {
                         projection, schema, ..
-                    } => (projection.clone(), schema.clone()),
+                    } => (projection.as_slice(), schema.as_slice()),
                     _ => {
                         return Err(SagaxError::Protocol(
                             "ColumnBatch provided for non-columnar source".to_owned(),
@@ -175,10 +174,10 @@ impl PipelineDriver {
                 let mut start = 0usize;
                 while start < max_take {
                     let end = (start + cap).min(max_take);
-                    self.scratch.chunk.reset_for_schema(&schema, end - start);
+                    self.scratch.chunk.reset_for_schema(schema, end - start);
                     unsafe {
                         batch.load_chunk_range(
-                            &projection,
+                            projection,
                             start,
                             end,
                             false,
@@ -191,12 +190,10 @@ impl PipelineDriver {
                     if let Some(step) = res? {
                         while start < max_take {
                             let rem_end = (start + cap).min(max_take);
-                            self.scratch
-                                .chunk
-                                .reset_for_schema(&schema, rem_end - start);
+                            self.scratch.chunk.reset_for_schema(schema, rem_end - start);
                             unsafe {
                                 batch.load_chunk_range(
-                                    &projection,
+                                    projection,
                                     start,
                                     rem_end,
                                     false,
@@ -233,22 +230,25 @@ impl PipelineDriver {
                     key_fields,
                     schema,
                     ..
-                } = &source
+                } = source
                 {
-                    let keys: Vec<ScalarValue> = rows
+                    let rows: Vec<ScalarValue> = rows
                         .iter()
                         .map(|r| r.first().cloned().unwrap_or(ScalarValue::Null))
                         .collect();
                     self.wait = PipeStageWait::WaitingIndexDocs {
                         schema: schema.clone(),
-                        requested_keys: keys.clone(),
+                        requested_keys: rows.clone(),
                     };
                     self.scratch.state.stats.steps_requested += 1;
                     return Ok(Some(Step::NeedKeys(KeysRequest {
                         collection: *collection,
-                        keys,
+                        keys: rows,
                         projection: key_fields.clone(),
                     })));
+                }
+                if rows.is_empty() {
+                    return Ok(None);
                 }
                 let schema = source.schema().to_vec();
                 let mut start = 0usize;
@@ -292,6 +292,7 @@ impl PipelineDriver {
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
+        let prog = std::sync::Arc::clone(&self.program);
         let pipe_idx = self.scratch.state.pipeline_idx;
         let PipelineSource::Scan {
             projection,
@@ -299,70 +300,67 @@ impl PipelineDriver {
             pred_cols,
             out_cols,
             ..
-        } = &self.program.pipelines[pipe_idx].source
+        } = &prog.pipelines[pipe_idx].source
         else {
             unreachable!();
         };
-        let pred_fids: Vec<FieldId> = pred_cols
-            .iter()
-            .filter_map(|&c| projection.get(c as usize).copied())
-            .collect();
-        let pred_schema: Vec<DataType> = pred_cols
-            .iter()
-            .map(|&c| schema[c as usize].clone())
-            .collect();
-        let out_fids: Vec<FieldId> = out_cols
-            .iter()
-            .filter_map(|&c| projection.get(c as usize).copied())
-            .collect();
-        let out_schema: Vec<DataType> = out_cols
-            .iter()
-            .map(|&c| schema[c as usize].clone())
-            .collect();
 
-        let (op_index, predicates) = match &self.program.pipelines[pipe_idx].stages[0] {
+        self.scratch.pred_fids.clear();
+        self.scratch.pred_fids.extend(
+            pred_cols
+                .iter()
+                .filter_map(|&c| projection.get(c as usize).copied()),
+        );
+        self.scratch.pred_fid_schema.clear();
+        self.scratch
+            .pred_fid_schema
+            .extend(pred_cols.iter().map(|&c| schema[c as usize].clone()));
+        self.scratch.out_fids.clear();
+        self.scratch.out_fids.extend(
+            out_cols
+                .iter()
+                .filter_map(|&c| projection.get(c as usize).copied()),
+        );
+        self.scratch.out_fid_schema.clear();
+        self.scratch
+            .out_fid_schema
+            .extend(out_cols.iter().map(|&c| schema[c as usize].clone()));
+
+        let (op_index, predicates) = match &prog.pipelines[pipe_idx].stages[0] {
             StageOp::Filter {
                 op_index,
                 predicates,
-            } => (*op_index, predicates.clone()),
+            } => (*op_index, predicates.as_slice()),
             _ => unreachable!(),
         };
-        let full_schema = schema.clone();
-        let pred_col_ids = pred_cols.clone();
-        let out_col_ids = out_cols.clone();
 
         let mut start = 0usize;
         while start < max_take {
             let end = (start + cap).min(max_take);
-            // Map global columns onto pred_schema slots temporarily inside full-width chunk,
-            // or evaluate directly via dense `batch_pred_chunk` with sparse remap:
-            // Here we populate `self.scratch.chunk` for `pred_fids` directly into their schema slots!
-            self.scratch
-                .chunk
-                .reset_for_schema(&full_schema, end - start);
+            self.scratch.chunk.reset_for_schema(schema, end - start);
             self.scratch.chunk.row_count = end - start;
             self.scratch.chunk.selection.reset_flat(end - start);
             self.scratch
                 .batch_pred_chunk
-                .reset_for_schema(&pred_schema, end - start);
+                .reset_for_schema(&self.scratch.pred_fid_schema, end - start);
             unsafe {
                 batch.load_chunk_range(
-                    &pred_fids,
+                    &self.scratch.pred_fids,
                     start,
                     end,
                     false,
                     &mut self.scratch.batch_pred_chunk,
                 )?
             };
-            for (&ci, vec) in pred_col_ids
-                .iter()
-                .zip(self.scratch.batch_pred_chunk.columns.drain(..))
-            {
-                self.scratch.chunk.columns[ci as usize] = vec;
+            for (idx, &ci) in pred_cols.iter().enumerate() {
+                core::mem::swap(
+                    &mut self.scratch.chunk.columns[ci as usize],
+                    &mut self.scratch.batch_pred_chunk.columns[idx],
+                );
             }
             eval_filter_stage_with_scratch(
                 op_index,
-                &predicates,
+                predicates,
                 &mut self.scratch.chunk,
                 &self.scratch.params,
                 &*self.dialect,
@@ -373,34 +371,32 @@ impl PipelineDriver {
             )?;
 
             if !self.scratch.chunk.selection.is_empty() {
-                let mut selected_local = Vec::with_capacity(self.scratch.chunk.selection.len());
                 self.scratch
                     .chunk
                     .selection
-                    .materialize_into(&mut selected_local);
-                self.scratch
-                    .batch_out_chunk
-                    .reset_for_schema(&out_schema, selected_local.len());
+                    .materialize_into(&mut self.scratch.filter_scratch.indices);
+                self.scratch.batch_out_chunk.reset_for_schema(
+                    &self.scratch.out_fid_schema,
+                    self.scratch.filter_scratch.indices.len(),
+                );
                 unsafe {
                     batch.load_selected_range(
-                        &out_fids,
+                        &self.scratch.out_fids,
                         start,
                         end,
-                        &selected_local,
+                        &self.scratch.filter_scratch.indices,
                         false,
                         &mut self.scratch.batch_out_chunk,
                     )?
                 };
-                for (&ci, dense_vec) in out_col_ids
-                    .iter()
-                    .zip(self.scratch.batch_out_chunk.columns.drain(..))
-                {
-                    self.scratch.chunk.columns[ci as usize] = scatter_dense_col(
-                        &dense_vec,
+                for (idx, &ci) in out_cols.iter().enumerate() {
+                    scatter_dense_col_into(
+                        &self.scratch.batch_out_chunk.columns[idx],
                         &self.scratch.chunk.selection,
                         end - start,
-                        full_schema[ci as usize].clone(),
+                        schema[ci as usize].clone(),
                         &mut self.scratch.chunk.arena,
+                        &mut self.scratch.chunk.columns[ci as usize],
                     )?;
                 }
             }
@@ -541,18 +537,14 @@ impl PipelineDriver {
                             Some(&fb),
                             &mut self.scratch.decode_scratch,
                         )?;
-                        for (&ci, dense_vec) in self
-                            .scratch
-                            .staged_out_cols
-                            .iter()
-                            .zip(self.scratch.batch_out_chunk.columns.drain(..))
-                        {
-                            self.scratch.chunk.columns[ci as usize] = scatter_dense_col(
-                                &dense_vec,
+                        for (idx, &ci) in self.scratch.staged_out_cols.iter().enumerate() {
+                            scatter_dense_col_into(
+                                &self.scratch.batch_out_chunk.columns[idx],
                                 &self.scratch.chunk.selection,
                                 entries.len(),
                                 schema[ci as usize].clone(),
                                 &mut self.scratch.chunk.arena,
+                                &mut self.scratch.chunk.columns[ci as usize],
                             )?;
                         }
                     }
@@ -565,9 +557,12 @@ impl PipelineDriver {
                     return Ok(1);
                 }
 
-                // Native fixed-i64 LayoutDecode fast path when available.
+                // Native fixed-i64 / tagged-i64 LayoutDecode fast path when available.
                 let can_native = self.scratch.state.native.layout_decode.is_some()
-                    && spec.encoding == LayoutEncoding::FixedTuple
+                    && matches!(
+                        spec.encoding,
+                        LayoutEncoding::FixedTuple | LayoutEncoding::TaggedPartList(_)
+                    )
                     && !projection.is_empty()
                     && schema[..projection.len()]
                         .iter()
@@ -603,8 +598,11 @@ impl PipelineDriver {
                     Some(&fb),
                     &mut self.scratch.decode_scratch,
                 )?;
-                for (i, vec) in self.scratch.batch_pred_chunk.columns.drain(..).enumerate() {
-                    self.scratch.chunk.columns[i] = vec;
+                for i in 0..self.scratch.batch_pred_chunk.columns.len() {
+                    core::mem::swap(
+                        &mut self.scratch.chunk.columns[i],
+                        &mut self.scratch.batch_pred_chunk.columns[i],
+                    );
                 }
                 if *include_meta {
                     fill_meta_cols(&mut self.scratch.chunk, projection.len(), entries)?;
@@ -710,32 +708,39 @@ fn scatter_slice<T: Copy>(
     row_count: usize,
     fill: T,
 ) {
+    dst.clear();
     dst.resize(row_count, fill);
-    *full_valid = sagax_data::ValidityBitmap::new_all_null(row_count);
+    full_valid.clear();
+    full_valid.resize(
+        row_count,
+        dense_valid.is_all_valid() && selection.len() == row_count,
+    );
     let sel_len = selection.len();
     for (pos, &val) in src.iter().enumerate().take(sel_len) {
         let r = selection.get(pos) as usize;
         if dense_valid.is_valid(pos) {
             dst[r] = val;
             full_valid.set(r, true);
+        } else {
+            full_valid.set(r, false);
         }
     }
 }
 
-fn scatter_dense_col(
+fn scatter_dense_col_into(
     dense: &ColumnVector,
     selection: &SelectionVector,
     row_count: usize,
     data_type: DataType,
     arena: &mut ChunkArena,
-) -> Result<ColumnVector> {
-    let mut full = ColumnVector::with_capacity(data_type, row_count);
+    full: &mut ColumnVector,
+) -> Result<()> {
+    if full.data_type != data_type {
+        *full = ColumnVector::with_capacity(data_type, row_count);
+    }
     let sel_len = selection.len();
-    match &dense.data {
-        ColumnData::Bool(src) => {
-            let ColumnData::Bool(dst) = &mut full.data else {
-                unreachable!();
-            };
+    match (&dense.data, &mut full.data) {
+        (ColumnData::Bool(src), ColumnData::Bool(dst)) => {
             scatter_slice(
                 src,
                 &dense.validity,
@@ -745,27 +750,24 @@ fn scatter_dense_col(
                 row_count,
                 0,
             );
-            Ok(full)
+            Ok(())
         }
-        ColumnData::Int64(src) | ColumnData::Timestamp(src) => match &mut full.data {
-            ColumnData::Int64(dst) | ColumnData::Timestamp(dst) => {
-                scatter_slice(
-                    src,
-                    &dense.validity,
-                    selection,
-                    dst,
-                    &mut full.validity,
-                    row_count,
-                    0,
-                );
-                Ok(full)
-            }
-            _ => unreachable!(),
-        },
-        ColumnData::Float64(src) => {
-            let ColumnData::Float64(dst) = &mut full.data else {
-                unreachable!();
-            };
+        (
+            ColumnData::Int64(src) | ColumnData::Timestamp(src),
+            ColumnData::Int64(dst) | ColumnData::Timestamp(dst),
+        ) => {
+            scatter_slice(
+                src,
+                &dense.validity,
+                selection,
+                dst,
+                &mut full.validity,
+                row_count,
+                0,
+            );
+            Ok(())
+        }
+        (ColumnData::Float64(src), ColumnData::Float64(dst)) => {
             scatter_slice(
                 src,
                 &dense.validity,
@@ -775,27 +777,26 @@ fn scatter_dense_col(
                 row_count,
                 0.0,
             );
-            Ok(full)
+            Ok(())
         }
-        ColumnData::String(src) | ColumnData::Bytes(src) => {
+        (
+            ColumnData::String(src) | ColumnData::Bytes(src),
+            ColumnData::String(dst) | ColumnData::Bytes(dst),
+        ) => {
             let empty_view = StringView::default();
-            match &mut full.data {
-                ColumnData::String(dst) | ColumnData::Bytes(dst) => {
-                    scatter_slice(
-                        src,
-                        &dense.validity,
-                        selection,
-                        dst,
-                        &mut full.validity,
-                        row_count,
-                        empty_view,
-                    );
-                    Ok(full)
-                }
-                _ => unreachable!(),
-            }
+            scatter_slice(
+                src,
+                &dense.validity,
+                selection,
+                dst,
+                &mut full.validity,
+                row_count,
+                empty_view,
+            );
+            Ok(())
         }
         _ => {
+            full.clear();
             let mut sel_pos = 0usize;
             for r in 0..row_count {
                 if sel_pos < sel_len && selection.get(sel_pos) as usize == r {
@@ -806,7 +807,7 @@ fn scatter_dense_col(
                     full.push_null();
                 }
             }
-            Ok(full)
+            Ok(())
         }
     }
 }

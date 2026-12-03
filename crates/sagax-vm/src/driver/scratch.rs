@@ -1,9 +1,11 @@
 //! Worker-reusable execution buffers for zero-allocation hot pipeline hits.
 
+use std::sync::Arc;
+
 use sagax_core::{DataType, FieldId, ParamValue, Result, SagaxError, ScalarValue};
 use sagax_data::{DataChunk, DecodeScratch};
 
-use crate::bytecode::BytecodeProgram;
+use crate::bytecode::{BytecodeProgram, PipelineSource};
 use crate::interpreter::{FilterScratch, PreparedParamTables};
 use crate::state::{ExecutionKnobs, NativeHooks, PipelineState};
 
@@ -32,6 +34,10 @@ pub struct DriverScratch {
     pub(super) schema_buf: Vec<DataType>,
     pub(super) native_decode_i64: Vec<i64>,
     pub(super) native_decode_valid: Vec<u8>,
+    pub(super) proj_moved_from: Vec<bool>,
+    pub(super) last_program_ptr: usize,
+    pub(super) proj_arcs: Vec<Arc<[FieldId]>>,
+    pub(super) empty_proj: Arc<[FieldId]>,
 }
 
 impl Default for DriverScratch {
@@ -59,6 +65,10 @@ impl Default for DriverScratch {
             schema_buf: Vec::new(),
             native_decode_i64: Vec::new(),
             native_decode_valid: Vec::new(),
+            proj_moved_from: Vec::new(),
+            last_program_ptr: 0,
+            proj_arcs: Vec::new(),
+            empty_proj: Arc::from([]),
         }
     }
 }
@@ -109,6 +119,27 @@ impl DriverScratch {
         }
         while self.buffers.len() < nbuf {
             self.buffers.push(Vec::new());
+        }
+
+        let prog_ptr = (program as *const BytecodeProgram) as usize;
+        if self.last_program_ptr != prog_ptr {
+            self.last_program_ptr = prog_ptr;
+            self.proj_arcs.clear();
+            for pipe in &program.pipelines {
+                let arc = match &pipe.source {
+                    PipelineSource::Scan { projection, .. }
+                    | PipelineSource::KeyLookup { projection, .. } => {
+                        Arc::from(projection.as_slice())
+                    }
+                    PipelineSource::IndexScan { key_fields, .. } => {
+                        Arc::from(key_fields.as_slice())
+                    }
+                    PipelineSource::BlockingBuffer { .. }
+                    | PipelineSource::HostSource { .. }
+                    | PipelineSource::KeptInput { .. } => Arc::clone(&self.empty_proj),
+                };
+                self.proj_arcs.push(arc);
+            }
         }
         Ok(())
     }

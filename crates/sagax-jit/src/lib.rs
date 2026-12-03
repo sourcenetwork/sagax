@@ -11,7 +11,13 @@ pub mod helpers;
 pub mod loader;
 pub mod tag;
 
-pub use compiler::{CompiledKernel, JitCompiler, KernelClass, NativeFilterTerm};
+pub use compiler::{
+    CompiledKernel, JitCompiler, KernelClass, NativeFilterTerm, NativeKeyKind, NativeTermKind,
+    TaggedDecodeSpec,
+};
 pub use helpers::{HelperTable, helper_table_digest};
-pub use loader::{ExecutableMapping, LoadMode, probe_load_mode, synchronize_icache};
+pub use loader::{
+    ExecutableMapping, LoadMode, SegmentReservation, probe_load_mode, probe_load_mode_with_reason,
+    synchronize_icache,
+};
 pub use tag::CodeTag;

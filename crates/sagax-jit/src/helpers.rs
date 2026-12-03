@@ -22,6 +22,8 @@ pub struct HelperTable {
     pub string_view_eq: extern "C" fn(a: *const StringView, b: *const StringView) -> i32,
     /// Lexicographic comparison of two [`StringView`]s (`-1`, `0`, `1`).
     pub string_view_cmp: extern "C" fn(a: *const StringView, b: *const StringView) -> i32,
+    /// Canonical total comparison of two `f64` values (`-1`, `0`, `1`), normalizing `-0.0` and `NaN`.
+    pub cmp_canon_f64: extern "C" fn(a: f64, b: f64) -> i32,
     /// Mix a 64-bit key value into a running rapidhash-style 64-bit hash.
     pub hash_mix_u64: extern "C" fn(acc: u64, val: u64) -> u64,
     /// Hash a [`StringView`]'s bytes into `u64`.
@@ -46,6 +48,7 @@ impl HelperTable {
             checked_rem_i64: helper_checked_rem_i64,
             string_view_eq: helper_string_view_eq,
             string_view_cmp: helper_string_view_cmp,
+            cmp_canon_f64: helper_cmp_canon_f64,
             hash_mix_u64: helper_hash_mix_u64,
             hash_string_view: helper_hash_string_view,
             read_uvarint: helper_read_uvarint,
@@ -55,7 +58,7 @@ impl HelperTable {
 
 /// Stable digest identifying [`HelperTable`]'s layout and helper contract.
 pub fn helper_table_digest() -> Digest32 {
-    Digest32::of(b"sagax-helper-table-v1:div:rem:sveq:svcmp:hash64:hashsv:uvarint")
+    Digest32::of(b"sagax-helper-table-v2:div:rem:sveq:svcmp:cmpf64:hash64:hashsv:uvarint")
 }
 
 extern "C" fn helper_checked_div_i64(a: i64, b: i64, out: *mut i64) -> i32 {
@@ -112,6 +115,14 @@ extern "C" fn helper_string_view_cmp(a: *const StringView, b: *const StringView)
         }
     }));
     res.unwrap_or(0)
+}
+
+extern "C" fn helper_cmp_canon_f64(a: f64, b: f64) -> i32 {
+    match sagax_core::types::canon_f64_cmp(a, b) {
+        core::cmp::Ordering::Less => -1,
+        core::cmp::Ordering::Equal => 0,
+        core::cmp::Ordering::Greater => 1,
+    }
 }
 
 extern "C" fn helper_hash_mix_u64(acc: u64, val: u64) -> u64 {

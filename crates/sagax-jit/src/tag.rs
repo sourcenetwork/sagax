@@ -6,7 +6,7 @@ use sagax_core::{CODEGEN_EPOCH, Digest32, Result, SagaxError};
 use crate::helpers::helper_table_digest;
 
 /// Version label for the pinned Cranelift backend.
-pub const CRANALIFT_VERSION_TAG: &str = "cranelift-0.137.2";
+pub const CRANELIFT_VERSION_TAG: &str = "cranelift-0.138.0";
 
 /// Full tag stamped onto every compiled native kernel and `.sgax` native code entry.
 ///
@@ -36,7 +36,7 @@ impl CodeTag {
         Self {
             helper_table_digest: helper_table_digest(),
             codegen_epoch: CODEGEN_EPOCH,
-            cranelift_version: CRANALIFT_VERSION_TAG.to_owned(),
+            cranelift_version: CRANELIFT_VERSION_TAG.to_owned(),
             cranelift_settings: cranelift_settings.to_owned(),
             target_triple: target_triple.to_owned(),
             cpu_features: cpu_features.to_owned(),

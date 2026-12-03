@@ -547,12 +547,11 @@ impl PipelineDriver {
             self.ensure_sink_initialized()?;
 
             // 3. Check pipeline source to emit next NeedPage or consume BlockingBuffer.
-            let source_clone = self.program.pipelines[self.scratch.state.pipeline_idx]
-                .source
-                .clone();
-            match source_clone {
+            let prog = Arc::clone(&self.program);
+            let pipe_idx = self.scratch.state.pipeline_idx;
+            match &prog.pipelines[pipe_idx].source {
                 PipelineSource::BlockingBuffer { buf_id, .. } => {
-                    let pipe = &self.program.pipelines[self.scratch.state.pipeline_idx];
+                    let pipe = &prog.pipelines[pipe_idx];
                     if pipe.stages.is_empty()
                         && let PipelineSink::Emit { mode } = pipe.sink
                     {
@@ -561,14 +560,14 @@ impl PipelineDriver {
                             .last()
                             .is_some_and(|t| matches!(t, DataType::List(inner) if matches!(**inner, DataType::Tuple(_))));
                         self.wait = PipeStageWait::DrainingBufferEmit {
-                            buf_id,
+                            buf_id: *buf_id,
                             offset: 0,
                             mode,
                             is_nested,
                         };
                         continue;
                     }
-                    let rows = core::mem::take(&mut self.scratch.buffers[buf_id as usize]);
+                    let rows = core::mem::take(&mut self.scratch.buffers[*buf_id as usize]);
                     self.source_eof = true;
                     if let Some(step) =
                         self.continue_stages_from(0, rows, &mut budget_left, sink)?
@@ -598,21 +597,20 @@ impl PipelineDriver {
                             }
                         }
                     }
-                    let keys = match &self.scratch.params[key_param as usize] {
+                    let keys = match &self.scratch.params[*key_param as usize] {
                         ScalarValue::List(items) => items.clone(),
                         single => vec![single.clone()],
                     };
                     self.wait = PipeStageWait::WaitingPage { cursor: 0 };
                     self.scratch.state.stats.steps_requested += 1;
                     return Ok(Step::NeedKeys(KeysRequest {
-                        collection,
+                        collection: *collection,
                         keys,
-                        projection,
+                        projection: projection.clone(),
                     }));
                 }
                 PipelineSource::Scan {
                     collection,
-                    projection,
                     reverse,
                     ..
                 } => {
@@ -633,13 +631,13 @@ impl PipelineDriver {
                     let cursor = self.page_cursor;
                     self.page_cursor += 1;
                     let req = PageRequest {
-                        pipeline_idx: self.scratch.state.pipeline_idx,
-                        collection: Some(collection),
+                        pipeline_idx: pipe_idx,
+                        collection: Some(*collection),
                         index: None,
                         source_id: None,
-                        projection,
+                        projection: Arc::clone(&self.scratch.proj_arcs[pipe_idx]),
                         range: ScanRange {
-                            reverse,
+                            reverse: *reverse,
                             ..ScanRange::default()
                         },
                         cursor,
@@ -651,7 +649,6 @@ impl PipelineDriver {
                 PipelineSource::IndexScan {
                     collection,
                     index,
-                    key_fields,
                     reverse,
                     bound_params,
                     ..
@@ -670,15 +667,15 @@ impl PipelineDriver {
                             }
                         }
                     }
-                    let range = self.build_index_scan_range(index, bound_params, reverse);
+                    let range = self.build_index_scan_range(*index, *bound_params, *reverse);
                     let cursor = self.page_cursor;
                     self.page_cursor += 1;
                     let req = PageRequest {
-                        pipeline_idx: self.scratch.state.pipeline_idx,
-                        collection: Some(collection),
-                        index: Some(index),
+                        pipeline_idx: pipe_idx,
+                        collection: Some(*collection),
+                        index: Some(*index),
                         source_id: None,
-                        projection: key_fields,
+                        projection: Arc::clone(&self.scratch.proj_arcs[pipe_idx]),
                         range,
                         cursor,
                     };
@@ -704,11 +701,11 @@ impl PipelineDriver {
                     let cursor = self.page_cursor;
                     self.page_cursor += 1;
                     let req = PageRequest {
-                        pipeline_idx: self.scratch.state.pipeline_idx,
+                        pipeline_idx: pipe_idx,
                         collection: None,
                         index: None,
-                        source_id: Some(source_id),
-                        projection: Vec::new(),
+                        source_id: Some(*source_id),
+                        projection: Arc::clone(&self.scratch.empty_proj),
                         range: ScanRange::default(),
                         cursor,
                     };
@@ -734,11 +731,11 @@ impl PipelineDriver {
                     let cursor = self.page_cursor;
                     self.page_cursor += 1;
                     let req = PageRequest {
-                        pipeline_idx: self.scratch.state.pipeline_idx,
+                        pipeline_idx: pipe_idx,
                         collection: None,
                         index: None,
                         source_id: None,
-                        projection: Vec::new(),
+                        projection: Arc::clone(&self.scratch.empty_proj),
                         range: ScanRange::default(),
                         cursor,
                     };

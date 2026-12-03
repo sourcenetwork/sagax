@@ -59,6 +59,7 @@ impl CacheConfig {
             max_memory: None,
             integrity_key: None,
             load_mode: None,
+            lock_memory: false,
             job_queue_cap: 1024,
         }
     }
@@ -145,10 +146,12 @@ impl DirCacheBuilder {
         let max_memory = self.max_memory.ok_or_else(|| {
             SagaxError::InvalidCacheConfig("max_memory is required for directory cache".to_owned())
         })?;
-        if self.segment_size < 16 * 1024 {
-            return Err(SagaxError::InvalidCacheConfig(
-                "segment_size must be at least 16384 bytes".to_owned(),
-            ));
+        let page = sagax_jit::loader::os_page_size() as usize;
+        if self.segment_size < 16 * 1024 || !self.segment_size.is_multiple_of(page) {
+            return Err(SagaxError::InvalidCacheConfig(format!(
+                "segment_size ({}) must be at least 16384 bytes and a multiple of OS page size ({page})",
+                self.segment_size
+            )));
         }
         let min_bytes = (self.segment_size as u64).saturating_mul(MIN_SEGMENTS);
         if max_bytes < min_bytes {
@@ -182,6 +185,7 @@ pub struct MemCacheBuilder {
     max_memory: Option<u64>,
     integrity_key: Option<[u8; 32]>,
     load_mode: Option<LoadMode>,
+    lock_memory: bool,
     job_queue_cap: usize,
 }
 
@@ -192,9 +196,21 @@ impl MemCacheBuilder {
         self
     }
 
+    /// Supply a 32-byte keyed MAC secret for integrity checks.
+    pub fn integrity_key(mut self, key: [u8; 32]) -> Self {
+        self.integrity_key = Some(key);
+        self
+    }
+
     /// Override load mode (only `Copied` or `InterpreterOnly` apply in memory-only mode).
     pub fn load_mode(mut self, mode: LoadMode) -> Self {
         self.load_mode = Some(mode);
+        self
+    }
+
+    /// Lock anonymous native code pages in memory where permitted (`mlock`).
+    pub fn lock_memory(mut self, lock: bool) -> Self {
+        self.lock_memory = lock;
         self
     }
 
@@ -222,7 +238,7 @@ impl MemCacheBuilder {
             integrity_key: self.integrity_key,
             plan_encryption_key: None,
             load_mode: self.load_mode,
-            lock_memory: false,
+            lock_memory: self.lock_memory,
             warm_on_open: false,
             job_queue_cap: self.job_queue_cap,
         })

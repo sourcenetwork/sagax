@@ -22,8 +22,10 @@ pub struct MappingRelease {
     pub ptr: usize,
     /// Mapped byte length.
     pub mapped_len: usize,
-    /// Segment id (for disk accounting).
+    /// Segment id (for disk accounting; `0` for anonymous copied mappings).
     pub segment_id: u64,
+    /// Anonymous copied bytes reserved on the cache ledger (`0` for file-backed mappings).
+    pub copied_reserved_bytes: usize,
     /// Allocated file bytes released back to the disk cap once unmapped (`0` for copied memory).
     pub disk_bytes_to_release: u64,
 }
@@ -34,6 +36,7 @@ pub struct SegmentMapping {
     ptr: usize,
     mapped_len: usize,
     segment_id: u64,
+    copied_reserved_bytes: usize,
     disk_bytes: AtomicU64,
     release_queue: Arc<ArrayQueue<MappingRelease>>,
 }
@@ -44,6 +47,7 @@ impl core::fmt::Debug for SegmentMapping {
             .field("ptr", &self.ptr)
             .field("mapped_len", &self.mapped_len)
             .field("segment_id", &self.segment_id)
+            .field("copied_reserved_bytes", &self.copied_reserved_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -56,13 +60,30 @@ impl SegmentMapping {
         segment_id: u64,
         release_queue: Arc<ArrayQueue<MappingRelease>>,
     ) -> Self {
+        Self::new_with_copied(ptr, mapped_len, segment_id, 0, release_queue)
+    }
+
+    /// Wrap a raw mapping pointer, tracking exact ledger-reserved bytes for `Copied` mappings.
+    pub fn new_with_copied(
+        ptr: *const u8,
+        mapped_len: usize,
+        segment_id: u64,
+        copied_reserved_bytes: usize,
+        release_queue: Arc<ArrayQueue<MappingRelease>>,
+    ) -> Self {
         Self {
             ptr: ptr as usize,
             mapped_len,
             segment_id,
+            copied_reserved_bytes,
             disk_bytes: AtomicU64::new(0),
             release_queue,
         }
+    }
+
+    /// Return the owning `.sgax` segment id (`0` if anonymous copied memory).
+    pub fn segment_id(&self) -> u64 {
+        self.segment_id
     }
 
     /// Record how many allocated segment file bytes should be freed once this mapping drops
@@ -84,6 +105,7 @@ impl Drop for SegmentMapping {
             ptr: self.ptr,
             mapped_len: self.mapped_len,
             segment_id: self.segment_id,
+            copied_reserved_bytes: self.copied_reserved_bytes,
             disk_bytes_to_release: self.disk_bytes.load(Ordering::Acquire),
         };
         if self.release_queue.push(release).is_err() {

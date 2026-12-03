@@ -10,7 +10,7 @@ use sagax_core::{
     CappedLedger, CollectionId, CollectionSchema, DataType, Digest32, FieldId, FieldSchema,
     MemoryCatalog, NoopNotifier, Result, SGAX_FORMAT_VERSION, SagaxError, StandardDialect,
 };
-use sagax_jit::JitCompiler;
+use sagax_jit::{JitCompiler, NativeKeyKind};
 use sagax_plan::{BinaryOp, Expr, PlanKey, PlanNode, PlanSpec, encode_plan};
 use sagax_vm::PlanLowerer;
 
@@ -147,7 +147,10 @@ fn sgax_persistence_restart_recovery_and_eviction() {
     assert!(hit0.in_index.load(Ordering::Acquire));
 
     if compiler.is_some() {
-        assert!(cache.request_compile(Arc::clone(&hit0), CompileSpec::KeyHash));
+        assert!(cache.request_compile(
+            Arc::clone(&hit0),
+            CompileSpec::KeyHash(vec![NativeKeyKind::Int64])
+        ));
         while cache.run_job(compiler.as_ref(), 1, layout_d, dialect_d) {}
         assert!(hit0.native_slot.load().is_some());
     }
@@ -291,11 +294,17 @@ fn failed_write_stops_repeated_compiles() {
 
     let rec = make_test_record(1, Digest32::ZERO, Digest32::ZERO, 0);
     assert!(cache.submit_add(Arc::clone(&rec)));
-    assert!(cache.request_compile(Arc::clone(&rec), CompileSpec::KeyHash));
+    assert!(cache.request_compile(
+        Arc::clone(&rec),
+        CompileSpec::KeyHash(vec![NativeKeyKind::Int64])
+    ));
     while cache.run_job(Some(&comp), 1, Digest32::ZERO, Digest32::ZERO) {}
 
     // A second request_compile must be a no-op because `compile_requested` remains set.
-    assert!(!cache.request_compile(Arc::clone(&rec), CompileSpec::KeyHash));
+    assert!(!cache.request_compile(
+        Arc::clone(&rec),
+        CompileSpec::KeyHash(vec![NativeKeyKind::Int64])
+    ));
     assert_eq!(cache.metrics().write_failures, 1);
     drop(cache);
     let _ = std::fs::remove_dir_all(&dir);

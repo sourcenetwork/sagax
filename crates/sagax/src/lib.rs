@@ -37,6 +37,8 @@ pub use sagax_data::{
 pub use sagax_jit as jit;
 pub use sagax_jit::{
     CodeTag, ExecutableMapping, HelperTable, JitCompiler, KernelClass, LoadMode, NativeFilterTerm,
+    NativeKeyKind, NativeTermKind, SegmentReservation, TaggedDecodeSpec,
+    probe_load_mode_with_reason,
 };
 pub use sagax_plan::{
     AggSpec, BinaryOp, CanonicalPlanRef, DistanceMetric, Expr, JoinKind, ListPredKind, PlanBuilder,
@@ -46,7 +48,7 @@ pub use sagax_plan::{
 };
 pub use sagax_simd::{CmpKind, SimdTable};
 pub use sagax_vm::{
-    BytecodeProgram, BytecodeVerifier, DocIdSink, HostStepRequest, KeySink, KeysRequest,
-    MemoryRowSink, PageRequest, PipelineDriver, PlanLowerer, ResumeInput, RowSink, SinkStatus,
-    Step, state::ExecutionKnobs, state::NativeHooks,
+    BytecodeProgram, BytecodeVerifier, DocIdSink, DriverScratch, HostStepRequest, KeySink,
+    KeysRequest, MemoryRowSink, PageRequest, PipelineDriver, PlanLowerer, ResumeInput, RowSink,
+    SinkStatus, Step, state::ExecutionKnobs, state::NativeHooks,
 };

@@ -96,11 +96,14 @@ impl HashJoinTable {
             out.clear();
             return true;
         }
+        let col_ptrs = [vals.as_ptr().cast::<u8>()];
+        let valid_ptrs = [core::ptr::null::<u64>()];
         out.resize(vals.len(), 0);
         let rc = unsafe {
             kf(
                 native.helpers_ptr,
-                vals.as_ptr(),
+                col_ptrs.as_ptr(),
+                valid_ptrs.as_ptr(),
                 vals.len(),
                 out.as_mut_ptr(),
             )

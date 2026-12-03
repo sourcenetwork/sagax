@@ -87,6 +87,11 @@ impl SegmentHeader {
             buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
         ]);
         let page_size = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
+        if page_size == 0 || !page_size.is_power_of_two() {
+            return Err(SagaxError::CacheCorrupt(
+                "invalid page_size in segment header".to_owned(),
+            ));
+        }
         let segment_size = u64::from_le_bytes([
             buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
         ]);
@@ -368,17 +373,56 @@ pub struct OsFileOps;
 
 impl FileOps for OsFileOps {
     fn create_preallocated(&self, path: &Path, size: u64) -> Result<()> {
-        let f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
             .open(path)
             .map_err(|e| SagaxError::CacheIo(e.to_string()))?;
-        f.set_len(size)
-            .map_err(|e| SagaxError::CacheIo(e.to_string()))?;
-        f.sync_all()
-            .map_err(|e| SagaxError::CacheIo(e.to_string()))?;
-        Ok(())
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: valid open writable file descriptor and non-negative size.
+            // `posix_fallocate` returns 0 on success or a positive errno directly (never -1/errno).
+            let rc = unsafe { libc::posix_fallocate(f.as_raw_fd(), 0, size as libc::off_t) };
+            if rc == 0 {
+                f.sync_all()
+                    .map_err(|e| SagaxError::CacheIo(e.to_string()))?;
+                return Ok(());
+            }
+            if rc != libc::EOPNOTSUPP && rc != libc::EINVAL {
+                return Err(SagaxError::CacheIo(format!(
+                    "posix_fallocate failed with errno {rc}"
+                )));
+            }
+            // Fallback on filesystems without fallocate support: zero-fill 64 KiB chunks.
+            let zero_chunk = vec![0u8; 64 * 1024];
+            let mut rem = size;
+            while rem > 0 {
+                let n = rem.min(zero_chunk.len() as u64) as usize;
+                f.write_all(&zero_chunk[..n])
+                    .map_err(|e| SagaxError::CacheIo(e.to_string()))?;
+                rem -= n as u64;
+            }
+            f.sync_all()
+                .map_err(|e| SagaxError::CacheIo(e.to_string()))?;
+            Ok(())
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = &mut f;
+            f.set_len(size)
+                .map_err(|e| SagaxError::CacheIo(e.to_string()))?;
+            f.sync_all()
+                .map_err(|e| SagaxError::CacheIo(e.to_string()))?;
+            Ok(())
+        }
     }
 
     fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> Result<()> {
@@ -430,12 +474,20 @@ impl DirLock {
     /// Acquire exclusive non-blocking lock on `<dir>/.sgax.lock`.
     pub fn acquire(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(|e| SagaxError::CacheIo(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
         let lock_path = dir.join(".sgax.lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
             .open(&lock_path)
             .map_err(|e| SagaxError::CacheIo(e.to_string()))?;
         #[cfg(unix)]

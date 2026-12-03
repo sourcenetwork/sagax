@@ -160,15 +160,22 @@ pub(super) fn try_eval_native_multi_filter(
         let Some(c) = chunk.columns.get(*col as usize) else {
             return false;
         };
-        if !c.validity.is_all_valid()
-            || !matches!(c.data, ColumnData::Int64(_) | ColumnData::Timestamp(_))
-        {
-            return false;
-        }
         let Some(p) = params.get(*param as usize) else {
             return false;
         };
-        if !matches!(p, ScalarValue::Int64(_) | ScalarValue::Timestamp(_)) {
+        if p.is_null() {
+            return false;
+        }
+        let type_ok = matches!(
+            (&c.data, p),
+            (
+                ColumnData::Int64(_) | ColumnData::Timestamp(_),
+                ScalarValue::Int64(_) | ScalarValue::Timestamp(_)
+            ) | (ColumnData::Float64(_), ScalarValue::Float64(_))
+                | (ColumnData::Bool(_), ScalarValue::Bool(_))
+                | (ColumnData::String(_), ScalarValue::String(_))
+        );
+        if !type_ok {
             return false;
         }
         if !matches!(
@@ -187,24 +194,43 @@ pub(super) fn try_eval_native_multi_filter(
     }
 
     let mut col_ptrs = [core::ptr::null::<u8>(); 32];
+    let mut valid_ptrs = [core::ptr::null::<u64>(); 32];
     for (i, c) in chunk.columns.iter().enumerate() {
-        if let ColumnData::Int64(v) | ColumnData::Timestamp(v) = &c.data {
-            col_ptrs[i] = v.as_ptr().cast::<u8>();
-        }
+        col_ptrs[i] = match &c.data {
+            ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.as_ptr().cast::<u8>(),
+            ColumnData::Float64(v) => v.as_ptr().cast::<u8>(),
+            ColumnData::Bool(v) => v.as_ptr(),
+            ColumnData::String(v) => v.as_ptr().cast::<u8>(),
+            _ => core::ptr::null(),
+        };
+        valid_ptrs[i] = c
+            .validity
+            .words()
+            .map_or(core::ptr::null(), <[u64]>::as_ptr);
     }
-    let mut param_vals = [0i64; 32];
+    let mut sv_params = [StringView::EMPTY; 32];
+    let mut param_words = [0u64; 32];
     for (i, p) in params.iter().enumerate() {
-        if let ScalarValue::Int64(v) | ScalarValue::Timestamp(v) = p {
-            param_vals[i] = *v;
-        }
+        param_words[i] = match p {
+            ScalarValue::Int64(v) | ScalarValue::Timestamp(v) => *v as u64,
+            ScalarValue::Float64(v) => v.to_bits(),
+            ScalarValue::Bool(b) => u64::from(*b),
+            ScalarValue::String(s) => {
+                // SAFETY: `params` outlives the native call directly below.
+                sv_params[i] = unsafe { StringView::from_borrowed(s.as_bytes()) };
+                (&raw const sv_params[i]) as u64
+            }
+            _ => 0,
+        };
     }
     scratch.native_mask.resize(chunk.row_count, 0);
     let rc = unsafe {
         f(
             native.helpers_ptr,
             col_ptrs.as_ptr(),
+            valid_ptrs.as_ptr(),
             chunk.row_count,
-            param_vals.as_ptr(),
+            param_words.as_ptr(),
             scratch.native_mask.as_mut_ptr(),
         )
     };

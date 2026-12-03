@@ -1,5 +1,7 @@
 //! Public sinks, step control enums, request descriptors, and resume input handles.
 
+use std::sync::Arc;
+
 use sagax_core::{
     CollectionId, FieldId, HostStepId, IndexId, Result, ScalarValue, ScanRange, SourceId,
 };
@@ -171,8 +173,8 @@ pub struct PageRequest {
     pub index: Option<IndexId>,
     /// Host source id if `HostSource`.
     pub source_id: Option<SourceId>,
-    /// Fields needed by the pipeline.
-    pub projection: Vec<FieldId>,
+    /// Fields needed by the pipeline (shared immutable slice for zero-alloc `NeedPage`).
+    pub projection: Arc<[FieldId]>,
     /// Index/scan key range bounds.
     pub range: ScanRange,
     /// Host pagination cursor / token passed back on next request.

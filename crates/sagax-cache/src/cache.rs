@@ -101,7 +101,7 @@ pub struct CacheMetrics {
     pub disk_verifications: u64,
     /// Recovered records queued for background recompilation due to `CodeTag` mismatch.
     pub stale_tag_recompiles: u64,
-    /// Average compile latency (ns) per [`KernelClass`] (`[LayoutDecode, MultiFilter, KeyHash]`).
+    /// Average compile latency (ns) per [`sagax_jit::KernelClass`] (`[LayoutDecode, MultiFilter, KeyHash]`).
     pub avg_compile_ns_by_class: [u64; 3],
     /// Diagnostic reason for resolved [`LoadMode`].
     pub load_mode_reason: &'static str,

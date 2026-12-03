@@ -201,7 +201,7 @@ pub struct HostStepRequest {
     pub rows: Vec<Vec<ScalarValue>>,
 }
 
-/// Control returned from [`PipelineDriver::resume`].
+/// Control returned from [`crate::driver::PipelineDriver::resume`].
 #[derive(Clone, Debug)]
 pub enum Step {
     /// Pipeline needs the next page of rows or column batch.
@@ -218,7 +218,7 @@ pub enum Step {
 
 /// Input returned by the host in response to the preceding [`Step`].
 pub enum ResumeInput<'a> {
-    /// Row-store page bytes decoded via declared [`LayoutRegistry`].
+    /// Row-store page bytes decoded via declared [`sagax_data::LayoutRegistry`].
     Page(RowPage<'a>),
     /// Column-store lent Arrow-compatible batch.
     Batch(sagax_data::ColumnBatch<'a>),

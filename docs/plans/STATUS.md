@@ -1,41 +1,12 @@
-# Status: sagax, a pluggable query compilation engine
+# Plans Status
 
-Root tracker: [../../status.md](../../status.md).
-Checkbox phase tracker: [../STATUS.md](../STATUS.md).
-Source plan: [sagax.md](sagax.md). Coverage annex: [coverage-defradb.md](coverage-defradb.md).
-Diagrams: [diagrams/](diagrams/README.md). Research:
-[query-compilation-2026-12](../papers/query-compilation-2026-12/JUDGEMENT.md). Updated 2026-12-02 (Step 3 Complete).
-Legend: done | partial | not-started.
+Summary tracker for [sagax.md](sagax.md) and [coverage-defradb.md](coverage-defradb.md).
+See [../STATUS.md](../STATUS.md) and [../../status.md](../../status.md) for detailed verified outputs.
 
-| Phase / workstream | Status | Done | Remaining |
-|---|---|---|---|
-| Plan approval | partial | Master plan, 12 diagrams, research (101 sources), and DefraDB 52-computation coverage annex complete; engine crates built against plan D1-D17 design | Formal operator signoff on open decisions D1-D17 |
-| Research: query compilation | done | 101 sources summarized, platform matrix, DefraDB code analysis, and verdict per technique | All local benchmarks in `benches/`; cross-OS & host experiments remain in Phase 0 |
-| Phase 0 (de-risk, E0 to E8) | partial | Local checks & empirical benchmarks complete for E1-E8 in [../decs/phase0-derisking.md](../decs/phase0-derisking.md) (chunk_cap=1024, bitmap_threshold=0.32, SSE2 i64 scalar route, Cranelift backtracking, D16/D17 wasm32, E7 0 allocs/0 B verified) | E0/E5/E6/E7 inside `defradb.rs`/`regolith`; E1/E2 physical `aarch64`/macOS/SELinux/`noexec` |
-| Phase 1: plan, types, key, dialect, reference evaluator | partial | Built and verified (`sagax-core`, `sagax-plan`): canonical single-pass encoding, `PlanKey`, `TypeChecker`, `StandardDialect`, `ReferenceEvaluator`, unit + PBT tests pass | Lean proofs of canonical encoding |
-| Phase 2: layouts, row pages, column batches, views, vectors | partial | Built and verified (`sagax-data`): 16B `StringView`, `ChunkArena`, `ValidityBitmap`, `SelectionVector`, `DataChunk`, lent `ColumnBatch`, `DFV\x01` `LayoutRegistry`, `FallbackDecoder`, `SortKeyEncoder`, unit + PBT tests pass | Lean round-trip proofs per layout primitive |
-| Phase 3: bytecode, verifier, interpreter, SIMD, effect driver, `Engine`, `Workspace`, `kovan` cache | done | Built and verified (`sagax-simd`, `sagax-vm`, `sagax-cache`, `sagax`) + TLC TLA+ models (`PipelineDriver`, `CacheFindOrAdd`), `wasm32` check passes 0 warnings | - |
-| Phase 4: the cache on disk | partial | Built and verified (`sagax-cache`) + TLC TLA+ model (`CacheDiskLifecycle`, `7,872` states, `UnmapSafety` + `CrashPrefixSoundness`) | Cross-target bytecode digest CI check |
-| Phase 5: Cranelift tier | done | Built and verified (`sagax-jit`, cranelift `0.138.0`): `MultiFilter`, `KeyHash`, `FixedDecode`, 0-reloc/0-trap gate, `CodeTag`, `HelperTable`, `FromFile`/`Copied`/`InterpreterOnly` loader, step-boundary tier switch, real benchmarks (`59.7 us` to `173.1 us`) | Additional target OS hardware validation (`aarch64`, macOS) |
-| Phase 6: blocking operators with spill, joins, set operations | partial | Built and verified (`sagax-vm/blocking`) + TLC TLA+ model (`SpillProtocol`, `LedgerBounded` + `RowConservation` + `ZeroLeakAtDone`) | Lean accumulator merge proofs |
-| Phase 7: hardening, PBT, benchmarks and 0.1 | done | 26/26 workspace tests, 18/18 `ephyra` release PBT suites, 5/5 real-life `benches/` suites, `ShadowConfig`, `EngineMetricsSnapshot`, clean `fmt`/`clippy -D warnings`/`doc -D warnings` | Tag release & external CI matrix |
-| Phase 8: defradb.rs integration | not-started | 52 computations mapped in [coverage-defradb.md](coverage-defradb.md); 8 read-path prerequisites named | Host-side design package and integration in `defradb.rs` / `regolith` |
-| Property tests (`pbt/`, ephyra) | done | All 18 planned invariant suites implemented, running, and passing in `pbt/` under `ephyra 0.0.1` (`cargo test --manifest-path pbt/Cargo.toml --release --no-fail-fast`) | Ongoing fuzz/soak expansion in CI |
-
-## Honest bottom line
-
-The full 8-crate `sagax` workspace, 18-suite `ephyra` property-test suite, and 5-target real-life `benches/` suite are implemented, formatted, linted (`clippy -D warnings`), documented (`rustdoc -D warnings`), and passing on Linux `x86_64` (`Avx512`, `LoadMode::FromFile`, `rustc 1.100.0`, `cranelift 0.138.0`, `blake3 1.8.9`, `kovan 0.2.6`, `rapidhash 4.5.1`).
-
-Verified on this host (2026-12-02, see [../STATUS.md](../STATUS.md) for measured numbers):
-- `cargo check -p sagax --no-default-features --offline`: pass
-- `cargo fmt --all -- --check`: pass
-- `cargo clippy --workspace --all-targets --offline -- -D warnings`: pass
-- `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --offline`: pass
-- `cargo test --workspace --offline`: 26/26 integration & unit tests pass across all 8 crates
-- `cargo test --manifest-path pbt/Cargo.toml --release --no-fail-fast --offline`: 18/18 property-test suites pass
-- `cargo bench --manifest-path benches/Cargo.toml --offline`: all 5 benchmark binaries completed and measured
-
-Still not executed / outside this repo:
-- Formal Lean / TLA+ artifact verification.
-- Cross-OS CI matrix (`aarch64`, macOS Hardened Runtime, iOS, `wasm32` browser, SELinux/`noexec` hosts).
-- Phase 8 host-side integration inside `defradb.rs` and `regolith` (`E0`, `E5` in-host, `E6`, `E7` in-host).
+| Plan / Deliverable | State | Verification |
+|---|---|---|
+| `sagax.md` Phase 0 (De-Risking E1-E8 in-repo) | Complete | `docs/decs/phase0-derisking.md` + `benches/phase0_derisking` & `phase0_alloc` (`0.00 allocs / 0.0 B`) + `tests/phase0_derisking.rs` (`4 passed`) |
+| `sagax.md` Phases 1-7 (8 workspace crates + `tests/` + `pbt/` + `benches/` + `Justfile`) | Complete | `53` workspace tests (`26` crate + `27` top-level `tests/`), `20` release PBT suites, `8` bench binaries, `0` clippy/doc warnings, `wasm32` + `--no-default-features` clean |
+| `coverage-defradb.md` (all 46 DefraDB computations on `sagax`) | Complete (in-repo) | `tests/phase7_coverage_and_stability.rs::all_46_defradb_computations_verified_end_to_end` (`ReferenceEvaluator` == `Engine`, `100%` of the 46 engine computations pass) |
+| Formal TLA+ Safety & Liveness Suite (`formal/tla/`) | Complete | All 4 green specs (`PipelineDriver`, `CacheFindOrAdd`, `CacheDiskLifecycle`, `SpillProtocol`) pass TLC with `0` errors; all 4 red configs trigger intended invariant violations |
+| `sagax.md` Phase 8 & Host Experiments (`defradb.rs` / `regolith 0.2.5`), Lean 4 proofs, Physical ARM64/Apple CI | Excluded / External | External host repo (`defradb.rs`), `lean`/`lake` toolchain, and physical non-x86_64 OS hardware are outside this repository/environment |

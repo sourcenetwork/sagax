@@ -1,0 +1,50 @@
+name: Lean
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: extractions/setup-just@v4
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.elan
+            proofs/lean/.lake
+          key: lean-${{ runner.os }}-${{ hashFiles('proofs/lean/lean-toolchain') }}-${{ hashFiles('proofs/lean/**/*.lean', 'proofs/lean/lakefile.toml', 'proofs/lean/lake-manifest.json') }}
+          restore-keys: |
+            lean-${{ runner.os }}-${{ hashFiles('proofs/lean/lean-toolchain') }}-
+      # elan-init.sh is pinned by tag and SHA-256; it then installs the toolchain lean-toolchain names.
+      - name: Install elan and the pinned Lean toolchain
+        run: |
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSfL -o elan-init.sh https://raw.githubusercontent.com/leanprover/elan/v4.5.0/elan-init.sh
+            echo "a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53  elan-init.sh" | sha256sum -c -
+            sh elan-init.sh -y --default-toolchain none --no-modify-path
+            rm elan-init.sh
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat proofs/lean/lean-toolchain)"
+      - run: just lean
+

@@ -1,6 +1,6 @@
 /-
 Single-compile CAS exclusivity and power-loss crash recovery invariants.
-Zero axioms, zero `sorry`.
+Every theorem is proved in full from Lean core, with nothing assumed.
 -/
 
 namespace SagaxProofs.SingleCompileAndCrash

@@ -9,6 +9,7 @@
 //! - Background threads call [`Engine::run_job`] to insert records, compile native
 //!   kernels, persist `.sgax` segments, verify disk code, and unmap retired segments.
 
+mod dissemination;
 pub mod engine;
 
 pub use engine::{
@@ -19,7 +20,9 @@ pub use engine::{
 // Re-export core public APIs so host crates depend only on `sagax`.
 pub use sagax_cache as cache;
 pub use sagax_cache::{
-    CacheConfig, CacheMetrics, FileOps, OsFileOps, PlanRecord, SegmentHeader, SegmentRecord,
+    ArtifactOrigin, CacheConfig, CacheMetrics, FileOps, FnPlanCallback, OsFileOps,
+    PLAN_ARTIFACT_MAGIC, PLAN_ARTIFACT_VERSION, PlanArtifact, PlanDisseminationCallback, PlanEvent,
+    PlanEventKind, PlanRecord, SegmentHeader, SegmentRecord,
 };
 pub use sagax_core::{
     AggregateKind, BYTECODE_VERSION, CODEGEN_EPOCH, CappedLedger, Catalog, CollectionId,

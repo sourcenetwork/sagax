@@ -7,12 +7,17 @@
 
 pub mod cache;
 pub mod config;
+pub mod dissemination;
 pub mod record;
 pub mod sgax_file;
 pub mod store;
 
 pub use cache::{CacheJob, CacheMetrics, QueryCache};
 pub use config::{CacheConfig, CacheConfigBuilder, DirCacheBuilder, MemCacheBuilder};
+pub use dissemination::{
+    ArtifactOrigin, FnPlanCallback, PLAN_ARTIFACT_MAGIC, PLAN_ARTIFACT_VERSION, PlanArtifact,
+    PlanDisseminationCallback, PlanEvent, PlanEventKind,
+};
 pub use record::{DiskCodeLoc, LoadedKernel, MappingRelease, PlanRecord, SegmentMapping};
 pub use sgax_file::{
     FileOps, OsFileOps, SegmentHeader, SegmentRecord, parse_segment_filename, segment_filename,

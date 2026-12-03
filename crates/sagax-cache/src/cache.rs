@@ -21,6 +21,10 @@ use sagax_vm::bytecode::{PipelineSink, PipelineSource, StageOp};
 use sagax_vm::{BytecodeProgram, RegInst};
 
 use crate::config::CacheConfig;
+use crate::dissemination::{
+    PlanArtifact, PlanDisseminationCallback, PlanEventKind, artifact_from_record,
+    emit_imported_event, emit_record_event,
+};
 use crate::record::{LoadedKernel, MappingRelease, PlanRecord, SegmentMapping};
 use crate::sgax_file::{FileOps, OsFileOps};
 use crate::store::{RecoveredRecord, SegmentStore};
@@ -249,6 +253,7 @@ pub struct QueryCache {
     stray_files: u64,
     tick: AtomicU64,
     pending_recovery: ArrayQueue<RecoveredRecord>,
+    dissemination: Option<Arc<dyn PlanDisseminationCallback>>,
 }
 
 // SAFETY: Workers only touch wait-free `index.get`, lock-free `ArrayQueue`, and atomics.
@@ -264,6 +269,17 @@ impl QueryCache {
         ledger: Arc<dyn Ledger>,
         notifier: Arc<dyn JobNotifier>,
         file_ops: Option<Arc<dyn FileOps>>,
+    ) -> Result<Self> {
+        Self::open_with_callback(config, ledger, notifier, file_ops, None)
+    }
+
+    /// Build a [`QueryCache`] with an optional PINC/network [`PlanDisseminationCallback`].
+    pub fn open_with_callback(
+        config: CacheConfig,
+        ledger: Arc<dyn Ledger>,
+        notifier: Arc<dyn JobNotifier>,
+        file_ops: Option<Arc<dyn FileOps>>,
+        dissemination: Option<Arc<dyn PlanDisseminationCallback>>,
     ) -> Result<Self> {
         let (probed_mode, probed_reason) = probe_load_mode_with_reason(config.dir.as_deref());
         let (resolved_mode, load_mode_reason) = match config.load_mode {
@@ -327,7 +343,64 @@ impl QueryCache {
             stray_files,
             tick: AtomicU64::new(1),
             pending_recovery,
+            dissemination,
         })
+    }
+
+    /// Return configured optional 32-byte integrity key.
+    pub fn integrity_key(&self) -> Option<&[u8; 32]> {
+        self.config.integrity_key.as_ref()
+    }
+
+    /// Snapshot indexed records meeting `min_exec_count` as portable [`PlanArtifact`] envelopes.
+    pub fn export_records(&self, min_exec_count: u64, include_bytecode: bool) -> Vec<PlanArtifact> {
+        let mut out = Vec::new();
+        for entry in self.index.iter() {
+            let rec = entry.1;
+            if rec.use_count.load(Ordering::Relaxed) >= min_exec_count {
+                out.push(artifact_from_record(
+                    &rec,
+                    include_bytecode,
+                    self.config.integrity_key.as_ref(),
+                ));
+            }
+        }
+        out
+    }
+
+    /// Export a single cached record by [`PlanKey`] as a portable [`PlanArtifact`].
+    pub fn export_record_by_key(
+        &self,
+        key: &PlanKey,
+        include_bytecode: bool,
+    ) -> Option<PlanArtifact> {
+        let rec = self.index.get(key.as_bytes())?;
+        Some(artifact_from_record(
+            &rec,
+            include_bytecode,
+            self.config.integrity_key.as_ref(),
+        ))
+    }
+
+    /// Emit `ImportedFromPeer` dissemination event when a remote/trusted plan enters the cache.
+    pub fn notify_imported(&self, key: &PlanKey, plan_bytes: &[u8], program: &BytecodeProgram) {
+        emit_imported_event(
+            &self.dissemination,
+            key,
+            plan_bytes,
+            program,
+            self.config.integrity_key.as_ref(),
+        );
+    }
+
+    fn emit_dissemination(&self, rec: &PlanRecord, kind: PlanEventKind, compile_ns: u64) {
+        emit_record_event(
+            &self.dissemination,
+            rec,
+            kind,
+            compile_ns,
+            self.config.integrity_key.as_ref(),
+        );
     }
 
     /// Resolved executable loading mode.
@@ -471,7 +544,10 @@ impl QueryCache {
         if let Some(job) = self.jobs.pop() {
             match job {
                 CacheJob::AddRecord(rec) => {
-                    self.insert_with_memory_bound(rec);
+                    self.insert_with_memory_bound(Arc::clone(&rec));
+                    if rec.in_index.load(Ordering::Acquire) {
+                        self.emit_dissemination(&rec, PlanEventKind::Lowered, 0);
+                    }
                 }
                 CacheJob::VerifyDiskCode(record) => {
                     self.handle_verify_disk(Arc::clone(&record), compiler);
@@ -695,6 +771,7 @@ impl QueryCache {
             Some(Ok(loaded)) => {
                 self.disk_verifications.fetch_add(1, Ordering::Relaxed);
                 record.native_slot.store_some(loaded);
+                self.emit_dissemination(&record, PlanEventKind::LoadedFromDisk, 0);
             }
             Some(Err(_)) => {
                 // Disk code corrupted or missing: clear stale disk_loc cleanly.
@@ -798,6 +875,7 @@ impl QueryCache {
                     class: kernel.class,
                 };
                 record.native_slot.store_some(loaded);
+                self.emit_dissemination(&record, PlanEventKind::Compiled, elapsed_ns);
             } else {
                 self.ledger.release(aligned);
             }
@@ -838,6 +916,7 @@ impl QueryCache {
             Some(Ok(loaded_list)) => {
                 for (r, lk) in loaded_list {
                     r.native_slot.store_some(lk);
+                    self.emit_dissemination(&r, PlanEventKind::Compiled, 0);
                 }
             }
             Some(Err(_)) | None => {

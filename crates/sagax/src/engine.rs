@@ -5,24 +5,26 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use kovan::{Atom, AtomOption};
-use sagax_cache::cache::{CompileSpec, infer_compile_spec_for_program, infer_multi_filter_terms};
-use sagax_cache::{CacheConfig, CacheMetrics, FileOps, LoadedKernel, PlanRecord, QueryCache};
+use sagax_cache::cache::infer_multi_filter_terms;
+use sagax_cache::{
+    CacheConfig, CacheMetrics, FileOps, FnPlanCallback, LoadedKernel, PlanDisseminationCallback,
+    PlanEvent, PlanRecord, QueryCache,
+};
 use sagax_core::{
     Catalog, DataType, Dialect, JobNotifier, KeyBounds, Ledger, MemorySpillStore, NoopNotifier,
     ParamValue, Result, RunStats, SagaxError, ScalarValue, SimdTier, SpillStore, UnlimitedLedger,
 };
-use sagax_data::layout::{FieldEncoding, LayoutEncoding};
-use sagax_data::{FallbackDecoder, LayoutId, LayoutRegistry, RowEntry, RowPage};
-use sagax_jit::compiler::TaggedDecodeSpec;
+use sagax_data::{FallbackDecoder, LayoutRegistry, RowEntry, RowPage};
 use sagax_jit::{HelperTable, JitCompiler, KernelClass, LoadMode};
 use sagax_plan::{PlanBuilder, PlanKey, PlanSpec, TypeChecker, decode_plan};
 use sagax_simd::SimdTable;
-use sagax_vm::bytecode::PipelineSource;
 use sagax_vm::state::{ExecutionKnobs, NativeHooks};
 use sagax_vm::{
     BytecodeProgram, DriverScratch, MemoryRowSink, PipelineDriver, PlanLowerer, ResumeInput,
     RowSink, SinkStatus, Step,
 };
+
+use crate::dissemination::infer_engine_compile_spec;
 
 /// Optional production shadow mode sampling native outputs against the interpreter.
 #[derive(Clone, Copy, Debug)]
@@ -44,22 +46,22 @@ pub struct EngineMetricsSnapshot {
     pub shadow_mismatches: u64,
 }
 
-struct EngineInner {
-    catalog: Atom<Arc<dyn Catalog>>,
-    dialect: Atom<Arc<dyn Dialect>>,
-    layouts: Atom<Arc<LayoutRegistry>>,
+pub(super) struct EngineInner {
+    pub(super) catalog: Atom<Arc<dyn Catalog>>,
+    pub(super) dialect: Atom<Arc<dyn Dialect>>,
+    pub(super) layouts: Atom<Arc<LayoutRegistry>>,
     fallback: AtomOption<Arc<dyn FallbackDecoder>>,
     key_bounds: AtomOption<Arc<dyn KeyBounds>>,
     ledger: Arc<dyn Ledger>,
     spill: Arc<dyn SpillStore>,
-    cache: QueryCache,
-    simd: SimdTable,
+    pub(super) cache: QueryCache,
+    pub(super) simd: SimdTable,
     compiler: Option<JitCompiler>,
     helpers: Box<HelperTable>,
     knobs: ExecutionKnobs,
     soft_spill_budget: usize,
     compile_threshold_ns: u64,
-    force_jit_multi_filter: bool,
+    pub(super) force_jit_multi_filter: bool,
     shadow: Option<ShadowConfig>,
     shadow_mismatches: AtomicU64,
     shadow_counter: AtomicU64,
@@ -68,7 +70,7 @@ struct EngineInner {
 /// Thread-safe (`Send + Sync`) query compilation and execution engine (one per database).
 #[derive(Clone)]
 pub struct Engine {
-    inner: Arc<EngineInner>,
+    pub(super) inner: Arc<EngineInner>,
 }
 
 /// Builder configuring [`Engine`] plugs, cache bounds, SIMD cap, and compilation thresholds.
@@ -89,6 +91,7 @@ pub struct EngineBuilder {
     compile_threshold_ns: u64,
     force_jit_multi_filter: bool,
     shadow: Option<ShadowConfig>,
+    dissemination: Option<Arc<dyn PlanDisseminationCallback>>,
 }
 
 impl Default for EngineBuilder {
@@ -117,6 +120,7 @@ impl EngineBuilder {
             compile_threshold_ns: 50_000,
             force_jit_multi_filter: false,
             shadow: None,
+            dissemination: None,
         }
     }
 
@@ -223,6 +227,18 @@ impl EngineBuilder {
         self
     }
 
+    /// Register a background [`PlanDisseminationCallback`] (for PINC or cluster sharing).
+    pub fn on_plan_event(mut self, cb: Arc<dyn PlanDisseminationCallback>) -> Self {
+        self.dissemination = Some(cb);
+        self
+    }
+
+    /// Register a closure callback invoked on background plan lifecycle events.
+    pub fn on_plan_compiled<F: Fn(PlanEvent) + Send + Sync + 'static>(mut self, f: F) -> Self {
+        self.dissemination = Some(Arc::new(FnPlanCallback(f)));
+        self
+    }
+
     /// Build the [`Engine`], acquiring any cache directory lock and probing load mode off workers.
     pub fn build(self) -> Result<Engine> {
         let catalog = self
@@ -245,7 +261,13 @@ impl EngineBuilder {
             .cache
             .ok_or_else(|| SagaxError::InvalidCacheConfig("cache config is required".to_owned()))?;
 
-        let cache = QueryCache::open(cache_cfg, Arc::clone(&ledger), jobs, self.file_ops)?;
+        let cache = QueryCache::open_with_callback(
+            cache_cfg,
+            Arc::clone(&ledger),
+            jobs,
+            self.file_ops,
+            self.dissemination,
+        )?;
         let compiler = if cache.load_mode() != LoadMode::InterpreterOnly {
             JitCompiler::new().ok()
         } else {
@@ -873,58 +895,6 @@ impl QueryRun {
     pub fn stats(&self) -> &RunStats {
         self.driver.stats()
     }
-}
-
-fn infer_engine_compile_spec(
-    engine: &EngineInner,
-    program: &BytecodeProgram,
-) -> Option<CompileSpec> {
-    let is_avx512 = engine.simd.tier == SimdTier::Avx512;
-    let spec = infer_compile_spec_for_program(program, is_avx512, engine.force_jit_multi_filter);
-    if matches!(
-        spec,
-        Some(CompileSpec::MultiFilter(_) | CompileSpec::KeyHash(_))
-    ) {
-        return spec;
-    }
-    let layouts = engine.layouts.load();
-    for pipe in &program.pipelines {
-        if let PipelineSource::Scan {
-            collection,
-            projection,
-            schema,
-            ..
-        } = &pipe.source
-            && let Some(lspec) = layouts.get(LayoutId::CollectionValue(*collection))
-            && let LayoutEncoding::TaggedPartList(hdr) = &lspec.encoding
-            && !projection.is_empty()
-            && schema[..projection.len()]
-                .iter()
-                .all(|t| *t == DataType::Int64)
-        {
-            let mut tags = Vec::with_capacity(projection.len());
-            let mut ok = true;
-            for fid in projection {
-                if let Some(lf) = lspec.fields.iter().find(|f| f.field_id == *fid)
-                    && lf.encoding == FieldEncoding::FixedI64Le
-                {
-                    tags.push(lf.wire_tag);
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                return Some(CompileSpec::TaggedDecode(TaggedDecodeSpec {
-                    magic: hdr.magic.clone(),
-                    has_priority: hdr.has_priority,
-                    has_name: hdr.has_name,
-                    expected_tags: tags,
-                }));
-            }
-        }
-    }
-    spec
 }
 
 fn snapshot_resume_input(inp: &ResumeInput<'_>) -> OwnedShadowInput {

@@ -1,0 +1,16 @@
+[package]
+name = "sagax-tests"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+[dev-dependencies]
+sagax = { path = "../crates/sagax" }
+sagax-core = { path = "../crates/sagax-core" }
+sagax-plan = { path = "../crates/sagax-plan" }
+sagax-data = { path = "../crates/sagax-data" }
+sagax-simd = { path = "../crates/sagax-simd" }
+sagax-vm = { path = "../crates/sagax-vm" }
+blake3 = "1.8.9"

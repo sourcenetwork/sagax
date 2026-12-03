@@ -9,6 +9,7 @@ members = [
     "crates/sagax-jit",
     "crates/sagax-cache",
     "crates/sagax",
+    "tests",
 ]
 exclude = ["pbt", "benches"]
 

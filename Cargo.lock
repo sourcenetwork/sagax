@@ -487,6 +487,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sagax-tests"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "sagax",
+ "sagax-core",
+ "sagax-data",
+ "sagax-plan",
+ "sagax-simd",
+ "sagax-vm",
+]
+
+[[package]]
 name = "sagax-vm"
 version = "0.1.0"
 dependencies = [

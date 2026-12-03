@@ -68,8 +68,8 @@ pub fn encode_composite_sort_key(
     }
 }
 
-/// Encode a fixed-prefix composite sort key (`SortKeyEncoder::encode_one_prefix`),
-/// filling `tiebreak_out` with a full exact encoded key if any variable-length value exceeded `prefix_bytes`.
+/// Encode a composite sort key split at `prefix_bytes` so `prefix_out` fits inline
+/// and `tiebreak_out` preserves exact suffix order for full-key tiebreaking.
 pub fn encode_prefixed_sort_key(
     key_vals: &[ScalarValue],
     specs: &[(SortDir, NullOrder)],
@@ -79,19 +79,10 @@ pub fn encode_prefixed_sort_key(
 ) {
     prefix_out.clear();
     tiebreak_out.clear();
-    let mut needs_tiebreak = false;
-    for (v, &(dir, nulls)) in key_vals.iter().zip(specs.iter()) {
-        SortKeyEncoder::encode_one_prefix(v, dir, nulls, prefix_bytes, prefix_out);
-        if matches!(v, ScalarValue::String(s) if s.len() > prefix_bytes)
-            || matches!(v, ScalarValue::Bytes(b) if b.len() > prefix_bytes)
-        {
-            needs_tiebreak = true;
-        }
-    }
-    if needs_tiebreak {
-        for (v, &(dir, nulls)) in key_vals.iter().zip(specs.iter()) {
-            SortKeyEncoder::encode_one(v, dir, nulls, tiebreak_out);
-        }
+    encode_composite_sort_key(key_vals, specs, prefix_out);
+    if prefix_out.len() > prefix_bytes {
+        tiebreak_out.extend_from_slice(&prefix_out[prefix_bytes..]);
+        prefix_out.truncate(prefix_bytes);
     }
 }
 

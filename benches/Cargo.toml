@@ -43,3 +43,7 @@ harness = false
 [[bench]]
 name = "sgax_persistence"
 harness = false
+
+[[bench]]
+name = "workload_e2e"
+harness = false

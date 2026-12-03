@@ -40,14 +40,15 @@ fn allocs_of_warm_run(q: Query) -> (u64, u64) {
     let (ov, cv) = (views(&ds.orders).unwrap(), views(&ds.customers).unwrap());
     let side = SagaxSide::new(Tier::Interpreter, &ov, &cv).unwrap();
     let p = side.prepare(q, 1).unwrap();
-    let mut st = side.state(&p);
-    let warm = side.run(&p, &mut st).unwrap();
-    OPS.store(0, Ordering::SeqCst);
-    ON.store(true, Ordering::SeqCst);
-    let out = side.run(&p, &mut st).unwrap();
-    ON.store(false, Ordering::SeqCst);
-    assert_eq!(out, warm);
-    (OPS.load(Ordering::SeqCst), out.rows)
+    side.session(&p, |s| {
+        let warm = s.run().unwrap();
+        OPS.store(0, Ordering::SeqCst);
+        ON.store(true, Ordering::SeqCst);
+        let out = s.run().unwrap();
+        ON.store(false, Ordering::SeqCst);
+        assert_eq!(out, warm);
+        (OPS.load(Ordering::SeqCst), out.rows)
+    })
 }
 
 /// The bench code (sinks, feed, views, state reuse) allocates nothing. The remaining

@@ -1,22 +1,23 @@
 //! Orchestration: one warm-up run (which also validates) then timed samples per configuration,
-//! with every output compared to the first configuration of the same query.
+//! with every output compared to the reference of its query (the first configuration that ran,
+//! unless the caller supplies one). Every attempted configuration is a row, ok or not.
 
 use std::time::{Duration, Instant};
 
 use crate::Error;
 use crate::checksum::Outcome;
-use crate::config::Config;
+use crate::config::{Config, Query};
 use crate::data::Dataset;
 use crate::df_side::{self, DfSide};
-use crate::report::{self, Row};
+use crate::report::{self, Row, Status, Timing};
 use crate::sagax_side::views::views;
 use crate::sagax_side::{SagaxSide, Tier};
 
-/// Everything measured, plus the validation failures seen.
+/// Everything measured, plus the failures seen.
 pub struct Results {
-    /// Rows in report order.
+    /// Every attempted configuration, in report order.
     pub rows: Vec<Row>,
-    /// One line per output that differed from the reference of its query.
+    /// One line per row that is not `ok`.
     pub failures: Vec<String>,
 }
 
@@ -48,24 +49,96 @@ fn measure<S>(
     Ok(m)
 }
 
-fn median(sorted: &[Duration]) -> Duration {
-    sorted[sorted.len() / 2]
+/// One sentence for a table cell: whitespace collapsed, no column separators.
+fn plain(e: &Error) -> String {
+    e.to_string()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('|', "/")
 }
 
-/// An engine error on one configuration is a validation failure of that row, not a reason to
-/// stop the other queries.
-fn engine_failed(q: &str, engine: &str, t: usize, e: &Error, res: &mut Results) {
-    let msg = format!("FAIL {q} {engine} {t}T: engine error: {e}");
-    println!("{msg}");
-    res.failures.push(msg);
+/// Rows of one `(query, thread count)` pair, validated against one reference.
+struct Group<'a> {
+    q: Query,
+    threads: usize,
+    orders: usize,
+    reference: &'a mut Option<Outcome>,
+    df_median: Option<Duration>,
+    res: &'a mut Results,
+}
+
+impl Group<'_> {
+    fn record(&mut self, engine: &'static str, m: Result<Measured, Error>) {
+        let (q, t) = (self.q.name(), self.threads);
+        let mut row = Row {
+            query: q,
+            engine,
+            threads: t,
+            status: Status::Ok,
+            timing: None,
+            ratio: None,
+            outcome: None,
+        };
+        match m {
+            Err(e) => row.status = Status::Error(plain(&e)),
+            Ok(m) => {
+                let mut times = m.times;
+                times.sort();
+                let median = times[times.len() / 2];
+                row.timing = Some(Timing {
+                    min: times[0],
+                    median,
+                    max: times[times.len() - 1],
+                    rows_per_s: self.orders as f64 / median.as_secs_f64(),
+                });
+                row.outcome = Some(m.outcomes[0]);
+                let reference = *self.reference.get_or_insert(m.outcomes[0]);
+                if let Some(o) = m
+                    .outcomes
+                    .iter()
+                    .find(|o| **o != reference || o.order_violations != 0)
+                {
+                    row.status = Status::Mismatch;
+                    self.res.failures.push(format!(
+                        "FAIL {q} {engine} {t}T: rows {} checksum {:016x} order violations {} \
+                         vs reference rows {} checksum {:016x}",
+                        o.rows, o.checksum, o.order_violations, reference.rows, reference.checksum,
+                    ));
+                } else if engine == "datafusion" {
+                    self.df_median = Some(median);
+                } else {
+                    row.ratio = self
+                        .df_median
+                        .map(|d| d.as_secs_f64() / median.as_secs_f64());
+                }
+            }
+        }
+        if let Status::Error(e) = &row.status {
+            self.res
+                .failures
+                .push(format!("FAIL {q} {engine} {t}T: {e}"));
+        }
+        report::progress(&row);
+        self.res.rows.push(row);
+    }
 }
 
 /// Run every selected query in every configuration over `ds`, printing as it goes.
 pub fn run_all(cfg: &Config, ds: &Dataset) -> Result<Results, Error> {
+    run_against(cfg, ds, |_| None)
+}
+
+/// [`run_all`] with a known-good answer per query in place of the first configuration's.
+pub fn run_against(
+    cfg: &Config,
+    ds: &Dataset,
+    expected: impl Fn(Query) -> Option<Outcome>,
+) -> Result<Results, Error> {
     let order_views = views(&ds.orders)?;
     let customer_views = views(&ds.customers)?;
     let interp = SagaxSide::new(Tier::Interpreter, &order_views, &customer_views)?;
-    let native = SagaxSide::new(Tier::Default, &order_views, &customer_views)?;
+    let jit = SagaxSide::new(Tier::Default, &order_views, &customer_views)?;
     let dfs = cfg
         .thread_configs()
         .into_iter()
@@ -78,84 +151,43 @@ pub fn run_all(cfg: &Config, ds: &Dataset) -> Result<Results, Error> {
         failures: Vec::new(),
     };
     for &q in &cfg.queries {
-        let mut reference: Option<Outcome> = None;
+        let mut reference = expected(q);
         for (t, df) in &dfs {
             let t = *t;
-            let mut df_median = None;
-            if cfg.explain {
+            let mut g = Group {
+                q,
+                threads: t,
+                orders: ds.rows,
+                reference: &mut reference,
+                df_median: None,
+                res: &mut res,
+            };
+            // The plan actually used is on record next to the numbers (join mode, partitioning).
+            let m = df.plan(q).and_then(|plan| {
                 println!(
                     "-- {} datafusion {t}T physical plan\n{}",
                     q.name(),
-                    df_side::explain(&df.plan(q)?)
+                    df_side::explain(&plan)
                 );
-            }
-            let mut record = |engine: &'static str, m: Measured, res: &mut Results| {
-                let mut times = m.times;
-                times.sort();
-                let (min, med) = (times[0], median(&times));
-                let speedup = df_median.map(|d: Duration| d.as_secs_f64() / med.as_secs_f64());
-                if engine == "datafusion" {
-                    df_median = Some(med);
-                }
-                let reference = *reference.get_or_insert(m.outcomes[0]);
-                for o in &m.outcomes {
-                    if *o != reference || o.order_violations != 0 {
-                        let msg = format!(
-                            "FAIL {} {engine} {t}T: rows {} checksum {:016x} order violations {} \
-                             vs reference rows {} checksum {:016x}",
-                            q.name(),
-                            o.rows,
-                            o.checksum,
-                            o.order_violations,
-                            reference.rows,
-                            reference.checksum,
-                        );
-                        println!("{msg}");
-                        res.failures.push(msg);
-                        break;
-                    }
-                }
-                let row = Row {
-                    query: q.name(),
-                    engine,
-                    threads: t,
-                    min,
-                    median: med,
-                    rows_per_s: ds.rows as f64 / med.as_secs_f64(),
-                    speedup,
-                    outcome: m.outcomes[0],
-                };
-                report::progress(&row);
-                res.rows.push(row);
-            };
-
-            let m = measure(cfg.samples, || df.plan(q), |plan| df.run(q, &plan))?;
-            record("datafusion", m, &mut res);
+                measure(cfg.samples, || df.plan(q), |plan| df.run(q, &plan))
+            });
+            g.record("datafusion", m);
 
             let m = interp.prepare(q, t).and_then(|prep| {
-                let mut st = interp.state(&prep);
-                measure(cfg.samples, || Ok(()), |()| interp.run(&prep, &mut st))
+                interp.session(&prep, |s| measure(cfg.samples, || Ok(()), |()| s.run()))
             });
-            match m {
-                Ok(m) => record("sagax interpreter", m, &mut res),
-                Err(e) => engine_failed(q.name(), "sagax interpreter", t, &e, &mut res),
-            }
+            g.record("sagax interp", m);
 
-            let prep = native.prepare(q, t);
-            if let Err(e) = &prep {
-                engine_failed(q.name(), "sagax native", t, e, &mut res);
-            } else if prep.as_ref().is_ok_and(|p| p.native) {
-                let prep = prep?;
-                let mut st = native.state(&prep);
-                match measure(cfg.samples, || Ok(()), |()| native.run(&prep, &mut st)) {
-                    Ok(m) => record("sagax native", m, &mut res),
-                    Err(e) => engine_failed(q.name(), "sagax native", t, &e, &mut res),
-                }
-            } else {
-                println!(
-                    "{:<8} sagax native         {t:>2}T  no native kernel for this plan; the interpreter row stands for it",
+            match jit.prepare(q, t) {
+                Ok(prep) if !prep.jit_loaded => println!(
+                    "{:<8} sagax jit-loaded   {t:>2}T  no kernel compiled for this plan; the interp row stands for it",
                     q.name()
-                );
+                ),
+                Ok(prep) => {
+                    let m = jit.session(&prep, |s| measure(cfg.samples, || Ok(()), |()| s.run()));
+                    g.record("sagax jit-loaded", m);
+                }
+                Err(e) => g.record("sagax jit-loaded", Err(e)),
             }
         }
     }

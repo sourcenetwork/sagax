@@ -1,11 +1,13 @@
-//! SAGAX side: engines, prepared plans, and the per-query multi-thread drivers with their
-//! host combine steps. Pages are lent from the shared Arrow buffers via [`views`].
+//! SAGAX side: engines, prepared plans, and the per-query multi-thread drivers (a persistent
+//! worker pool per prepared plan) with their host combine steps. Pages are lent from the
+//! shared Arrow buffers via [`views`].
 
 mod plans;
 mod sinks;
 pub mod views;
 
 use std::ops::Range;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use sagax::{
     CacheConfig, CollectionId, ColumnBufferRef, Engine, LoadMode, ParamValue, PreparedPlan,
@@ -24,6 +26,8 @@ use crate::merge::Merger;
 /// Rows per `resume` step; large enough that a run never yields mid-batch.
 const BUDGET: usize = 1 << 40;
 
+const LOST: &str = "a SAGAX worker thread stopped before the run finished";
+
 /// Which engine configuration to build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
@@ -39,8 +43,9 @@ pub struct Prepared {
     threads: usize,
     main: PreparedPlan,
     fin: Option<PreparedPlan>,
-    /// Whether the per-thread plan runs a native kernel (always false for the interpreter tier).
-    pub native: bool,
+    /// Whether a native kernel was compiled for the per-thread plan (always false for the
+    /// interpreter tier). The public API cannot say whether it executes on this input path.
+    pub jit_loaded: bool,
 }
 
 /// An engine bound to the shared page views.
@@ -94,21 +99,67 @@ impl<'a> SagaxSide<'a> {
             threads,
             main,
             fin,
-            native: false,
+            jit_loaded: false,
         };
         if self.tier == Tier::Default {
             while self.engine.run_job() {}
-            let mut st = self.state(&p);
-            self.run(&p, &mut st)?;
+            self.session(&p, |s| s.run())?;
             while self.engine.run_job() {}
-            p.native = p.main.has_native_code();
+            p.jit_loaded = p.main.has_native_code();
         }
         Ok(p)
     }
 
-    /// Preallocated state for repeated runs of `p`: sinks, collectors, merge heap and the
-    /// calling thread's workspace. Everything a timed run can reuse is created here.
-    pub fn state(&self, p: &Prepared) -> State {
+    /// Run `f` with a [`Session`] of `p`: sinks, collectors, merge heap and, for more than one
+    /// thread, a pool of persistent workers, all created here and torn down when `f` returns.
+    pub fn session<R>(&self, p: &Prepared, f: impl FnOnce(&mut Session<'_, 'a>) -> R) -> R {
+        let st = self.state(p);
+        let mode = Mode::of(p);
+        std::thread::scope(|s| {
+            let pool = (p.threads > 1).then(|| {
+                let mut pool = Pool {
+                    cmd: Vec::with_capacity(p.threads),
+                    done: Vec::with_capacity(p.threads),
+                };
+                for r in &st.ranges {
+                    // Capacity 1 is the preallocated array channel: sends never allocate.
+                    let ((ctx, crx), (dtx, drx)) = (sync_channel(1), sync_channel(1));
+                    let r = r.clone();
+                    s.spawn(move || self.worker_loop(p, &r, mode, &crx, &dtx));
+                    pool.cmd.push(ctx);
+                    pool.done.push(drx);
+                }
+                pool
+            });
+            f(&mut Session {
+                side: self,
+                p,
+                st,
+                pool,
+            })
+        })
+    }
+
+    /// Body of one pool thread. The workspace is `!Send`, so it is created here and lives as
+    /// long as the pool; the worker's sinks arrive by message and go back with the result.
+    fn worker_loop(
+        &self,
+        p: &Prepared,
+        r: &Range<usize>,
+        mode: Mode,
+        rx: &Receiver<Worker>,
+        tx: &SyncSender<Worker>,
+    ) {
+        let mut ws = self.engine.workspace();
+        while let Ok(mut w) = rx.recv() {
+            w.run(self, p, r, &mut ws, mode);
+            if tx.send(w).is_err() {
+                break;
+            }
+        }
+    }
+
+    fn state(&self, p: &Prepared) -> State {
         let t = p.threads;
         let ranges: Vec<_> = (0..t)
             .map(|i| page_range(self.orders.len(), i, t))
@@ -127,12 +178,12 @@ impl<'a> SagaxSide<'a> {
                 } else {
                     cap
                 };
-                Worker {
+                Some(Worker {
                     hash: HashSink::default(),
                     ordered: OrderedSink::default(),
                     collect: CollectSink::new(ints, floats, if ints == 0 { 0 } else { cap }),
                     err: None,
-                }
+                })
             })
             .collect();
         State {
@@ -143,97 +194,6 @@ impl<'a> SagaxSide<'a> {
             merger: Merger::new(t),
             ranges,
             workers,
-        }
-    }
-
-    /// One timed-region run: from run creation to the last row consumed, including thread
-    /// spawn and the host combine step.
-    pub fn run(&self, p: &Prepared, st: &mut State) -> Result<Outcome, Error> {
-        let State {
-            ws,
-            ranges,
-            workers,
-            gathered,
-            fin_hash,
-            fin_ordered,
-            merger,
-        } = st;
-        let t = p.threads;
-        let collect = t > 1 && matches!(p.q, Query::Groupby | Query::Sort | Query::Topk);
-        let ordered = t == 1 && p.q.ordered();
-        for w in workers.iter_mut() {
-            w.hash.reset();
-            w.ordered.reset();
-            w.collect.clear();
-            w.err = None;
-        }
-        let work = |w: &mut Worker, r: &Range<usize>, ws: &mut Workspace| {
-            let sink: &mut dyn RowSink = if collect {
-                &mut w.collect
-            } else if ordered {
-                &mut w.ordered
-            } else {
-                &mut w.hash
-            };
-            w.err = self.run_range(ws, p, r, sink).err();
-        };
-        if let ([w], [r]) = (&mut workers[..], &ranges[..]) {
-            work(w, r, ws);
-        } else {
-            std::thread::scope(|s| {
-                for (w, r) in workers.iter_mut().zip(ranges.iter()) {
-                    let work = &work;
-                    s.spawn(move || work(w, r, &mut self.engine.workspace()));
-                }
-            });
-        }
-        if let Some(e) = workers.iter_mut().find_map(|w| w.err.take()) {
-            return Err(e);
-        }
-
-        match (p.q, t) {
-            (Query::Sort | Query::Topk, 1) => Ok(workers[0].ordered.outcome()),
-            (Query::Sort, _) => {
-                let mut ord = Ordered::default();
-                merger.merge_desc(
-                    t,
-                    |r, i| workers[r].collect.floats[1].get(i).copied(),
-                    |r, i| {
-                        let c = &workers[r].collect;
-                        let mut h = RowHasher::default();
-                        h.i64(c.ints[0][i]);
-                        h.i64(c.ints[1][i]);
-                        h.f64(c.floats[0][i]);
-                        h.f64(c.floats[1][i]);
-                        ord.add_row(h, c.floats[1][i]);
-                    },
-                );
-                Ok(ord.outcome())
-            }
-            (Query::Topk, _) => {
-                gathered.clear();
-                workers.iter().for_each(|w| gathered.extend(&w.collect));
-                let view = PageView::from_columns(1, buffers(gathered), gathered.rows());
-                fin_ordered.reset();
-                let feed = [(ORDERS, &[view][..]), (CUSTOMERS, &[][..])];
-                self.run_plan(ws, &p.main, plans::params(Query::Topk), &feed, fin_ordered)?;
-                Ok(fin_ordered.outcome())
-            }
-            (Query::Groupby, 2..) => {
-                gathered.clear();
-                workers.iter().for_each(|w| gathered.extend(&w.collect));
-                let view = PageView::from_columns(0, buffers(gathered), gathered.rows());
-                fin_hash.reset();
-                let fin = p.fin.as_ref().ok_or("group-by final plan missing")?;
-                let feed = [(PARTIALS, &[view][..]), (CUSTOMERS, &[][..])];
-                self.run_plan(ws, fin, &[], &feed, fin_hash)?;
-                Ok(fin_hash.out)
-            }
-            _ => {
-                let mut total = Outcome::default();
-                workers.iter().for_each(|w| total.add(w.hash.out));
-                Ok(total)
-            }
         }
     }
 
@@ -272,7 +232,31 @@ impl<'a> SagaxSide<'a> {
     }
 }
 
-/// Per-thread reusable sinks.
+/// Which sink a per-thread run feeds.
+#[derive(Clone, Copy)]
+enum Mode {
+    /// Order-insensitive checksum.
+    Hash,
+    /// Position-weighted checksum (one thread, ordered query).
+    Ordered,
+    /// Typed columns for the host combine step (several threads).
+    Collect,
+}
+
+impl Mode {
+    fn of(p: &Prepared) -> Self {
+        if p.threads > 1 && matches!(p.q, Query::Groupby | Query::Sort | Query::Topk) {
+            Mode::Collect
+        } else if p.threads == 1 && p.q.ordered() {
+            Mode::Ordered
+        } else {
+            Mode::Hash
+        }
+    }
+}
+
+/// Per-thread reusable sinks. A worker is owned by its pool thread while a run is in flight
+/// (moved there and back by message), so nothing written per row is shared between threads.
 struct Worker {
     hash: HashSink,
     ordered: OrderedSink,
@@ -280,15 +264,139 @@ struct Worker {
     err: Option<Error>,
 }
 
+impl Worker {
+    fn run(
+        &mut self,
+        side: &SagaxSide<'_>,
+        p: &Prepared,
+        r: &Range<usize>,
+        ws: &mut Workspace,
+        mode: Mode,
+    ) {
+        self.hash.reset();
+        self.ordered.reset();
+        self.collect.clear();
+        let sink: &mut dyn RowSink = match mode {
+            Mode::Hash => &mut self.hash,
+            Mode::Ordered => &mut self.ordered,
+            Mode::Collect => &mut self.collect,
+        };
+        self.err = side.run_range(ws, p, r, sink).err();
+    }
+}
+
+/// Command and result channels of the persistent workers, one pair per thread.
+struct Pool {
+    cmd: Vec<SyncSender<Worker>>,
+    done: Vec<Receiver<Worker>>,
+}
+
 /// Reusable run state created by [`SagaxSide::state`].
-pub struct State {
+struct State {
     ws: Workspace,
     ranges: Vec<Range<usize>>,
-    workers: Vec<Worker>,
+    /// `None` only while a worker is out on a run (or lost).
+    workers: Vec<Option<Worker>>,
     gathered: CollectSink,
     fin_hash: HashSink,
     fin_ordered: OrderedSink,
     merger: Merger,
+}
+
+/// Repeated runs of one prepared plan over the shared pages.
+pub struct Session<'s, 'a> {
+    side: &'s SagaxSide<'a>,
+    p: &'s Prepared,
+    st: State,
+    pool: Option<Pool>,
+}
+
+impl Session<'_, '_> {
+    /// One timed-region run: from the start messages to the last row consumed, including the
+    /// host combine step. Allocation-free on the bench side once warmed.
+    pub fn run(&mut self) -> Result<Outcome, Error> {
+        let Self { side, p, st, pool } = self;
+        let State {
+            ws,
+            ranges,
+            workers,
+            gathered,
+            fin_hash,
+            fin_ordered,
+            merger,
+        } = st;
+        let t = p.threads;
+        if let Some(pool) = pool {
+            for (slot, tx) in workers.iter_mut().zip(&pool.cmd) {
+                tx.send(slot.take().ok_or(LOST)?).map_err(|_| LOST)?;
+            }
+            for (slot, rx) in workers.iter_mut().zip(&pool.done) {
+                *slot = Some(rx.recv().map_err(|_| LOST)?);
+            }
+        } else {
+            let w = workers[0].as_mut().ok_or(LOST)?;
+            w.run(side, p, &ranges[0], ws, Mode::of(p));
+        }
+        if let Some(e) = workers.iter_mut().flatten().find_map(|w| w.err.take()) {
+            return Err(e);
+        }
+
+        match (p.q, t) {
+            (Query::Sort | Query::Topk, 1) => workers[0]
+                .as_ref()
+                .map(|w| w.ordered.outcome())
+                .ok_or_else(|| LOST.into()),
+            (Query::Sort, _) => {
+                let runs = &workers[..];
+                let mut ord = Ordered::default();
+                merger.merge_desc(
+                    t,
+                    |r, i| runs[r].as_ref()?.collect.floats[1].get(i).copied(),
+                    |r, i| {
+                        let Some(w) = runs[r].as_ref() else { return };
+                        let c = &w.collect;
+                        let mut h = RowHasher::default();
+                        h.i64(c.ints[0][i]);
+                        h.i64(c.ints[1][i]);
+                        h.f64(c.floats[0][i]);
+                        h.f64(c.floats[1][i]);
+                        ord.add_row(h, c.floats[1][i]);
+                    },
+                );
+                Ok(ord.outcome())
+            }
+            (Query::Topk, _) => {
+                gathered.clear();
+                workers
+                    .iter()
+                    .flatten()
+                    .for_each(|w| gathered.extend(&w.collect));
+                let view = PageView::from_columns(1, buffers(gathered), gathered.rows());
+                fin_ordered.reset();
+                let feed = [(ORDERS, &[view][..]), (CUSTOMERS, &[][..])];
+                side.run_plan(ws, &p.main, plans::params(Query::Topk), &feed, fin_ordered)?;
+                Ok(fin_ordered.outcome())
+            }
+            (Query::Groupby, 2..) => {
+                gathered.clear();
+                workers
+                    .iter()
+                    .flatten()
+                    .for_each(|w| gathered.extend(&w.collect));
+                let view = PageView::from_columns(0, buffers(gathered), gathered.rows());
+                fin_hash.reset();
+                let fin = p.fin.as_ref().ok_or("group-by final plan missing")?;
+                let feed = [(PARTIALS, &[view][..]), (CUSTOMERS, &[][..])];
+                side.run_plan(ws, fin, &[], &feed, fin_hash)?;
+                Ok(fin_hash.out)
+            }
+            _ => {
+                let mut total = Outcome::default();
+                workers.iter().flatten().for_each(|w| total.add(w.hash.out));
+                Ok(total)
+            }
+        }
+    }
 }
 
 fn drive(

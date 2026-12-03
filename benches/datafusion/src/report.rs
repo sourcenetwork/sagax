@@ -1,29 +1,62 @@
 //! Printed output: header, per-row progress lines, and the final markdown table.
 
+use std::fmt;
 use std::time::Duration;
 
 use crate::checksum::Outcome;
 use crate::config::Config;
 
-/// One measured configuration of one query.
-#[derive(Clone, Debug)]
-pub struct Row {
-    /// Query name.
-    pub query: &'static str,
-    /// Engine label: `datafusion`, `sagax interpreter` or `sagax native`.
-    pub engine: &'static str,
-    /// Worker threads.
-    pub threads: usize,
+/// Whether a configuration produced the validated answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Every run matched the reference of its query.
+    Ok,
+    /// At least one run differed from the reference or broke the sort order.
+    Mismatch,
+    /// The configuration failed before it produced samples; one plain sentence.
+    Error(String),
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Status::Ok => f.write_str("ok"),
+            Status::Mismatch => f.write_str("MISMATCH"),
+            Status::Error(e) => write!(f, "ERROR: {e}"),
+        }
+    }
+}
+
+/// Spread of the timed samples of one row.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
     /// Fastest timed run.
     pub min: Duration,
     /// Median timed run.
     pub median: Duration,
+    /// Slowest timed run.
+    pub max: Duration,
     /// Input rows (orders) per second at the median.
     pub rows_per_s: f64,
-    /// DataFusion median divided by this median at the same thread count (`None` for DataFusion).
-    pub speedup: Option<f64>,
-    /// Validated output of the warm-up run.
-    pub outcome: Outcome,
+}
+
+/// One attempted configuration of one query.
+#[derive(Clone, Debug)]
+pub struct Row {
+    /// Query name.
+    pub query: &'static str,
+    /// Engine label: `datafusion`, `sagax interp` or `sagax jit-loaded`.
+    pub engine: &'static str,
+    /// Worker threads.
+    pub threads: usize,
+    /// How the row validated.
+    pub status: Status,
+    /// Timed samples (`None` when the configuration errored).
+    pub timing: Option<Timing>,
+    /// DataFusion median divided by this median at the same thread count; only for `ok` rows.
+    pub ratio: Option<f64>,
+    /// Output of the warm-up run (`None` when the configuration errored).
+    pub outcome: Option<Outcome>,
 }
 
 /// Print the run header: what is measured and how.
@@ -45,58 +78,71 @@ pub fn header(cfg: &Config, orders: usize, customers: usize) {
         "memory      unbounded for both engines: SAGAX never spills, DataFusion uses its default unbounded pool"
     );
     println!(
-        "data        one copy of the Arrow buffers; both engines read the same pages and partitions"
+        "data        one copy of the Arrow buffers, one compact set per page; both engines read the same pages and partitions"
     );
     println!(
         "timed       DataFusion: execute and consume every output batch (plan built untimed). \
-         SAGAX: run creation to last row consumed, including thread spawn and the host combine step"
+         SAGAX: start messages to the persistent workers to last row consumed, including the host combine step"
     );
     println!(
-        "speedup     DataFusion median / row median at the same thread count (above 1 is faster than DataFusion)"
+        "ratio       DataFusion median / row median at the same thread count (above 1 is faster than DataFusion); none unless the row is ok"
     );
     println!("rate        orders rows per second at the median");
     println!();
 }
 
-/// Print one row as soon as it is measured.
-pub fn progress(r: &Row) {
-    println!(
-        "{:<8} {:<18} {:>2}T  min {:>9.3} s  median {:>9.3} s  {:>8.2} M rows/s  {:>7}  rows {} checksum {:016x}",
-        r.query,
-        r.engine,
-        r.threads,
-        r.min.as_secs_f64(),
-        r.median.as_secs_f64(),
-        r.rows_per_s / 1e6,
-        speedup_cell(r.speedup),
-        r.outcome.rows,
-        r.outcome.checksum,
-    );
-}
-
-fn speedup_cell(s: Option<f64>) -> String {
+fn ratio_cell(s: Option<f64>) -> String {
     s.map_or_else(|| "-".to_owned(), |s| format!("{s:.2}x"))
 }
 
-/// Print the final markdown table of every row.
+fn secs(t: Option<Timing>, f: impl Fn(Timing) -> f64) -> String {
+    t.map_or_else(|| "-".to_owned(), |t| format!("{:.3}", f(t)))
+}
+
+fn rows_cell(o: Option<Outcome>) -> (String, String) {
+    o.map_or_else(
+        || ("-".to_owned(), "-".to_owned()),
+        |o| (o.rows.to_string(), format!("{:016x}", o.checksum)),
+    )
+}
+
+/// Print one row as soon as it is measured.
+pub fn progress(r: &Row) {
+    let (rows, sum) = rows_cell(r.outcome);
+    println!(
+        "{:<8} {:<16} {:>2}T  min {:>9} s  median {:>9} s  max {:>9} s  {:>8} M rows/s  {:>7}  rows {rows} checksum {sum}  {}",
+        r.query,
+        r.engine,
+        r.threads,
+        secs(r.timing, |t| t.min.as_secs_f64()),
+        secs(r.timing, |t| t.median.as_secs_f64()),
+        secs(r.timing, |t| t.max.as_secs_f64()),
+        secs(r.timing, |t| t.rows_per_s / 1e6),
+        ratio_cell(r.ratio),
+        r.status,
+    );
+}
+
+/// Print the final markdown table of every attempted row.
 pub fn table(rows: &[Row]) {
     println!();
     println!(
-        "| query | engine | threads | min (s) | median (s) | M rows/s | speedup vs DataFusion | rows out | checksum |"
+        "| query | engine | threads | outcome | min (s) | median (s) | max (s) | M rows/s | ratio (DataFusion median / row median) | rows out | checksum |"
     );
-    println!("|---|---|---:|---:|---:|---:|---:|---:|---|");
+    println!("|---|---|---:|---|---:|---:|---:|---:|---:|---:|---|");
     for r in rows {
+        let (n, sum) = rows_cell(r.outcome);
         println!(
-            "| {} | {} | {} | {:.3} | {:.3} | {:.2} | {} | {} | {:016x} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {n} | {sum} |",
             r.query,
             r.engine,
             r.threads,
-            r.min.as_secs_f64(),
-            r.median.as_secs_f64(),
-            r.rows_per_s / 1e6,
-            speedup_cell(r.speedup),
-            r.outcome.rows,
-            r.outcome.checksum,
+            r.status,
+            secs(r.timing, |t| t.min.as_secs_f64()),
+            secs(r.timing, |t| t.median.as_secs_f64()),
+            secs(r.timing, |t| t.max.as_secs_f64()),
+            secs(r.timing, |t| t.rows_per_s / 1e6),
+            ratio_cell(r.ratio),
         );
     }
 }

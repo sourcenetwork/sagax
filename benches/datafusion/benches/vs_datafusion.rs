@@ -28,7 +28,10 @@ fn main() -> ExitCode {
     match harness::run_all(&cfg, &ds) {
         Ok(r) if r.failures.is_empty() => ExitCode::SUCCESS,
         Ok(r) => {
-            eprintln!("{} validation failure(s)", r.failures.len());
+            eprintln!(
+                "{} configuration(s) not ok, see the table above",
+                r.failures.len()
+            );
             ExitCode::FAILURE
         }
         Err(e) => {

@@ -89,12 +89,10 @@ pub struct Config {
     pub page_rows: usize,
     /// Queries to run.
     pub queries: Vec<Query>,
-    /// Print each DataFusion physical plan once.
-    pub explain: bool,
 }
 
 impl Config {
-    /// Explicit configuration with every query and no explain output.
+    /// Explicit configuration with every query.
     pub fn new(
         rows: usize,
         threads: usize,
@@ -107,7 +105,6 @@ impl Config {
             samples,
             page_rows,
             queries: Query::ALL.to_vec(),
-            explain: false,
         };
         c.validate()?;
         Ok(c)
@@ -131,10 +128,9 @@ impl Config {
         let c = Self {
             rows: var("SAGAX_BENCH_ROWS", 100_000_000)?,
             threads: var("SAGAX_BENCH_THREADS", default_threads)?,
-            samples: var("SAGAX_BENCH_SAMPLES", 3)?,
+            samples: var("SAGAX_BENCH_SAMPLES", 5)?,
             page_rows: var("SAGAX_BENCH_PAGE_ROWS", 8192)?,
             queries,
-            explain: env::var("SAGAX_BENCH_EXPLAIN").is_ok_and(|v| v == "1"),
         };
         c.validate()?;
         Ok(c)

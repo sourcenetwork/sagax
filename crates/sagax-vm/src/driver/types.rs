@@ -20,8 +20,10 @@ pub enum SinkStatus {
 /// Host output sink receiving produced rows, keys, document ids, or streamed nested lists.
 pub trait RowSink {
     /// Optional vectorized chunk fast path receiving a filtered/projected batch without boxing
-    /// [`ScalarValue`]s. Return `Ok(Some(rows_emitted))` when handled directly, or `Ok(None)` to
-    /// fall back to [`RowSink::emit_row`].
+    /// [`ScalarValue`]s. Return `Ok(Some(n))` when the first `n` active rows (in selection order)
+    /// were taken: if `n` is below the active row count the driver yields and delivers the rest
+    /// through [`RowSink::emit_row`] on later resumes, in order. `n` above the active row count is a
+    /// protocol error. Return `Ok(None)` to fall back to [`RowSink::emit_row`] for the whole chunk.
     fn emit_chunk(&mut self, _chunk: &sagax_data::DataChunk) -> Result<Option<usize>> {
         Ok(None)
     }

@@ -426,8 +426,25 @@ impl PipelineDriver {
                 && active_len <= *budget_left
                 && let Some(emitted) = sink.emit_chunk(&chunk)?
             {
+                if emitted > active_len {
+                    return Err(SagaxError::Protocol(
+                        "sink accepted more rows than the chunk holds".to_owned(),
+                    ));
+                }
                 *budget_left -= emitted;
                 self.scratch.state.stats.total_rows_out += emitted as u64;
+                if emitted < active_len {
+                    let pending_rows = chunk_to_rows_range(&chunk, emitted);
+                    self.wait = PipeStageWait::DrainingEmit {
+                        pending_rows,
+                        offset: 0,
+                        mode,
+                        is_nested,
+                    };
+                    self.scratch.chunk = chunk;
+                    self.scratch.chunk.reset();
+                    return Ok(Some(Step::Yield));
+                }
                 self.scratch.chunk = chunk;
                 self.scratch.chunk.reset();
                 return Ok(None);

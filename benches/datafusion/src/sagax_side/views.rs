@@ -115,8 +115,7 @@ impl<'a> PageView<'a> {
             if a.null_count() != 0 {
                 return Err("shared pages must not contain NULLs".into());
             }
-            // Primitive values are the page's slice; Utf8 gets the page's len+1 absolute
-            // offsets plus the whole segment value buffer. Empty validity means all valid.
+            // Every buffer belongs to this page alone. Empty validity means all valid.
             bufs.push(match a.data_type() {
                 ArrowType::Int64 => ColumnBufferRef::Int64 {
                     values: a.as_primitive::<Int64Type>().values(),

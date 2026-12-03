@@ -1,8 +1,8 @@
 //! Deterministic dataset generated once as Arrow arrays and read by both engines.
 //!
 //! Rows are generated in segments of [`SEGMENT_PAGES`] pages, each segment seeded from its own
-//! index, so the dataset is identical for any generator thread count. Pages are zero-copy
-//! slices of the segment batches.
+//! index, so the dataset is identical for any generator thread count. Every page owns compact
+//! buffers sized to the page, so Arrow's per-batch memory statistics are the page's real size.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -87,7 +87,7 @@ impl Dataset {
         let segments = rows.div_ceil(seg_rows);
         let workers = threads.clamp(1, segments);
 
-        let mut made: Vec<(usize, RecordBatch)> = thread::scope(|s| {
+        let mut made: Vec<(usize, Vec<RecordBatch>)> = thread::scope(|s| {
             let handles: Vec<_> = (0..workers)
                 .map(|w| {
                     s.spawn(move || {
@@ -96,7 +96,8 @@ impl Dataset {
                             .map(|seg| {
                                 let start = seg * seg_rows;
                                 let len = seg_rows.min(rows - start);
-                                (seg, orders_segment(seg, start, len, n_customers))
+                                let pages = orders_segment(seg, start, len, n_customers, page_rows);
+                                (seg, pages)
                             })
                             .collect::<Vec<_>>()
                     })
@@ -110,11 +111,8 @@ impl Dataset {
         made.sort_by_key(|(seg, _)| *seg);
 
         Self {
-            orders: made
-                .into_iter()
-                .flat_map(|(_, b)| pages_of(&b, page_rows))
-                .collect(),
-            customers: pages_of(&customers_batch(n_customers), page_rows),
+            orders: made.into_iter().flat_map(|(_, pages)| pages).collect(),
+            customers: customers_pages(n_customers, page_rows),
             rows,
             n_customers,
             page_rows,
@@ -122,15 +120,25 @@ impl Dataset {
     }
 }
 
-fn pages_of(batch: &RecordBatch, page_rows: usize) -> Vec<RecordBatch> {
-    (0..batch.num_rows())
+/// The pages of one segment; the generator state runs on across them in row order.
+fn orders_segment(
+    seg: usize,
+    start: usize,
+    len: usize,
+    n_customers: usize,
+    page_rows: usize,
+) -> Vec<RecordBatch> {
+    let mut rng = Rng(SEED ^ (seg as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93));
+    (0..len)
         .step_by(page_rows)
-        .map(|off| batch.slice(off, page_rows.min(batch.num_rows() - off)))
+        .map(|off| {
+            let n = page_rows.min(len - off);
+            orders_page(&mut rng, start + off, n, n_customers)
+        })
         .collect()
 }
 
-fn orders_segment(seg: usize, start: usize, len: usize, n_customers: usize) -> RecordBatch {
-    let mut rng = Rng(SEED ^ (seg as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93));
+fn orders_page(rng: &mut Rng, start: usize, len: usize, n_customers: usize) -> RecordBatch {
     let mut ids = Vec::with_capacity(len * ID_BYTES);
     let mut cust = Vec::with_capacity(len);
     let mut dept = Vec::with_capacity(len);
@@ -166,18 +174,24 @@ fn orders_segment(seg: usize, start: usize, len: usize, n_customers: usize) -> R
             strings(country, 2),
         ],
     )
-    .expect("orders segment matches its schema")
+    .expect("orders page matches its schema")
 }
 
-fn customers_batch(n: usize) -> RecordBatch {
-    RecordBatch::try_new(
-        customers_schema(),
-        vec![
-            Arc::new(Int64Array::from_iter_values(0..n as i64)),
-            Arc::new(Int64Array::from_iter_values((0..n as i64).map(|i| i % 5))),
-        ],
-    )
-    .expect("customers batch matches its schema")
+fn customers_pages(n: usize, page_rows: usize) -> Vec<RecordBatch> {
+    (0..n)
+        .step_by(page_rows)
+        .map(|off| {
+            let ids = off as i64..(off + page_rows).min(n) as i64;
+            RecordBatch::try_new(
+                customers_schema(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(ids.clone())),
+                    Arc::new(Int64Array::from_iter_values(ids.map(|i| i % 5))),
+                ],
+            )
+            .expect("customers page matches its schema")
+        })
+        .collect()
 }
 
 /// Contiguous page range of partition `t` out of `n`: `[t*P/N, (t+1)*P/N)`.
@@ -202,6 +216,19 @@ mod tests {
         assert_eq!(a.orders, c.orders);
         assert_eq!(a.customers, b.customers);
         assert_eq!(a.orders.iter().map(|p| p.num_rows()).sum::<usize>(), rows);
+    }
+
+    #[test]
+    fn pages_own_compact_buffers() {
+        let (rows, page_rows) = (20_000, 1024);
+        let d = Dataset::generate(rows, page_rows, 2);
+        // id and country bytes plus their i32 offsets, then four 8-byte columns.
+        let real = rows * (ID_BYTES + 4 + 2 + 4 + 4 * 8);
+        let held: usize = d.orders.iter().map(|p| p.get_array_memory_size()).sum();
+        assert!(
+            (real..=real * 5 / 4).contains(&held),
+            "pages hold {held} bytes for {real} bytes of data"
+        );
     }
 
     #[test]

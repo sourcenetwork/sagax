@@ -25,6 +25,13 @@ before-and-after numbers from `benches` (in-repo) and `benches/datafusion` (comp
 allocation counts. A phase is done when the gate, the property suites and the comparison crate's
 tests are green and the numbers are recorded in the status table.
 
+Formal artefacts move with the code (operator, 2026-12-03): every phase that changes a state
+machine updates or adds its TLA+ model in `proofs/tla`, with a green config and a red config that
+must violate, and every phase that changes an encoding, an order or a data structure law adds its
+Lean statement in `proofs/lean`, with no `sorry`, `admit` or `axiom`. Each spec has a "Formal
+artefacts" section naming the files, invariants and theorems; `just tla` and `just lean` are part
+of a phase's gate.
+
 Two structures carry most phases and are designed first:
 
 - Borrowed columns: a lent column batch is read in place (2.3). The interpreter's primitives take

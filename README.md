@@ -1,0 +1,123 @@
+<p align="center">
+  <img src="art/sagax-banner.png" alt="SAGAX: Adaptive Query Compilation Engine" width="100%">
+</p>
+<div align="center">
+  <strong>SAGAX: Adaptive Query Compilation Engine</strong>
+</div>
+
+---
+
+SAGAX compiles query plans once, runs them vector-at-a-time on your own threads, and swaps in Cranelift machine code once a plan gets hot.
+
+- **Library, not a runtime.** You own storage, layouts, transactions, and threads; Sagax brings no async runtime and spawns no threads.
+- **Lock-free worker execution.** Each thread keeps its own `Workspace` of reusable scratch buffers and steps `QueryRun::resume` over encoded pages or columnar batches. Concurrent workers coalesce cold misses onto one shared plan record and compile each plan at most once; `Engine::run_job` does all compilation, cache writes, and `.sgax` segment updates in the background.
+- **Fused plans and SIMD.** Stacked filters flatten into one stage, identity projections are dropped, and fixed-width predicates run over AVX2, AVX-512, NEON, or `wasm32` `simd128` vectors.
+- **Position-independent compiled binaries.** Cranelift emits position-independent (`is_pic=true`), baseline-ISA code with zero relocations and zero traps, calling host helpers through a passed table pointer. Because no address gets baked in, the exact same machine code executes wherever it is mapped across restarts or on peer nodes, carried in `.sgax` segments or `PlanArtifact` packets over a network transport.
+
+## Usage
+
+Run a filtered query against a worker's `Workspace`:
+
+```rust
+use std::sync::Arc;
+use sagax::{
+    BinaryOp, CacheConfig, CollectionId, CollectionSchema, DataType, Expr, FieldEncoding,
+    FieldId, FieldSchema, LayoutEncoding, LayoutField, LayoutId, LayoutRegistry, LayoutSpec,
+    MemoryCatalog, MemoryRowSink, ParamValue, PlanNode, SagaxEngine, StandardDialect,
+};
+
+let mut catalog = MemoryCatalog::new(1);
+catalog.insert_collection(CollectionSchema {
+    id: CollectionId(1),
+    name: "users".to_owned(),
+    fields: vec![FieldSchema {
+        id: FieldId(0),
+        name: "age".to_owned(),
+        data_type: DataType::Int64,
+        nullable: true,
+    }],
+});
+let mut layouts = LayoutRegistry::new();
+layouts.register(LayoutSpec {
+    id: LayoutId::CollectionValue(CollectionId(1)),
+    encoding: LayoutEncoding::FixedTuple,
+    fields: vec![LayoutField {
+        field_id: FieldId(0),
+        wire_tag: 1,
+        data_type: DataType::Int64,
+        encoding: FieldEncoding::VarIntSigned,
+    }],
+});
+
+let engine = SagaxEngine::builder()
+    .catalog(Arc::new(catalog))
+    .dialect(Arc::new(StandardDialect::new()))
+    .layouts(Arc::new(layouts))
+    .cache(CacheConfig::memory().max_memory(1 << 20).build()?)
+    .build()?;
+
+let mut ws = engine.workspace();
+let plan = PlanNode::Filter {
+    input: Box::new(PlanNode::Scan {
+        collection: CollectionId(1),
+        projection: vec![FieldId(0)],
+        reverse: false,
+        include_meta: false,
+    }),
+    predicates: vec![Expr::Binary {
+        op: BinaryOp::Gt,
+        left: Box::new(Expr::Column(0)),
+        right: Box::new(Expr::Param(0)),
+    }],
+};
+ws.plan_builder(&[DataType::Int64])?.finish_node(&plan)?;
+let plan_bytes = ws.plan_bytes().to_vec();
+
+let mut prepared = engine.prepare(&mut ws, &plan_bytes)?;
+while engine.run_job() {}
+
+let mut sink = MemoryRowSink::new();
+let mut run = prepared.start_in_workspace(&mut ws, &[ParamValue::Int64(40)])?;
+let _step = run.resume(None, 1024, &mut sink)?; // answer Step::NeedPage with RowPage or ColumnBatch
+run.recycle_into(&mut ws);
+```
+
+For single-document event checks (such as subscriptions or replication filters), call `PreparedPlan::eval_single_doc(&mut ws, &params, &entry)` instead of driving a pipeline.
+
+## Without JIT
+
+Turn off the default `jit` flag with `default-features = false` on embedded targets, `wasm32-unknown-unknown`, or `wasm32-wasip1`: Cranelift and executable mmaps drop out, while the fused interpreter and SIMD kernels stay intact.
+
+## Crates
+
+| Crate | Role | Path |
+|---|---|---|
+| `sagax` | Facade: `SagaxEngine` / `Engine`, `Workspace`, `PreparedPlan`, `QueryRun`, artifact export/import | [crates/sagax](crates/sagax) |
+| `sagax-core` | Core types, catalog/dialect/spill traits, memory ledger | [crates/sagax-core](crates/sagax-core) |
+| `sagax-plan` | Canonical binary plan encoding, type checker, reference evaluator | [crates/sagax-plan](crates/sagax-plan) |
+| `sagax-data` | Columnar vectors, `DFV\x01` and fixed/tagged decoders, order-preserving sort keys | [crates/sagax-data](crates/sagax-data) |
+| `sagax-simd` | Runtime-dispatched x86_64, aarch64, and wasm `simd128` filter/bitmap kernels | [crates/sagax-simd](crates/sagax-simd) |
+| `sagax-vm` | Fused lowering, bytecode verifier, resumable pipeline and spill operators | [crates/sagax-vm](crates/sagax-vm) |
+| `sagax-jit` | Position-independent baseline Cranelift compiler and executable segment loader | [crates/sagax-jit](crates/sagax-jit) |
+| `sagax-cache` | Lock-free `HopscotchMap` plan index, `kovan` epoch reclamation, `.sgax` crash-safe store | [crates/sagax-cache](crates/sagax-cache) |
+
+## Proofs and crash recovery
+
+- **TLA+ (`proofs/tla`)**: six models checked with TLC (valid runs and adversarial fault configs) covering cache insertion, segment unmap safety, driver stepping, spill bounds, single-flight compilation, and worker isolation.
+- **Lean 4 (`proofs/lean`)**: eight modules proving DFV1 roundtrips, plan fusion, accumulator laws, sort-key order, torn-write prefix durability, and single-compile bounds with zero `sorry`.
+- **Power-loss testing**: a real `LD_PRELOAD` C interposer (`tests/preload/power_cut.c`) kills processes via `_exit(137)` inside `write`, `pwrite`, `fsync`, and `fdatasync` on `.sgax` files across four consecutive crash/restart cycles.
+
+## Build and test
+
+```sh
+just gate    # format, clippy -D warnings, docs, workspace tests, wasm32 check
+just test    # workspace unit, integration, proptest, and LD_PRELOAD crash tests
+just wasm    # check wasm32-unknown-unknown with JIT turned off
+just lean    # build Lean 4 proofs
+just tla     # run TLC model checks
+just pbt     # extended property-based fuzz suite
+```
+
+## License
+
+[Apache-2.0](LICENSE)

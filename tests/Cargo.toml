@@ -16,3 +16,7 @@ sagax-simd = { path = "../crates/sagax-simd" }
 sagax-vm = { path = "../crates/sagax-vm" }
 blake3 = "1.8.9"
 proptest.workspace = true
+
+# Internal test crate: cargo-release must not tag or publish it.
+[package.metadata.release]
+release = false

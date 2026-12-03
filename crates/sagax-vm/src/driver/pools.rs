@@ -12,7 +12,8 @@ use sagax_core::{DataType, Result, SagaxError};
 use sagax_data::DataChunk;
 
 use super::sinks::schema_for_pipeline;
-use crate::bytecode::BytecodeProgram;
+use crate::bytecode::{BytecodeProgram, StageOp};
+use sagax_plan::JoinKind;
 
 /// Where the rows currently moving through a pipeline's stages live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +24,54 @@ pub(super) enum Slot {
     Stage(usize),
     /// The cross-chunk packing chunk in front of a blocking sink.
     Pack,
+}
+
+/// Whether `schemas` (built by [`ChunkPools::for_program`]) still describe `program`. A program has
+/// no id, so a program freed and replaced at the same address is caught here by comparing what
+/// the pooled chunks depend on. Allocation free; the cost is one pass over the stages per run.
+pub(super) fn schemas_match(program: &BytecodeProgram, schemas: &[Vec<Arc<[DataType]>>]) -> bool {
+    program.pipelines.len() == schemas.len()
+        && program.pipelines.iter().zip(schemas).all(|(pipe, sch)| {
+            sch.len() == pipe.stages.len() + 1
+                && *sch[0] == *pipe.source.schema()
+                && pipe.stages.iter().enumerate().all(|(i, st)| {
+                    let (prev, next) = (&sch[i], &sch[i + 1]);
+                    match st {
+                        StageOp::Filter { .. } | StageOp::Limit { .. } => prev == next,
+                        StageOp::Project { exprs, .. } => {
+                            exprs.len() == next.len()
+                                && exprs
+                                    .iter()
+                                    .zip(next.iter())
+                                    .all(|(e, t)| e.result_type == *t)
+                        }
+                        StageOp::LookupJoin {
+                            right_schema, kind, ..
+                        }
+                        | StageOp::HashJoinProbe {
+                            right_schema, kind, ..
+                        } => {
+                            let adds = matches!(
+                                kind,
+                                JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
+                            );
+                            next.len() == prev.len() + if adds { right_schema.len() } else { 0 }
+                                && next[..prev.len()] == **prev
+                                && (!adds || next[prev.len()..] == right_schema[..])
+                        }
+                        StageOp::HostStep { output_cols, .. } => {
+                            next.len() == prev.len() + output_cols.len()
+                                && next[..prev.len()] == **prev
+                                && next[prev.len()..] == output_cols[..]
+                        }
+                        StageOp::Unnest { col_idx, .. } => {
+                            next.len() == prev.len()
+                                && (0..prev.len())
+                                    .all(|c| c == *col_idx as usize || prev[c] == next[c])
+                        }
+                    }
+                })
+        })
 }
 
 /// Chunks of one program, indexed by pipeline (and stage). Sized lazily on first use and kept.

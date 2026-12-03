@@ -7,6 +7,7 @@ use sagax_data::layout::{LayoutEncoding, NoFallbackDecoder};
 use sagax_data::vector::ColumnData;
 use sagax_data::{DecodeTarget, FallbackDecoder, LayoutDecoder, LayoutId, RowEntry};
 
+use super::place::place_dense_col;
 use super::pools::Slot;
 use super::sinks::{chunk_to_rows, fill_chunk_from_rows, fill_meta_cols};
 use super::{DriverCore, KeysRequest, PipeStageWait, ResumeInput, RowSink, Step};
@@ -391,25 +392,32 @@ impl DriverCore {
             )?;
 
             if !chunk.selection.is_empty() {
-                // vertexia: the output columns load full width, so unselected rows are copied
-                // and validated too; a selected-row load comes back with the lent-storage step.
-                self.scratch
-                    .batch_out_chunk
-                    .reset_for_schema(&self.scratch.out_fid_schema, end - start);
+                chunk
+                    .selection
+                    .materialize_into(&mut self.scratch.filter_scratch.indices);
+                self.scratch.batch_out_chunk.reset_for_schema(
+                    &self.scratch.out_fid_schema,
+                    self.scratch.filter_scratch.indices.len(),
+                );
                 unsafe {
-                    batch.load_chunk_range(
+                    batch.load_selected_range(
                         &self.scratch.out_fids,
                         start,
                         end,
+                        &self.scratch.filter_scratch.indices,
                         false,
                         &mut self.scratch.batch_out_chunk,
                     )?
                 };
                 for (idx, &ci) in out_cols.iter().enumerate() {
-                    core::mem::swap(
+                    place_dense_col(
+                        &self.scratch.batch_out_chunk.columns[idx],
+                        &chunk.selection,
+                        end - start,
+                        schema[ci as usize].clone(),
+                        &mut chunk.arena,
                         &mut chunk.columns[ci as usize],
-                        &mut self.scratch.batch_out_chunk.columns[idx],
-                    );
+                    )?;
                 }
             }
             start = end;

@@ -465,9 +465,7 @@ impl LayoutDecoder {
     /// Append nulls until every column holds `len` rows.
     fn pad_nulls(dst: &mut [ColumnVector], len: usize) {
         for col in dst {
-            while col.len() < len {
-                col.push_null();
-            }
+            col.pad_nulls_to(len);
         }
     }
 

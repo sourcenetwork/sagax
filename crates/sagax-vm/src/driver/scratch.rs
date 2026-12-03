@@ -5,8 +5,8 @@ use std::sync::Arc;
 use sagax_core::{DataType, FieldId, ParamValue, Result, SagaxError, ScalarValue};
 use sagax_data::{DataChunk, DecodeScratch};
 
-use super::pools::ChunkPools;
-use crate::bytecode::{BytecodeProgram, PipelineSource};
+use super::pools::{ChunkPools, schemas_match};
+use crate::bytecode::{BytecodeProgram, PipelineCode, PipelineSource};
 use crate::interpreter::{FilterScratch, PreparedParamTables};
 use crate::state::{ExecutionKnobs, NativeHooks, PipelineState};
 
@@ -105,7 +105,7 @@ impl DriverScratch {
                 ),
             });
         }
-        self.params.clear();
+        self.params.truncate(params.len());
         for (i, (p, expected)) in params.iter().zip(program.param_types.iter()).enumerate() {
             if !p.matches_type(expected) {
                 return Err(SagaxError::ParamMismatch {
@@ -113,7 +113,15 @@ impl DriverScratch {
                     reason: format!("expected {expected:?}"),
                 });
             }
-            self.params.push(p.to_owned());
+            // A string parameter reuses the previous run's buffer instead of a fresh `String`.
+            match (p, self.params.get_mut(i)) {
+                (ParamValue::String(s), Some(ScalarValue::String(buf))) => {
+                    buf.clear();
+                    buf.push_str(s);
+                }
+                (_, Some(slot)) => *slot = p.to_owned(),
+                (_, None) => self.params.push(p.to_owned()),
+            }
         }
 
         self.state.reset_for_program(program.num_ops, knobs, native);
@@ -141,26 +149,44 @@ impl DriverScratch {
 
         self.last_single_prog_ptr = 0;
         let prog_ptr = (program as *const BytecodeProgram) as usize;
-        if self.last_program_ptr != prog_ptr {
+        // The address alone is not an identity (a freed program's slot can be reused), so a
+        // matching address is confirmed against the schemas and projections the pools hold.
+        if self.last_program_ptr != prog_ptr || !self.matches_program(program) {
             self.last_program_ptr = prog_ptr;
             (self.pools, self.stage_schema) = ChunkPools::for_program(program);
             self.proj_arcs.clear();
             for pipe in &program.pipelines {
-                let arc = match &pipe.source {
-                    PipelineSource::Scan { projection, .. }
-                    | PipelineSource::KeyLookup { projection, .. } => {
-                        Arc::from(projection.as_slice())
-                    }
-                    PipelineSource::IndexScan { key_fields, .. } => {
-                        Arc::from(key_fields.as_slice())
-                    }
-                    PipelineSource::BlockingBuffer { .. }
-                    | PipelineSource::HostSource { .. }
-                    | PipelineSource::KeptInput { .. } => Arc::clone(&self.empty_proj),
+                let arc = if pipe_fields(pipe).is_empty() {
+                    Arc::clone(&self.empty_proj)
+                } else {
+                    Arc::from(pipe_fields(pipe))
                 };
                 self.proj_arcs.push(arc);
             }
         }
         Ok(())
+    }
+
+    fn matches_program(&self, program: &BytecodeProgram) -> bool {
+        schemas_match(program, &self.stage_schema)
+            && self.proj_arcs.len() == program.pipelines.len()
+            && self
+                .proj_arcs
+                .iter()
+                .zip(&program.pipelines)
+                .all(|(arc, pipe)| **arc == *pipe_fields(pipe))
+    }
+}
+
+/// The fields a pipeline's source reads from storage (empty for sources that read none).
+fn pipe_fields(pipe: &PipelineCode) -> &[FieldId] {
+    match &pipe.source {
+        PipelineSource::Scan { projection, .. } | PipelineSource::KeyLookup { projection, .. } => {
+            projection
+        }
+        PipelineSource::IndexScan { key_fields, .. } => key_fields,
+        PipelineSource::BlockingBuffer { .. }
+        | PipelineSource::HostSource { .. }
+        | PipelineSource::KeptInput { .. } => &[],
     }
 }

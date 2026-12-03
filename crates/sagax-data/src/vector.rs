@@ -230,6 +230,27 @@ impl ColumnVector {
         }
     }
 
+    /// Append null slots until the vector holds `len` rows. Flat types fill in one bulk resize.
+    pub fn pad_nulls_to(&mut self, len: usize) {
+        let cur = self.len();
+        if cur >= len {
+            return;
+        }
+        match &mut self.data {
+            ColumnData::Bool(v) => v.resize(len, 0),
+            ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.resize(len, 0),
+            ColumnData::Float64(v) => v.resize(len, 0.0),
+            ColumnData::String(v) | ColumnData::Bytes(v) => v.resize(len, StringView::EMPTY),
+            _ => {
+                for _ in cur..len {
+                    self.push_null();
+                }
+                return;
+            }
+        }
+        self.validity.resize(len, false);
+    }
+
     /// Read row `idx` out as an owned [`ScalarValue`].
     ///
     /// # Safety

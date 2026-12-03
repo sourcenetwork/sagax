@@ -275,6 +275,200 @@ fn decode_at_selected_rows_keeps_each_row_at_its_own_index() {
     assert!(decode(&selection, &mut chunk).is_err());
 }
 
+struct BothFallback;
+impl FallbackDecoder for BothFallback {
+    fn decode_fallback(
+        &self,
+        _layout_id: LayoutId,
+        _entry: &RowEntry<'_>,
+        wanted: &[FieldId],
+    ) -> sagax_core::Result<Vec<ScalarValue>> {
+        Ok(wanted
+            .iter()
+            .map(|f| {
+                if f.0 == 1 {
+                    ScalarValue::Int64(777)
+                } else {
+                    ScalarValue::String("fallback_value_longer_than_twelve".to_owned())
+                }
+            })
+            .collect())
+    }
+}
+
+fn two_field_spec(id: LayoutId, encoding: LayoutEncoding, int_enc: FieldEncoding) -> LayoutSpec {
+    let str_enc = match &encoding {
+        LayoutEncoding::DefraDfv1(_) => FieldEncoding::DefraCborScalar,
+        _ => FieldEncoding::LengthPrefixedString,
+    };
+    let int_enc = match &encoding {
+        LayoutEncoding::DefraDfv1(_) => FieldEncoding::DefraCborScalar,
+        _ => int_enc,
+    };
+    LayoutSpec {
+        id,
+        encoding,
+        fields: vec![
+            LayoutField {
+                field_id: FieldId(1),
+                wire_tag: 1,
+                data_type: DataType::Int64,
+                encoding: int_enc,
+            },
+            LayoutField {
+                field_id: FieldId(2),
+                wire_tag: 2,
+                data_type: DataType::String,
+                encoding: str_enc,
+            },
+        ],
+    }
+}
+
+/// `AtSelectedRows` must equal the dense decode placed at the selected rows by hand, for every
+/// layout encoding, with a fallback row, random selections, an empty selection and a full one.
+#[test]
+fn decode_at_selected_rows_matches_dense_placement_for_every_encoding() {
+    const ROWS: usize = 24;
+    let coll = CollectionId(1);
+    let value_id = LayoutId::CollectionValue(coll);
+    let specs = [
+        two_field_spec(
+            value_id,
+            LayoutEncoding::TaggedPartList(TaggedPartHeader {
+                magic: b"DFV\x01".to_vec(),
+                has_priority: true,
+                has_name: false,
+            }),
+            FieldEncoding::VarIntSigned,
+        ),
+        two_field_spec(
+            value_id,
+            LayoutEncoding::FixedTuple,
+            FieldEncoding::FixedI64Le,
+        ),
+        two_field_spec(
+            LayoutId::IndexKey(sagax_core::IndexId(1)),
+            LayoutEncoding::KeyTuple,
+            FieldEncoding::FixedI64Be,
+        ),
+        two_field_spec(
+            value_id,
+            LayoutEncoding::DefraDfv1(vec!["age".to_owned(), "name".to_owned()]),
+            FieldEncoding::DefraCborScalar,
+        ),
+    ];
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for spec in &specs {
+        let key_layout = matches!(spec.encoding, LayoutEncoding::KeyTuple);
+        let mut blobs: Vec<Vec<u8>> = (0..ROWS as i64)
+            .map(|i| {
+                let int = if i % 5 == 2 {
+                    ScalarValue::Null
+                } else {
+                    ScalarValue::Int64(i * 3)
+                };
+                let text = if i % 7 == 3 && !key_layout {
+                    ScalarValue::Null
+                } else {
+                    ScalarValue::String(format!("row_{i}_with_a_long_text_value"))
+                };
+                let mut raw = Vec::new();
+                // KeyTuple has no null encoding, so its integer is always present.
+                let int = if key_layout && int.is_null() {
+                    ScalarValue::Int64(-1)
+                } else {
+                    int
+                };
+                LayoutEncoder::encode_row(spec, &[int, text], &mut raw).unwrap();
+                raw
+            })
+            .collect();
+        blobs[4] = vec![0xff, 0xfe, 0xfd];
+        let entries: Vec<RowEntry<'_>> = blobs
+            .iter()
+            .enumerate()
+            .map(|(i, raw)| RowEntry {
+                key: if key_layout { raw } else { &[] },
+                value: if key_layout { &[] } else { raw },
+                doc_id: None,
+                deleted: false,
+                version: i as u64 + 1,
+            })
+            .collect();
+        let wanted = [FieldId(1), FieldId(2)];
+        let mut scratch = sagax_data::DecodeScratch::default();
+
+        let mut selections: Vec<Vec<u16>> = vec![Vec::new(), (0..ROWS as u16).collect(), vec![4]];
+        for _ in 0..16 {
+            selections.push(
+                (0..ROWS as u16)
+                    .filter(|_| next().is_multiple_of(3))
+                    .collect(),
+            );
+        }
+        for rows in selections {
+            let mut selection = SelectionVector::default();
+            selection.reset_flat(ROWS);
+            selection.set_indices(&rows);
+
+            let mut dense =
+                sagax_data::layout::empty_chunk_for_fields(spec, &wanted, ROWS).unwrap();
+            LayoutDecoder::decode_stage_with_scratch(
+                spec,
+                &entries,
+                &wanted,
+                sagax_data::DecodeTarget::Dense(&selection),
+                &mut dense.columns,
+                &mut dense.arena,
+                Some(&BothFallback),
+                &mut scratch,
+            )
+            .unwrap();
+            let mut placed =
+                sagax_data::layout::empty_chunk_for_fields(spec, &wanted, ROWS).unwrap();
+            LayoutDecoder::decode_stage_with_scratch(
+                spec,
+                &entries,
+                &wanted,
+                sagax_data::DecodeTarget::AtSelectedRows {
+                    selection: &selection,
+                    row_count: ROWS,
+                },
+                &mut placed.columns,
+                &mut placed.arena,
+                Some(&BothFallback),
+                &mut scratch,
+            )
+            .unwrap();
+            for ci in 0..wanted.len() {
+                assert_eq!(placed.columns[ci].len(), ROWS, "{:?}", spec.encoding);
+                assert_eq!(dense.columns[ci].len(), rows.len());
+                for r in 0..ROWS {
+                    let want = rows
+                        .iter()
+                        .position(|&s| s as usize == r)
+                        .map_or(ScalarValue::Null, |k| unsafe {
+                            dense.columns[ci].get_scalar(k)
+                        });
+                    assert_eq!(
+                        unsafe { placed.columns[ci].get_scalar(r) },
+                        want,
+                        "{:?} col {ci} row {r} selection {rows:?}",
+                        spec.encoding
+                    );
+                }
+            }
+        }
+    }
+}
+
 struct LegacyFallback;
 impl FallbackDecoder for LegacyFallback {
     fn decode_fallback(

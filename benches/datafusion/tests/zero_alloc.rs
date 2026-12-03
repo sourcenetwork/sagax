@@ -35,8 +35,8 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-fn allocs_of_warm_run(q: Query) -> (u64, u64) {
-    let ds = Dataset::generate(32 * 1024, 1024, 1);
+fn allocs_of_warm_run(q: Query, rows: usize) -> (u64, u64) {
+    let ds = Dataset::generate(rows, 1024, 1);
     let (ov, cv) = (views(&ds.orders).unwrap(), views(&ds.customers).unwrap());
     let side = SagaxSide::new(Tier::Interpreter, &ov, &cv).unwrap();
     let p = side.prepare(q, 1).unwrap();
@@ -51,19 +51,13 @@ fn allocs_of_warm_run(q: Query) -> (u64, u64) {
     })
 }
 
-/// The bench code (sinks, feed, views, state reuse) allocates nothing. The remaining
-/// allocations all come from the engine, found with allocation backtraces:
-/// per run (2): `crates/sagax/src/engine.rs:792` via `dissemination.rs:22` and
-/// `sagax-cache/src/heuristic.rs:38` (plan heuristic bookkeeping), and
-/// `sagax-vm/src/driver/scratch.rs:117` via `sagax-core/src/types.rs:547` (the `String`
-/// parameter is copied into an owned `ScalarValue` at run start).
-/// Per page (8 each): `sagax-vm/src/driver/decode.rs:340` and `stages.rs:74` rebuild a
-/// `DataChunk` (`sagax-data/src/vector.rs:69-72`, one `Vec` per column and its validity), and
-/// `decode.rs:714` allocates a selection bitmap (`sagax-data/src/bitmap.rs:66`).
+/// The bench code (sinks, feed, views, state reuse) allocates nothing, and neither does the engine
+/// per page: the count of a warm run must not depend on the number of pages.
 #[test]
-fn warm_single_thread_filter_run_allocates_only_inside_the_engine() {
-    let (ops, rows) = allocs_of_warm_run(Query::Filter);
-    assert!(rows > 0);
-    let pages = 32;
-    assert_eq!(ops, 2 + 8 * pages, "engine allocation count changed");
+fn warm_single_thread_filter_run_allocation_count_does_not_grow_with_pages() {
+    let (few, rows_few) = allocs_of_warm_run(Query::Filter, 8 * 1024);
+    let (many, rows_many) = allocs_of_warm_run(Query::Filter, 32 * 1024);
+    assert!(rows_few > 0 && rows_many > rows_few);
+    assert_eq!(few, many, "engine allocations grew with the page count");
+    assert_eq!(many, 0, "engine allocations per warm run");
 }

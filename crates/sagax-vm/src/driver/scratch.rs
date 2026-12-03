@@ -35,6 +35,12 @@ pub struct DriverScratch {
     pub(super) native_decode_i64: Vec<i64>,
     pub(super) native_decode_valid: Vec<u8>,
     pub(super) proj_moved_from: Vec<bool>,
+    pub(super) sort_key_buf: Vec<u8>,
+    pub(super) sort_tie_buf: Vec<u8>,
+    pub(super) sort_pfx_buf: Vec<u8>,
+    pub(super) sort_kvals: Vec<ScalarValue>,
+    pub(super) agg_inputs: Vec<Option<ScalarValue>>,
+    pub(super) pre_hashes: Vec<u64>,
     pub(super) last_program_ptr: usize,
     pub(super) proj_arcs: Vec<Arc<[FieldId]>>,
     pub(super) empty_proj: Arc<[FieldId]>,
@@ -66,6 +72,12 @@ impl Default for DriverScratch {
             native_decode_i64: Vec::new(),
             native_decode_valid: Vec::new(),
             proj_moved_from: Vec::new(),
+            sort_key_buf: Vec::new(),
+            sort_tie_buf: Vec::new(),
+            sort_pfx_buf: Vec::new(),
+            sort_kvals: Vec::new(),
+            agg_inputs: Vec::new(),
+            pre_hashes: Vec::new(),
             last_program_ptr: 0,
             proj_arcs: Vec::new(),
             empty_proj: Arc::from([]),
@@ -109,6 +121,12 @@ impl DriverScratch {
         self.pack_active = false;
         self.pack_chunk.reset();
         self.emit_row_buf.clear();
+        self.sort_key_buf.clear();
+        self.sort_tie_buf.clear();
+        self.sort_pfx_buf.clear();
+        self.sort_kvals.clear();
+        self.agg_inputs.clear();
+        self.pre_hashes.clear();
 
         let nbuf = program.num_buffers as usize;
         if self.buffers.len() > nbuf {

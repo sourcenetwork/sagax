@@ -1,8 +1,10 @@
 //! Blocking sink ingestion, vectorized hash-join probe helper, and chunk/row conversion.
 
+use core::ops::Deref;
+
 use sagax_core::{DataType, Dialect, NullOrder, Result, SagaxError, ScalarValue, SortDir};
 use sagax_data::vector::ColumnData;
-use sagax_data::{ChunkArena, ColumnVector, DataChunk, SelectionVector};
+use sagax_data::{ChunkArena, ColumnVector, DataChunk, SelectionVector, SortKeyEncoder};
 use sagax_plan::{JoinKind, UnnestMode};
 use sagax_simd::SimdTable;
 
@@ -11,8 +13,42 @@ use crate::blocking::{
     ExternalHashGroupBy, HashJoinTable, HashableKey, encode_composite_sort_key,
     encode_prefixed_sort_key,
 };
-use crate::bytecode::{ExprCode, PipelineCode, PipelineSink, StageOp};
+use crate::bytecode::{ExprCode, PipelineCode, PipelineSink, RegInst, StageOp};
 use crate::interpreter::eval_expr_chunk_in_arena;
+
+enum ColRef<'a> {
+    Borrowed(&'a ColumnVector),
+    Owned(ColumnVector),
+}
+
+impl Deref for ColRef<'_> {
+    type Target = ColumnVector;
+    #[inline]
+    fn deref(&self) -> &ColumnVector {
+        match self {
+            Self::Borrowed(c) => c,
+            Self::Owned(c) => c,
+        }
+    }
+}
+
+fn borrow_or_eval_col<'a>(
+    expr: &ExprCode,
+    chunk: &'a DataChunk,
+    params: &[ScalarValue],
+    dialect: &dyn Dialect,
+    simd: &SimdTable,
+    arena: &mut ChunkArena,
+) -> Result<ColRef<'a>> {
+    if let [RegInst::LoadCol { dst, col }] = expr.insts.as_slice()
+        && *dst == expr.result_reg
+    {
+        return Ok(ColRef::Borrowed(&chunk.columns[*col as usize]));
+    }
+    Ok(ColRef::Owned(eval_expr_chunk_in_arena(
+        expr, chunk, params, dialect, simd, arena, false,
+    )?))
+}
 
 impl PipelineDriver {
     pub(super) fn feed_blocking_sink_inner(
@@ -26,14 +62,13 @@ impl PipelineDriver {
                 let mut eval_arena = ChunkArena::default();
                 let mut key_cols = Vec::with_capacity(keys.len());
                 for k in &keys {
-                    key_cols.push(eval_expr_chunk_in_arena(
+                    key_cols.push(borrow_or_eval_col(
                         &k.expr,
                         chunk,
                         &self.scratch.params,
                         &*self.dialect,
                         &self.simd,
                         &mut eval_arena,
-                        false,
                     )?);
                 }
                 let rows = chunk_to_rows(chunk);
@@ -43,22 +78,23 @@ impl PipelineDriver {
                     return Err(SagaxError::Execution("missing Sort state".to_owned()));
                 };
                 let plen = *prefix_sorted_len as usize;
-                let mut key_buf = Vec::new();
-                let mut tie_buf = Vec::new();
-                let mut pfx_buf = Vec::new();
+                let key_buf = &mut self.scratch.sort_key_buf;
+                let tie_buf = &mut self.scratch.sort_tie_buf;
+                let pfx_buf = &mut self.scratch.sort_pfx_buf;
+                let kvals = &mut self.scratch.sort_kvals;
                 for (pos, row) in rows.into_iter().enumerate() {
                     let phys = chunk.selection.get(pos) as usize;
-                    let kvals: Vec<ScalarValue> = key_cols
-                        .iter()
-                        .map(|kv| unsafe { kv.get_scalar(phys) })
-                        .collect();
+                    kvals.clear();
+                    for kv in &key_cols {
+                        kvals.push(unsafe { kv.get_scalar(phys) });
+                    }
                     if plen > 0 && plen <= kvals.len() {
-                        encode_composite_sort_key(&kvals[..plen], &specs[..plen], &mut pfx_buf);
+                        encode_composite_sort_key(&kvals[..plen], &specs[..plen], pfx_buf);
                     } else {
                         pfx_buf.clear();
                     }
-                    encode_prefixed_sort_key(&kvals, specs, 24, &mut key_buf, &mut tie_buf);
-                    sorter.push_full(&pfx_buf, key_buf.clone(), tie_buf.clone(), row)?;
+                    encode_prefixed_sort_key(kvals, specs, 24, key_buf, tie_buf);
+                    sorter.push_full(pfx_buf, key_buf.clone(), tie_buf.clone(), row)?;
                 }
                 let ready = sorter.take_ready_prefix_rows();
                 if !ready.is_empty() {
@@ -70,30 +106,65 @@ impl PipelineDriver {
                 let mut eval_arena = ChunkArena::default();
                 let mut key_cols = Vec::with_capacity(keys.len());
                 for k in &keys {
-                    key_cols.push(eval_expr_chunk_in_arena(
+                    key_cols.push(borrow_or_eval_col(
                         &k.expr,
                         chunk,
                         &self.scratch.params,
                         &*self.dialect,
                         &self.simd,
                         &mut eval_arena,
-                        false,
                     )?);
                 }
                 let Some(BlockingSinkState::TopK(topk, specs)) = &mut self.active_sink else {
                     return Err(SagaxError::Execution("missing TopK state".to_owned()));
                 };
-                let mut key_buf = Vec::new();
-                let mut tie_buf = Vec::new();
-                let mut kvals = Vec::with_capacity(key_cols.len());
+                let key_buf = &mut self.scratch.sort_key_buf;
+                let tie_buf = &mut self.scratch.sort_tie_buf;
+                let kvals = &mut self.scratch.sort_kvals;
+                let single_scalar_fast = key_cols.len() == 1
+                    && matches!(
+                        &key_cols[0].data,
+                        ColumnData::Int64(_) | ColumnData::Float64(_) | ColumnData::Timestamp(_)
+                    );
                 for pos in 0..chunk.selection.len() {
                     let phys = chunk.selection.get(pos) as usize;
-                    kvals.clear();
-                    for kv in &key_cols {
-                        kvals.push(unsafe { kv.get_scalar(phys) });
+                    if single_scalar_fast {
+                        key_buf.clear();
+                        tie_buf.clear();
+                        let (dir, nulls) = specs[0];
+                        if !key_cols[0].validity.is_valid(phys) {
+                            SortKeyEncoder::encode_one(&ScalarValue::Null, dir, nulls, key_buf);
+                        } else {
+                            match &key_cols[0].data {
+                                ColumnData::Int64(v) => SortKeyEncoder::encode_one(
+                                    &ScalarValue::Int64(v[phys]),
+                                    dir,
+                                    nulls,
+                                    key_buf,
+                                ),
+                                ColumnData::Float64(v) => SortKeyEncoder::encode_one(
+                                    &ScalarValue::Float64(v[phys]),
+                                    dir,
+                                    nulls,
+                                    key_buf,
+                                ),
+                                ColumnData::Timestamp(v) => SortKeyEncoder::encode_one(
+                                    &ScalarValue::Timestamp(v[phys]),
+                                    dir,
+                                    nulls,
+                                    key_buf,
+                                ),
+                                _ => unreachable!(),
+                            }
+                        }
+                    } else {
+                        kvals.clear();
+                        for kv in &key_cols {
+                            kvals.push(unsafe { kv.get_scalar(phys) });
+                        }
+                        encode_prefixed_sort_key(kvals, specs, 24, key_buf, tie_buf);
                     }
-                    encode_prefixed_sort_key(&kvals, specs, 24, &mut key_buf, &mut tie_buf);
-                    if !topk.would_accept(&key_buf, &tie_buf) {
+                    if !topk.would_accept(key_buf, tie_buf) {
                         continue;
                     }
                     let row: Vec<ScalarValue> = chunk
@@ -114,14 +185,13 @@ impl PipelineDriver {
                 let mut eval_arena = ChunkArena::default();
                 let mut gcols = Vec::with_capacity(group_by.len());
                 for g in &group_by {
-                    gcols.push(eval_expr_chunk_in_arena(
+                    gcols.push(borrow_or_eval_col(
                         g,
                         chunk,
                         &self.scratch.params,
                         &*self.dialect,
                         &self.simd,
                         &mut eval_arena,
-                        false,
                     )?);
                 }
                 let mut acols = Vec::with_capacity(aggs.len());
@@ -130,14 +200,13 @@ impl PipelineDriver {
                         .expr
                         .as_ref()
                         .map(|e| {
-                            eval_expr_chunk_in_arena(
+                            borrow_or_eval_col(
                                 e,
                                 chunk,
                                 &self.scratch.params,
                                 &*self.dialect,
                                 &self.simd,
                                 &mut eval_arena,
-                                false,
                             )
                         })
                         .transpose()?;
@@ -145,14 +214,13 @@ impl PipelineDriver {
                         .filter
                         .as_ref()
                         .map(|f| {
-                            eval_expr_chunk_in_arena(
+                            borrow_or_eval_col(
                                 f,
                                 chunk,
                                 &self.scratch.params,
                                 &*self.dialect,
                                 &self.simd,
                                 &mut eval_arena,
-                                false,
                             )
                         })
                         .transpose()?;
@@ -163,16 +231,20 @@ impl PipelineDriver {
                 };
 
                 if gcols.is_empty() && !keep_group_members {
-                    return agg_state.push_ungrouped_chunk(chunk, &acols, &*self.dialect);
+                    let borrowed: Vec<(Option<&ColumnVector>, Option<&ColumnVector>)> = acols
+                        .iter()
+                        .map(|(e, f)| (e.as_deref(), f.as_deref()))
+                        .collect();
+                    return agg_state.push_ungrouped_chunk(chunk, &borrowed, &*self.dialect);
                 }
 
+                let agg_inputs = &mut self.scratch.agg_inputs;
                 if gcols.len() == 1 && !keep_group_members {
-                    let mut agg_inputs = Vec::with_capacity(acols.len());
                     let gcol = &gcols[0];
                     if let ColumnData::String(views) = &gcol.data {
                         for pos in 0..chunk.selection.len() {
                             let phys = chunk.selection.get(pos) as usize;
-                            fill_agg_inputs(&acols, phys, &mut agg_inputs);
+                            fill_agg_inputs(&acols, phys, agg_inputs);
                             let key = if gcol.validity.is_valid(phys) {
                                 let bytes = unsafe { views[phys].as_bytes() };
                                 Some(core::str::from_utf8(bytes).map_err(|_| {
@@ -181,24 +253,24 @@ impl PipelineDriver {
                             } else {
                                 None
                             };
-                            agg_state.push_str_key_fast(key, &agg_inputs, &*self.dialect)?;
+                            agg_state.push_str_key_fast(key, agg_inputs, &*self.dialect)?;
                         }
                         return Ok(());
                     }
                     if let ColumnData::Int64(vals) | ColumnData::Timestamp(vals) = &gcol.data {
                         let is_ts = matches!(&gcol.data, ColumnData::Timestamp(_));
-                        let mut pre_hashes: Vec<u64> = Vec::new();
+                        let pre_hashes = &mut self.scratch.pre_hashes;
                         let used_native_hash = !is_ts
                             && chunk.selection.is_flat()
                             && gcol.validity.is_all_valid()
                             && ExternalHashGroupBy::hash_i64_batch(
                                 &vals[..chunk.row_count],
                                 &self.scratch.state.native,
-                                &mut pre_hashes,
+                                pre_hashes,
                             );
                         for pos in 0..chunk.selection.len() {
                             let phys = chunk.selection.get(pos) as usize;
-                            fill_agg_inputs(&acols, phys, &mut agg_inputs);
+                            fill_agg_inputs(&acols, phys, agg_inputs);
                             let (key, ph) = if gcol.validity.is_valid(phys) {
                                 (Some(vals[phys]), used_native_hash.then(|| pre_hashes[phys]))
                             } else {
@@ -208,7 +280,7 @@ impl PipelineDriver {
                                 key,
                                 is_ts,
                                 ph,
-                                &agg_inputs,
+                                agg_inputs,
                                 &*self.dialect,
                             )?;
                         }
@@ -223,7 +295,7 @@ impl PipelineDriver {
                 };
 
                 // Optional NativeHooks::key_hash fast path for single `Int64`/`Timestamp` group key.
-                let mut pre_hashes: Vec<u64> = Vec::new();
+                let pre_hashes = &mut self.scratch.pre_hashes;
                 let mut used_native_hash = false;
                 if gcols.len() == 1
                     && chunk.selection.is_flat()
@@ -233,29 +305,28 @@ impl PipelineDriver {
                     used_native_hash = ExternalHashGroupBy::hash_i64_batch(
                         &vals[..chunk.row_count],
                         &self.scratch.state.native,
-                        &mut pre_hashes,
+                        pre_hashes,
                     );
                 }
 
-                let mut agg_inputs = Vec::with_capacity(acols.len());
                 for pos in 0..chunk.selection.len() {
                     let phys = chunk.selection.get(pos) as usize;
                     let key: Vec<ScalarValue> = gcols
                         .iter()
                         .map(|gc| unsafe { gc.get_scalar(phys) })
                         .collect();
-                    fill_agg_inputs(&acols, phys, &mut agg_inputs);
+                    fill_agg_inputs(&acols, phys, agg_inputs);
                     let fr = full_rows.as_ref().map(|r| r[pos].clone());
                     if used_native_hash {
                         agg_state.push_with_hash(
                             HashableKey(key),
                             pre_hashes[phys],
-                            &agg_inputs,
+                            agg_inputs,
                             fr,
                             &*self.dialect,
                         )?;
                     } else {
-                        agg_state.push(key, &agg_inputs, fr, &*self.dialect)?;
+                        agg_state.push(key, agg_inputs, fr, &*self.dialect)?;
                     }
                 }
                 Ok(())
@@ -632,7 +703,7 @@ pub(super) fn collect_leaves(j: &sagax_core::JsonValue, out: &mut Vec<sagax_core
 }
 
 fn fill_agg_inputs(
-    acols: &[(Option<ColumnVector>, Option<ColumnVector>)],
+    acols: &[(Option<ColRef<'_>>, Option<ColRef<'_>>)],
     phys: usize,
     out: &mut Vec<Option<ScalarValue>>,
 ) {

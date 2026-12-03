@@ -14,3 +14,4 @@ sagax-data = { path = "../crates/sagax-data" }
 sagax-simd = { path = "../crates/sagax-simd" }
 sagax-vm = { path = "../crates/sagax-vm" }
 blake3 = "1.8.9"
+proptest.workspace = true

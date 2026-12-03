@@ -172,17 +172,17 @@ impl PlanArtifact {
                 "unsupported PlanArtifact version {version}"
             )));
         }
-        let keyed_mac = read_u8(body, &mut pos)? != 0;
+        let keyed_mac = read_bool(body, &mut pos, "keyed_mac")?;
         let key_bytes = read_len_bytes(body, &mut pos, "plan_key")?;
         let plan_key = PlanKey::from_bytes(&key_bytes);
         let plan_bytes = read_len_bytes(body, &mut pos, "plan_bytes")?;
-        let has_bc = read_u8(body, &mut pos)? != 0;
+        let has_bc = read_bool(body, &mut pos, "has_bytecode")?;
         let bytecode_bytes = if has_bc {
             Some(read_len_bytes(body, &mut pos, "bytecode")?)
         } else {
             None
         };
-        let has_tag = read_u8(body, &mut pos)? != 0;
+        let has_tag = read_bool(body, &mut pos, "has_tag")?;
         let code_tag = if has_tag {
             let (tag, used) = CodeTag::decode(&body[pos..])?;
             pos += used;
@@ -357,6 +357,16 @@ fn encode_artifact_body(
 fn write_len_bytes(out: &mut Vec<u8>, slice: &[u8]) {
     out.extend_from_slice(&(slice.len() as u32).to_le_bytes());
     out.extend_from_slice(slice);
+}
+
+fn read_bool(buf: &[u8], pos: &mut usize, label: &str) -> Result<bool> {
+    match read_u8(buf, pos)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(SagaxError::CacheCorrupt(format!(
+            "non-canonical boolean tag {other} for {label}"
+        ))),
+    }
 }
 
 fn read_u8(buf: &[u8], pos: &mut usize) -> Result<u8> {

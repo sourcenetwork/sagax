@@ -12,7 +12,7 @@ impl ExternalHashGroupBy {
     pub fn push_ungrouped_chunk(
         &mut self,
         chunk: &DataChunk,
-        acols: &[(Option<ColumnVector>, Option<ColumnVector>)],
+        acols: &[(Option<&ColumnVector>, Option<&ColumnVector>)],
         dialect: &dyn Dialect,
     ) -> Result<()> {
         if self.partition_mode || self.keep_members {
@@ -20,8 +20,8 @@ impl ExternalHashGroupBy {
             for pos in 0..chunk.selection.len() {
                 let phys = chunk.selection.get(pos) as usize;
                 inputs.clear();
-                for (ec, fc) in acols {
-                    let pass = fc.as_ref().is_none_or(|f| {
+                for &(ec, fc) in acols {
+                    let pass = fc.is_none_or(|f| {
                         matches!(unsafe { f.get_scalar(phys) }, ScalarValue::Bool(true))
                     });
                     if !pass {
@@ -55,13 +55,13 @@ impl ExternalHashGroupBy {
 
         let sel_len = chunk.selection.len();
         let mut acc_added = 0usize;
-        for (acc, (ec, fc)) in self.groups[0].accs.iter_mut().zip(acols.iter()) {
-            if fc.is_none() && Self::try_update_ungrouped_vectorized(acc, ec.as_ref(), chunk)? {
+        for (acc, &(ec, fc)) in self.groups[0].accs.iter_mut().zip(acols.iter()) {
+            if fc.is_none() && Self::try_update_ungrouped_vectorized(acc, ec, chunk)? {
                 continue;
             }
             for pos in 0..sel_len {
                 let phys = chunk.selection.get(pos) as usize;
-                let pass = fc.as_ref().is_none_or(|f| {
+                let pass = fc.is_none_or(|f| {
                     matches!(unsafe { f.get_scalar(phys) }, ScalarValue::Bool(true))
                 });
                 if pass {

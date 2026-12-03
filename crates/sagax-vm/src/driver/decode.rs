@@ -5,10 +5,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use sagax_core::{DataType, FieldId, Result, SagaxError, ScalarValue};
 use sagax_data::layout::{LayoutEncoding, NoFallbackDecoder};
 use sagax_data::vector::ColumnData;
-use sagax_data::{
-    ChunkArena, ColumnVector, FallbackDecoder, LayoutDecoder, LayoutId, RowEntry, SelectionVector,
-    StringView,
-};
+use sagax_data::{DecodeTarget, FallbackDecoder, LayoutDecoder, LayoutId, RowEntry};
 
 use super::pools::Slot;
 use super::sinks::{chunk_to_rows, fill_chunk_from_rows, fill_meta_cols};
@@ -523,7 +520,7 @@ impl DriverCore {
                         spec,
                         entries,
                         &self.scratch.pred_fids,
-                        None,
+                        DecodeTarget::All,
                         &mut self.scratch.batch_pred_chunk.columns,
                         &mut self.scratch.pools.chunk(pipe_idx, Slot::Source).arena,
                         Some(&fb),
@@ -583,34 +580,28 @@ impl DriverCore {
                             .selection
                             .is_empty()
                     {
-                        self.scratch.batch_out_chunk.reset_for_schema(
-                            &self.scratch.out_fid_schema,
-                            self.scratch
-                                .pools
-                                .chunk(pipe_idx, Slot::Source)
-                                .selection
-                                .len(),
-                        );
+                        self.scratch
+                            .batch_out_chunk
+                            .reset_for_schema(&self.scratch.out_fid_schema, entries.len());
                         let chunk = self.scratch.pools.chunk(pipe_idx, Slot::Source);
                         LayoutDecoder::decode_stage_with_scratch(
                             spec,
                             entries,
                             &self.scratch.out_fids,
-                            Some(&chunk.selection),
+                            DecodeTarget::AtSelectedRows {
+                                selection: &chunk.selection,
+                                row_count: entries.len(),
+                            },
                             &mut self.scratch.batch_out_chunk.columns,
                             &mut chunk.arena,
                             Some(&fb),
                             &mut self.scratch.decode_scratch,
                         )?;
                         for (idx, &ci) in self.scratch.staged_out_cols.iter().enumerate() {
-                            scatter_dense_col_into(
-                                &self.scratch.batch_out_chunk.columns[idx],
-                                &chunk.selection,
-                                entries.len(),
-                                schema[ci as usize].clone(),
-                                &mut chunk.arena,
+                            core::mem::swap(
                                 &mut chunk.columns[ci as usize],
-                            )?;
+                                &mut self.scratch.batch_out_chunk.columns[idx],
+                            );
                         }
                     }
                     if *include_meta && !pred_has_meta {
@@ -663,7 +654,7 @@ impl DriverCore {
                     spec,
                     entries,
                     projection,
-                    None,
+                    DecodeTarget::All,
                     &mut self.scratch.batch_pred_chunk.columns,
                     &mut self.scratch.pools.chunk(pipe_idx, Slot::Source).arena,
                     Some(&fb),
@@ -716,7 +707,7 @@ impl DriverCore {
                     spec,
                     entries,
                     key_fields,
-                    None,
+                    DecodeTarget::All,
                     &mut chunk.columns,
                     &mut chunk.arena,
                     Some(&fb),
@@ -781,118 +772,5 @@ impl DriverCore {
             }
         }
         true
-    }
-}
-
-fn scatter_slice<T: Copy>(
-    src: &[T],
-    dense_valid: &sagax_data::ValidityBitmap,
-    selection: &SelectionVector,
-    dst: &mut Vec<T>,
-    full_valid: &mut sagax_data::ValidityBitmap,
-    row_count: usize,
-    fill: T,
-) {
-    dst.clear();
-    dst.resize(row_count, fill);
-    full_valid.clear();
-    full_valid.resize(
-        row_count,
-        dense_valid.is_all_valid() && selection.len() == row_count,
-    );
-    let sel_len = selection.len();
-    for (pos, &val) in src.iter().enumerate().take(sel_len) {
-        let r = selection.get(pos) as usize;
-        if dense_valid.is_valid(pos) {
-            dst[r] = val;
-            full_valid.set(r, true);
-        } else {
-            full_valid.set(r, false);
-        }
-    }
-}
-
-fn scatter_dense_col_into(
-    dense: &ColumnVector,
-    selection: &SelectionVector,
-    row_count: usize,
-    data_type: DataType,
-    arena: &mut ChunkArena,
-    full: &mut ColumnVector,
-) -> Result<()> {
-    if full.data_type != data_type {
-        *full = ColumnVector::with_capacity(data_type, row_count);
-    }
-    let sel_len = selection.len();
-    match (&dense.data, &mut full.data) {
-        (ColumnData::Bool(src), ColumnData::Bool(dst)) => {
-            scatter_slice(
-                src,
-                &dense.validity,
-                selection,
-                dst,
-                &mut full.validity,
-                row_count,
-                0,
-            );
-            Ok(())
-        }
-        (
-            ColumnData::Int64(src) | ColumnData::Timestamp(src),
-            ColumnData::Int64(dst) | ColumnData::Timestamp(dst),
-        ) => {
-            scatter_slice(
-                src,
-                &dense.validity,
-                selection,
-                dst,
-                &mut full.validity,
-                row_count,
-                0,
-            );
-            Ok(())
-        }
-        (ColumnData::Float64(src), ColumnData::Float64(dst)) => {
-            scatter_slice(
-                src,
-                &dense.validity,
-                selection,
-                dst,
-                &mut full.validity,
-                row_count,
-                0.0,
-            );
-            Ok(())
-        }
-        (
-            ColumnData::String(src) | ColumnData::Bytes(src),
-            ColumnData::String(dst) | ColumnData::Bytes(dst),
-        ) => {
-            let empty_view = StringView::default();
-            scatter_slice(
-                src,
-                &dense.validity,
-                selection,
-                dst,
-                &mut full.validity,
-                row_count,
-                empty_view,
-            );
-            Ok(())
-        }
-        _ => {
-            full.clear();
-            let mut sel_pos = 0usize;
-            for r in 0..row_count {
-                if sel_pos < sel_len && selection.get(sel_pos) as usize == r {
-                    let sv = unsafe { dense.get_scalar(sel_pos) };
-                    full.push_scalar(&sv, arena)?;
-                    sel_pos += 1;
-                } else {
-                    full.push_null();
-                }
-            }
-            Ok(())
-        }
     }
 }

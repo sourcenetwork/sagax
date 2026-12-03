@@ -336,6 +336,21 @@ impl DecodeScratch {
     }
 }
 
+/// Which rows of a page a decode writes, and where each lands in the destination columns.
+#[derive(Clone, Copy, Debug)]
+pub enum DecodeTarget<'a> {
+    /// Every row, in page order.
+    All,
+    /// The selected rows only, packed densely in selection order.
+    Dense(&'a SelectionVector),
+    /// The selected rows only, each at its own physical row of a `row_count`-row chunk; the
+    /// rows between are null padding that no selection reads. The selection must be ascending.
+    AtSelectedRows {
+        selection: &'a SelectionVector,
+        row_count: usize,
+    },
+}
+
 /// Reference and staged row decoder matching the declared [`LayoutSpec`].
 pub struct LayoutDecoder;
 
@@ -356,7 +371,7 @@ impl LayoutDecoder {
             spec,
             entries,
             wanted,
-            selection,
+            selection.map_or(DecodeTarget::All, DecodeTarget::Dense),
             dst,
             arena,
             fallback,
@@ -370,7 +385,7 @@ impl LayoutDecoder {
         spec: &LayoutSpec,
         entries: &[RowEntry<'_>],
         wanted: &[FieldId],
-        selection: Option<&SelectionVector>,
+        target: DecodeTarget<'_>,
         dst: &mut [ColumnVector],
         arena: &mut crate::ChunkArena,
         fallback: Option<&dyn FallbackDecoder>,
@@ -402,26 +417,58 @@ impl LayoutDecoder {
             vec.clear();
         }
 
-        match selection {
-            None => {
+        match target {
+            DecodeTarget::All => {
                 for entry in entries {
                     Self::decode_single_entry(spec, entry, wanted, dst, arena, fallback, scratch)?;
                 }
             }
-            Some(sel) => {
+            DecodeTarget::Dense(sel) => {
                 for pos in 0..sel.len() {
-                    let row_idx = sel.get(pos) as usize;
-                    let entry = entries.get(row_idx).ok_or_else(|| {
-                        SagaxError::Layout(format!(
-                            "selection row {row_idx} out of page len {}",
-                            entries.len()
-                        ))
-                    })?;
+                    let entry = Self::selected_entry(entries, sel.get(pos) as usize)?;
                     Self::decode_single_entry(spec, entry, wanted, dst, arena, fallback, scratch)?;
                 }
             }
+            DecodeTarget::AtSelectedRows {
+                selection,
+                row_count,
+            } => {
+                for pos in 0..selection.len() {
+                    let row_idx = selection.get(pos) as usize;
+                    if row_idx < dst.first().map_or(0, ColumnVector::len) || row_idx >= row_count {
+                        return Err(SagaxError::Layout(format!(
+                            "selection row {row_idx} is not ascending within {row_count} rows"
+                        )));
+                    }
+                    let entry = Self::selected_entry(entries, row_idx)?;
+                    Self::pad_nulls(dst, row_idx);
+                    Self::decode_single_entry(spec, entry, wanted, dst, arena, fallback, scratch)?;
+                }
+                Self::pad_nulls(dst, row_count);
+            }
         }
         Ok(())
+    }
+
+    fn selected_entry<'e, 'p>(
+        entries: &'e [RowEntry<'p>],
+        row_idx: usize,
+    ) -> Result<&'e RowEntry<'p>> {
+        entries.get(row_idx).ok_or_else(|| {
+            SagaxError::Layout(format!(
+                "selection row {row_idx} out of page len {}",
+                entries.len()
+            ))
+        })
+    }
+
+    /// Append nulls until every column holds `len` rows.
+    fn pad_nulls(dst: &mut [ColumnVector], len: usize) {
+        for col in dst {
+            while col.len() < len {
+                col.push_null();
+            }
+        }
     }
 
     fn decode_single_entry(

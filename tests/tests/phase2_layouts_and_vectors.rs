@@ -8,7 +8,7 @@ use sagax::{
     LayoutDecoder, LayoutId, NullOrder, RowEntry, ScalarValue, SelectionMode, SelectionVector,
     SortDir, SortKeyEncoder, StringView, ValidityBitmap,
 };
-use sagax_data::ColumnBatch;
+use sagax_data::{ColumnBatch, DecodeTarget};
 
 struct CountingFallback(AtomicU64);
 
@@ -101,7 +101,7 @@ fn staged_dfv_decode_matches_column_batch_and_fallback_handles_corrupt() {
         spec,
         &entries,
         &[FieldId(1), FieldId(2)],
-        None,
+        DecodeTarget::All,
         &mut cols,
         &mut chunk_row.arena,
         None,
@@ -150,7 +150,7 @@ fn staged_dfv_decode_matches_column_batch_and_fallback_handles_corrupt() {
         spec,
         &bad,
         &[FieldId(1)],
-        None,
+        DecodeTarget::All,
         &mut bad_cols,
         &mut bad_arena,
         Some(&*fb),

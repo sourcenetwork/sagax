@@ -1,7 +1,9 @@
 //! Zero-allocation single-document filter evaluator reusing [`DriverScratch`] in place.
 
 use sagax_core::{Dialect, ParamValue, Result, SagaxError};
-use sagax_data::{DataChunk, FallbackDecoder, LayoutDecoder, LayoutId, LayoutRegistry, RowEntry};
+use sagax_data::{
+    DataChunk, DecodeTarget, FallbackDecoder, LayoutDecoder, LayoutId, LayoutRegistry, RowEntry,
+};
 use sagax_simd::SimdTable;
 
 use super::DriverScratch;
@@ -178,7 +180,7 @@ pub fn eval_single_row_filter(
                 spec,
                 entry_slice,
                 &scratch.pred_fids,
-                None,
+                DecodeTarget::All,
                 &mut chunk.columns,
                 &mut chunk.arena,
                 fallback,
@@ -190,7 +192,7 @@ pub fn eval_single_row_filter(
                 spec,
                 entry_slice,
                 &scratch.pred_fids,
-                None,
+                DecodeTarget::All,
                 &mut scratch.batch_pred_chunk.columns,
                 &mut scratch.chunk.arena,
                 fallback,

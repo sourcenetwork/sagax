@@ -2,9 +2,9 @@ use std::cmp::Ordering;
 
 use sagax_core::{CollectionId, DataType, FieldId, NullOrder, ScalarValue, SortDir};
 use sagax_data::{
-    ChunkArena, ColumnBatch, ColumnBufferRef, DataChunk, FallbackDecoder, FieldEncoding,
-    LayoutDecoder, LayoutEncoder, LayoutEncoding, LayoutField, LayoutId, LayoutSpec, RowEntry,
-    SelectionVector, SortKeyEncoder, StringView, TaggedPartHeader, ValidityBitmap,
+    ChunkArena, ColumnBatch, ColumnBufferRef, DataChunk, DecodeTarget, FallbackDecoder,
+    FieldEncoding, LayoutDecoder, LayoutEncoder, LayoutEncoding, LayoutField, LayoutId, LayoutSpec,
+    RowEntry, SelectionVector, SortKeyEncoder, StringView, TaggedPartHeader, ValidityBitmap,
 };
 
 #[test]
@@ -202,6 +202,77 @@ fn dfv_tagged_layout_staged_decode_equals_column_batch() {
         unsafe { col_chunk.columns[1].get_scalar(1) },
         ScalarValue::Int64(99)
     );
+}
+
+#[test]
+fn decode_at_selected_rows_keeps_each_row_at_its_own_index() {
+    let spec = LayoutSpec {
+        id: LayoutId::CollectionValue(CollectionId(1)),
+        encoding: LayoutEncoding::TaggedPartList(TaggedPartHeader {
+            magic: b"DFV\x01".to_vec(),
+            has_priority: true,
+            has_name: false,
+        }),
+        fields: vec![LayoutField {
+            field_id: FieldId(1),
+            wire_tag: 2,
+            data_type: DataType::Int64,
+            encoding: FieldEncoding::VarIntSigned,
+        }],
+    };
+    let encoded: Vec<Vec<u8>> = (0..4i64)
+        .map(|v| {
+            let mut buf = Vec::new();
+            LayoutEncoder::encode_row(&spec, &[ScalarValue::Int64(v * 10)], &mut buf).unwrap();
+            buf
+        })
+        .collect();
+    let entries: Vec<RowEntry<'_>> = encoded
+        .iter()
+        .map(|value| RowEntry {
+            key: &[],
+            value,
+            doc_id: None,
+            deleted: false,
+            version: 1,
+        })
+        .collect();
+    let mut chunk = sagax_data::layout::empty_chunk_for_fields(&spec, &[FieldId(1)], 8).unwrap();
+    let mut selection = SelectionVector::default();
+    selection.reset_flat(4);
+    selection.set_indices(&[1, 3]);
+    let mut scratch = sagax_data::DecodeScratch::default();
+    let mut decode = |selection: &SelectionVector, chunk: &mut DataChunk| {
+        LayoutDecoder::decode_stage_with_scratch(
+            &spec,
+            &entries,
+            &[FieldId(1)],
+            DecodeTarget::AtSelectedRows {
+                selection,
+                row_count: 4,
+            },
+            &mut chunk.columns,
+            &mut chunk.arena,
+            None,
+            &mut scratch,
+        )
+    };
+    decode(&selection, &mut chunk).unwrap();
+    let col = &chunk.columns[0];
+    assert_eq!(col.len(), 4);
+    let got: Vec<ScalarValue> = (0..4).map(|i| unsafe { col.get_scalar(i) }).collect();
+    assert_eq!(
+        got,
+        [
+            ScalarValue::Null,
+            ScalarValue::Int64(10),
+            ScalarValue::Null,
+            ScalarValue::Int64(30)
+        ]
+    );
+
+    selection.set_indices(&[3, 1]);
+    assert!(decode(&selection, &mut chunk).is_err());
 }
 
 struct LegacyFallback;

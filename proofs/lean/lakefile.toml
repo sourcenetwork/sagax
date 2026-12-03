@@ -1,0 +1,5 @@
+name = "sagax_proofs"
+defaultTargets = ["SagaxProofs"]
+
+[[lean_lib]]
+name = "SagaxProofs"

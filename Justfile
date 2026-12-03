@@ -19,10 +19,13 @@ wasm:
     cargo check --target wasm32-unknown-unknown -p sagax --no-default-features
 
 tla:
-    tlc -workers auto -metadir /tmp/tlc_states formal/tla/PipelineDriver.tla -config formal/tla/PipelineDriver.cfg
-    tlc -workers auto -metadir /tmp/tlc_states formal/tla/CacheFindOrAdd.tla -config formal/tla/CacheFindOrAdd.cfg
-    tlc -workers auto -metadir /tmp/tlc_states formal/tla/CacheDiskLifecycle.tla -config formal/tla/CacheDiskLifecycle.cfg
-    tlc -workers auto -metadir /tmp/tlc_states formal/tla/SpillProtocol.tla -config formal/tla/SpillProtocol.cfg
+    tlc -workers auto -metadir /tmp/tlc_states proofs/tla/PipelineDriver.tla -config proofs/tla/PipelineDriver.cfg
+    tlc -workers auto -metadir /tmp/tlc_states proofs/tla/CacheFindOrAdd.tla -config proofs/tla/CacheFindOrAdd.cfg
+    tlc -workers auto -metadir /tmp/tlc_states proofs/tla/CacheDiskLifecycle.tla -config proofs/tla/CacheDiskLifecycle.cfg
+    tlc -workers auto -metadir /tmp/tlc_states proofs/tla/SpillProtocol.tla -config proofs/tla/SpillProtocol.cfg
+
+lean:
+    cd proofs/lean && lake build
 
 pbt:
     cargo test --manifest-path pbt/Cargo.toml --release --no-fail-fast

@@ -2,6 +2,7 @@
 pbt/target
 benches/target
 tests/target
+proofs/lean/.lake
 docs/decs/e8_wasm/target
 docs/decs/e8_wasm/Cargo.lock
 **/*.wasm

@@ -9,21 +9,21 @@ use super::sinks::{
     schema_for_pipeline, unnest_col_type,
 };
 use super::{
-    HostStepRequest, KeysRequest, PipeStageWait, PipelineDriver, RowSink, SinkStatus, Step,
+    DriverCore, HostStepRequest, KeysRequest, PipeStageWait, RowSink, SinkStatus, Step,
     emit_one_slice,
 };
-use crate::bytecode::{PipelineSink, RegInst, StageOp};
+use crate::bytecode::{BytecodeProgram, PipelineSink, RegInst, StageOp};
 use crate::interpreter::{eval_expr_chunk_in_arena, eval_filter_stage_with_scratch};
 
-impl PipelineDriver {
+impl DriverCore {
     pub(super) fn run_chunk_through_stages(
         &mut self,
+        prog: &BytecodeProgram,
         mut chunk: DataChunk,
         start_stage: usize,
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
-        let prog = std::sync::Arc::clone(&self.program);
         let pipe_idx = self.scratch.state.pipeline_idx;
         let stages = &prog.pipelines[pipe_idx].stages;
         let stage_len = stages.len();
@@ -368,27 +368,28 @@ impl PipelineDriver {
             idx += 1;
         }
 
-        self.feed_chunk_to_sink(chunk, budget_left, sink)
+        self.feed_chunk_to_sink(prog, chunk, budget_left, sink)
     }
 
     pub(super) fn continue_stages_from(
         &mut self,
+        prog: &BytecodeProgram,
         start_stage: usize,
         rows: Vec<Vec<ScalarValue>>,
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
-        let pipe = &self.program.pipelines[self.scratch.state.pipeline_idx];
+        let pipe = &prog.pipelines[self.scratch.state.pipeline_idx];
         let schema = if start_stage == 0 {
             pipe.source.schema().to_vec()
         } else {
             schema_for_pipeline(pipe, start_stage)
         };
         let chunk = rows_to_chunk(&rows, &schema)?;
-        self.run_chunk_through_stages(chunk, start_stage, budget_left, sink)
+        self.run_chunk_through_stages(prog, chunk, start_stage, budget_left, sink)
     }
 
-    pub(super) fn flush_packed_blocking_chunk(&mut self) -> Result<()> {
+    pub(super) fn flush_packed_blocking_chunk(&mut self, prog: &BytecodeProgram) -> Result<()> {
         if !self.scratch.pack_active || self.scratch.pack_chunk.active_len() == 0 {
             self.scratch.pack_active = false;
             self.scratch.pack_chunk.reset();
@@ -396,9 +397,7 @@ impl PipelineDriver {
         }
         let packed = core::mem::take(&mut self.scratch.pack_chunk);
         self.scratch.pack_active = false;
-        let pipe_sink = self.program.pipelines[self.scratch.state.pipeline_idx]
-            .sink
-            .clone();
+        let pipe_sink = &prog.pipelines[self.scratch.state.pipeline_idx].sink;
         self.feed_blocking_sink_inner(&packed, pipe_sink)?;
         self.scratch.pack_chunk = packed;
         self.scratch.pack_chunk.reset();
@@ -407,19 +406,17 @@ impl PipelineDriver {
 
     fn feed_chunk_to_sink(
         &mut self,
+        prog: &BytecodeProgram,
         chunk: DataChunk,
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
         let pipe_idx = self.scratch.state.pipeline_idx;
-        let pipe_sink = self.program.pipelines[pipe_idx].sink.clone();
-        if let PipelineSink::Emit { mode } = pipe_sink {
-            let is_nested = self.program.pipelines[pipe_idx]
-                .output_schema
-                .last()
-                .is_some_and(
-                    |t| matches!(t, DataType::List(inner) if matches!(**inner, DataType::Tuple(_))),
-                );
+        let pipe_sink = &prog.pipelines[pipe_idx].sink;
+        if let &PipelineSink::Emit { mode } = pipe_sink {
+            let is_nested = prog.pipelines[pipe_idx].output_schema.last().is_some_and(
+                |t| matches!(t, DataType::List(inner) if matches!(**inner, DataType::Tuple(_))),
+            );
             let active_len = chunk.selection.len();
             if !is_nested
                 && mode == SinkMode::Rows
@@ -510,12 +507,12 @@ impl PipelineDriver {
             }
             chunk.compact_into(&mut self.scratch.pack_chunk, true)?;
             if self.scratch.pack_chunk.row_count >= cap {
-                self.flush_packed_blocking_chunk()?;
+                self.flush_packed_blocking_chunk(prog)?;
             }
             return Ok(None);
         }
         if self.scratch.pack_active {
-            self.flush_packed_blocking_chunk()?;
+            self.flush_packed_blocking_chunk(prog)?;
         }
         let res = self.feed_blocking_sink_inner(&chunk, pipe_sink);
         self.scratch.chunk = chunk;
@@ -523,15 +520,19 @@ impl PipelineDriver {
         res.map(|()| None)
     }
 
-    pub(super) fn stage_lookup_right_width(&self, stage_idx: usize) -> usize {
-        match &self.program.pipelines[self.scratch.state.pipeline_idx].stages[stage_idx] {
+    pub(super) fn stage_lookup_right_width(
+        &self,
+        prog: &BytecodeProgram,
+        stage_idx: usize,
+    ) -> usize {
+        match &prog.pipelines[self.scratch.state.pipeline_idx].stages[stage_idx] {
             StageOp::LookupJoin { right_schema, .. } => right_schema.len(),
             _ => 0,
         }
     }
 
-    pub(super) fn stage_op_index(&self, stage_idx: usize) -> u16 {
-        match &self.program.pipelines[self.scratch.state.pipeline_idx].stages[stage_idx] {
+    pub(super) fn stage_op_index(&self, prog: &BytecodeProgram, stage_idx: usize) -> u16 {
+        match &prog.pipelines[self.scratch.state.pipeline_idx].stages[stage_idx] {
             StageOp::Filter { op_index, .. }
             | StageOp::Project { op_index, .. }
             | StageOp::Limit { op_index, .. }

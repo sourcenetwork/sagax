@@ -6,13 +6,13 @@ use sagax_core::{NullOrder, Result, SagaxError, ScalarValue, SortDir};
 use sagax_plan::JoinKind;
 
 use super::sinks::{eval_hash_join_over_table, schema_for_pipeline};
-use super::{BlockingSinkState, PipeStageWait, PipelineDriver, RowSink, Step};
+use super::{BlockingSinkState, DriverCore, PipeStageWait, RowSink, Step};
 use crate::blocking::{
     BoundedTopK, DistinctState, ExternalHashGroupBy, ExternalSort, HashJoinTable, NestJoinState,
 };
-use crate::bytecode::{PipelineSink, PipelineSource, StageOp};
+use crate::bytecode::{BytecodeProgram, PipelineSink, PipelineSource, StageOp};
 
-impl PipelineDriver {
+impl DriverCore {
     pub(super) fn advance_pipeline(&mut self) {
         self.scratch.state.pipeline_idx += 1;
         self.source_eof = false;
@@ -29,13 +29,11 @@ impl PipelineDriver {
         self.wait = PipeStageWait::Idle;
     }
 
-    pub(super) fn ensure_sink_initialized(&mut self) -> Result<()> {
+    pub(super) fn ensure_sink_initialized(&mut self, prog: &BytecodeProgram) -> Result<()> {
         if self.active_sink.is_some() {
             return Ok(());
         }
-        let sink = self.program.pipelines[self.scratch.state.pipeline_idx]
-            .sink
-            .clone();
+        let sink = prog.pipelines[self.scratch.state.pipeline_idx].sink.clone();
         let params = &self.scratch.params;
         self.active_sink = match sink {
             PipelineSink::Sort {
@@ -96,7 +94,7 @@ impl PipelineDriver {
                 )))
             }
             PipelineSink::HashJoinBuild { .. } => {
-                let width = self.program.pipelines[self.scratch.state.pipeline_idx]
+                let width = prog.pipelines[self.scratch.state.pipeline_idx]
                     .output_schema
                     .len();
                 Some(BlockingSinkState::HashBuild(HashJoinTable::new_with_spill(
@@ -149,21 +147,20 @@ impl PipelineDriver {
 
     pub(super) fn finish_current_pipeline(
         &mut self,
+        prog: &BytecodeProgram,
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
         // 1. Flush any sparse packed batch buffered before a blocking sink.
-        self.flush_packed_blocking_chunk()?;
+        self.flush_packed_blocking_chunk(prog)?;
 
         // 2. Drain any spilled Grace-hash join partitions or Right/Full unmatched right rows.
-        if let Some(step) = self.drain_pending_hash_join_eof(budget_left, sink)? {
+        if let Some(step) = self.drain_pending_hash_join_eof(prog, budget_left, sink)? {
             return Ok(Some(step));
         }
 
         // 3. Finalize blocking sink state (Sort/Aggregate use incremental cursors yielding on budget).
-        let sink_desc = self.program.pipelines[self.scratch.state.pipeline_idx]
-            .sink
-            .clone();
+        let sink_desc = prog.pipelines[self.scratch.state.pipeline_idx].sink.clone();
         let active = self.active_sink.take();
         match (sink_desc, active) {
             (PipelineSink::Sort { buf_id, .. }, Some(BlockingSinkState::Sort(sorter, _, _))) => {
@@ -255,6 +252,7 @@ impl PipelineDriver {
 
     fn drain_pending_hash_join_eof(
         &mut self,
+        prog: &BytecodeProgram,
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
@@ -262,7 +260,7 @@ impl PipelineDriver {
             return Ok(None);
         }
         let pipe_idx = self.scratch.state.pipeline_idx;
-        let pipe = &self.program.pipelines[pipe_idx];
+        let pipe = &prog.pipelines[pipe_idx];
         if !pipe
             .stages
             .iter()
@@ -339,8 +337,13 @@ impl PipelineDriver {
                         .state
                         .record_op(op_index, probe_rows.len(), out_rows.len());
                     if !out_rows.is_empty()
-                        && let Some(step) =
-                            self.continue_stages_from(stage_idx + 1, out_rows, budget_left, sink)?
+                        && let Some(step) = self.continue_stages_from(
+                            prog,
+                            stage_idx + 1,
+                            out_rows,
+                            budget_left,
+                            sink,
+                        )?
                     {
                         return Ok(Some(step));
                     }
@@ -378,7 +381,7 @@ impl PipelineDriver {
                 }
                 if !extra.is_empty()
                     && let Some(step) =
-                        self.continue_stages_from(stage_idx + 1, extra, budget_left, sink)?
+                        self.continue_stages_from(prog, stage_idx + 1, extra, budget_left, sink)?
                 {
                     return Ok(Some(step));
                 }
@@ -393,14 +396,20 @@ impl PipelineDriver {
                 .map_or_else(Vec::new, |t| t.unmatched_right_rows(left_width));
             self.scratch.state.record_op(op_index, 0, unmatched.len());
             if !unmatched.is_empty() {
-                return self.continue_stages_from(stage_idx + 1, unmatched, budget_left, sink);
+                return self.continue_stages_from(
+                    prog,
+                    stage_idx + 1,
+                    unmatched,
+                    budget_left,
+                    sink,
+                );
             }
         }
         Ok(None)
     }
 
-    pub(super) fn scan_stop_bound(&self) -> Option<usize> {
-        let pipe = &self.program.pipelines[self.scratch.state.pipeline_idx];
+    pub(super) fn scan_stop_bound(&self, prog: &BytecodeProgram) -> Option<usize> {
+        let pipe = &prog.pipelines[self.scratch.state.pipeline_idx];
         let PipelineSource::Scan {
             limit_param: Some(lp),
             ..

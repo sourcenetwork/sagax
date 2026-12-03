@@ -788,8 +788,10 @@ impl QueryRun {
                         .engine
                         .cache
                         .request_verify_disk(Arc::clone(&self.record));
-                } else if let Some(spec) =
-                    infer_engine_compile_spec(&self.engine, &self.record.program)
+                } else if self.engine.cache.load_mode() != LoadMode::InterpreterOnly
+                    && !self.record.compile_requested.load(Ordering::Acquire)
+                    && let Some(spec) =
+                        infer_engine_compile_spec(&self.engine, &self.record.program)
                 {
                     self.engine
                         .cache

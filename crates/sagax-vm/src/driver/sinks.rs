@@ -8,7 +8,7 @@ use sagax_data::{ChunkArena, ColumnVector, DataChunk, SelectionVector, SortKeyEn
 use sagax_plan::{JoinKind, UnnestMode};
 use sagax_simd::SimdTable;
 
-use super::{BlockingSinkState, PipelineDriver};
+use super::{BlockingSinkState, DriverCore};
 use crate::blocking::{
     HashJoinTable, HashableKey, encode_composite_sort_key, encode_prefixed_sort_key,
 };
@@ -49,18 +49,18 @@ fn borrow_or_eval_col<'a>(
     )?))
 }
 
-impl PipelineDriver {
+impl DriverCore {
     pub(super) fn feed_blocking_sink_inner(
         &mut self,
         chunk: &DataChunk,
-        pipe_sink: PipelineSink,
+        pipe_sink: &PipelineSink,
     ) -> Result<()> {
         match pipe_sink {
             PipelineSink::Emit { .. } => Ok(()),
             PipelineSink::Sort { buf_id, keys, .. } => {
                 let mut eval_arena = ChunkArena::default();
                 let mut key_cols = Vec::with_capacity(keys.len());
-                for k in &keys {
+                for k in keys {
                     key_cols.push(borrow_or_eval_col(
                         &k.expr,
                         chunk,
@@ -97,14 +97,14 @@ impl PipelineDriver {
                 }
                 let ready = sorter.take_ready_prefix_rows();
                 if !ready.is_empty() {
-                    self.scratch.buffers[buf_id as usize].extend(ready);
+                    self.scratch.buffers[*buf_id as usize].extend(ready);
                 }
                 Ok(())
             }
             PipelineSink::TopK { keys, .. } => {
                 let mut eval_arena = ChunkArena::default();
                 let mut key_cols = Vec::with_capacity(keys.len());
-                for k in &keys {
+                for k in keys {
                     key_cols.push(borrow_or_eval_col(
                         &k.expr,
                         chunk,
@@ -186,7 +186,7 @@ impl PipelineDriver {
             } => {
                 let mut eval_arena = ChunkArena::default();
                 let mut gcols = Vec::with_capacity(group_by.len());
-                for g in &group_by {
+                for g in group_by {
                     gcols.push(borrow_or_eval_col(
                         g,
                         chunk,
@@ -197,7 +197,7 @@ impl PipelineDriver {
                     )?);
                 }
                 let mut acols = Vec::with_capacity(aggs.len());
-                for agg in &aggs {
+                for agg in aggs {
                     let expr_col = agg
                         .expr
                         .as_ref()
@@ -232,7 +232,7 @@ impl PipelineDriver {
                     return Err(SagaxError::Execution("missing Aggregate state".to_owned()));
                 };
 
-                if gcols.is_empty() && !keep_group_members {
+                if gcols.is_empty() && !*keep_group_members {
                     let borrowed: Vec<(Option<&ColumnVector>, Option<&ColumnVector>)> = acols
                         .iter()
                         .map(|(e, f)| (e.as_deref(), f.as_deref()))
@@ -241,7 +241,7 @@ impl PipelineDriver {
                 }
 
                 let agg_inputs = &mut self.scratch.agg_inputs;
-                if gcols.len() == 1 && !keep_group_members {
+                if gcols.len() == 1 && !*keep_group_members {
                     let gcol = &gcols[0];
                     if let ColumnData::String(views) = &gcol.data {
                         for pos in 0..chunk.selection.len() {
@@ -271,7 +271,7 @@ impl PipelineDriver {
                     }
                 }
 
-                let full_rows = if keep_group_members {
+                let full_rows = if *keep_group_members {
                     Some(chunk_to_rows(chunk))
                 } else {
                     None
@@ -292,7 +292,7 @@ impl PipelineDriver {
             PipelineSink::HashJoinBuild { right_keys, .. } => {
                 let mut eval_arena = ChunkArena::default();
                 let mut kcols = Vec::with_capacity(right_keys.len());
-                for rk in &right_keys {
+                for rk in right_keys {
                     kcols.push(eval_expr_chunk_in_arena(
                         rk,
                         chunk,
@@ -324,7 +324,7 @@ impl PipelineDriver {
             } => {
                 let mut eval_arena = ChunkArena::default();
                 let kcol = eval_expr_chunk_in_arena(
-                    &child_key,
+                    child_key,
                     chunk,
                     &self.scratch.params,
                     &*self.dialect,
@@ -333,7 +333,7 @@ impl PipelineDriver {
                     false,
                 )?;
                 let mut scols = Vec::with_capacity(child_sort.len());
-                for sk in &child_sort {
+                for sk in child_sort {
                     scols.push((
                         eval_expr_chunk_in_arena(
                             &sk.expr,
@@ -375,7 +375,7 @@ impl PipelineDriver {
             } => {
                 let mut eval_arena = ChunkArena::default();
                 let pcol = eval_expr_chunk_in_arena(
-                    &parent_key,
+                    parent_key,
                     chunk,
                     &self.scratch.params,
                     &*self.dialect,
@@ -384,9 +384,11 @@ impl PipelineDriver {
                     false,
                 )?;
                 let rows = chunk_to_rows(chunk);
-                let state = self.nest_states[nest_id as usize].as_ref().ok_or_else(|| {
-                    SagaxError::Execution("missing NestJoinChild state".to_owned())
-                })?;
+                let state = self.nest_states[*nest_id as usize]
+                    .as_ref()
+                    .ok_or_else(|| {
+                        SagaxError::Execution("missing NestJoinChild state".to_owned())
+                    })?;
                 for (pos, mut prow) in rows.into_iter().enumerate() {
                     let phys = chunk.selection.get(pos) as usize;
                     let pk = unsafe { pcol.get_scalar(phys) };
@@ -402,7 +404,7 @@ impl PipelineDriver {
                     let list =
                         ScalarValue::List(children.into_iter().map(ScalarValue::List).collect());
                     prow.push(list);
-                    self.scratch.buffers[buf_id as usize].push(prow);
+                    self.scratch.buffers[*buf_id as usize].push(prow);
                 }
                 Ok(())
             }
@@ -420,21 +422,21 @@ impl PipelineDriver {
                 set_id, is_left, ..
             } => {
                 let rows = chunk_to_rows(chunk);
-                let Some(st) = &mut self.set_states[set_id as usize] else {
+                let Some(st) = &mut self.set_states[*set_id as usize] else {
                     return Err(SagaxError::Execution("missing SetOpState".to_owned()));
                 };
                 for row in rows {
-                    st.push(is_left, row)?;
+                    st.push(*is_left, row)?;
                 }
                 Ok(())
             }
             PipelineSink::RankFusionSide { rf_id, is_left, .. } => {
                 let rows = chunk_to_rows(chunk);
-                let Some(rf) = &mut self.rf_states[rf_id as usize] else {
+                let Some(rf) = &mut self.rf_states[*rf_id as usize] else {
                     return Err(SagaxError::Execution("missing RankFusionState".to_owned()));
                 };
                 for row in rows {
-                    rf.push(is_left, row)?;
+                    rf.push(*is_left, row)?;
                 }
                 Ok(())
             }

@@ -87,8 +87,17 @@ pub(super) enum BlockingSinkState {
 }
 
 /// Resumable pipeline state machine executing a [`BytecodeProgram`] over pages and budgets.
+///
+/// The program `Arc` stays here and the execution state lives in [`DriverCore`], whose methods
+/// take the program by reference: no worker writes the shared reference count per chunk.
 pub struct PipelineDriver {
-    pub(super) program: Arc<BytecodeProgram>,
+    program: Arc<BytecodeProgram>,
+    core: DriverCore,
+}
+
+/// Mutable execution state of a [`PipelineDriver`], separate from its program so methods can
+/// borrow both at once.
+pub(super) struct DriverCore {
     pub(super) dialect: Arc<dyn Dialect>,
     pub(super) layouts: Arc<LayoutRegistry>,
     pub(super) fallback: Option<Arc<dyn FallbackDecoder>>,
@@ -176,8 +185,7 @@ impl PipelineDriver {
             .map(|_| Some(RankFusionState::new_with_ledger(Arc::clone(&ledger))))
             .collect();
 
-        Ok(Self {
-            program,
+        let core = DriverCore {
             dialect,
             layouts,
             fallback,
@@ -202,32 +210,45 @@ impl PipelineDriver {
             spilled_join_part: 0,
             spilled_join_nulls_done: false,
             right_outer_drained: false,
-        })
+        };
+        Ok(Self { program, core })
     }
 
     /// Recover the reusable [`DriverScratch`] back into a worker workspace after completion.
     pub fn into_scratch(self) -> DriverScratch {
-        self.scratch
+        self.core.scratch
     }
 
     /// Swap native kernel hooks at a step boundary (for mid-query tier switching).
     pub fn set_native_hooks(&mut self, hooks: NativeHooks) {
-        self.scratch.state.set_native_hooks(hooks);
+        self.core.scratch.state.set_native_hooks(hooks);
     }
 
     /// Borrow accumulated execution counters.
     pub fn stats(&self) -> &RunStats {
-        &self.scratch.state.stats
+        &self.core.scratch.state.stats
     }
 
     /// Borrow accumulated filter stage selectivity observations.
     pub fn last_filter_selectivity(&self) -> &[f64] {
-        &self.scratch.state.filter_last_selectivity
+        &self.core.scratch.state.filter_last_selectivity
     }
 
     /// Run one bounded step of the query, returning the next [`Step`] for the host to fulfil.
     pub fn resume(
         &mut self,
+        input: Option<ResumeInput<'_>>,
+        budget_rows: usize,
+        sink: &mut dyn RowSink,
+    ) -> Result<Step> {
+        self.core.resume(&self.program, input, budget_rows, sink)
+    }
+}
+
+impl DriverCore {
+    fn resume(
+        &mut self,
+        prog: &BytecodeProgram,
         mut input: Option<ResumeInput<'_>>,
         budget_rows: usize,
         sink: &mut dyn RowSink,
@@ -237,7 +258,7 @@ impl PipelineDriver {
             self.scratch
                 .state
                 .record_peak_memory(self.ledger.used_bytes() as u64);
-            if self.scratch.state.pipeline_idx >= self.program.pipelines.len() {
+            if self.scratch.state.pipeline_idx >= prog.pipelines.len() {
                 self.scratch.state.finalize_filter_stats();
                 return Ok(Step::Done);
             }
@@ -308,7 +329,9 @@ impl PipelineDriver {
                         }
                     }
                     if self.pending_chunks.is_empty() && self.source_eof {
-                        if let Some(step) = self.finish_current_pipeline(&mut budget_left, sink)? {
+                        if let Some(step) =
+                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                        {
                             return Ok(step);
                         }
                         continue;
@@ -346,7 +369,9 @@ impl PipelineDriver {
                             return Ok(Step::Yield);
                         }
                     }
-                    if let Some(step) = self.finish_current_pipeline(&mut budget_left, sink)? {
+                    if let Some(step) =
+                        self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                    {
                         return Ok(step);
                     }
                     continue;
@@ -373,13 +398,14 @@ impl PipelineDriver {
                     }
                     let chunk = sinks::rows_to_chunk(&rows, &schema)?;
                     if let Some(step) =
-                        self.run_chunk_through_stages(chunk, 0, &mut budget_left, sink)?
+                        self.run_chunk_through_stages(prog, chunk, 0, &mut budget_left, sink)?
                     {
                         return Ok(step);
                     }
                     if self.source_eof
                         && self.pending_chunks.is_empty()
-                        && let Some(step) = self.finish_current_pipeline(&mut budget_left, sink)?
+                        && let Some(step) =
+                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
                     {
                         return Ok(step);
                     }
@@ -403,7 +429,7 @@ impl PipelineDriver {
                         map.entry(HashableKey(vec![k])).or_default().push(rrow);
                     }
                     let mut out_rows = Vec::new();
-                    let right_width = self.stage_lookup_right_width(stage_idx);
+                    let right_width = self.stage_lookup_right_width(prog, stage_idx);
                     let mut hits = 0usize;
                     let mut misses = 0usize;
                     for lrow in left_rows {
@@ -449,18 +475,24 @@ impl PipelineDriver {
                             (JoinKind::Anti, Some(_)) => hits += 1,
                         }
                     }
-                    let op_idx = self.stage_op_index(stage_idx);
+                    let op_idx = self.stage_op_index(prog, stage_idx);
                     self.scratch.state.record_probe(op_idx, hits, misses);
                     self.scratch
                         .state
                         .record_op(op_idx, left_in, out_rows.len());
-                    if let Some(step) =
-                        self.continue_stages_from(stage_idx + 1, out_rows, &mut budget_left, sink)?
-                    {
+                    if let Some(step) = self.continue_stages_from(
+                        prog,
+                        stage_idx + 1,
+                        out_rows,
+                        &mut budget_left,
+                        sink,
+                    )? {
                         return Ok(step);
                     }
                     if self.pending_chunks.is_empty() && self.source_eof {
-                        if let Some(step) = self.finish_current_pipeline(&mut budget_left, sink)? {
+                        if let Some(step) =
+                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                        {
                             return Ok(step);
                         }
                         continue;
@@ -493,13 +525,19 @@ impl PipelineDriver {
                     self.scratch
                         .state
                         .record_op(op_index, rows_in, combined.len());
-                    if let Some(step) =
-                        self.continue_stages_from(stage_idx + 1, combined, &mut budget_left, sink)?
-                    {
+                    if let Some(step) = self.continue_stages_from(
+                        prog,
+                        stage_idx + 1,
+                        combined,
+                        &mut budget_left,
+                        sink,
+                    )? {
                         return Ok(step);
                     }
                     if self.pending_chunks.is_empty() && self.source_eof {
-                        if let Some(step) = self.finish_current_pipeline(&mut budget_left, sink)? {
+                        if let Some(step) =
+                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                        {
                             return Ok(step);
                         }
                         continue;
@@ -511,13 +549,13 @@ impl PipelineDriver {
                             "expected ResumeInput page/batch/rows after NeedPage".to_owned(),
                         ));
                     };
-                    match self.process_source_input(inp, cursor, &mut budget_left, sink)? {
+                    match self.process_source_input(prog, inp, cursor, &mut budget_left, sink)? {
                         Some(step) => return Ok(step),
                         None => {
                             if self.source_eof
                                 && self.pending_chunks.is_empty()
                                 && let Some(step) =
-                                    self.finish_current_pipeline(&mut budget_left, sink)?
+                                    self.finish_current_pipeline(prog, &mut budget_left, sink)?
                             {
                                 return Ok(step);
                             }
@@ -532,13 +570,15 @@ impl PipelineDriver {
             if !self.pending_chunks.is_empty() {
                 while let Some((rows, start_stage)) = self.pending_chunks.pop_front() {
                     if let Some(step) =
-                        self.continue_stages_from(start_stage, rows, &mut budget_left, sink)?
+                        self.continue_stages_from(prog, start_stage, rows, &mut budget_left, sink)?
                     {
                         return Ok(step);
                     }
                 }
                 if self.source_eof {
-                    if let Some(step) = self.finish_current_pipeline(&mut budget_left, sink)? {
+                    if let Some(step) =
+                        self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                    {
                         return Ok(step);
                     }
                     continue;
@@ -546,10 +586,9 @@ impl PipelineDriver {
             }
 
             // 2. Initialize pipeline sink state if starting a fresh pipeline.
-            self.ensure_sink_initialized()?;
+            self.ensure_sink_initialized(prog)?;
 
             // 3. Check pipeline source to emit next NeedPage or consume BlockingBuffer.
-            let prog = Arc::clone(&self.program);
             let pipe_idx = self.scratch.state.pipeline_idx;
             match &prog.pipelines[pipe_idx].source {
                 PipelineSource::BlockingBuffer { buf_id, .. } => {
@@ -572,11 +611,13 @@ impl PipelineDriver {
                     let rows = core::mem::take(&mut self.scratch.buffers[*buf_id as usize]);
                     self.source_eof = true;
                     if let Some(step) =
-                        self.continue_stages_from(0, rows, &mut budget_left, sink)?
+                        self.continue_stages_from(prog, 0, rows, &mut budget_left, sink)?
                     {
                         return Ok(step);
                     }
-                    if let Some(step) = self.finish_current_pipeline(&mut budget_left, sink)? {
+                    if let Some(step) =
+                        self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                    {
                         return Ok(step);
                     }
                 }
@@ -587,11 +628,11 @@ impl PipelineDriver {
                     ..
                 } => {
                     if let Some(inp) = input.take() {
-                        match self.process_source_input(inp, 0, &mut budget_left, sink)? {
+                        match self.process_source_input(prog, inp, 0, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
                                 if let Some(step) =
-                                    self.finish_current_pipeline(&mut budget_left, sink)?
+                                    self.finish_current_pipeline(prog, &mut budget_left, sink)?
                                 {
                                     return Ok(step);
                                 }
@@ -617,12 +658,12 @@ impl PipelineDriver {
                     ..
                 } => {
                     if let Some(inp) = input.take() {
-                        match self.process_source_input(inp, 0, &mut budget_left, sink)? {
+                        match self.process_source_input(prog, inp, 0, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
                                 if self.source_eof
                                     && let Some(step) =
-                                        self.finish_current_pipeline(&mut budget_left, sink)?
+                                        self.finish_current_pipeline(prog, &mut budget_left, sink)?
                                 {
                                     return Ok(step);
                                 }
@@ -656,12 +697,12 @@ impl PipelineDriver {
                     ..
                 } => {
                     if let Some(inp) = input.take() {
-                        match self.process_source_input(inp, 0, &mut budget_left, sink)? {
+                        match self.process_source_input(prog, inp, 0, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
                                 if self.source_eof
                                     && let Some(step) =
-                                        self.finish_current_pipeline(&mut budget_left, sink)?
+                                        self.finish_current_pipeline(prog, &mut budget_left, sink)?
                                 {
                                     return Ok(step);
                                 }
@@ -687,12 +728,12 @@ impl PipelineDriver {
                 }
                 PipelineSource::HostSource { source_id, .. } => {
                     if let Some(inp) = input.take() {
-                        match self.process_source_input(inp, 0, &mut budget_left, sink)? {
+                        match self.process_source_input(prog, inp, 0, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
                                 if self.source_eof
                                     && let Some(step) =
-                                        self.finish_current_pipeline(&mut budget_left, sink)?
+                                        self.finish_current_pipeline(prog, &mut budget_left, sink)?
                                 {
                                     return Ok(step);
                                 }
@@ -717,12 +758,12 @@ impl PipelineDriver {
                 }
                 PipelineSource::KeptInput { .. } => {
                     if let Some(inp) = input.take() {
-                        match self.process_source_input(inp, 0, &mut budget_left, sink)? {
+                        match self.process_source_input(prog, inp, 0, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
                                 if self.source_eof
                                     && let Some(step) =
-                                        self.finish_current_pipeline(&mut budget_left, sink)?
+                                        self.finish_current_pipeline(prog, &mut budget_left, sink)?
                                 {
                                     return Ok(step);
                                 }

@@ -11,8 +11,8 @@ use sagax_data::{
 };
 
 use super::sinks::{chunk_to_rows, fill_meta_cols, rows_to_chunk};
-use super::{KeysRequest, PipeStageWait, PipelineDriver, ResumeInput, RowSink, Step};
-use crate::bytecode::{PipelineSource, StageOp};
+use super::{DriverCore, KeysRequest, PipeStageWait, ResumeInput, RowSink, Step};
+use crate::bytecode::{BytecodeProgram, PipelineSource, StageOp};
 use crate::interpreter::eval_filter_stage_with_scratch;
 
 struct CountingFallback<'a> {
@@ -36,19 +36,19 @@ impl<'a> FallbackDecoder for CountingFallback<'a> {
     }
 }
 
-impl PipelineDriver {
+impl DriverCore {
     pub(super) fn process_source_input(
         &mut self,
+        prog: &BytecodeProgram,
         input: ResumeInput<'_>,
         _cursor: u64,
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
-        let prog = std::sync::Arc::clone(&self.program);
         let pipe_idx = self.scratch.state.pipeline_idx;
         let source = &prog.pipelines[pipe_idx].source;
         let cap = self.scratch.state.knobs.chunk_cap.max(1);
-        let stop_after = self.scan_stop_bound();
+        let stop_after = self.scan_stop_bound(prog);
 
         match input {
             ResumeInput::Page(page) => {
@@ -75,7 +75,7 @@ impl PipelineDriver {
                     ..
                 } = source
                 {
-                    let rows = self.decode_page_as_rows(source, &page.entries[..max_take])?;
+                    let rows = self.decode_page_as_rows(prog, source, &page.entries[..max_take])?;
                     self.scratch.state.stats.total_rows_in += rows.len() as u64;
                     let keys: Vec<ScalarValue> = rows
                         .iter()
@@ -101,16 +101,21 @@ impl PipelineDriver {
                     let slice = &slice_entries[start..end];
                     start = end;
 
-                    let next_stage_idx = self.decode_row_chunk_into_scratch(source, slice)?;
+                    let next_stage_idx = self.decode_row_chunk_into_scratch(prog, source, slice)?;
                     let chunk = core::mem::take(&mut self.scratch.chunk);
-                    if let Some(step) =
-                        self.run_chunk_through_stages(chunk, next_stage_idx, budget_left, sink)?
-                    {
+                    if let Some(step) = self.run_chunk_through_stages(
+                        prog,
+                        chunk,
+                        next_stage_idx,
+                        budget_left,
+                        sink,
+                    )? {
                         while start < slice_entries.len() {
                             let rem_end = (start + cap).min(slice_entries.len());
                             let rem_slice = &slice_entries[start..rem_end];
                             start = rem_end;
-                            let rem_next = self.decode_row_chunk_into_scratch(source, rem_slice)?;
+                            let rem_next =
+                                self.decode_row_chunk_into_scratch(prog, source, rem_slice)?;
                             let rem_rows = chunk_to_rows(&self.scratch.chunk);
                             self.pending_chunks.push_back((rem_rows, rem_next));
                         }
@@ -152,7 +157,14 @@ impl PipelineDriver {
                         && out_cols.iter().all(|&c| (c as usize) < projection.len())
                 );
                 if can_staged {
-                    return self.process_staged_batch(batch, max_take, cap, budget_left, sink);
+                    return self.process_staged_batch(
+                        prog,
+                        batch,
+                        max_take,
+                        cap,
+                        budget_left,
+                        sink,
+                    );
                 }
 
                 let (projection, schema) = match source {
@@ -186,7 +198,7 @@ impl PipelineDriver {
                     };
                     start = end;
                     let chunk = core::mem::take(&mut self.scratch.chunk);
-                    let res = self.run_chunk_through_stages(chunk, 0, budget_left, sink);
+                    let res = self.run_chunk_through_stages(prog, chunk, 0, budget_left, sink);
                     if let Some(step) = res? {
                         while start < max_take {
                             let rem_end = (start + cap).min(max_take);
@@ -257,7 +269,7 @@ impl PipelineDriver {
                     let chunk = rows_to_chunk(&rows[start..end], &schema)?;
                     start = end;
                     if let Some(step) =
-                        self.run_chunk_through_stages(chunk, 0, budget_left, sink)?
+                        self.run_chunk_through_stages(prog, chunk, 0, budget_left, sink)?
                     {
                         while start < rows.len() {
                             let rem_end = (start + cap).min(rows.len());
@@ -276,7 +288,7 @@ impl PipelineDriver {
                 self.scratch.state.stats.total_rows_in += rows.len() as u64;
                 let schema = source.schema().to_vec();
                 let chunk = rows_to_chunk(&rows, &schema)?;
-                self.run_chunk_through_stages(chunk, 0, budget_left, sink)
+                self.run_chunk_through_stages(prog, chunk, 0, budget_left, sink)
             }
             ResumeInput::HostColumns(_) => Err(SagaxError::Protocol(
                 "unexpected HostColumns for source input".to_owned(),
@@ -286,13 +298,13 @@ impl PipelineDriver {
 
     fn process_staged_batch(
         &mut self,
+        prog: &BytecodeProgram,
         batch: sagax_data::ColumnBatch<'_>,
         max_take: usize,
         cap: usize,
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
-        let prog = std::sync::Arc::clone(&self.program);
         let pipe_idx = self.scratch.state.pipeline_idx;
         let PipelineSource::Scan {
             projection,
@@ -435,28 +447,30 @@ impl PipelineDriver {
                 continue;
             }
             let chunk = core::mem::take(&mut self.scratch.chunk);
-            step = self.run_chunk_through_stages(chunk, 1, budget_left, sink)?;
+            step = self.run_chunk_through_stages(prog, chunk, 1, budget_left, sink)?;
         }
         Ok(step)
     }
 
     fn decode_page_as_rows(
         &mut self,
+        prog: &BytecodeProgram,
         source: &PipelineSource,
         entries: &[RowEntry<'_>],
     ) -> Result<Vec<Vec<ScalarValue>>> {
-        let _ = self.decode_row_chunk_into_scratch(source, entries)?;
+        let _ = self.decode_row_chunk_into_scratch(prog, source, entries)?;
         Ok(chunk_to_rows(&self.scratch.chunk))
     }
 
     pub(super) fn decode_row_chunk_into_scratch(
         &mut self,
+        prog: &BytecodeProgram,
         source: &PipelineSource,
         entries: &[RowEntry<'_>],
     ) -> Result<usize> {
         let pipe_idx = self.scratch.state.pipeline_idx;
         let has_leading_filter = matches!(
-            self.program.pipelines[pipe_idx].stages.first(),
+            prog.pipelines[pipe_idx].stages.first(),
             Some(StageOp::Filter { .. })
         );
         match source {
@@ -526,7 +540,7 @@ impl PipelineDriver {
                     let StageOp::Filter {
                         op_index,
                         predicates,
-                    } = &self.program.pipelines[pipe_idx].stages[0]
+                    } = &prog.pipelines[pipe_idx].stages[0]
                     else {
                         return Err(SagaxError::Execution(
                             "staged decode requires a leading Filter stage".to_owned(),

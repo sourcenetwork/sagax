@@ -4,7 +4,7 @@ use core::ops::Deref;
 
 use sagax_core::{DataType, Dialect, NullOrder, Result, SagaxError, ScalarValue, SortDir};
 use sagax_data::vector::ColumnData;
-use sagax_data::{ChunkArena, ColumnVector, DataChunk, SelectionVector, SortKeyEncoder};
+use sagax_data::{ChunkArena, ColumnVector, DataChunk, SortKeyEncoder};
 use sagax_plan::{JoinKind, UnnestMode};
 use sagax_simd::SimdTable;
 
@@ -597,15 +597,26 @@ pub(super) fn fill_meta_cols(
     Ok(())
 }
 
-pub(super) fn rows_to_chunk(rows: &[Vec<ScalarValue>], schema: &[DataType]) -> Result<DataChunk> {
-    let mut chunk = DataChunk::with_schema(schema, rows.len().max(1));
+/// Refill `chunk` with owned `rows`, reusing its columns when `schema` is unchanged.
+pub(super) fn fill_chunk_from_rows(
+    chunk: &mut DataChunk,
+    rows: &[Vec<ScalarValue>],
+    schema: &[DataType],
+) -> Result<()> {
+    chunk.reset_for_schema(schema, rows.len().max(1));
     for row in rows {
         for (col, val) in chunk.columns.iter_mut().zip(row.iter()) {
             col.push_scalar(val, &mut chunk.arena)?;
         }
     }
     chunk.row_count = rows.len();
-    chunk.selection = SelectionVector::new_flat(rows.len());
+    chunk.selection.reset_flat(rows.len());
+    Ok(())
+}
+
+pub(super) fn rows_to_chunk(rows: &[Vec<ScalarValue>], schema: &[DataType]) -> Result<DataChunk> {
+    let mut chunk = DataChunk::empty();
+    fill_chunk_from_rows(&mut chunk, rows, schema)?;
     Ok(chunk)
 }
 

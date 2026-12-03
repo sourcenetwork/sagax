@@ -2,6 +2,8 @@
 
 mod decode;
 mod exec;
+mod pools;
+use pools::Slot;
 mod scratch;
 mod single_row;
 mod sinks;
@@ -396,10 +398,19 @@ impl DriverCore {
                             rows.extend(found.iter().cloned());
                         }
                     }
-                    let chunk = sinks::rows_to_chunk(&rows, &schema)?;
-                    if let Some(step) =
-                        self.run_chunk_through_stages(prog, chunk, 0, &mut budget_left, sink)?
-                    {
+                    let pipe_idx = self.scratch.state.pipeline_idx;
+                    sinks::fill_chunk_from_rows(
+                        self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                        &rows,
+                        &schema,
+                    )?;
+                    if let Some(step) = self.run_chunk_through_stages(
+                        prog,
+                        Slot::Source,
+                        0,
+                        &mut budget_left,
+                        sink,
+                    )? {
                         return Ok(step);
                     }
                     if self.source_eof

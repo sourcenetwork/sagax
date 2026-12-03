@@ -5,6 +5,7 @@ use std::sync::Arc;
 use sagax_core::{DataType, FieldId, ParamValue, Result, SagaxError, ScalarValue};
 use sagax_data::{DataChunk, DecodeScratch};
 
+use super::pools::ChunkPools;
 use crate::bytecode::{BytecodeProgram, PipelineSource};
 use crate::interpreter::{FilterScratch, PreparedParamTables};
 use crate::state::{ExecutionKnobs, NativeHooks, PipelineState};
@@ -13,8 +14,8 @@ use crate::state::{ExecutionKnobs, NativeHooks, PipelineState};
 #[derive(Debug)]
 pub struct DriverScratch {
     pub(super) chunk: DataChunk,
-    pub(super) proj_chunk: DataChunk,
-    pub(super) pack_chunk: DataChunk,
+    pub(super) pools: ChunkPools,
+    pub(super) stage_schema: Vec<Vec<Arc<[DataType]>>>,
     pub(super) pack_active: bool,
     pub(super) batch_pred_chunk: DataChunk,
     pub(super) batch_out_chunk: DataChunk,
@@ -31,7 +32,6 @@ pub struct DriverScratch {
     pub(super) out_fids: Vec<FieldId>,
     pub(super) pred_fid_schema: Vec<DataType>,
     pub(super) out_fid_schema: Vec<DataType>,
-    pub(super) schema_buf: Vec<DataType>,
     pub(super) native_decode_i64: Vec<i64>,
     pub(super) native_decode_valid: Vec<u8>,
     pub(super) proj_moved_from: Vec<bool>,
@@ -51,8 +51,8 @@ impl Default for DriverScratch {
     fn default() -> Self {
         Self {
             chunk: DataChunk::empty(),
-            proj_chunk: DataChunk::empty(),
-            pack_chunk: DataChunk::empty(),
+            pools: ChunkPools::default(),
+            stage_schema: Vec::new(),
             pack_active: false,
             batch_pred_chunk: DataChunk::empty(),
             batch_out_chunk: DataChunk::empty(),
@@ -69,7 +69,6 @@ impl Default for DriverScratch {
             out_fids: Vec::new(),
             pred_fid_schema: Vec::new(),
             out_fid_schema: Vec::new(),
-            schema_buf: Vec::new(),
             native_decode_i64: Vec::new(),
             native_decode_valid: Vec::new(),
             proj_moved_from: Vec::new(),
@@ -121,7 +120,7 @@ impl DriverScratch {
         self.param_tables.clear();
         self.filter_scratch.clear();
         self.pack_active = false;
-        self.pack_chunk.reset();
+        self.pools.reset_packs();
         self.emit_row_buf.clear();
         self.sort_key_buf.clear();
         self.sort_tie_buf.clear();
@@ -144,6 +143,7 @@ impl DriverScratch {
         let prog_ptr = (program as *const BytecodeProgram) as usize;
         if self.last_program_ptr != prog_ptr {
             self.last_program_ptr = prog_ptr;
+            (self.pools, self.stage_schema) = ChunkPools::for_program(program);
             self.proj_arcs.clear();
             for pipe in &program.pipelines {
                 let arc = match &pipe.source {

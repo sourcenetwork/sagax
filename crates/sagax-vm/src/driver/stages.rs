@@ -1,12 +1,13 @@
 //! Streaming stage execution, vectorized hash join probe, sparse packing, and zero-alloc sink feeding.
 
 use sagax_core::{DataType, Result, SagaxError, ScalarValue};
-use sagax_data::{ChunkArena, DataChunk};
+use sagax_data::ChunkArena;
 use sagax_plan::{JoinKind, SinkMode, UnnestMode, tokenize_text};
 
+use super::pools::Slot;
 use super::sinks::{
-    chunk_to_rows, chunk_to_rows_range, collect_leaves, eval_hash_join_over_table, rows_to_chunk,
-    schema_for_pipeline, unnest_col_type,
+    chunk_to_rows, chunk_to_rows_range, collect_leaves, eval_hash_join_over_table,
+    fill_chunk_from_rows, unnest_col_type,
 };
 use super::{
     DriverCore, HostStepRequest, KeysRequest, PipeStageWait, RowSink, SinkStatus, Step,
@@ -16,10 +17,13 @@ use crate::bytecode::{BytecodeProgram, PipelineSink, RegInst, StageOp};
 use crate::interpreter::{eval_expr_chunk_in_arena, eval_filter_stage_with_scratch};
 
 impl DriverCore {
+    /// Run the chunk held in pool slot `cur` through stages `start_stage..`, then into the sink.
+    /// Stages that keep the chunk leave it in `cur`; stages that produce a new chunk write the
+    /// output slot of their own index and continue from there.
     pub(super) fn run_chunk_through_stages(
         &mut self,
         prog: &BytecodeProgram,
-        mut chunk: DataChunk,
+        mut cur: Slot,
         start_stage: usize,
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
@@ -34,10 +38,11 @@ impl DriverCore {
                     op_index,
                     predicates,
                 } => {
+                    let chunk = self.scratch.pools.chunk(pipe_idx, cur);
                     eval_filter_stage_with_scratch(
                         *op_index,
                         predicates,
-                        &mut chunk,
+                        chunk,
                         &self.scratch.params,
                         &*self.dialect,
                         &self.simd,
@@ -46,33 +51,30 @@ impl DriverCore {
                         &mut self.scratch.param_tables,
                     )?;
                     if chunk.selection.is_empty() {
-                        self.scratch.chunk = chunk;
-                        self.scratch.chunk.reset();
+                        chunk.reset();
                         return Ok(None);
                     }
                     let density = chunk.active_len() as f64 / chunk.row_count.max(1) as f64;
                     if density < self.scratch.state.knobs.compact_threshold && idx + 1 < stage_len {
-                        self.scratch.schema_buf.clear();
-                        self.scratch
-                            .schema_buf
-                            .extend(chunk.columns.iter().map(|c| c.data_type.clone()));
-                        let mut compacted =
-                            DataChunk::with_schema(&self.scratch.schema_buf, chunk.active_len());
-                        chunk.compact_into(&mut compacted, true)?;
-                        chunk = compacted;
+                        // The compacted chunk dies with the page, so long views stay in place.
+                        let (src, dst) =
+                            self.scratch.pools.pair(pipe_idx, cur, Slot::Stage(idx))?;
+                        dst.reset_for_schema(
+                            &self.scratch.stage_schema[pipe_idx][idx],
+                            src.active_len(),
+                        );
+                        src.compact_into(dst, false)?;
+                        cur = Slot::Stage(idx);
                     }
                 }
                 StageOp::Project { op_index, exprs } => {
+                    let (chunk, next) = self.scratch.pools.pair(pipe_idx, cur, Slot::Stage(idx))?;
                     let rows_in = chunk.active_len();
                     let re_intern = chunk.arena.capacity_bytes() > 0;
-                    self.scratch.schema_buf.clear();
-                    self.scratch
-                        .schema_buf
-                        .extend(exprs.iter().map(|e| e.result_type.clone()));
-                    self.scratch
-                        .proj_chunk
-                        .reset_for_schema(&self.scratch.schema_buf, chunk.row_count);
-                    let mut next = core::mem::take(&mut self.scratch.proj_chunk);
+                    next.reset_for_schema(
+                        &self.scratch.stage_schema[pipe_idx][idx + 1],
+                        chunk.row_count,
+                    );
                     next.row_count = chunk.row_count;
                     next.selection.set_indices(&[]);
                     if chunk.selection.is_flat() {
@@ -108,9 +110,11 @@ impl DriverCore {
                         if self.scratch.proj_forward[ci] {
                             continue;
                         }
+                        // vertexia: the interpreter returns a fresh column per computed expression; it
+                        // writes into this pooled column once `eval_expr_into` exists.
                         next.columns[ci] = eval_expr_chunk_in_arena(
                             expr,
-                            &chunk,
+                            chunk,
                             &self.scratch.params,
                             &*self.dialect,
                             &self.simd,
@@ -128,18 +132,16 @@ impl DriverCore {
                             );
                         }
                     }
-                    // Restore `chunk` into `proj_chunk` slot so allocations remain pooled cleanly.
-                    self.scratch.proj_chunk = chunk;
-                    chunk = next;
-                    self.scratch
-                        .state
-                        .record_op(*op_index, rows_in, chunk.active_len());
+                    let rows_out = next.active_len();
+                    cur = Slot::Stage(idx);
+                    self.scratch.state.record_op(*op_index, rows_in, rows_out);
                 }
                 StageOp::Limit {
                     op_index,
                     limit_param,
                     offset_param,
                 } => {
+                    let chunk = self.scratch.pools.chunk(pipe_idx, cur);
                     let rows_in = chunk.active_len();
                     let limit = match self.scratch.params[*limit_param as usize] {
                         ScalarValue::Int64(v) => v,
@@ -172,8 +174,7 @@ impl DriverCore {
                         self.source_eof = true;
                     }
                     if chunk.selection.is_empty() {
-                        self.scratch.chunk = chunk;
-                        self.scratch.chunk.reset();
+                        chunk.reset();
                         return Ok(None);
                     }
                 }
@@ -184,7 +185,7 @@ impl DriverCore {
                     kind,
                     ..
                 } => {
-                    let rows = chunk_to_rows(&chunk);
+                    let rows = chunk_to_rows(self.scratch.pools.chunk(pipe_idx, cur));
                     let keys: Vec<ScalarValue> = rows
                         .iter()
                         .map(|r| r[*left_key_col as usize].clone())
@@ -210,13 +211,14 @@ impl DriverCore {
                     right_schema,
                     kind,
                 } => {
+                    let chunk = self.scratch.pools.chunk(pipe_idx, cur);
                     let rows_in = chunk.active_len();
                     let mut eval_arena = ChunkArena::default();
                     let mut eval_keys = Vec::with_capacity(left_keys.len());
                     for lk in left_keys {
                         eval_keys.push(eval_expr_chunk_in_arena(
                             lk,
-                            &chunk,
+                            chunk,
                             &self.scratch.params,
                             &*self.dialect,
                             &self.simd,
@@ -224,7 +226,7 @@ impl DriverCore {
                             false,
                         )?);
                     }
-                    let lrows = chunk_to_rows(&chunk);
+                    let lrows = chunk_to_rows(chunk);
                     let mut probe_pairs = Vec::with_capacity(lrows.len());
                     for (pos, lrow) in lrows.into_iter().enumerate() {
                         let phys = chunk.selection.get(pos) as usize;
@@ -273,8 +275,11 @@ impl DriverCore {
                     self.scratch
                         .state
                         .record_op(*op_index, rows_in, out_rows.len());
-                    chunk = rows_to_chunk(&out_rows, &combined_schema)?;
-                    if chunk.selection.is_empty() {
+                    // vertexia: owned-row output; stages hand over columns once phase 4 lands.
+                    let out = self.scratch.pools.chunk(pipe_idx, Slot::Stage(idx));
+                    fill_chunk_from_rows(out, &out_rows, &combined_schema)?;
+                    cur = Slot::Stage(idx);
+                    if out.selection.is_empty() {
                         return Ok(None);
                     }
                 }
@@ -283,11 +288,12 @@ impl DriverCore {
                     col_idx,
                     mode,
                 } => {
+                    let chunk = self.scratch.pools.chunk(pipe_idx, cur);
                     let rows_in = chunk.active_len();
                     let mut schema: Vec<DataType> =
                         chunk.columns.iter().map(|c| c.data_type.clone()).collect();
                     schema[*col_idx as usize] = unnest_col_type(*mode, &schema[*col_idx as usize]);
-                    let in_rows = chunk_to_rows(&chunk);
+                    let in_rows = chunk_to_rows(chunk);
                     let mut out_rows = Vec::new();
                     for row in in_rows {
                         match (*mode, &row[*col_idx as usize]) {
@@ -344,15 +350,18 @@ impl DriverCore {
                     self.scratch
                         .state
                         .record_op(*op_index, rows_in, out_rows.len());
-                    chunk = rows_to_chunk(&out_rows, &schema)?;
-                    if chunk.selection.is_empty() {
+                    // vertexia: owned-row output; stages hand over columns once phase 4 lands.
+                    let out = self.scratch.pools.chunk(pipe_idx, Slot::Stage(idx));
+                    fill_chunk_from_rows(out, &out_rows, &schema)?;
+                    cur = Slot::Stage(idx);
+                    if out.selection.is_empty() {
                         return Ok(None);
                     }
                 }
                 StageOp::HostStep {
                     op_index, step_id, ..
                 } => {
-                    let rows = chunk_to_rows(&chunk);
+                    let rows = chunk_to_rows(self.scratch.pools.chunk(pipe_idx, cur));
                     self.wait = PipeStageWait::WaitingHostStep {
                         op_index: *op_index,
                         base_rows: rows.clone(),
@@ -368,7 +377,7 @@ impl DriverCore {
             idx += 1;
         }
 
-        self.feed_chunk_to_sink(prog, chunk, budget_left, sink)
+        self.feed_chunk_to_sink(prog, cur, budget_left, sink)
     }
 
     pub(super) fn continue_stages_from(
@@ -379,35 +388,48 @@ impl DriverCore {
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
-        let pipe = &prog.pipelines[self.scratch.state.pipeline_idx];
-        let schema = if start_stage == 0 {
-            pipe.source.schema().to_vec()
-        } else {
-            schema_for_pipeline(pipe, start_stage)
-        };
-        let chunk = rows_to_chunk(&rows, &schema)?;
-        self.run_chunk_through_stages(prog, chunk, start_stage, budget_left, sink)
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        fill_chunk_from_rows(
+            self.scratch.pools.chunk(pipe_idx, Slot::Source),
+            &rows,
+            &self.scratch.stage_schema[pipe_idx][start_stage],
+        )?;
+        self.run_chunk_through_stages(prog, Slot::Source, start_stage, budget_left, sink)
+    }
+
+    /// Feed the pooled chunk in `slot` to the blocking sink of pipeline `pipe_idx`. The sink
+    /// borrows the whole core, so the slot is lent out for the call and restored on every path;
+    /// an empty chunk owns no memory, so nothing is allocated.
+    fn feed_slot_to_blocking_sink(
+        &mut self,
+        pipe_idx: usize,
+        slot: Slot,
+        pipe_sink: &PipelineSink,
+    ) -> Result<()> {
+        let chunk = core::mem::take(self.scratch.pools.chunk(pipe_idx, slot));
+        let res = self.feed_blocking_sink_inner(&chunk, pipe_sink);
+        *self.scratch.pools.chunk(pipe_idx, slot) = chunk;
+        res
     }
 
     pub(super) fn flush_packed_blocking_chunk(&mut self, prog: &BytecodeProgram) -> Result<()> {
-        if !self.scratch.pack_active || self.scratch.pack_chunk.active_len() == 0 {
-            self.scratch.pack_active = false;
-            self.scratch.pack_chunk.reset();
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        let was_active = self.scratch.pack_active;
+        self.scratch.pack_active = false;
+        if !was_active || self.scratch.pools.chunk(pipe_idx, Slot::Pack).active_len() == 0 {
+            self.scratch.pools.chunk(pipe_idx, Slot::Pack).reset();
             return Ok(());
         }
-        let packed = core::mem::take(&mut self.scratch.pack_chunk);
-        self.scratch.pack_active = false;
-        let pipe_sink = &prog.pipelines[self.scratch.state.pipeline_idx].sink;
-        self.feed_blocking_sink_inner(&packed, pipe_sink)?;
-        self.scratch.pack_chunk = packed;
-        self.scratch.pack_chunk.reset();
-        Ok(())
+        let pipe_sink = &prog.pipelines[pipe_idx].sink;
+        let res = self.feed_slot_to_blocking_sink(pipe_idx, Slot::Pack, pipe_sink);
+        self.scratch.pools.chunk(pipe_idx, Slot::Pack).reset();
+        res
     }
 
     fn feed_chunk_to_sink(
         &mut self,
         prog: &BytecodeProgram,
-        chunk: DataChunk,
+        cur: Slot,
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
@@ -417,11 +439,12 @@ impl DriverCore {
             let is_nested = prog.pipelines[pipe_idx].output_schema.last().is_some_and(
                 |t| matches!(t, DataType::List(inner) if matches!(**inner, DataType::Tuple(_))),
             );
+            let chunk = self.scratch.pools.chunk(pipe_idx, cur);
             let active_len = chunk.selection.len();
             if !is_nested
                 && mode == SinkMode::Rows
                 && active_len <= *budget_left
-                && let Some(emitted) = sink.emit_chunk(&chunk)?
+                && let Some(emitted) = sink.emit_chunk(chunk)?
             {
                 if emitted > active_len {
                     return Err(SagaxError::Protocol(
@@ -431,32 +454,26 @@ impl DriverCore {
                 *budget_left -= emitted;
                 self.scratch.state.stats.total_rows_out += emitted as u64;
                 if emitted < active_len {
-                    let pending_rows = chunk_to_rows_range(&chunk, emitted);
+                    let pending_rows = chunk_to_rows_range(chunk, emitted);
                     self.wait = PipeStageWait::DrainingEmit {
                         pending_rows,
                         offset: 0,
                         mode,
                         is_nested,
                     };
-                    self.scratch.chunk = chunk;
-                    self.scratch.chunk.reset();
                     return Ok(Some(Step::Yield));
                 }
-                self.scratch.chunk = chunk;
-                self.scratch.chunk.reset();
                 return Ok(None);
             }
             for pos in 0..active_len {
                 if *budget_left == 0 {
-                    let pending_rows = chunk_to_rows_range(&chunk, pos);
+                    let pending_rows = chunk_to_rows_range(chunk, pos);
                     self.wait = PipeStageWait::DrainingEmit {
                         pending_rows,
                         offset: 0,
                         mode,
                         is_nested,
                     };
-                    self.scratch.chunk = chunk;
-                    self.scratch.chunk.reset();
                     return Ok(Some(Step::Yield));
                 }
                 let phys = chunk.selection.get(pos) as usize;
@@ -470,24 +487,21 @@ impl DriverCore {
                 *budget_left -= 1;
                 self.scratch.state.stats.total_rows_out += 1;
                 if status == SinkStatus::Full {
-                    let pending_rows = chunk_to_rows_range(&chunk, pos + 1);
+                    let pending_rows = chunk_to_rows_range(chunk, pos + 1);
                     self.wait = PipeStageWait::DrainingEmit {
                         pending_rows,
                         offset: 0,
                         mode,
                         is_nested,
                     };
-                    self.scratch.chunk = chunk;
-                    self.scratch.chunk.reset();
                     return Ok(Some(Step::Yield));
                 }
             }
-            self.scratch.chunk = chunk;
-            self.scratch.chunk.reset();
             return Ok(None);
         }
 
         // Cross-chunk sparse packing before blocking operators.
+        let chunk = self.scratch.pools.chunk(pipe_idx, cur);
         let active = chunk.active_len();
         if active == 0 {
             return Ok(None);
@@ -495,18 +509,16 @@ impl DriverCore {
         let cap = self.scratch.state.knobs.chunk_cap.max(1);
         let density = active as f64 / chunk.row_count.max(1) as f64;
         if density < self.scratch.state.knobs.compact_threshold {
+            let (src, pack) = self.scratch.pools.pair(pipe_idx, cur, Slot::Pack)?;
             if !self.scratch.pack_active {
-                self.scratch.schema_buf.clear();
-                self.scratch
-                    .schema_buf
-                    .extend(chunk.columns.iter().map(|c| c.data_type.clone()));
-                self.scratch
-                    .pack_chunk
-                    .reset_for_schema(&self.scratch.schema_buf, cap);
+                pack.reset_for_schema(
+                    &self.scratch.stage_schema[pipe_idx][prog.pipelines[pipe_idx].stages.len()],
+                    cap,
+                );
                 self.scratch.pack_active = true;
             }
-            chunk.compact_into(&mut self.scratch.pack_chunk, true)?;
-            if self.scratch.pack_chunk.row_count >= cap {
+            src.compact_into(pack, true)?;
+            if pack.row_count >= cap {
                 self.flush_packed_blocking_chunk(prog)?;
             }
             return Ok(None);
@@ -514,10 +526,8 @@ impl DriverCore {
         if self.scratch.pack_active {
             self.flush_packed_blocking_chunk(prog)?;
         }
-        let res = self.feed_blocking_sink_inner(&chunk, pipe_sink);
-        self.scratch.chunk = chunk;
-        self.scratch.chunk.reset();
-        res.map(|()| None)
+        self.feed_slot_to_blocking_sink(pipe_idx, cur, pipe_sink)
+            .map(|()| None)
     }
 
     pub(super) fn stage_lookup_right_width(

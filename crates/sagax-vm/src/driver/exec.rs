@@ -5,6 +5,7 @@ use std::sync::Arc;
 use sagax_core::{NullOrder, Result, SagaxError, ScalarValue, SortDir};
 use sagax_plan::JoinKind;
 
+use super::pools::Slot;
 use super::sinks::{eval_hash_join_over_table, schema_for_pipeline};
 use super::{BlockingSinkState, DriverCore, PipeStageWait, RowSink, Step};
 use crate::blocking::{
@@ -14,6 +15,8 @@ use crate::bytecode::{BytecodeProgram, PipelineSink, PipelineSource, StageOp};
 
 impl DriverCore {
     pub(super) fn advance_pipeline(&mut self) {
+        let finished = self.scratch.state.pipeline_idx;
+        self.scratch.pools.chunk(finished, Slot::Pack).reset();
         self.scratch.state.pipeline_idx += 1;
         self.source_eof = false;
         self.page_cursor = 0;
@@ -25,7 +28,6 @@ impl DriverCore {
         self.spilled_join_nulls_done = false;
         self.right_outer_drained = false;
         self.scratch.pack_active = false;
-        self.scratch.pack_chunk.reset();
         self.wait = PipeStageWait::Idle;
     }
 

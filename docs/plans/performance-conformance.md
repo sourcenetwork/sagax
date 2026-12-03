@@ -71,7 +71,7 @@ another; specs are written ahead.
 | 3 | spec being revised: key holds a prefix, ties settled on full values | | |
 | 4 | spec written; open questions wait for the operator | | |
 | 5 | spec written (with 4); open questions wait for the operator | | |
-| 6 | spec in progress | | |
+| 6 | spec written; mixed types and who owns ordering wait for the operator | | |
 | 7 | spec written | | |
 | 8 | not started | | |
 

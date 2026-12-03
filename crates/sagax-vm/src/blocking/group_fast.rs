@@ -215,20 +215,18 @@ impl ExternalHashGroupBy {
         &mut self,
         key: Option<i64>,
         is_timestamp: bool,
-        pre_hash: Option<u64>,
         agg_inputs: &[Option<ScalarValue>],
         dialect: &dyn Dialect,
     ) -> Result<()> {
         use core::hash::Hash;
-        let hash = match (key, pre_hash) {
-            (Some(_), Some(h)) if !is_timestamp => h,
-            (Some(v), _) => {
+        let hash = match key {
+            Some(v) => {
                 let mut h = rapidhash::fast::RapidHasher::default_const();
                 (if is_timestamp { 4u8 } else { 2u8 }).hash(&mut h);
                 v.hash(&mut h);
                 core::hash::Hasher::finish(&h)
             }
-            (None, _) => {
+            None => {
                 let mut h = rapidhash::fast::RapidHasher::default_const();
                 0u8.hash(&mut h);
                 core::hash::Hasher::finish(&h)

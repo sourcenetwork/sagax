@@ -9,7 +9,6 @@ use sagax_plan::SetOpKind;
 
 use super::join_spill::{HashJoinSpiller, JOIN_NUM_PARTS};
 use super::{HashableKey, row_approx_bytes};
-use crate::state::NativeHooks;
 
 const EMPTY_SLOT: (u8, u32) = (0, u32::MAX);
 
@@ -85,30 +84,6 @@ impl HashJoinTable {
             self.ledger.release(self.held_bytes);
             self.held_bytes = 0;
         }
-    }
-
-    /// Optional native key-hash accelerator for single `i64`/`Timestamp` columns.
-    pub fn hash_i64_batch(vals: &[i64], native: &NativeHooks, out: &mut Vec<u64>) -> bool {
-        let Some(kf) = native.key_hash else {
-            return false;
-        };
-        if vals.is_empty() {
-            out.clear();
-            return true;
-        }
-        let col_ptrs = [vals.as_ptr().cast::<u8>()];
-        let valid_ptrs = [core::ptr::null::<u64>()];
-        out.resize(vals.len(), 0);
-        let rc = unsafe {
-            kf(
-                native.helpers_ptr,
-                col_ptrs.as_ptr(),
-                valid_ptrs.as_ptr(),
-                vals.len(),
-                out.as_mut_ptr(),
-            )
-        };
-        rc == 0
     }
 
     /// Insert one build-side row with its evaluated key columns.

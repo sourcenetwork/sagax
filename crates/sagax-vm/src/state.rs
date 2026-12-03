@@ -37,6 +37,8 @@ pub struct NativeHooks {
         Option<unsafe extern "C" fn(*const c_void, *const u8, usize, *mut i64, *mut u8) -> i32>,
     /// Optional compiled multi-column key hash kernel:
     /// `fn(helpers: *const c_void, col_ptrs: *const *const u8, valid_ptrs: *const *const u64, len: usize, out_hashes: *mut u64) -> i32`.
+    // vertexia: join and group tables hash with rapidhash on insert and probe, so this kernel's
+    // hashes are not consumed; a native probe-side batch hash would let both sides use it.
     #[allow(clippy::type_complexity)]
     pub key_hash: Option<
         unsafe extern "C" fn(

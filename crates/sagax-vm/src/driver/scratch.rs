@@ -41,7 +41,6 @@ pub struct DriverScratch {
     pub(super) sort_pfx_buf: Vec<u8>,
     pub(super) sort_kvals: Vec<ScalarValue>,
     pub(super) agg_inputs: Vec<Option<ScalarValue>>,
-    pub(super) pre_hashes: Vec<u64>,
     pub(super) last_program_ptr: usize,
     pub(super) last_single_prog_ptr: usize,
     pub(super) proj_arcs: Vec<Arc<[FieldId]>>,
@@ -80,7 +79,6 @@ impl Default for DriverScratch {
             sort_pfx_buf: Vec::new(),
             sort_kvals: Vec::new(),
             agg_inputs: Vec::new(),
-            pre_hashes: Vec::new(),
             last_program_ptr: 0,
             last_single_prog_ptr: 0,
             proj_arcs: Vec::new(),
@@ -130,7 +128,6 @@ impl DriverScratch {
         self.sort_pfx_buf.clear();
         self.sort_kvals.clear();
         self.agg_inputs.clear();
-        self.pre_hashes.clear();
 
         let nbuf = program.num_buffers as usize;
         if self.buffers.len() > nbuf {

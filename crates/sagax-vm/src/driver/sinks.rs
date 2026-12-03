@@ -10,8 +10,7 @@ use sagax_simd::SimdTable;
 
 use super::{BlockingSinkState, PipelineDriver};
 use crate::blocking::{
-    ExternalHashGroupBy, HashJoinTable, HashableKey, encode_composite_sort_key,
-    encode_prefixed_sort_key,
+    HashJoinTable, HashableKey, encode_composite_sort_key, encode_prefixed_sort_key,
 };
 use crate::bytecode::{ExprCode, PipelineCode, PipelineSink, RegInst, StageOp};
 use crate::interpreter::eval_expr_chunk_in_arena;
@@ -154,7 +153,10 @@ impl PipelineDriver {
                                     nulls,
                                     key_buf,
                                 ),
-                                _ => unreachable!(),
+                                _ => {
+                                    let v = unsafe { key_cols[0].get_scalar(phys) };
+                                    SortKeyEncoder::encode_one(&v, dir, nulls, key_buf)
+                                }
                             }
                         }
                     } else {
@@ -259,30 +261,11 @@ impl PipelineDriver {
                     }
                     if let ColumnData::Int64(vals) | ColumnData::Timestamp(vals) = &gcol.data {
                         let is_ts = matches!(&gcol.data, ColumnData::Timestamp(_));
-                        let pre_hashes = &mut self.scratch.pre_hashes;
-                        let used_native_hash = !is_ts
-                            && chunk.selection.is_flat()
-                            && gcol.validity.is_all_valid()
-                            && ExternalHashGroupBy::hash_i64_batch(
-                                &vals[..chunk.row_count],
-                                &self.scratch.state.native,
-                                pre_hashes,
-                            );
                         for pos in 0..chunk.selection.len() {
                             let phys = chunk.selection.get(pos) as usize;
                             fill_agg_inputs(&acols, phys, agg_inputs);
-                            let (key, ph) = if gcol.validity.is_valid(phys) {
-                                (Some(vals[phys]), used_native_hash.then(|| pre_hashes[phys]))
-                            } else {
-                                (None, None)
-                            };
-                            agg_state.push_i64_key_fast(
-                                key,
-                                is_ts,
-                                ph,
-                                agg_inputs,
-                                &*self.dialect,
-                            )?;
+                            let key = gcol.validity.is_valid(phys).then(|| vals[phys]);
+                            agg_state.push_i64_key_fast(key, is_ts, agg_inputs, &*self.dialect)?;
                         }
                         return Ok(());
                     }
@@ -294,21 +277,6 @@ impl PipelineDriver {
                     None
                 };
 
-                // Optional NativeHooks::key_hash fast path for single `Int64`/`Timestamp` group key.
-                let pre_hashes = &mut self.scratch.pre_hashes;
-                let mut used_native_hash = false;
-                if gcols.len() == 1
-                    && chunk.selection.is_flat()
-                    && gcols[0].validity.is_all_valid()
-                    && let ColumnData::Int64(vals) | ColumnData::Timestamp(vals) = &gcols[0].data
-                {
-                    used_native_hash = ExternalHashGroupBy::hash_i64_batch(
-                        &vals[..chunk.row_count],
-                        &self.scratch.state.native,
-                        pre_hashes,
-                    );
-                }
-
                 for pos in 0..chunk.selection.len() {
                     let phys = chunk.selection.get(pos) as usize;
                     let key: Vec<ScalarValue> = gcols
@@ -317,17 +285,7 @@ impl PipelineDriver {
                         .collect();
                     fill_agg_inputs(&acols, phys, agg_inputs);
                     let fr = full_rows.as_ref().map(|r| r[pos].clone());
-                    if used_native_hash {
-                        agg_state.push_with_hash(
-                            HashableKey(key),
-                            pre_hashes[phys],
-                            agg_inputs,
-                            fr,
-                            &*self.dialect,
-                        )?;
-                    } else {
-                        agg_state.push(key, agg_inputs, fr, &*self.dialect)?;
-                    }
+                    agg_state.push(key, agg_inputs, fr, &*self.dialect)?;
                 }
                 Ok(())
             }
@@ -349,30 +307,13 @@ impl PipelineDriver {
                 let Some(BlockingSinkState::HashBuild(tbl)) = &mut self.active_sink else {
                     return Err(SagaxError::Execution("missing HashBuild state".to_owned()));
                 };
-                let mut pre_hashes = Vec::new();
-                let mut used_native_hash = false;
-                if kcols.len() == 1
-                    && chunk.selection.is_flat()
-                    && kcols[0].validity.is_all_valid()
-                    && let ColumnData::Int64(vals) | ColumnData::Timestamp(vals) = &kcols[0].data
-                {
-                    used_native_hash = HashJoinTable::hash_i64_batch(
-                        &vals[..chunk.row_count],
-                        &self.scratch.state.native,
-                        &mut pre_hashes,
-                    );
-                }
                 for (pos, row) in rows.into_iter().enumerate() {
                     let phys = chunk.selection.get(pos) as usize;
                     let key: Vec<ScalarValue> = kcols
                         .iter()
                         .map(|kc| unsafe { kc.get_scalar(phys) })
                         .collect();
-                    if used_native_hash && !key.iter().any(ScalarValue::is_null) {
-                        tbl.push_build_row_with_hash(key, pre_hashes[phys], row)?;
-                    } else {
-                        tbl.push_build_row(key, row)?;
-                    }
+                    tbl.push_build_row(key, row)?;
                 }
                 Ok(())
             }

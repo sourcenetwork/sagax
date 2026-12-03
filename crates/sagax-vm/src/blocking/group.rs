@@ -11,7 +11,6 @@ use super::acc::Accumulator;
 use super::{
     HashableKey, read_scalar, read_u32, row_approx_bytes, scalar_extra_bytes, write_scalar,
 };
-use crate::state::NativeHooks;
 
 const NUM_PARTITIONS: usize = 16;
 const SPILL_READ_CHUNK: usize = 256 * 1024;
@@ -82,30 +81,6 @@ impl ExternalHashGroupBy {
         }
     }
 
-    /// Optional batch hash helper calling [`NativeHooks::key_hash`] for single `i64` keys.
-    pub fn hash_i64_batch(vals: &[i64], native: &NativeHooks, out: &mut Vec<u64>) -> bool {
-        let Some(kf) = native.key_hash else {
-            return false;
-        };
-        if vals.is_empty() {
-            out.clear();
-            return true;
-        }
-        let col_ptrs = [vals.as_ptr().cast::<u8>()];
-        let valid_ptrs = [core::ptr::null::<u64>()];
-        out.resize(vals.len(), 0);
-        let rc = unsafe {
-            kf(
-                native.helpers_ptr,
-                col_ptrs.as_ptr(),
-                valid_ptrs.as_ptr(),
-                vals.len(),
-                out.as_mut_ptr(),
-            )
-        };
-        rc == 0
-    }
-
     fn hash_key(key: &HashableKey) -> u64 {
         use core::hash::Hash;
         let mut h = rapidhash::fast::RapidHasher::default_const();
@@ -167,7 +142,7 @@ impl ExternalHashGroupBy {
         self.push_with_hash(hk, hash, agg_inputs, full_row, dialect)
     }
 
-    /// Feed one row with precomputed hash (e.g. from [`Self::hash_i64_batch`]).
+    /// Feed one row with a precomputed hash that must come from `hash_key`.
     pub fn push_with_hash(
         &mut self,
         hk: HashableKey,

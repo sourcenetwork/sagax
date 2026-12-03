@@ -69,8 +69,8 @@ another; specs are written ahead.
 | 1 | spec written and decided; steps 1 to 3 in progress | | |
 | 2 | spec written; waits for phase 1 | | |
 | 3 | spec being revised: key holds a prefix, ties settled on full values | | |
-| 4 | not started | | |
-| 5 | not started | | |
+| 4 | spec written; open questions wait for the operator | | |
+| 5 | spec written (with 4); open questions wait for the operator | | |
 | 6 | spec in progress | | |
 | 7 | spec written | | |
 | 8 | not started | | |

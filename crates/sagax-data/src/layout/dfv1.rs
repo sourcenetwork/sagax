@@ -96,11 +96,11 @@ pub(super) fn decode_cbor_scalar_into(
                 ColumnData::Int64(dst) => {
                     let iv = i64::try_from(v)
                         .map_err(|_| DecodeMiss::Msg("CBOR uint exceeds i64::MAX"))?;
-                    // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                    // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                     put_miss(unsafe { dst.vec_mut() }, &mut col.validity, at, iv)?;
                 }
                 ColumnData::Float64(dst) => {
-                    // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                    // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                     put_miss(unsafe { dst.vec_mut() }, &mut col.validity, at, v as f64)?;
                 }
                 _ => {
@@ -125,11 +125,11 @@ pub(super) fn decode_cbor_scalar_into(
                 })?;
             match &mut col.data {
                 ColumnData::Int64(dst) => {
-                    // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                    // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                     put_miss(unsafe { dst.vec_mut() }, &mut col.validity, at, iv)?;
                 }
                 ColumnData::Float64(dst) => {
-                    // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                    // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                     put_miss(unsafe { dst.vec_mut() }, &mut col.validity, at, iv as f64)?;
                 }
                 _ => {
@@ -230,7 +230,7 @@ pub(super) fn decode_cbor_scalar_into(
                     });
                 };
                 put_miss(
-                    // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                    // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                     unsafe { dst.vec_mut() },
                     &mut col.validity,
                     at,
@@ -252,7 +252,7 @@ pub(super) fn decode_cbor_scalar_into(
                     });
                 };
                 put_miss(
-                    // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                    // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                     unsafe { dst.vec_mut() },
                     &mut col.validity,
                     at,
@@ -401,12 +401,12 @@ pub(super) fn convert_dfv1_value(
                 return Err(DecodeMiss::Msg("invalid DFV01 Int64 counter len"));
             };
             match &mut col.data {
-                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                 ColumnData::Int64(vec) => {
                     put_miss(unsafe { vec.vec_mut() }, &mut col.validity, at, v)?
                 }
                 ColumnData::Float64(vec) => {
-                    // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                    // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                     put_miss(unsafe { vec.vec_mut() }, &mut col.validity, at, v as f64)?
                 }
                 _ => return Err(DecodeMiss::Msg("DFV01 Int64 type mismatch")),
@@ -423,7 +423,7 @@ pub(super) fn convert_dfv1_value(
             let ColumnData::Float64(vec) = &mut col.data else {
                 return Err(DecodeMiss::Msg("DFV01 Float32 type mismatch"));
             };
-            // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+            // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
             put_miss(unsafe { vec.vec_mut() }, &mut col.validity, at, v)?;
         }
         KIND_FLOAT64 => {
@@ -437,7 +437,7 @@ pub(super) fn convert_dfv1_value(
             let ColumnData::Float64(vec) = &mut col.data else {
                 return Err(DecodeMiss::Msg("DFV01 Float64 type mismatch"));
             };
-            // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+            // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
             put_miss(unsafe { vec.vec_mut() }, &mut col.validity, at, v)?;
         }
         _ => return Err(DecodeMiss::DfvKind(kind)),

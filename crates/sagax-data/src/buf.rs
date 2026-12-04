@@ -47,7 +47,9 @@ impl<T: Copy> Buf<T> {
     ///
     /// # Safety
     /// `s` must stay readable and unchanged for as long as this buffer is read, and the buffer
-    /// must be cleared (or made owned) before that borrow ends.
+    /// must be cleared (or made owned) before that borrow ends. No per-value writer
+    /// (`Buf::vec_mut`, `ValidityBitmap::set` and the `ColumnVector` writers built on them)
+    /// may run until the buffer is cleared or made owned.
     pub unsafe fn lend(&mut self, s: &[T]) {
         self.lent = s.as_ptr();
         self.lent_len = s.len();

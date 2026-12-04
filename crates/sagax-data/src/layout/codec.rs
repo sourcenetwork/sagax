@@ -199,7 +199,7 @@ pub(super) fn decode_field_value_raw(
                 return Err(DecodeMiss::Msg("invalid FixedI64Le len"));
             }
             put_miss(
-                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                 unsafe { dst.vec_mut() },
                 &mut col.validity,
                 at,
@@ -215,7 +215,7 @@ pub(super) fn decode_field_value_raw(
                 return Err(DecodeMiss::Msg("invalid FixedI64Be len"));
             }
             put_miss(
-                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                 unsafe { dst.vec_mut() },
                 &mut col.validity,
                 at,
@@ -231,7 +231,7 @@ pub(super) fn decode_field_value_raw(
                 return Err(DecodeMiss::Msg("invalid FixedF64Le len"));
             }
             put_miss(
-                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                 unsafe { dst.vec_mut() },
                 &mut col.validity,
                 at,
@@ -247,7 +247,7 @@ pub(super) fn decode_field_value_raw(
                 return Err(DecodeMiss::Msg("invalid FixedF64Be len"));
             }
             put_miss(
-                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                 unsafe { dst.vec_mut() },
                 &mut col.validity,
                 at,
@@ -266,7 +266,7 @@ pub(super) fn decode_field_value_raw(
             }
             let i = i64::try_from(v)
                 .map_err(|_| DecodeMiss::Msg("unsigned varint exceeds i64::MAX"))?;
-            // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+            // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
             put_miss(unsafe { dst.vec_mut() }, &mut col.validity, at, i)?;
         }
         (FieldEncoding::VarIntSigned, ColumnData::Int64(dst) | ColumnData::Timestamp(dst)) => {
@@ -275,7 +275,7 @@ pub(super) fn decode_field_value_raw(
             if pos != payload.len() {
                 return Err(DecodeMiss::Msg("trailing bytes in VarIntSigned payload"));
             }
-            // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+            // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
             put_miss(
                 unsafe { dst.vec_mut() },
                 &mut col.validity,

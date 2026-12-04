@@ -194,9 +194,9 @@ impl ColumnVector {
         match &mut self.data {
             ColumnData::Null => {}
             ColumnData::Bool(v) => v.push(0),
-            // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+            // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
             ColumnData::Int64(v) | ColumnData::Timestamp(v) => unsafe { v.vec_mut() }.push(0),
-            // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+            // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
             ColumnData::Float64(v) => unsafe { v.vec_mut() }.push(0.0),
             ColumnData::String(v) | ColumnData::Bytes(v) => v.push(StringView::EMPTY),
             ColumnData::Json(v) => v.push(JsonValue::Null),
@@ -265,10 +265,10 @@ impl ColumnVector {
         match &mut self.data {
             ColumnData::Bool(v) => v.get_mut(idx).map(|x| *x = 0),
             ColumnData::Int64(v) | ColumnData::Timestamp(v) => {
-                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                 unsafe { v.vec_mut() }.get_mut(idx).map(|x| *x = 0)
             }
-            // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+            // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
             ColumnData::Float64(v) => unsafe { v.vec_mut() }.get_mut(idx).map(|x| *x = 0.0),
             ColumnData::String(v) | ColumnData::Bytes(v) => {
                 v.get_mut(idx).map(|x| *x = StringView::EMPTY)
@@ -323,19 +323,19 @@ impl ColumnVector {
                 put(try_put_at(v, validity, at, u8::from(*b)))
             }
             (ColumnData::Int64(v), ScalarValue::Int64(i)) => {
-                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                 put(try_put_at(unsafe { v.vec_mut() }, validity, at, *i))
             }
             (ColumnData::Float64(v), ScalarValue::Float64(f)) => {
-                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                 put(try_put_at(unsafe { v.vec_mut() }, validity, at, *f))
             }
             (ColumnData::Float64(v), ScalarValue::Int64(i)) => {
-                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                 put(try_put_at(unsafe { v.vec_mut() }, validity, at, *i as f64))
             }
             (ColumnData::Timestamp(v), ScalarValue::Timestamp(t)) => {
-                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                 put(try_put_at(unsafe { v.vec_mut() }, validity, at, *t))
             }
             (ColumnData::String(v), ScalarValue::String(s)) => {

@@ -184,7 +184,7 @@ pub(super) fn decode_field_value_raw(
                 return Err(SagaxError::Layout("invalid FixedI64Le len".to_owned()));
             }
             put_at(
-                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                 unsafe { dst.vec_mut() },
                 &mut col.validity,
                 at,
@@ -200,7 +200,7 @@ pub(super) fn decode_field_value_raw(
                 return Err(SagaxError::Layout("invalid FixedI64Be len".to_owned()));
             }
             put_at(
-                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                 unsafe { dst.vec_mut() },
                 &mut col.validity,
                 at,
@@ -216,7 +216,7 @@ pub(super) fn decode_field_value_raw(
                 return Err(SagaxError::Layout("invalid FixedF64Le len".to_owned()));
             }
             put_at(
-                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                 unsafe { dst.vec_mut() },
                 &mut col.validity,
                 at,
@@ -232,7 +232,7 @@ pub(super) fn decode_field_value_raw(
                 return Err(SagaxError::Layout("invalid FixedF64Be len".to_owned()));
             }
             put_at(
-                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
                 unsafe { dst.vec_mut() },
                 &mut col.validity,
                 at,
@@ -253,7 +253,7 @@ pub(super) fn decode_field_value_raw(
             }
             let i = i64::try_from(v)
                 .map_err(|_| SagaxError::Layout("unsigned varint exceeds i64::MAX".to_owned()))?;
-            // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+            // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
             put_at(unsafe { dst.vec_mut() }, &mut col.validity, at, i)?;
         }
         (FieldEncoding::VarIntSigned, ColumnData::Int64(dst) | ColumnData::Timestamp(dst)) => {
@@ -264,7 +264,7 @@ pub(super) fn decode_field_value_raw(
                     "trailing bytes in VarIntSigned payload".to_owned(),
                 ));
             }
-            // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+            // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
             put_at(
                 unsafe { dst.vec_mut() },
                 &mut col.validity,

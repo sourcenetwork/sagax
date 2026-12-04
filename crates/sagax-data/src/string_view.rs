@@ -154,6 +154,19 @@ impl ChunkArena {
     }
 }
 
+impl sagax_core::vector::ByteArena for ChunkArena {
+    /// A block of at least `max(block_size, at_least)` bytes from the pool, charged to the ledger.
+    /// It is marked fully used, so no later `view` places a value inside the region a vector
+    /// function is filling.
+    fn next_block(&mut self, at_least: usize) -> Result<(*mut u8, usize)> {
+        let mut buf = self.pool.take_page(self.block_size.max(at_least))?;
+        let cap = buf.len_bytes();
+        let ptr = buf.region_mut(0, cap)?.as_mut_ptr();
+        self.blocks.push(Block { buf, used: cap });
+        Ok((ptr, cap))
+    }
+}
+
 #[cfg(test)]
 mod span_tests {
     use super::StringView;
@@ -191,18 +204,5 @@ mod span_tests {
             assert_eq!(StringView::from_span(&data, 9, 3).len(), 0);
             assert_eq!(StringView::from_span(&data, usize::MAX, 4).len(), 0);
         }
-    }
-}
-
-impl sagax_core::vector::ByteArena for ChunkArena {
-    /// A block of at least `max(block_size, at_least)` bytes from the pool, charged to the ledger.
-    /// It is marked fully used, so no later `view` places a value inside the region a vector
-    /// function is filling.
-    fn next_block(&mut self, at_least: usize) -> Result<(*mut u8, usize)> {
-        let mut buf = self.pool.take_page(self.block_size.max(at_least))?;
-        let cap = buf.len_bytes();
-        let ptr = buf.region_mut(0, cap)?.as_mut_ptr();
-        self.blocks.push(Block { buf, used: cap });
-        Ok((ptr, cap))
     }
 }

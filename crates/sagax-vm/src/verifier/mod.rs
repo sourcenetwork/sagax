@@ -8,9 +8,11 @@ mod expr;
 use expr::{check_param_in_slice, check_param_type, ensure_bool_or_null, verify_expr};
 
 use sagax_core::{AggregateKind, BYTECODE_VERSION, DataType, Result, SagaxError};
-use sagax_plan::{JoinKind, UnnestMode};
+use sagax_plan::JoinKind;
 
-use crate::bytecode::{BytecodeProgram, PipelineCode, PipelineSink, PipelineSource, StageOp};
+use crate::bytecode::{
+    BytecodeProgram, PipelineCode, PipelineSink, PipelineSource, StageOp, unnest_output_type,
+};
 
 /// Verifies structural, def-before-use, and type safety of a [`BytecodeProgram`].
 pub struct BytecodeVerifier;
@@ -281,19 +283,13 @@ fn verify_stage(
             let col_ty = cur_schema.get(idx).cloned().ok_or_else(|| {
                 SagaxError::BytecodeVerify("Unnest col_idx out of range".to_owned())
             })?;
-            cur_schema[idx] = match (mode, col_ty) {
-                (UnnestMode::List, DataType::List(inner)) => *inner,
-                (UnnestMode::JsonLeaves, DataType::Json) => DataType::Json,
-                (UnnestMode::Tokens, DataType::String | DataType::Json) => DataType::String,
-                (UnnestMode::Tokens, DataType::List(inner)) if *inner == DataType::String => {
-                    DataType::String
-                }
-                (m, other) => {
-                    return Err(SagaxError::BytecodeVerify(format!(
-                        "Unnest {m:?} on invalid type {other:?}"
-                    )));
-                }
-            };
+            cur_schema[idx] = unnest_output_type(*mode, &col_ty)
+                .ok_or_else(|| {
+                    SagaxError::BytecodeVerify(format!(
+                        "Unnest {mode:?} on invalid type {col_ty:?}"
+                    ))
+                })?
+                .into_owned();
         }
         StageOp::HostStep {
             op_index,

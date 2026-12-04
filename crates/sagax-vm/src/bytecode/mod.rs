@@ -4,6 +4,8 @@
 //! offsets or pointer-sized integers, guaranteeing byte-for-byte identity across
 //! x86_64, aarch64, macOS, iOS, and wasm32.
 
+use std::borrow::Cow;
+
 use sagax_core::{
     AggregateKind, CollectionId, CostClass, DataType, FieldId, FuncId, HostStepId, IndexId,
     NullOrder, Result, SortDir, SourceId,
@@ -592,6 +594,23 @@ pub struct BytecodeProgram {
     pub final_schema: Vec<DataType>,
 }
 
+/// The type an [`StageOp::Unnest`] of `mode` gives the exploded column of type `ty`, or `None`
+/// when the mode does not apply to that type. The one definition of the pairing: the verifier
+/// rejects `None`, the driver's pooled stage schemas keep the input type for it.
+pub(crate) fn unnest_output_type(mode: UnnestMode, ty: &DataType) -> Option<Cow<'_, DataType>> {
+    match (mode, ty) {
+        (UnnestMode::List, DataType::List(inner)) => Some(Cow::Borrowed(&**inner)),
+        (UnnestMode::JsonLeaves, DataType::Json) => Some(Cow::Borrowed(ty)),
+        (UnnestMode::Tokens, DataType::String | DataType::Json) => {
+            Some(Cow::Owned(DataType::String))
+        }
+        (UnnestMode::Tokens, DataType::List(inner)) if **inner == DataType::String => {
+            Some(Cow::Owned(DataType::String))
+        }
+        _ => None,
+    }
+}
+
 mod decode;
 mod encode;
 
@@ -606,5 +625,29 @@ impl BytecodeProgram {
     /// Deserialize a [`BytecodeProgram`] from bytes, checking framing and version bounds.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         decode::decode_program(bytes)
+    }
+}
+
+#[cfg(test)]
+mod unnest_tests {
+    use super::*;
+
+    #[test]
+    fn unnest_output_type_pairs() {
+        let list = DataType::List(Box::new(DataType::Int64));
+        assert_eq!(
+            unnest_output_type(UnnestMode::List, &list).as_deref(),
+            Some(&DataType::Int64)
+        );
+        assert_eq!(
+            unnest_output_type(UnnestMode::JsonLeaves, &DataType::Json).as_deref(),
+            Some(&DataType::Json)
+        );
+        assert_eq!(
+            unnest_output_type(UnnestMode::Tokens, &DataType::Json).as_deref(),
+            Some(&DataType::String)
+        );
+        assert!(unnest_output_type(UnnestMode::JsonLeaves, &list).is_none());
+        assert!(unnest_output_type(UnnestMode::List, &DataType::Int64).is_none());
     }
 }

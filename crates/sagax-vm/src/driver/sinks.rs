@@ -13,7 +13,7 @@ use super::{BlockingSinkState, DriverCore};
 use crate::blocking::{
     HashJoinTable, HashableKey, encode_composite_sort_key, encode_prefixed_sort_key,
 };
-use crate::bytecode::{ExprCode, PipelineCode, PipelineSink, RegInst, StageOp};
+use crate::bytecode::{ExprCode, PipelineCode, PipelineSink, RegInst, StageOp, unnest_output_type};
 use crate::interpreter::eval_expr_chunk_in_arena;
 
 enum ColRef<'a> {
@@ -536,20 +536,22 @@ pub(super) fn eval_hash_join_over_table(
 
 pub(super) fn schema_for_pipeline(pipe: &PipelineCode, stage_count: usize) -> Vec<DataType> {
     let mut schema = pipe.source.schema().to_vec();
+    let mut next = Vec::with_capacity(schema.len());
     for st in pipe.stages.iter().take(stage_count) {
-        let mut next = Vec::with_capacity(schema.len());
+        next.clear();
         visit_stage_output(st, &schema, &mut |t| {
             next.push(t.into_owned());
             true
         });
-        schema = next;
+        std::mem::swap(&mut schema, &mut next);
     }
     schema
 }
 
 /// Feed `visit` every column type `st` outputs given its input schema `prev`, in order, stopping
-/// at the first `false`. The one place a stage's output schema is defined: building the pooled
-/// schemas and checking them both walk it, and it allocates nothing.
+/// at the first `false`. The one walk that defines a stage's output schema for the driver:
+/// building the pooled schemas and checking them both use it, and it allocates nothing. The
+/// verifier derives the same schema and shares the Unnest pairing through `unnest_output_type`.
 pub(super) fn visit_stage_output<'a>(
     st: &'a StageOp,
     prev: &'a [DataType],
@@ -589,16 +591,9 @@ pub(super) fn visit_stage_output<'a>(
     }
 }
 
+/// The exploded column's type for a verified program; an invalid pairing keeps the input type.
 pub(super) fn unnest_col_type(mode: UnnestMode, ty: &DataType) -> Cow<'_, DataType> {
-    match (mode, ty) {
-        (UnnestMode::List, DataType::List(inner)) => Cow::Borrowed(&**inner),
-        (UnnestMode::Tokens, DataType::String | DataType::Json) => Cow::Owned(DataType::String),
-        (UnnestMode::Tokens, DataType::List(inner)) if **inner == DataType::String => {
-            Cow::Owned(DataType::String)
-        }
-        // JsonLeaves over Json and every unlisted pairing keep the column type.
-        (_, other) => Cow::Borrowed(other),
-    }
+    unnest_output_type(mode, ty).unwrap_or(Cow::Borrowed(ty))
 }
 
 pub(super) fn fill_meta_cols(

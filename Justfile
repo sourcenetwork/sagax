@@ -23,6 +23,7 @@ package:
 
 wasm:
     cargo check --target wasm32-unknown-unknown -p sagax --no-default-features
+    RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_DIR=target/wasm-simd cargo clippy -p sagax-simd --all-targets --target wasm32-unknown-unknown -- -D warnings
 
 tla:
     #!/usr/bin/env bash

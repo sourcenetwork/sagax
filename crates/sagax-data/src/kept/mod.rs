@@ -18,6 +18,8 @@ mod spill;
 mod store;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_more;
 
 pub use append::{AppendSrc, KeyCol, KeySpec};
 pub use layout::{NO_CUT, RowAddr};

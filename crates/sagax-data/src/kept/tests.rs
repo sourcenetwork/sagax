@@ -16,7 +16,7 @@ use crate::vector::DataChunk;
 
 /// A ledger that counts live bytes and never refuses.
 #[derive(Default)]
-struct Live(AtomicUsize, AtomicUsize);
+pub(super) struct Live(AtomicUsize, AtomicUsize);
 
 impl Ledger for Live {
     fn try_reserve(&self, bytes: usize) -> Result<()> {
@@ -35,7 +35,7 @@ impl Ledger for Live {
 /// A spill store of plain vectors: `MemorySpillStore` frees a dropped slot later, which Miri
 /// reports as a leak when a test ends.
 #[derive(Default)]
-struct Plain(std::sync::Mutex<Vec<Option<Vec<u8>>>>);
+pub(super) struct Plain(std::sync::Mutex<Vec<Option<Vec<u8>>>>);
 
 impl Plain {
     /// Spill slots created and not yet dropped.
@@ -85,11 +85,11 @@ impl SpillStore for Plain {
 
 /// A spill store that counts writes per call and can corrupt what it reads.
 #[derive(Default)]
-struct Spy {
-    inner: Plain,
-    writes: AtomicUsize,
-    write_bytes: AtomicUsize,
-    corrupt: AtomicUsize,
+pub(super) struct Spy {
+    pub(super) inner: Plain,
+    pub(super) writes: AtomicUsize,
+    pub(super) write_bytes: AtomicUsize,
+    pub(super) corrupt: AtomicUsize,
 }
 
 impl SpillStore for Spy {
@@ -114,14 +114,14 @@ impl SpillStore for Spy {
     }
 }
 
-fn ledger() -> (Arc<Live>, RunMemory) {
+pub(super) fn ledger() -> (Arc<Live>, RunMemory) {
     let l = Arc::new(Live::default());
     let mut mem = RunMemory::default();
     mem.bind(&(Arc::clone(&l) as Arc<dyn Ledger>)).unwrap();
     (l, mem)
 }
 
-fn build(schema: &[DataType], rows: &[Vec<ScalarValue>]) -> DataChunk {
+pub(super) fn build(schema: &[DataType], rows: &[Vec<ScalarValue>]) -> DataChunk {
     let mut c = DataChunk::with_schema(schema, rows.len().max(1));
     let DataChunk { columns, arena, .. } = &mut c;
     for r in rows {
@@ -134,7 +134,7 @@ fn build(schema: &[DataType], rows: &[Vec<ScalarValue>]) -> DataChunk {
     c
 }
 
-fn rows_of(c: &DataChunk) -> Vec<Vec<ScalarValue>> {
+pub(super) fn rows_of(c: &DataChunk) -> Vec<Vec<ScalarValue>> {
     (0..c.selection.len())
         .map(|i| {
             c.columns
@@ -146,7 +146,7 @@ fn rows_of(c: &DataChunk) -> Vec<Vec<ScalarValue>> {
         .collect()
 }
 
-fn cfg(rpp: u16, budget: usize) -> KeptConfig {
+pub(super) fn cfg(rpp: u16, budget: usize) -> KeptConfig {
     KeptConfig {
         rows_per_page: rpp,
         budget,
@@ -154,7 +154,7 @@ fn cfg(rpp: u16, budget: usize) -> KeptConfig {
     }
 }
 
-fn append_from(
+pub(super) fn append_from(
     s: &mut KeptStore,
     c: &DataChunk,
     from: usize,
@@ -176,7 +176,7 @@ fn append_from(
     (k, addrs)
 }
 
-fn append_all(
+pub(super) fn append_all(
     s: &mut KeptStore,
     c: &DataChunk,
     mem: &mut RunMemory,
@@ -187,14 +187,14 @@ fn append_all(
     addrs
 }
 
-fn gather(s: &KeptStore, addrs: &[RowAddr]) -> Vec<Vec<ScalarValue>> {
+pub(super) fn gather(s: &KeptStore, addrs: &[RowAddr]) -> Vec<Vec<ScalarValue>> {
     let cols: Vec<usize> = (0..s.width()).collect();
     let mut out = DataChunk::empty();
     s.gather(addrs, &cols, &mut out).unwrap();
     rows_of(&out)
 }
 
-fn text(n: usize, seed: u8) -> String {
+pub(super) fn text(n: usize, seed: u8) -> String {
     (0..n)
         .map(|i| char::from(b'a' + (i as u8).wrapping_add(seed) % 26))
         .collect()
@@ -458,7 +458,7 @@ fn a_store_at_its_budget_stops_short_and_resumes_after_a_spill() {
     assert_eq!(gather(&s, &all), rows);
 }
 
-fn big(n: usize, tail: char) -> String {
+pub(super) fn big(n: usize, tail: char) -> String {
     let mut s = "x".repeat(n - 1);
     s.push(tail);
     s
@@ -830,7 +830,7 @@ fn rows_appended_after_releasing_the_open_page_survive_the_fence() {
 
 /// Append `c` to `s`, spilling a resident page whenever the store stalls, and return the rounds
 /// it took (a stall that never ends is the failure).
-fn append_with_spills(
+pub(super) fn append_with_spills(
     s: &mut KeptStore,
     c: &DataChunk,
     mem: &mut RunMemory,
@@ -971,353 +971,5 @@ fn a_large_string_that_is_not_utf8_is_refused_when_it_is_read_back() {
     assert!(s.load_large(addrs[0], 0, &mut mem, &sp).is_err());
     sp.corrupt.store(0, Ordering::Relaxed);
     s.load_large(addrs[0], 0, &mut mem, &sp).unwrap();
-    assert_eq!(gather(&s, &addrs), rows);
-}
-
-#[test]
-fn a_refused_page_is_retried_after_idle_pool_buffers_are_released() {
-    let schema = [DataType::String];
-    let rows: Vec<_> = [3000, 3000, 3000, 6000]
-        .iter()
-        .map(|&n| vec![ScalarValue::String(big(n, 'p'))])
-        .collect();
-    let c = build(&schema, &rows);
-    let mut mem = RunMemory::default();
-    mem.bind(&(Arc::new(CappedLedger::new(8816)) as Arc<dyn Ledger>))
-        .unwrap();
-    let sp = Spy::default();
-    let mut s = KeptStore::new(&schema, cfg(1, 1 << 30)).unwrap();
-    let (rounds, addrs) = append_with_spills(&mut s, &c, &mut mem, &sp);
-    assert!(rounds < 20, "the store stalled for good");
-    assert_eq!(addrs.len(), 4);
-}
-
-#[test]
-fn the_offsets_scratch_is_sized_once_not_rewritten_per_chunk() {
-    let schema = [DataType::Int64];
-    let rows: Vec<_> = (0..4).map(|i| vec![ScalarValue::Int64(i)]).collect();
-    let c = build(&schema, &rows);
-    let (_l, mut mem) = ledger();
-    let sp = Spy::default();
-    let mut s = KeptStore::new(&schema, cfg(8, 1 << 30)).unwrap();
-    append_all(&mut s, &c, &mut mem, &sp);
-    assert_eq!(s.offs.len(), 8);
-    // No column writes it, so a rewrite per chunk would show as a lost marker.
-    s.offs.as_mut_slice()[3] = 7;
-    append_all(&mut s, &c, &mut mem, &sp);
-    assert_eq!(s.offs.as_slice()[3], 7);
-    assert_eq!(s.offs.len(), 8);
-}
-
-fn json_text(n: usize, seed: u8) -> ScalarValue {
-    ScalarValue::Json(JsonValue::String(text(n, seed)))
-}
-
-#[test]
-fn the_nested_scratch_is_charged_to_the_ledger() {
-    let schema = [DataType::Json];
-    let rows: Vec<_> = (0..8).map(|i| vec![json_text(50_000, i)]).collect();
-    let c = build(&schema, &rows);
-    let (_l, mut mem) = ledger();
-    let sp = Spy::default();
-    let mut s = KeptStore::new(&schema, cfg(8, 1 << 30)).unwrap();
-    let addrs = append_all(&mut s, &c, &mut mem, &sp);
-    assert!(s.nested.len() >= 8 * 50_000);
-    assert!(
-        mem.held() >= s.held() + s.nested.len(),
-        "the scratch is out with the run"
-    );
-    assert_eq!(gather(&s, &addrs), rows);
-    s.release(&mut mem, &sp).unwrap();
-    assert_eq!(mem.held(), 0);
-}
-
-#[test]
-fn a_large_nested_value_is_measured_not_copied_and_still_round_trips() {
-    let schema = [DataType::Json, DataType::Int64];
-    let rows: Vec<_> = (0..3)
-        .map(|i| {
-            vec![
-                json_text(LARGE_MIN + 5000 * (i as usize + 1), i),
-                ScalarValue::Int64(i as i64),
-            ]
-        })
-        .collect();
-    let c = build(&schema, &rows);
-    let (_l, mut mem) = ledger();
-    let sp = Spy::default();
-    let mut s = KeptStore::new(&schema, cfg(8, 1 << 30)).unwrap();
-    let addrs = append_all(&mut s, &c, &mut mem, &sp);
-    assert_eq!(
-        s.nested.len(),
-        0,
-        "a large value never stays in the scratch"
-    );
-    assert_eq!(gather(&s, &addrs), rows);
-}
-
-#[test]
-fn a_large_nested_value_over_the_budget_goes_straight_to_spill() {
-    let schema = [DataType::Json];
-    let n = 3 * LARGE_MIN;
-    let rows = vec![vec![json_text(n, 1)], vec![json_text(n, 2)]];
-    let c = build(&schema, &rows);
-    let (_l, mut mem) = ledger();
-    let sp = Spy::default();
-    let mut s = KeptStore::new(&schema, cfg(8, LARGE_MIN)).unwrap();
-    let addrs = append_all(&mut s, &c, &mut mem, &sp);
-    assert!(sp.write_bytes.load(Ordering::Relaxed) >= 2 * n);
-    for a in &addrs {
-        s.load_large(*a, 0, &mut mem, &sp).unwrap();
-    }
-    assert_eq!(gather(&s, &addrs), rows);
-}
-
-#[test]
-fn the_nested_scratch_is_bounded_by_heap_bytes_not_by_rows() {
-    let schema = [DataType::Json];
-    let rows: Vec<_> = (0..8).map(|i| vec![json_text(200_000, i)]).collect();
-    let c = build(&schema, &rows);
-    let (_l, mut mem) = ledger();
-    let sp = Spy::default();
-    let mut s = KeptStore::new(&schema, cfg(8, 1 << 30)).unwrap();
-    super::append::SCRATCH_PEAK.with(|m| m.set(0));
-    let addrs = append_all(&mut s, &c, &mut mem, &sp);
-    let peak = super::append::SCRATCH_PEAK.with(|m| m.get());
-    assert!(peak <= super::PAGE_MAX + LARGE_MIN, "peak {peak}");
-    assert_eq!(gather(&s, &addrs), rows);
-}
-
-#[test]
-fn a_nested_value_past_4_gib_is_an_error_without_being_copied() {
-    use crate::string_view::StringView;
-    use crate::vector::ColumnData;
-    // Two views of 2 GiB over one zeroed (lazily mapped) buffer: a list of them is past u32.
-    let half = 1usize << 31;
-    let buf = vec![0u8; half];
-    let schema = [DataType::List(Box::new(DataType::Bytes))];
-    let row = vec![ScalarValue::List(vec![
-        ScalarValue::Bytes(Vec::new()),
-        ScalarValue::Bytes(Vec::new()),
-    ])];
-    let mut c = build(&schema, &[row]);
-    let ColumnData::List { child, .. } = &mut c.columns[0].data else {
-        panic!("a list column");
-    };
-    // SAFETY: `buf` outlives the chunk and is never written.
-    let view = unsafe { StringView::from_borrowed(&buf) };
-    child.data = ColumnData::Bytes(vec![view, view]);
-    let (_l, mut mem) = ledger();
-    let sp = Spy::default();
-    let mut s = KeptStore::new(&schema, cfg(8, 1 << 30)).unwrap();
-    let mut addrs = [RowAddr::new(0, 0)];
-    let src = AppendSrc {
-        chunk: &c,
-        from: 0,
-        cols: &[0],
-        keys: None,
-    };
-    // SAFETY: the views point into `buf`, which is alive.
-    let e = unsafe { s.append_selected(&src, &mut mem, &sp, &mut addrs) }.unwrap_err();
-    assert!(e.to_string().contains("4 GiB"), "{e}");
-}
-
-/// The keys `append_selected` stores for `rows` equal the dialect's own encoding of the full
-/// values, byte for byte and cut for cut, for every key column type, across page boundaries.
-#[test]
-fn keys_of_every_type_equal_the_dialect_encoding_of_the_full_values() {
-    let schema = [
-        DataType::Bool,
-        DataType::Int64,
-        DataType::Float64,
-        DataType::Timestamp,
-        DataType::String,
-        DataType::Bytes,
-        DataType::FixedVector(2),
-        DataType::Json,
-        DataType::List(Box::new(DataType::Int64)),
-        DataType::Tuple(vec![DataType::Int64]),
-        DataType::Null,
-    ];
-    let multi = |n: usize| "aé€😀".chars().cycle().take(n).collect::<String>();
-    let rows: Vec<Vec<ScalarValue>> = (0..13)
-        .map(|i| {
-            if i % 4 == 3 {
-                return vec![ScalarValue::Null; schema.len()];
-            }
-            vec![
-                ScalarValue::Bool(i % 2 == 0),
-                ScalarValue::Int64(i - 6),
-                ScalarValue::Float64(i as f64 / 4.0),
-                ScalarValue::Timestamp(i * 7),
-                ScalarValue::String(multi(i as usize * 3)),
-                ScalarValue::Bytes(vec![i as u8; i as usize * 2]),
-                ScalarValue::FixedVector(vec![i as f32, 0.5]),
-                ScalarValue::Json(JsonValue::Int(i)),
-                ScalarValue::List(vec![ScalarValue::Int64(i)]),
-                ScalarValue::List(vec![ScalarValue::Int64(i)]),
-                ScalarValue::Null,
-            ]
-        })
-        .collect();
-    let c = build(&schema, &rows);
-    let d = StandardDialect::new();
-    for width in [3usize, 6, 16] {
-        // One key column at a time, then all of them, so a cut in one column hides the rest.
-        let mut sets: Vec<Vec<usize>> = (0..schema.len()).map(|c| vec![c]).collect();
-        sets.push((0..schema.len()).collect());
-        for set in sets {
-            let key_cols: Vec<KeyCol> = set
-                .iter()
-                .map(|&col| KeyCol {
-                    col,
-                    dir: if col % 2 == 0 {
-                        SortDir::Asc
-                    } else {
-                        SortDir::Desc
-                    },
-                    nulls: NullOrder::NullsLast,
-                })
-                .collect();
-            let keys = KeySpec {
-                dialect: &d,
-                cols: &key_cols,
-                width,
-            };
-            let (_l, mut mem) = ledger();
-            let sp = Spy::default();
-            let mut s = KeptStore::new(
-                &schema,
-                KeptConfig {
-                    key_bound: keys.bound(),
-                    ..cfg(5, 1 << 30)
-                },
-            )
-            .unwrap();
-            let cols: Vec<usize> = (0..schema.len()).collect();
-            let src = AppendSrc {
-                chunk: &c,
-                from: 0,
-                cols: &cols,
-                keys: Some(&keys),
-            };
-            let mut addrs = vec![RowAddr::new(0, 0); rows.len()];
-            // SAFETY: the chunk is alive.
-            let k = unsafe { s.append_selected(&src, &mut mem, &sp, &mut addrs).unwrap() };
-            assert_eq!(k, rows.len());
-            for (i, row) in rows.iter().enumerate() {
-                let mut buf = vec![0u8; keys.bound()];
-                let mut w = KeyWriter::new(&mut buf);
-                let mut cut = None;
-                for (n, kc) in key_cols.iter().enumerate() {
-                    w.begin_segment(keys.width);
-                    sagax_core::Dialect::encode_sort_key(
-                        &d,
-                        row[kc.col].as_param(),
-                        kc.dir,
-                        kc.nulls,
-                        &mut w,
-                    );
-                    if w.cut() {
-                        cut = Some(n as u16);
-                        break;
-                    }
-                }
-                let (got, got_cut) = s.key(addrs[i]).unwrap();
-                assert_eq!(
-                    got,
-                    w.written(),
-                    "key of row {i}, width {width}, cols {set:?}"
-                );
-                assert_eq!(got_cut, cut, "cut of row {i}, width {width}, cols {set:?}");
-            }
-        }
-    }
-}
-
-#[test]
-fn gather_checks_every_address_before_it_reads_a_slot() {
-    let schema = [DataType::Int64, DataType::Bool, DataType::String];
-    let rows: Vec<_> = (0..6)
-        .map(|i| {
-            vec![
-                ScalarValue::Int64(i),
-                ScalarValue::Bool(i % 2 == 0),
-                ScalarValue::String(text(20, i as u8)),
-            ]
-        })
-        .collect();
-    let c = build(&schema, &rows);
-    let (_l, mut mem) = ledger();
-    let sp = Spy::default();
-    let mut s = KeptStore::new(&schema, cfg(4, 1 << 30)).unwrap();
-    let addrs = append_all(&mut s, &c, &mut mem, &sp);
-    let cols = [0, 1, 2];
-    let mut out = DataChunk::empty();
-    // A slot at or past the page's rows, and a page that does not exist, are errors.
-    let past = RowAddr::new(1, 2);
-    assert!(s.gather(&[addrs[0], past], &cols, &mut out).is_err());
-    let gone = RowAddr::new(9, 0);
-    assert!(s.gather(&[addrs[0], gone], &cols, &mut out).is_err());
-    // Rows from two pages in an interleaved order resolve each time the page changes.
-    let mixed = [addrs[5], addrs[0], addrs[4], addrs[1]];
-    let want: Vec<_> = [5, 0, 4, 1].iter().map(|&i| rows[i].clone()).collect();
-    assert_eq!(gather(&s, &mixed), want);
-    assert!(gather(&s, &[]).is_empty());
-    // A spilled page is an error for the whole gather.
-    s.spill_page(0, &mut mem, &sp).unwrap();
-    assert!(s.gather(&addrs, &cols, &mut out).is_err());
-}
-
-#[test]
-fn a_selected_position_past_a_column_is_an_error_for_every_copy_loop() {
-    for ty in [
-        DataType::Bool,
-        DataType::Int64,
-        DataType::Float64,
-        DataType::Timestamp,
-        DataType::FixedVector(2),
-        DataType::String,
-        DataType::Bytes,
-    ] {
-        let schema = [ty.clone()];
-        let rows = vec![vec![ScalarValue::Null], vec![ScalarValue::Null]];
-        let mut c = build(&schema, &rows);
-        c.selection.set_indices(&[0, 7]);
-        let (_l, mut mem) = ledger();
-        let sp = Spy::default();
-        let mut s = KeptStore::new(&schema, cfg(8, 1 << 30)).unwrap();
-        let mut addrs = [RowAddr::new(0, 0); 2];
-        let src = AppendSrc {
-            chunk: &c,
-            from: 0,
-            cols: &[0],
-            keys: None,
-        };
-        // SAFETY: the chunk is alive; the position past the column is what is under test.
-        let r = unsafe { s.append_selected(&src, &mut mem, &sp, &mut addrs) };
-        assert!(r.is_err(), "{ty:?}");
-    }
-}
-
-#[test]
-fn only_the_first_large_value_of_a_row_may_overrun_the_budget() {
-    let schema = [DataType::String, DataType::String, DataType::String];
-    let (budget, n) = (300_000, 298_000);
-    let rows = vec![vec![
-        ScalarValue::String(big(n, 'a')),
-        ScalarValue::String(big(n, 'b')),
-        ScalarValue::String(big(n, 'c')),
-    ]];
-    let c = build(&schema, &rows);
-    let (_l, mut mem) = ledger();
-    let sp = Spy::default();
-    let mut s = KeptStore::new(&schema, cfg(8, budget)).unwrap();
-    let addrs = append_all(&mut s, &c, &mut mem, &sp);
-    assert!(s.held() < 2 * n, "held {} bytes", s.held());
-    assert!(sp.write_bytes.load(Ordering::Relaxed) >= 2 * n);
-    for col in 0..3 {
-        s.load_large(addrs[0], col, &mut mem, &sp).unwrap();
-    }
     assert_eq!(gather(&s, &addrs), rows);
 }

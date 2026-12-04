@@ -111,7 +111,7 @@ fn prop_sort_keys_match_dialect_total_order() {
                 NullOrder::NullsLast => Ordering::Less,
             },
             (false, false) => {
-                let c = dialect.compare(&a, &b);
+                let c = dialect.compare(a.as_param(), b.as_param());
                 if dir == SortDir::Asc { c } else { c.reverse() }
             }
         };

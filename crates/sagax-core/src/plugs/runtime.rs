@@ -219,6 +219,15 @@ pub trait SpillStore: Send + Sync {
     /// Read all bytes from a spill slot starting at `offset` up to `max_len`.
     fn read_spill(&self, handle: SpillHandle, offset: u64, max_len: usize) -> Result<Vec<u8>>;
 
+    /// Read from `offset` into `out` and return the bytes read (fewer than `out.len()` only
+    /// at the end of the slot). The default copies out of [`SpillStore::read_spill`]; a store
+    /// that can read in place overrides it so a read allocates nothing.
+    fn read_spill_into(&self, handle: SpillHandle, offset: u64, out: &mut [u8]) -> Result<usize> {
+        let bytes = self.read_spill(handle, offset, out.len())?;
+        out[..bytes.len()].copy_from_slice(&bytes);
+        Ok(bytes.len())
+    }
+
     /// Drop a spill slot and free its backing storage.
     fn drop_spill(&self, handle: SpillHandle);
 }
@@ -286,12 +295,28 @@ impl SpillSlot {
     }
 
     fn read_range(&self, offset: u64, max_len: usize) -> Vec<u8> {
-        if max_len == 0 {
-            return Vec::new();
-        }
-        let mut cur = self.head.load(AtomicOrdering::Acquire);
+        let mut out = vec![0u8; max_len.min(self.len_after(offset))];
+        let n = self.read_range_into(offset, &mut out);
+        out.truncate(n);
+        out
+    }
+
+    /// Bytes stored at or after `offset`.
+    fn len_after(&self, offset: u64) -> usize {
+        let cur = self.head.load(AtomicOrdering::Acquire);
         if cur.is_null() {
-            return Vec::new();
+            return 0;
+        }
+        // SAFETY: head chunk stays alive while `&self` is borrowed.
+        let h = unsafe { &*cur };
+        let total = h.offset.saturating_add(h.data.len() as u64);
+        usize::try_from(total.saturating_sub(offset)).unwrap_or(usize::MAX)
+    }
+
+    fn read_range_into(&self, offset: u64, out: &mut [u8]) -> usize {
+        let mut cur = self.head.load(AtomicOrdering::Acquire);
+        if out.is_empty() || cur.is_null() {
+            return 0;
         }
         // SAFETY: head chunk stays alive while `&self` is borrowed.
         let total_len = {
@@ -299,11 +324,10 @@ impl SpillSlot {
             h.offset.saturating_add(h.data.len() as u64)
         };
         if offset >= total_len {
-            return Vec::new();
+            return 0;
         }
-        let req_end = offset.saturating_add(max_len as u64).min(total_len);
+        let req_end = offset.saturating_add(out.len() as u64).min(total_len);
         let out_len = (req_end - offset) as usize;
-        let mut out = vec![0u8; out_len];
 
         while !cur.is_null() {
             // SAFETY: `cur` is immutable and valid for `&self`'s lifetime.
@@ -323,7 +347,7 @@ impl SpillSlot {
             }
             cur = c.next;
         }
-        out
+        out_len
     }
 }
 
@@ -467,6 +491,16 @@ impl SpillStore for MemorySpillStore {
         let slot = Arc::clone(&*guard);
         drop(guard);
         Ok(slot.read_range(offset, max_len))
+    }
+
+    fn read_spill_into(&self, handle: SpillHandle, offset: u64, out: &mut [u8]) -> Result<usize> {
+        let cell = self
+            .slot_cell(handle)
+            .ok_or_else(|| SagaxError::Spill(format!("unknown spill handle {}", handle.0)))?;
+        let guard = cell
+            .load()
+            .ok_or_else(|| SagaxError::Spill(format!("unknown spill handle {}", handle.0)))?;
+        Ok(guard.read_range_into(offset, out))
     }
 
     fn drop_spill(&self, handle: SpillHandle) {

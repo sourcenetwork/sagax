@@ -31,10 +31,11 @@ pub use sagax_cache::{
 pub use sagax_core::{
     AggregateKind, BYTECODE_VERSION, CODEGEN_EPOCH, CappedLedger, Catalog, CollectionId,
     CollectionSchema, CostClass, DataType, Dialect, Digest32, FieldId, FieldSchema, FuncId,
-    FuncMeta, HostStepId, IndexId, IndexSchema, JobNotifier, JsonValue, KeyBounds, Ledger,
-    MemoryCatalog, MemoryGrant, MemorySpillStore, NoopNotifier, NullOrder, OpCounters, ParamValue,
-    Result, RunStats, SGAX_FORMAT_VERSION, SagaxError, ScalarValue, ScanBound, ScanRange, SimdTier,
-    SortDir, SourceId, SpillHandle, SpillStore, StandardDialect, UnlimitedLedger, std_func,
+    FuncMeta, HostStepId, IndexId, IndexSchema, JobNotifier, JsonValue, KeyBounds, KeyWriter,
+    Ledger, MemoryCatalog, MemoryGrant, MemorySpillStore, NoopNotifier, NullOrder, OpCounters,
+    ParamValue, Result, RunStats, SGAX_FORMAT_VERSION, SagaxError, ScalarValue, ScanBound,
+    ScanRange, SimdTier, SortDir, SourceId, SpillHandle, SpillStore, StandardDialect,
+    UnlimitedLedger, default_encode_sort_key, sort_cmp_column, std_func,
 };
 pub use sagax_data::{
     ChunkArena, ColumnBatch, ColumnBufferRef, ColumnData, ColumnVector, DEFAULT_CHUNK_CAP,

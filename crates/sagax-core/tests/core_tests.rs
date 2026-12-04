@@ -149,3 +149,61 @@ fn memory_catalog_and_param_matching() {
     assert_eq!(spill.read_spill(h, 2, 3).unwrap(), b"cde");
     spill.drop_spill(h);
 }
+
+/// Store that only implements the required methods, so the provided `read_spill_into` runs.
+struct ForwardingSpill(MemorySpillStore);
+
+impl sagax_core::SpillStore for ForwardingSpill {
+    fn create_spill(&self) -> sagax_core::Result<sagax_core::SpillHandle> {
+        self.0.create_spill()
+    }
+    fn write_spill(&self, h: sagax_core::SpillHandle, b: &[u8]) -> sagax_core::Result<()> {
+        self.0.write_spill(h, b)
+    }
+    fn read_spill(
+        &self,
+        h: sagax_core::SpillHandle,
+        offset: u64,
+        max_len: usize,
+    ) -> sagax_core::Result<Vec<u8>> {
+        self.0.read_spill(h, offset, max_len)
+    }
+    fn drop_spill(&self, h: sagax_core::SpillHandle) {
+        self.0.drop_spill(h)
+    }
+}
+
+fn check_read_spill_into(spill: &dyn sagax_core::SpillStore) {
+    let h = spill.create_spill().unwrap();
+    spill.write_spill(h, b"abc").unwrap();
+    spill.write_spill(h, b"def").unwrap();
+    spill.write_spill(h, b"ghi").unwrap();
+
+    let mut out = [0u8; 4];
+    assert_eq!(spill.read_spill_into(h, 2, &mut out).unwrap(), 4);
+    assert_eq!(&out, b"cdef");
+
+    let mut big = [b'.'; 16];
+    assert_eq!(spill.read_spill_into(h, 7, &mut big).unwrap(), 2);
+    assert_eq!(&big[..3], b"hi.");
+
+    assert_eq!(spill.read_spill_into(h, 9, &mut big).unwrap(), 0);
+    assert_eq!(spill.read_spill_into(h, 0, &mut []).unwrap(), 0);
+
+    let mut all = [0u8; 9];
+    assert_eq!(spill.read_spill_into(h, 0, &mut all).unwrap(), 9);
+    assert_eq!(&all, b"abcdefghi");
+
+    spill.drop_spill(h);
+    assert!(spill.read_spill_into(h, 0, &mut all).is_err());
+}
+
+#[test]
+fn read_spill_into_reads_ranges_without_a_copy_of_the_slot() {
+    check_read_spill_into(&MemorySpillStore::new());
+}
+
+#[test]
+fn read_spill_into_default_matches_read_spill() {
+    check_read_spill_into(&ForwardingSpill(MemorySpillStore::new()));
+}

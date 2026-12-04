@@ -2,6 +2,7 @@
 
 pub mod dialect;
 pub mod runtime;
+pub mod sort_key;
 
 use core::cmp::Ordering;
 
@@ -14,6 +15,7 @@ pub use runtime::{
     CappedLedger, JobNotifier, KeyBounds, Ledger, MemoryGrant, MemorySpillStore, NoopNotifier,
     OpCounters, RunStats, ScanBound, ScanRange, SpillHandle, SpillStore, UnlimitedLedger,
 };
+pub use sort_key::{KeyWriter, default_encode_sort_key, sort_cmp_column};
 
 /// Schema metadata for a single field in a collection.
 #[derive(Clone, Debug, PartialEq, Eq)]

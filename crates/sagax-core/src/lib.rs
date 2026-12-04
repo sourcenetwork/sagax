@@ -12,9 +12,10 @@ pub mod types;
 pub use error::{Result, SagaxError};
 pub use plugs::{
     CappedLedger, Catalog, CollectionSchema, CustomScalarFn, Dialect, FieldSchema, FuncMeta,
-    IndexSchema, JobNotifier, KeyBounds, Ledger, MemoryCatalog, MemoryGrant, MemorySpillStore,
-    NoopNotifier, OpCounters, RunStats, ScanBound, ScanRange, SpillHandle, SpillStore,
-    StandardDialect, UnlimitedLedger, VectorAdapter, std_func,
+    IndexSchema, JobNotifier, KeyBounds, KeyWriter, Ledger, MemoryCatalog, MemoryGrant,
+    MemorySpillStore, NoopNotifier, OpCounters, RunStats, ScanBound, ScanRange, SpillHandle,
+    SpillStore, StandardDialect, UnlimitedLedger, VectorAdapter, default_encode_sort_key,
+    sort_cmp_column, std_func,
 };
 pub use types::{
     AggregateKind, CollectionId, CostClass, DataType, Digest32, FieldId, FuncId, HostStepId,

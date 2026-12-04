@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use rapidhash::RapidHashMap;
 
+use super::sort_key::{KeyWriter, default_encode_sort_key};
 use crate::error::{Result, SagaxError};
 use crate::types::{
-    CostClass, DataType, Digest32, FuncId, NullOrder, ScalarValue, SortDir, cmp_i64_f64,
+    CostClass, DataType, Digest32, FuncId, NullOrder, ParamValue, ScalarValue, SortDir, cmp_i64_f64,
 };
 
 /// Metadata describing a host dialect scalar/vector function.
@@ -85,9 +86,14 @@ pub trait Dialect: Send + Sync {
         Ok(())
     }
 
-    /// Compare two scalar values according to dialect ordering rules.
-    fn compare(&self, a: &ScalarValue, b: &ScalarValue) -> Ordering {
-        a.total_cmp(b)
+    /// Compare two values according to dialect ordering rules.
+    ///
+    /// Must be a total preorder. A dialect that overrides this or [`Dialect::encode_sort_key`]
+    /// must keep both consistent: the encoding is prefix-free, its byte order equals
+    /// [`sort_cmp_column`](super::sort_key::sort_cmp_column) under any direction and null
+    /// placement, and the encoder stops as soon as the writer is full.
+    fn compare(&self, a: ParamValue<'_>, b: ParamValue<'_>) -> Ordering {
+        a.total_cmp(&b)
     }
 
     /// Compare two values for equality according to strict or coercing dialect rules.
@@ -113,16 +119,18 @@ pub trait Dialect: Send + Sync {
         }
     }
 
-    /// Encode a single scalar value into order-preserving key bytes under `(dir, nulls)`.
+    /// Encode a single value into order-preserving key bytes under `(dir, nulls)`.
+    ///
+    /// Writes the marker, then the body complemented for `Desc`, into `out`, and stops as
+    /// soon as `out.is_full()`.
     fn encode_sort_key(
         &self,
-        val: &ScalarValue,
+        val: ParamValue<'_>,
         dir: SortDir,
         nulls: NullOrder,
-        max_prefix_len: Option<usize>,
-        out: &mut Vec<u8>,
+        out: &mut KeyWriter<'_>,
     ) {
-        default_encode_sort_key(val, dir, nulls, max_prefix_len, out);
+        default_encode_sort_key(val, dir, nulls, out);
     }
 
     /// Translate an engine execution error into host dialect semantics.
@@ -604,202 +612,4 @@ fn standard_func_defs() -> Vec<FuncMeta> {
             strict_null: true,
         },
     ]
-}
-
-/// Default canonical byte-order sort-key encoder matching [`ScalarValue::total_cmp`].
-pub fn default_encode_sort_key(
-    val: &ScalarValue,
-    dir: SortDir,
-    nulls: NullOrder,
-    max_prefix_len: Option<usize>,
-    out: &mut Vec<u8>,
-) {
-    let start = out.len();
-    if val.is_null() {
-        let marker = match nulls {
-            NullOrder::NullsFirst => 0x00u8,
-            NullOrder::NullsLast => 0xFFu8,
-        };
-        out.push(marker);
-        return;
-    }
-    out.push(0x80u8);
-    let body_start = out.len();
-    encode_non_null_scalar(val, max_prefix_len, out);
-    if dir == SortDir::Desc {
-        for b in &mut out[body_start..] {
-            *b = !*b;
-        }
-    }
-    let _ = start;
-}
-
-fn encode_non_null_scalar(val: &ScalarValue, max_prefix_len: Option<usize>, out: &mut Vec<u8>) {
-    match val {
-        ScalarValue::Null => {}
-        ScalarValue::Bool(b) => {
-            out.push(1);
-            out.push(u8::from(*b));
-        }
-        ScalarValue::Int64(v) => {
-            out.push(2);
-            let ordered = (*v as u64) ^ (1u64 << 63);
-            out.extend_from_slice(&ordered.to_be_bytes());
-            out.push(0x80);
-        }
-        ScalarValue::Float64(v) => {
-            out.push(2);
-            encode_num_f64_tail(*v, out);
-        }
-        ScalarValue::Timestamp(v) => {
-            out.push(4);
-            let ordered = (*v as u64) ^ (1u64 << 63);
-            out.extend_from_slice(&ordered.to_be_bytes());
-        }
-        ScalarValue::String(s) => {
-            out.push(5);
-            encode_escaped_bytes(s.as_bytes(), max_prefix_len, out);
-        }
-        ScalarValue::Bytes(b) => {
-            out.push(6);
-            encode_escaped_bytes(b, max_prefix_len, out);
-        }
-        ScalarValue::Json(j) => {
-            out.push(7);
-            encode_json_key(j, out);
-        }
-        ScalarValue::List(items) => {
-            out.push(8);
-            for item in items {
-                if item.is_null() {
-                    out.push(0x01);
-                } else {
-                    out.push(0x02);
-                    encode_non_null_scalar(item, max_prefix_len, out);
-                }
-            }
-            out.push(0x00);
-        }
-        ScalarValue::FixedVector(v) => {
-            out.push(9);
-            out.extend_from_slice(&(v.len() as u32).to_be_bytes());
-            for &f in v {
-                out.extend_from_slice(&encode_canon_f32(f));
-            }
-        }
-    }
-}
-
-fn encode_canon_f64(v: f64) -> [u8; 8] {
-    let bits = crate::types::canon_f64_bits(v);
-    let ordered = if (bits >> 63) != 0 {
-        !bits
-    } else {
-        bits ^ (1u64 << 63)
-    };
-    ordered.to_be_bytes()
-}
-
-fn encode_canon_f32(v: f32) -> [u8; 4] {
-    let norm = if v == 0.0 {
-        0.0f32
-    } else if v.is_nan() {
-        f32::NAN
-    } else {
-        v
-    };
-    let bits = norm.to_bits();
-    let ordered = if (bits >> 31) != 0 {
-        !bits
-    } else {
-        bits ^ (1u32 << 31)
-    };
-    ordered.to_be_bytes()
-}
-
-fn encode_escaped_bytes(bytes: &[u8], max_prefix_len: Option<usize>, out: &mut Vec<u8>) {
-    let slice = match max_prefix_len {
-        Some(cap) if cap < bytes.len() => &bytes[..cap],
-        _ => bytes,
-    };
-    for &b in slice {
-        if b == 0 {
-            out.push(0x00);
-            out.push(0x01);
-        } else {
-            out.push(b);
-        }
-    }
-    out.push(0x00);
-    out.push(0x00);
-}
-
-fn encode_num_f64_tail(f: f64, out: &mut Vec<u8>) {
-    if f.is_nan() {
-        out.extend_from_slice(&[0xFF; 9]);
-    } else if f >= 9_223_372_036_854_775_808.0 {
-        out.extend_from_slice(&[0xFF; 8]);
-        out.push(0xFE);
-        out.extend_from_slice(&encode_canon_f64(f));
-    } else if f < -9_223_372_036_854_775_808.0 {
-        out.extend_from_slice(&[0x00; 8]);
-        out.push(0x01);
-        out.extend_from_slice(&encode_canon_f64(f));
-    } else {
-        let t = f.trunc() as i64;
-        let ordered = (t as u64) ^ (1u64 << 63);
-        out.extend_from_slice(&ordered.to_be_bytes());
-        let frac = f.fract();
-        if frac > 0.0 {
-            out.push(0x81);
-            out.extend_from_slice(&encode_canon_f64(frac));
-        } else if frac < 0.0 {
-            out.push(0x7F);
-            out.extend_from_slice(&encode_canon_f64(frac));
-        } else {
-            out.push(0x80);
-        }
-    }
-}
-
-fn encode_json_key(j: &crate::types::JsonValue, out: &mut Vec<u8>) {
-    use crate::types::JsonValue;
-    match j {
-        JsonValue::Null => out.push(0),
-        JsonValue::Bool(b) => {
-            out.push(1);
-            out.push(u8::from(*b));
-        }
-        JsonValue::Int(i) => {
-            out.push(2);
-            let ordered = (*i as u64) ^ (1u64 << 63);
-            out.extend_from_slice(&ordered.to_be_bytes());
-            out.push(0x80);
-        }
-        JsonValue::Float(f) => {
-            out.push(2);
-            encode_num_f64_tail(*f, out);
-        }
-        JsonValue::String(s) => {
-            out.push(3);
-            encode_escaped_bytes(s.as_bytes(), None, out);
-        }
-        JsonValue::Array(items) => {
-            out.push(4);
-            for item in items {
-                out.push(1);
-                encode_json_key(item, out);
-            }
-            out.push(0);
-        }
-        JsonValue::Object(entries) => {
-            out.push(5);
-            for (k, v) in entries {
-                out.push(1);
-                encode_escaped_bytes(k.as_bytes(), None, out);
-                encode_json_key(v, out);
-            }
-            out.push(0);
-        }
-    }
 }

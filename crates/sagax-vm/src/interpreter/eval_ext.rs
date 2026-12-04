@@ -496,7 +496,7 @@ pub(super) fn eval_extended_inst(
                             sagax_core::NullOrder::NullsLast => core::cmp::Ordering::Less,
                         },
                         (false, false) => {
-                            let c = dialect.compare(&lv, &rv);
+                            let c = dialect.compare(lv.as_param(), rv.as_param());
                             match dir {
                                 sagax_core::SortDir::Asc => c,
                                 sagax_core::SortDir::Desc => c.reverse(),

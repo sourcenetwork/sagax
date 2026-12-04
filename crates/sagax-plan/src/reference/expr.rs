@@ -280,7 +280,7 @@ impl<'a> ReferenceEvaluator<'a> {
                             NullOrder::NullsLast => Ordering::Less,
                         },
                         (false, false) => {
-                            let c = self.dialect.compare(&lv, &rv);
+                            let c = self.dialect.compare(lv.as_param(), rv.as_param());
                             match dir {
                                 SortDir::Asc => c,
                                 SortDir::Desc => c.reverse(),
@@ -413,14 +413,18 @@ pub fn eval_binary_non_null(
         BinaryOp::StrictNe => Ok(ScalarValue::Bool(
             dialect.equals(lv, rv, false) == Some(false),
         )),
-        BinaryOp::Lt => Ok(ScalarValue::Bool(dialect.compare(lv, rv) == Ordering::Less)),
+        BinaryOp::Lt => Ok(ScalarValue::Bool(
+            dialect.compare(lv.as_param(), rv.as_param()) == Ordering::Less,
+        )),
         BinaryOp::Le => Ok(ScalarValue::Bool(
-            dialect.compare(lv, rv) != Ordering::Greater,
+            dialect.compare(lv.as_param(), rv.as_param()) != Ordering::Greater,
         )),
         BinaryOp::Gt => Ok(ScalarValue::Bool(
-            dialect.compare(lv, rv) == Ordering::Greater,
+            dialect.compare(lv.as_param(), rv.as_param()) == Ordering::Greater,
         )),
-        BinaryOp::Ge => Ok(ScalarValue::Bool(dialect.compare(lv, rv) != Ordering::Less)),
+        BinaryOp::Ge => Ok(ScalarValue::Bool(
+            dialect.compare(lv.as_param(), rv.as_param()) != Ordering::Less,
+        )),
         BinaryOp::Add => match (lv, rv) {
             (ScalarValue::Int64(a), ScalarValue::Int64(b)) => a
                 .checked_add(*b)
@@ -647,7 +651,7 @@ pub fn eval_agg_values(
             for v in vals {
                 if best
                     .as_ref()
-                    .is_none_or(|b| dialect.compare(&v, b) == Ordering::Less)
+                    .is_none_or(|b| dialect.compare(v.as_param(), b.as_param()) == Ordering::Less)
                 {
                     best = Some(v);
                 }
@@ -657,10 +661,9 @@ pub fn eval_agg_values(
         AggregateKind::Max => {
             let mut best: Option<ScalarValue> = None;
             for v in vals {
-                if best
-                    .as_ref()
-                    .is_none_or(|b| dialect.compare(&v, b) == Ordering::Greater)
-                {
+                if best.as_ref().is_none_or(|b| {
+                    dialect.compare(v.as_param(), b.as_param()) == Ordering::Greater
+                }) {
                     best = Some(v);
                 }
             }

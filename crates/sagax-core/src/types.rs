@@ -338,63 +338,22 @@ impl ScalarValue {
 
     /// Deterministic total ordering across all [`ScalarValue`] variants (Null sorts first).
     pub fn total_cmp(&self, other: &Self) -> Ordering {
-        fn rank(v: &ScalarValue) -> u8 {
-            match v {
-                ScalarValue::Null => 0,
-                ScalarValue::Bool(_) => 1,
-                ScalarValue::Int64(_) => 2,
-                ScalarValue::Float64(_) => 3,
-                ScalarValue::Timestamp(_) => 4,
-                ScalarValue::String(_) => 5,
-                ScalarValue::Bytes(_) => 6,
-                ScalarValue::Json(_) => 7,
-                ScalarValue::List(_) => 8,
-                ScalarValue::FixedVector(_) => 9,
-            }
-        }
-        let ra = rank(self);
-        let rb = rank(other);
-        if ra != rb {
-            if matches!(
-                (self, other),
-                (Self::Int64(_), Self::Float64(_)) | (Self::Float64(_), Self::Int64(_))
-            ) {
-                return match (self, other) {
-                    (Self::Int64(a), Self::Float64(b)) => cmp_i64_f64(*a, *b),
-                    (Self::Float64(a), Self::Int64(b)) => cmp_i64_f64(*b, *a).reverse(),
-                    _ => Ordering::Equal,
-                };
-            }
-            return ra.cmp(&rb);
-        }
-        match (self, other) {
-            (Self::Null, Self::Null) => Ordering::Equal,
-            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
-            (Self::Int64(a), Self::Int64(b)) => a.cmp(b),
-            (Self::Float64(a), Self::Float64(b)) => canon_f64_cmp(*a, *b),
-            (Self::Timestamp(a), Self::Timestamp(b)) => a.cmp(b),
-            (Self::String(a), Self::String(b)) => a.cmp(b),
-            (Self::Bytes(a), Self::Bytes(b)) => a.cmp(b),
-            (Self::Json(a), Self::Json(b)) => a.total_cmp(b),
-            (Self::List(a), Self::List(b)) => {
-                for (x, y) in a.iter().zip(b.iter()) {
-                    let ord = x.total_cmp(y);
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-                a.len().cmp(&b.len())
-            }
-            (Self::FixedVector(a), Self::FixedVector(b)) => {
-                for (x, y) in a.iter().zip(b.iter()) {
-                    let ord = canon_f32_cmp(*x, *y);
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-                a.len().cmp(&b.len())
-            }
-            _ => Ordering::Equal,
+        self.as_param().total_cmp(&other.as_param())
+    }
+
+    /// Borrow this value as a [`ParamValue`] without copying.
+    pub fn as_param(&self) -> ParamValue<'_> {
+        match self {
+            Self::Null => ParamValue::Null,
+            Self::Bool(b) => ParamValue::Bool(*b),
+            Self::Int64(i) => ParamValue::Int64(*i),
+            Self::Float64(f) => ParamValue::Float64(*f),
+            Self::Timestamp(t) => ParamValue::Timestamp(*t),
+            Self::String(s) => ParamValue::String(s),
+            Self::Bytes(b) => ParamValue::Bytes(b),
+            Self::Json(j) => ParamValue::Json(j),
+            Self::List(l) => ParamValue::List(l),
+            Self::FixedVector(v) => ParamValue::FixedVector(v),
         }
     }
 
@@ -550,6 +509,66 @@ impl ParamValue<'_> {
             Self::List(l) => ScalarValue::List(l.to_vec()),
             Self::FixedVector(v) => ScalarValue::FixedVector(v.to_vec()),
         }
+    }
+
+    /// Deterministic total ordering, identical to [`ScalarValue::total_cmp`] on the same values.
+    pub fn total_cmp(&self, other: &ParamValue<'_>) -> Ordering {
+        fn rank(v: &ParamValue<'_>) -> u8 {
+            match v {
+                ParamValue::Null => 0,
+                ParamValue::Bool(_) => 1,
+                ParamValue::Int64(_) => 2,
+                ParamValue::Float64(_) => 3,
+                ParamValue::Timestamp(_) => 4,
+                ParamValue::String(_) => 5,
+                ParamValue::Bytes(_) => 6,
+                ParamValue::Json(_) => 7,
+                ParamValue::List(_) => 8,
+                ParamValue::FixedVector(_) => 9,
+            }
+        }
+        match (self, other) {
+            (ParamValue::Int64(a), ParamValue::Float64(b)) => return cmp_i64_f64(*a, *b),
+            (ParamValue::Float64(a), ParamValue::Int64(b)) => return cmp_i64_f64(*b, *a).reverse(),
+            _ => {}
+        }
+        let (ra, rb) = (rank(self), rank(other));
+        if ra != rb {
+            return ra.cmp(&rb);
+        }
+        match (self, other) {
+            (ParamValue::Bool(a), ParamValue::Bool(b)) => a.cmp(b),
+            (ParamValue::Int64(a), ParamValue::Int64(b)) => a.cmp(b),
+            (ParamValue::Float64(a), ParamValue::Float64(b)) => canon_f64_cmp(*a, *b),
+            (ParamValue::Timestamp(a), ParamValue::Timestamp(b)) => a.cmp(b),
+            (ParamValue::String(a), ParamValue::String(b)) => a.cmp(b),
+            (ParamValue::Bytes(a), ParamValue::Bytes(b)) => a.cmp(b),
+            (ParamValue::Json(a), ParamValue::Json(b)) => a.total_cmp(b),
+            (ParamValue::List(a), ParamValue::List(b)) => {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    let ord = x.total_cmp(y);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                a.len().cmp(&b.len())
+            }
+            (ParamValue::FixedVector(a), ParamValue::FixedVector(b)) => {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    let ord = canon_f32_cmp(*x, *y);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                a.len().cmp(&b.len())
+            }
+            _ => Ordering::Equal,
+        }
+    }
+
+    /// Returns `true` if `self` is [`ParamValue::Null`].
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
     }
 
     /// Returns `true` if `self` matches `expected`.

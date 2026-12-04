@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use sagax_core::{CollectionId, DataType, FieldId, NullOrder, ScalarValue, SortDir};
 use sagax_data::{
-    ChunkArena, ColumnBatch, ColumnBufferRef, DataChunk, DecodeTarget, FallbackDecoder,
+    ChunkArena, ColumnBatch, ColumnBufferRef, ColumnData, DataChunk, DecodeTarget, FallbackDecoder,
     FieldEncoding, LayoutDecoder, LayoutEncoder, LayoutEncoding, LayoutField, LayoutId, LayoutSpec,
     RowEntry, SelectionVector, SortKeyEncoder, StringView, TaggedPartHeader, ValidityBitmap,
 };
@@ -65,6 +65,50 @@ fn validity_bitmap_and_selection_compaction() {
         unsafe { compacted.columns[1].get_scalar(1) },
         ScalarValue::String("long_string_value_4".to_owned())
     );
+}
+
+#[test]
+fn compaction_without_copy_moves_views_and_copies_no_value_byte() {
+    let mut arena = ChunkArena::default();
+    let mut chunk = DataChunk::with_schema(&[DataType::Int64, DataType::String], 16);
+    for i in 0..6 {
+        chunk.columns[0]
+            .push_scalar(&ScalarValue::Int64(i), &mut arena)
+            .unwrap();
+        // Every other value is inline (12 bytes), the rest long.
+        let text = if i % 2 == 0 {
+            format!("short-{i:06}")
+        } else {
+            format!("a-long-string-value-{i}")
+        };
+        chunk.columns[1]
+            .push_scalar(&ScalarValue::String(text), &mut arena)
+            .unwrap();
+    }
+    chunk.row_count = 6;
+    chunk.selection = SelectionVector::new_flat(6);
+    chunk.selection.filter_in_place(|idx| idx == 1 || idx == 2 || idx == 5);
+
+    let mut pack = DataChunk::with_schema(&[DataType::Int64, DataType::String], 16);
+    chunk.compact_into(&mut pack, false).unwrap();
+    assert_eq!(pack.row_count, 3);
+    // No byte went into the pack's arena: its long views still point at the source's bytes.
+    assert!(!pack.arena.holds_bytes());
+    assert!(pack.columns[1].has_long_view_from(0));
+    // Rows 0 and 2 of the pack are long, row 1 is inline.
+    assert!(pack.columns[1].has_long_view_from(2));
+    assert!(!pack.columns[1].has_long_view_from(3));
+    assert!(!pack.columns[0].has_long_view_from(0));
+    let (ColumnData::String(src), ColumnData::String(dst)) =
+        (&chunk.columns[1].data, &pack.columns[1].data)
+    else {
+        panic!("string columns");
+    };
+    for (d, s) in dst.iter().zip([1usize, 2, 5]) {
+        // SAFETY: the source chunk's arena is alive.
+        assert_eq!(unsafe { d.as_bytes() }.as_ptr(), unsafe { src[s].as_bytes() }.as_ptr());
+        assert_eq!(unsafe { d.as_bytes() }, unsafe { src[s].as_bytes() });
+    }
 }
 
 #[test]

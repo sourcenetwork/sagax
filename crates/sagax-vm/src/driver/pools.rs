@@ -93,6 +93,17 @@ impl ChunkPools {
         }
     }
 
+    /// Whether the source chunk or a stage chunk of pipeline `pipe` holds arena bytes, so a view
+    /// of a chunk of this pipeline may point into an arena that the next chunk resets. When it
+    /// does not, every long view points into the input the host holds.
+    pub(super) fn arenas_hold_bytes(&self, pipe: usize) -> bool {
+        self.source.get(pipe).is_some_and(|c| c.arena.holds_bytes())
+            || self
+                .stage
+                .get(pipe)
+                .is_some_and(|s| s.iter().any(|c| c.arena.holds_bytes()))
+    }
+
     /// Borrow the chunk in `slot` of pipeline `pipe`.
     pub(super) fn chunk(&mut self, pipe: usize, slot: Slot) -> &mut DataChunk {
         match slot {

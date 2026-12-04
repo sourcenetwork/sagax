@@ -454,10 +454,21 @@ impl DriverCore<'_> {
         res
     }
 
+    /// Hand the pack to its operator when one of its views points into the input the host is
+    /// about to release: the run calls this before it returns `NeedPage`, `NeedKeys` or `Done`.
+    /// A pack of fixed values and inline views carries across inputs.
+    pub(super) fn hand_on_pack(&mut self, prog: &BytecodeProgram) -> Result<()> {
+        if self.scratch.pack_input_views {
+            self.flush_packed_blocking_chunk(prog)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn flush_packed_blocking_chunk(&mut self, prog: &BytecodeProgram) -> Result<()> {
         let pipe_idx = self.scratch.state.pipeline_idx;
         let was_active = self.scratch.pack_active;
         self.scratch.pack_active = false;
+        self.scratch.pack_input_views = false;
         if !was_active || self.scratch.pools.chunk(pipe_idx, Slot::Pack).active_len() == 0 {
             self.scratch.pools.chunk(pipe_idx, Slot::Pack).reset();
             return Ok(());
@@ -498,7 +509,9 @@ impl DriverCore<'_> {
             return self.emit_rows_from(cur, 0, shape, hold, sink);
         }
 
-        // Cross-chunk sparse packing before blocking operators.
+        // Cross-chunk sparse packing before blocking operators. The pack moves fixed values and
+        // 16-byte views and copies no value byte, so a long view in it points at the input the
+        // host holds, or at a chunk arena of this pipeline that the next chunk resets.
         let chunk = self.scratch.pools.chunk(pipe_idx, cur);
         let active = chunk.active_len();
         if active == 0 {
@@ -507,6 +520,7 @@ impl DriverCore<'_> {
         let cap = self.scratch.state.knobs.chunk_cap.max(1);
         let density = active as f64 / chunk.row_count.max(1) as f64;
         if density < self.scratch.state.knobs.compact_threshold {
+            let arenas_hold_bytes = self.scratch.pools.arenas_hold_bytes(pipe_idx);
             let (src, pack) = self.scratch.pools.pair(pipe_idx, cur, Slot::Pack)?;
             if !self.scratch.pack_active {
                 pack.reset_for_schema(
@@ -515,9 +529,19 @@ impl DriverCore<'_> {
                 );
                 self.scratch.pack_active = true;
             }
-            // Contract P (layout/program.rs): the pack outlives the page, so its views are copied.
-            src.compact_into(pack, true)?;
-            if pack.row_count >= cap {
+            let rows_before = pack.row_count;
+            src.compact_into(pack, false)?;
+            let long_view = pack
+                .columns
+                .iter()
+                .any(|c| c.has_long_view_from(rows_before));
+            let full = pack.row_count >= cap;
+            if long_view {
+                // A view into a chunk arena dies with the next chunk, so the pack goes on now;
+                // one into the input lives until the host releases it (`hand_on_pack`).
+                self.scratch.pack_input_views = !arenas_hold_bytes;
+            }
+            if full || (long_view && arenas_hold_bytes) {
                 self.flush_packed_blocking_chunk(prog)?;
             }
             return Ok(None);

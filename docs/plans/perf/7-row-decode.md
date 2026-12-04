@@ -104,10 +104,8 @@ every byte of every name even when no wanted name could match); memcmp per wante
 
 Item 3, values stay in the page. DFV1 text and bytes use `StringView::from_borrowed`, as codec.rs
 already does. Contract P, one for row pages and lent batches (input.rs:130-132): a view built from
-a `RowEntry` points into bytes the host lent for the current `resume`; no view into a lent page is
-read after that `resume` returns. Holders that outlive the call copy first: pending rows after a
-step (today `chunk_to_rows`, phase 2 the kept-row store), the cross-chunk pack
-(`compact_into(.., true)`, stages.rs:494), blocking sinks (kept-row store), `IndexScan` keys
+a `RowEntry` points into bytes the host lent for the current `resume`; no view into a lent page is read after sagax returns `NeedPage` or `Done` for it (D:29). Holders that outlive the call copy first: pending rows after a
+step (today `chunk_to_rows`, phase 2 the kept-row store), blocking sinks (kept-row store), `IndexScan` keys
 (owned). `scratch.chunk` is reset before each decode. A copy is still needed only for fallback
 values the host built (`FallbackRow::set_*_copied`). The fast path takes definite-length CBOR only
 (indefinite length is a `Kind` miss) and CBOR has no escapes, so no value needs a transform copy.
@@ -280,7 +278,7 @@ TLA+: `proofs/tla/RowViewLifetime.tla` with `.cfg` and `_red.cfg` (step 5). Stat
 epoch, views per holder (scratch chunk, pack chunk, pending rows, kept store, sink call), actions
 `Lend`, `Decode`, `Step` (mid-page yield or need), `Pack`, `Keep`, `Return`, `Resume`.
 Invariant `NoStaleView`: no holder read after `Return` holds a view of a returned epoch. The red
-config packs across pages without copying and must fail. Worth it because the hazard is an
+config keeps a pack view into a page across `NeedPage` and must fail. Worth it because the hazard is an
 interleaving across calls that no single-call test reaches. The walk and the fallback need no
 model: they run inside one call with no interleaving.
 

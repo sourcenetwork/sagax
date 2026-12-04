@@ -588,6 +588,18 @@ impl ColumnVector {
         Ok(())
     }
 
+    /// Whether a string or bytes view among rows `start..` has its value outside the view (longer
+    /// than 12 bytes), so the view points at bytes that live elsewhere. Other column types hold
+    /// no view.
+    pub fn has_long_view_from(&self, start: usize) -> bool {
+        match &self.data {
+            ColumnData::String(v) | ColumnData::Bytes(v) => v
+                .get(start..)
+                .is_some_and(|tail| tail.iter().any(|view| !view.is_inline())),
+            _ => false,
+        }
+    }
+
     /// Append a contiguous physical row range `start..end` from `src` into `self`.
     pub fn append_range(
         &mut self,

@@ -320,7 +320,23 @@ impl DriverCore<'_> {
         Ok(None)
     }
 
+    /// One call of the run: the steps below, then the pack is handed on when the step releases
+    /// the input one of its views points into.
     fn resume(
+        &mut self,
+        prog: &BytecodeProgram,
+        input: Option<ResumeInput<'_>>,
+        budget_rows: usize,
+        sink: &mut dyn RowSink,
+    ) -> Result<Step> {
+        let step = self.resume_steps(prog, input, budget_rows, sink)?;
+        if matches!(step, Step::NeedPage(_) | Step::NeedKeys(_) | Step::Done) {
+            self.hand_on_pack(prog)?;
+        }
+        Ok(step)
+    }
+
+    fn resume_steps(
         &mut self,
         prog: &BytecodeProgram,
         mut input: Option<ResumeInput<'_>>,

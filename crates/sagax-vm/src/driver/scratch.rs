@@ -28,6 +28,9 @@ pub struct DriverScratch<'p> {
     pub(super) pools: ChunkPools,
     pub(super) stage_schema: Vec<Vec<Arc<[DataType]>>>,
     pub(super) pack_active: bool,
+    /// The pack holds a long view that points into the input the host holds (see
+    /// `hand_on_pack`).
+    pub(super) pack_input_views: bool,
     /// Lent-batch binding targets: the row path decodes straight into the source chunk and no
     /// longer uses them.
     pub(super) batch_pred_chunk: DataChunk,
@@ -93,6 +96,7 @@ impl Default for DriverScratch<'_> {
             pools: ChunkPools::default(),
             stage_schema: Vec::new(),
             pack_active: false,
+            pack_input_views: false,
             batch_pred_chunk: DataChunk::empty(),
             batch_out_chunk: DataChunk::empty(),
             state: PipelineState::new(0, ExecutionKnobs::default(), NativeHooks::default()),
@@ -169,6 +173,7 @@ impl<'p> DriverScratch<'p> {
             pools: _,
             stage_schema: _,
             pack_active: _,
+            pack_input_views: _,
             batch_pred_chunk: _,
             batch_out_chunk: _,
             state: _,
@@ -262,6 +267,7 @@ impl<'p> DriverScratch<'p> {
         self.param_tables.clear();
         self.filter_scratch.clear();
         self.pack_active = false;
+        self.pack_input_views = false;
         self.scan_range_built = false;
         self.pools.reset_packs();
         // A program decodes with the layouts of this run and the columns of this program's scans:

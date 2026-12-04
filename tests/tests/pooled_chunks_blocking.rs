@@ -170,14 +170,28 @@ fn encode(collection: CollectionId, second: DataType, rows: &Rows) -> Vec<Vec<u8
 }
 
 fn run(spec: &PlanSpec, params: &[ParamValue<'_>], feeds: &[(CollectionId, Feed<'_>)]) -> Rows {
+    run_with(spec, params, feeds, 256, false)
+}
+
+/// `run` with a work budget of `budget` rows per call and, when `poison` is set, a host that
+/// overwrites the bytes of its page as soon as the run asks for the next one: a view the run
+/// still held into the released page would read garbage.
+fn run_with(
+    spec: &PlanSpec,
+    params: &[ParamValue<'_>],
+    feeds: &[(CollectionId, Feed<'_>)],
+    budget: usize,
+    poison: bool,
+) -> Rows {
     let eng = engine();
     let mut ws = eng.workspace();
     let bytes = common::encode_spec(spec);
     let prep = eng.prepare(&mut ws, &bytes).unwrap();
     let mut run = prep.start_in_workspace(&mut ws, params).unwrap();
     let mut sink = MemoryRowSink::default();
-    let mut step = run.resume(None, 256, &mut sink).unwrap();
+    let mut step = run.resume(None, budget, &mut sink).unwrap();
     // The page the host holds: passed again on every call until the next request.
+    let mut held: Vec<Vec<u8>> = Vec::new();
     let mut entries: Vec<RowEntry<'_>> = Vec::new();
     let mut page_id: Option<u64> = None;
     loop {
@@ -187,15 +201,20 @@ fn run(spec: &PlanSpec, params: &[ParamValue<'_>], feeds: &[(CollectionId, Feed<
                 let feed = &feeds.iter().find(|(c, _)| *c == cid).expect("feed").1;
                 let at = req.cursor as usize * PAGE;
                 page_id = None;
+                entries = Vec::new();
+                if poison {
+                    held.iter_mut().for_each(|raw| raw.fill(0xA5));
+                }
                 match feed {
                     Feed::Pages(docs) => {
                         let end = (at + PAGE).min(docs.len());
-                        entries = docs[at.min(end)..end]
+                        held = docs[at.min(end)..end].to_vec();
+                        entries = held
                             .iter()
                             .enumerate()
                             .map(|(i, raw)| RowEntry {
                                 key: &[],
-                                value: raw,
+                                value: raw.as_slice(),
                                 doc_id: None,
                                 deleted: false,
                                 version: (at + i) as u64 + 1,
@@ -206,7 +225,7 @@ fn run(spec: &PlanSpec, params: &[ParamValue<'_>], feeds: &[(CollectionId, Feed<
                             page_id: req.cursor + 1,
                             entries: &entries,
                         };
-                        run.resume(Some(ResumeInput::Page(page)), 256, &mut sink)
+                        run.resume(Some(ResumeInput::Page(page)), budget, &mut sink)
                     }
                     Feed::Decoded(rows) => {
                         let end = (at + PAGE).min(rows.len());
@@ -214,7 +233,7 @@ fn run(spec: &PlanSpec, params: &[ParamValue<'_>], feeds: &[(CollectionId, Feed<
                             rows: rows[at.min(end)..end].to_vec(),
                             eof: end == rows.len(),
                         };
-                        run.resume(Some(input), 256, &mut sink)
+                        run.resume(Some(input), budget, &mut sink)
                     }
                 }
                 .unwrap()
@@ -227,7 +246,7 @@ fn run(spec: &PlanSpec, params: &[ParamValue<'_>], feeds: &[(CollectionId, Feed<
                             entries: &entries,
                         })
                     }),
-                    256,
+                    budget,
                     &mut sink,
                 )
                 .unwrap(),
@@ -424,4 +443,44 @@ fn forwarding_project_over_a_lent_batch_of_many_chunks() {
     let mut ws = eng.workspace();
     let got = common::drive_col_batch_simple(&eng, &mut ws, &spec, &cols, n, &p);
     assert_eq!(got, expected);
+}
+
+/// A pack that holds long views into a row page is handed on before the run asks for the next
+/// page, so a host that overwrites the released page changes nothing, at any work budget (a
+/// budget of 7 yields inside every page, and the held page is passed again each time).
+#[test]
+fn a_pack_of_long_views_is_handed_on_before_the_page_is_released() {
+    let data = string_rows(2000);
+    let docs = encode(STRINGS, DataType::String, &data);
+    let projected = PlanNode::Project {
+        input: Box::new(below(scan(STRINGS), 0)),
+        exprs: vec![col(1), col(0)],
+    };
+    for root in [sort(projected.clone(), &[0]), top_k(projected, &[0])] {
+        let spec = spec(root);
+        let p = params(100);
+        let expected = reference(&spec, &p, &[(STRINGS, &data)]);
+        for budget in [256, 7, 1] {
+            let feeds = [(STRINGS, Feed::Pages(docs.clone()))];
+            assert_eq!(run_with(&spec, &p, &feeds, budget, true), expected);
+        }
+    }
+}
+
+/// Long values computed into a chunk arena (decoded rows are interned there) die with the next
+/// chunk, so the pack holding them goes on at once; the result is the reference's.
+#[test]
+fn a_pack_of_arena_backed_long_views_is_handed_on_with_its_chunk() {
+    let data = string_rows(2000);
+    let projected = PlanNode::Project {
+        input: Box::new(below(scan(STRINGS), 0)),
+        exprs: vec![col(1), col(0)],
+    };
+    for root in [sort(projected.clone(), &[0]), top_k(projected, &[0])] {
+        let spec = spec(root);
+        let p = params(100);
+        let expected = reference(&spec, &p, &[(STRINGS, &data)]);
+        let feeds = [(STRINGS, Feed::Decoded(&data))];
+        assert_eq!(run_with(&spec, &p, &feeds, 256, true), expected);
+    }
 }

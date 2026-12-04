@@ -19,7 +19,10 @@ use sagax_jit::{HelperTable, JitCompiler, KernelClass, LoadMode};
 use sagax_plan::{PlanBuilder, PlanKey, PlanSpec, TypeChecker, decode_plan};
 use sagax_simd::SimdTable;
 use sagax_vm::state::{ExecutionKnobs, NativeHooks};
-use sagax_vm::{BytecodeProgram, DriverEnv, DriverScratch, PipelineDriver, PlanLowerer};
+use sagax_vm::{
+    BytecodeProgram, DEFAULT_WORKSPACE_RETAINED_BYTES, DriverEnv, DriverScratch, PipelineDriver,
+    PlanLowerer,
+};
 
 use crate::run::{QueryRun, RunRecord, ShadowRecorder};
 use crate::settled::SetOnce;
@@ -729,9 +732,10 @@ pub(crate) fn begin_run<'p>(
     engine: &'p EngineInner,
     record: RunRecord<'p>,
     params: &'p [ParamValue<'p>],
-    scratch: Box<DriverScratch<'static>>,
+    mut scratch: Box<DriverScratch<'static>>,
     shadow_seq: &Cell<u64>,
 ) -> Result<QueryRun<'p>> {
+    scratch.set_retained_bytes(engine.workspace_retained_bytes);
     let (native_hooks, generation) = load_native_hooks(engine, record.get());
 
     let mut shadow_rec = None;

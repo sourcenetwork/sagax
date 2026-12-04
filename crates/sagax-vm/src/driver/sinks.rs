@@ -77,7 +77,7 @@ impl DriverCore<'_> {
         match pipe_sink {
             PipelineSink::Emit { .. } => Ok(()),
             PipelineSink::Sort { buf_id, keys, .. } => {
-                                let mut key_cols = Vec::with_capacity(keys.len());
+                let mut key_cols = Vec::with_capacity(keys.len());
                 for k in keys {
                     key_cols.push(borrow_or_eval_col(
                         &k.expr,
@@ -121,7 +121,7 @@ impl DriverCore<'_> {
                 Ok(())
             }
             PipelineSink::TopK { keys, .. } => {
-                                // A lone key is held on its own so the ranked path builds no per-chunk list.
+                // A lone key is held on its own so the ranked path builds no per-chunk list.
                 let single = match keys.as_slice() {
                     [k] => Some(borrow_or_eval_col(
                         &k.expr,
@@ -245,7 +245,7 @@ impl DriverCore<'_> {
                 keep_group_members,
                 ..
             } => {
-                                let mut gcols = Vec::with_capacity(group_by.len());
+                let mut gcols = Vec::with_capacity(group_by.len());
                 for g in group_by {
                     gcols.push(borrow_or_eval_col(
                         g,
@@ -359,7 +359,7 @@ impl DriverCore<'_> {
                 Ok(())
             }
             PipelineSink::HashJoinBuild { right_keys, .. } => {
-                                let mut kcols = Vec::with_capacity(right_keys.len());
+                let mut kcols = Vec::with_capacity(right_keys.len());
                 for rk in right_keys {
                     kcols.push(eval_expr_chunk_with_tables(
                         rk,
@@ -391,7 +391,7 @@ impl DriverCore<'_> {
                 child_sort,
                 ..
             } => {
-                                let kcol = eval_expr_chunk_with_tables(
+                let kcol = eval_expr_chunk_with_tables(
                     child_key,
                     chunk,
                     self.scratch.param_cache.args(self.params),
@@ -444,7 +444,7 @@ impl DriverCore<'_> {
                 buf_id,
                 parent_key,
             } => {
-                                let pcol = eval_expr_chunk_with_tables(
+                let pcol = eval_expr_chunk_with_tables(
                     parent_key,
                     chunk,
                     self.scratch.param_cache.args(self.params),
@@ -526,8 +526,6 @@ pub(super) struct JoinScratch {
     pair_passed: Vec<bool>,
     comb_schema: Vec<DataType>,
     all_comb: Vec<Vec<ScalarValue>>,
-    /// Candidate rows of a probe with an ON filter, refilled per probe chunk.
-    on_chunk: DataChunk,
     /// The rows the last probe produced; the caller takes them and puts the vector back.
     pub(super) out_rows: Vec<Vec<ScalarValue>>,
 }
@@ -548,6 +546,7 @@ pub(super) fn eval_hash_join_over_table(
     tables: &mut PreparedParamTables,
     js: &mut JoinScratch,
     arena: &mut ChunkArena,
+    on_chunk: &mut DataChunk,
 ) -> Result<(usize, usize)> {
     let JoinScratch {
         cand_pairs,
@@ -555,7 +554,6 @@ pub(super) fn eval_hash_join_over_table(
         pair_passed,
         comb_schema,
         all_comb,
-        on_chunk,
         out_rows,
     } = js;
     cand_pairs.clear();
@@ -583,9 +581,8 @@ pub(super) fn eval_hash_join_over_table(
         all_comb.clear();
         all_comb.extend(cand_pairs.iter().map(|(_, _, c)| c.clone()));
         fill_chunk_from_rows_in(on_chunk, all_comb, comb_schema, arena)?;
-        let fv = eval_expr_chunk_with_tables(
-            on, on_chunk, params, dialect, simd, arena, false, tables,
-        )?;
+        let fv =
+            eval_expr_chunk_with_tables(on, on_chunk, params, dialect, simd, arena, false, tables)?;
         for (i, slot) in pair_passed.iter_mut().enumerate() {
             *slot = matches!(unsafe { fv.get_scalar(i) }, ScalarValue::Bool(true));
         }
@@ -942,6 +939,7 @@ mod tests {
         cache.reset(0);
         let mut js = JoinScratch::default();
         let mut arena = ChunkArena::default();
+        let mut on_chunk = DataChunk::empty();
         let mut caps = Vec::new();
         for _ in 0..40 {
             eval_hash_join_over_table(
@@ -957,6 +955,7 @@ mod tests {
                 &mut tables,
                 &mut js,
                 &mut arena,
+                &mut on_chunk,
             )?;
             caps.push(arena.capacity_bytes());
         }

@@ -146,7 +146,7 @@ fn warm_run_cost(rows: usize, computed: bool, retained: Option<usize>) -> (usize
     let one_run = |ws: &mut sagax::Workspace| {
         let pb = ws.plan_builder(&[]).unwrap();
         let _ = pb.finish_node(&root).unwrap();
-        let mut prepared = engine.prepare_workspace(ws).unwrap();
+        let prepared = engine.prepare_workspace(ws).unwrap();
         let mut sink = CountSink(0);
         let mut run = prepared
             .start_in_workspace(ws, &[] as &[ParamValue<'_>])

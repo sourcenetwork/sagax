@@ -99,6 +99,13 @@ pub struct DriverScratch<'p> {
     pub(super) spilled_join_open: Option<SpilledPartition<'p>>,
 }
 
+impl DriverScratch<'_> {
+    /// Set how many idle pooled bytes this scratch keeps, charged, between runs.
+    pub fn set_retained_bytes(&mut self, bytes: usize) {
+        self.retained_bytes = bytes;
+    }
+}
+
 impl Default for DriverScratch<'_> {
     fn default() -> Self {
         Self {
@@ -183,7 +190,9 @@ impl<'p> DriverScratch<'p> {
         self.release_lent();
         let Self {
             mem: _,
+            retained_bytes: _,
             chunk: _,
+            join_on_chunk: _,
             pools: _,
             stage_schema: _,
             pack_active: _,
@@ -240,7 +249,7 @@ impl<'p> DriverScratch<'p> {
     /// End a run: clear its state and retype the box as idle.
     pub(super) fn into_idle(mut self: Box<Self>) -> Box<DriverScratch<'static>> {
         self.clear_run();
-        self.mem.end_run(WORKSPACE_RETAINED_BYTES);
+        self.mem.end_run(self.retained_bytes);
         // SAFETY: only the lifetime parameter changes, so the layout is identical; every field typed
         // by `'p` was just cleared, so nothing in the box refers to data of `'p`. The exhaustive destructure
         // in `clear_run` is what keeps the list of run fields complete.

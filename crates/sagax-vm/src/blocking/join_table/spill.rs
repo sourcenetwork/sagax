@@ -23,8 +23,6 @@ use super::eq::{KeyCols, hash_chunk};
 use super::finish::Finish;
 use super::{JoinTable, Phase, corrupt, too_wide};
 
-/// Bytes the final merge reserves for its one output chunk.
-const OUT_CHUNK_BYTES: usize = 64 * 1024;
 /// Bytes of the table's fixed scratch vectors (hash, selection, addresses, pairs): about 64 a row.
 const SCRATCH_BYTES: usize = DEFAULT_CHUNK_CAP * 64;
 /// Bytes of the blocks of one matched-bit stream.
@@ -36,24 +34,30 @@ pub(super) struct Sizes {
     /// Partitions: the largest power of two, at most 256 and at least 2, whose merge readers (a
     /// run and a probe stream each, two pages each) take at most a quarter of the budget.
     pub(super) p: usize,
-    /// What the passes and the final merge keep beside a segment: the readers' pages, the output
-    /// chunk, the fixed scratch and the bit streams.
+    /// Rows a page of a partition, run or unmatched stream holds: a small budget gets small pages.
+    pub(super) rows: usize,
+    /// What the passes and the final merge keep beside a segment: the readers' pages, the
+    /// fixed scratch, the bit streams and a margin for vectors that grow in steps.
     pub(super) reserve: usize,
     /// Runs one merge reads at once: a page each, a quarter of the budget's pages, at least 2.
     pub(super) fan: usize,
 }
 
-/// The cut of a spilled join for a budget in bytes and the size in bytes of a pooled page of its
-/// streams (a page of 1,024 rows is far above a sixty-fourth of a small budget).
-pub(super) fn sizes(budget: usize, page: usize) -> Sizes {
-    let unit = (budget / 64).clamp(PAGE_MIN, PAGE_MAX).max(page);
+/// The cut of a spilled join for a budget in bytes and the bytes a row takes in a stream page: a
+/// stream page holds a few thousand rows at most, so a small budget still has many pages.
+pub(super) fn sizes(budget: usize, row_bytes: usize) -> Sizes {
+    let rows = (budget / 4096).clamp(64, DEFAULT_CHUNK_CAP);
+    let unit = (budget / 64)
+        .clamp(PAGE_MIN, PAGE_MAX)
+        .max(page_size_for(rows * row_bytes));
     let mut p = 2;
     while p < 256 && (8usize * p + 4).saturating_mul(unit).saturating_mul(4) <= budget {
         p *= 2;
     }
     Sizes {
         p,
-        reserve: (4 * p + 4) * unit + OUT_CHUNK_BYTES + SCRATCH_BYTES + p * BITS_BYTES,
+        rows,
+        reserve: (4 * p + 4) * unit + SCRATCH_BYTES + p * BITS_BYTES + budget / 32,
         fan: (budget / unit / 4).max(2),
     }
 }
@@ -175,11 +179,11 @@ pub(super) struct PartStore {
 }
 
 impl PartStore {
-    pub(super) fn new(schema: &[DataType]) -> Result<Self> {
+    pub(super) fn new(schema: &[DataType], rows_per_page: usize) -> Result<Self> {
         let store = KeptStore::new(
             schema,
             KeptConfig {
-                rows_per_page: DEFAULT_CHUNK_CAP as u16,
+                rows_per_page: rows_per_page.min(DEFAULT_CHUNK_CAP) as u16,
                 // The table spills each page itself when the next one opens.
                 budget: usize::MAX / 2,
                 key_bound: 0,
@@ -454,11 +458,12 @@ impl JoinTable {
         spill: &dyn SpillStore,
     ) -> Result<()> {
         // A stream page holds two more Int64 cells a row than a build page: the hash column's twin.
-        let page = match self.store.page_bytes(0) {
-            Ok(b) => page_size_for(b.len() + 8 * self.store.rows_per_page()),
+        let rpp = self.store.rows_per_page().max(1);
+        let row_bytes = match self.store.page_bytes(0) {
+            Ok(b) => (b.len() + 8 * rpp).div_ceil(rpp),
             Err(_) => 0,
         };
-        let sz = sizes(self.budget, page);
+        let sz = sizes(self.budget, row_bytes);
         let mut schema: Vec<DataType> = Vec::with_capacity(self.width + 2);
         for i in 0..=self.width {
             schema.push(self.store.col_type(i).ok_or_else(corrupt)?.clone());
@@ -466,7 +471,7 @@ impl JoinTable {
         schema.push(DataType::Int64);
         let mut parts = Vec::with_capacity(sz.p);
         for _ in 0..sz.p {
-            parts.push(PartStore::new(&schema)?);
+            parts.push(PartStore::new(&schema, sz.rows)?);
         }
         let mut sp = Box::new(Spill {
             sz,
@@ -648,7 +653,9 @@ impl JoinTable {
         }
         let p = sp.sz.p;
         if sp.probe.is_none() {
-            sp.probe = Some(ProbeSide::new(chunk, keys, left_cols, self.kind, p)?);
+            sp.probe = Some(ProbeSide::new(
+                chunk, keys, left_cols, self.kind, p, sp.sz.rows,
+            )?);
         }
         let Some(ps) = sp.probe.as_mut() else {
             return Err(corrupt());
@@ -778,6 +785,7 @@ impl ProbeSide {
         left_cols: &[usize],
         kind: JoinKind,
         p: usize,
+        rows: usize,
     ) -> Result<Self> {
         let mut pcols = left_cols.to_vec();
         let mut key_pos = Vec::with_capacity(keys.len());
@@ -810,7 +818,7 @@ impl ProbeSide {
         types.push(DataType::Int64);
         let mut parts = Vec::with_capacity(p + 1);
         for _ in 0..=p {
-            parts.push(PartStore::new(&types)?);
+            parts.push(PartStore::new(&types, rows)?);
         }
         let decides = matches!(
             kind,

@@ -329,7 +329,7 @@ fn heavy_duplicates_and_null_keys_keep_build_order_within_a_key() {
 #[test]
 fn string_columns_survive_the_spill_and_the_merges() {
     let mut rng = Rng(7);
-    let right = random_rows(&mut rng, 14_000, 7_000, false);
+    let right = random_rows(&mut rng, 40_000, 20_000, false);
     let left = random_rows(&mut rng, 300, 7_000, false);
     let l = Side {
         schema: &INT_STR_INT,
@@ -342,7 +342,7 @@ fn string_columns_survive_the_spill_and_the_merges() {
         keys: &[0],
     };
     for kind in KINDS {
-        check_kind(&l, &r, kind, None, 2 * GRANT, 50_000);
+        check_kind(&l, &r, kind, None, GRANT, 50_000);
     }
 }
 

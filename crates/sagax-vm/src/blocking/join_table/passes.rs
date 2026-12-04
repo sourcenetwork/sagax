@@ -137,7 +137,7 @@ impl JoinTable {
                     ps.bits.get_mut(pb).ok_or_else(corrupt)?.begin(mem, true)?;
                 }
                 if has_runs {
-                    let run = PartStore::new(&fin.rec_types)?;
+                    let run = PartStore::new(&fin.rec_types, sz.rows)?;
                     fin.runs.get_mut(pb).ok_or_else(corrupt)?.push(run);
                 }
                 fin.pass.open = true;

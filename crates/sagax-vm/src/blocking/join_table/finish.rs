@@ -453,7 +453,7 @@ impl JoinTable {
             fin.um_cols = (0..fin.um_types.len()).collect();
             fin.uchunk = DataChunk::with_schema(&fin.um_types, DEFAULT_CHUNK_CAP);
             for _ in 0..=sz.p {
-                fin.unmatched.push(PartStore::new(&fin.um_types)?);
+                fin.unmatched.push(PartStore::new(&fin.um_types, sz.rows)?);
             }
         }
         fin.stage = Stage::NextSeg;
@@ -547,13 +547,15 @@ impl JoinTable {
                 .collect();
             fin.job = Some(Job {
                 rds,
-                out: Some(PartStore::new(&fin.rec_types)?),
+                out: Some(PartStore::new(&fin.rec_types, sp.sz.rows)?),
                 b,
             });
         }
         let Some(job) = fin.job.as_mut() else {
             return Err(corrupt());
         };
+        // The previous call's rows are appended, so the pages they came from can go.
+        job.close_old(mem, spill)?;
         let w = fin.rec_types.len();
         let rec = &mut fin.rec;
         rec.reset_for_schema(&fin.rec_types, DEFAULT_CHUNK_CAP);

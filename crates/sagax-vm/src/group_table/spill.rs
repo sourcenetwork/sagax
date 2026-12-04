@@ -191,6 +191,7 @@ pub(super) fn intersect(list: &[u16], sub: &[u16], out: &mut ChargedVec<u16>) ->
 impl SpillTable {
     /// A table grouping the chunk columns `key_cols` (of `key_types`) with `aggs`, over chunks of
     /// `types`, that holds at most about `budget` bytes in memory.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         key_types: &[DataType],
         key_cols: &[usize],
@@ -277,28 +278,10 @@ impl SpillTable {
         self.g0.as_mut().ok_or_else(|| bad("a first table that was moved"))
     }
 
-    /// Groups created so far (before the settle).
-    #[cfg(test)]
-    pub(crate) fn groups(&self) -> u64 {
-        self.g0.iter().map(GroupTable::groups).sum::<u64>()
-            + self
-                .parts
-                .iter()
-                .filter_map(|p| p.table.as_ref())
-                .map(GroupTable::groups)
-                .sum::<u64>()
-    }
-
     /// Whether the table spilled.
     #[cfg(test)]
     pub(crate) fn spilled(&self) -> bool {
         self.spilled
-    }
-
-    /// Partitions the table routes to.
-    #[cfg(test)]
-    pub(crate) fn partitions(&self) -> usize {
-        self.env.parts
     }
 
     /// Bytes of pages, directories and streams in memory.
@@ -564,8 +547,11 @@ impl SpillTable {
             let mut fl: [Option<&[u16]>; MAX_AGGS] = [None; MAX_AGGS];
             for (k, f) in filters.iter().enumerate() {
                 if let Some(list) = f {
-                    let slot = fsub.get_mut(k).ok_or_else(over)?;
-                    intersect(list, sub.as_slice(), slot)?;
+                    intersect(list, sub.as_slice(), fsub.get_mut(k).ok_or_else(over)?)?;
+                }
+            }
+            for ((k, f), slot) in filters.iter().enumerate().zip(fsub.iter()) {
+                if f.is_some() {
                     *fl.get_mut(k).ok_or_else(over)? = Some(slot.as_slice());
                 }
             }
@@ -697,7 +683,7 @@ impl GroupTable {
         let mut dir = Directory::new(mem)?;
         for page in 0..self.store.page_count() {
             let head = self.store.region(page, self.head_col)?;
-            for (slot, w) in head.chunks_exact(super::HEAD_WIDTH).enumerate() {
+            for (slot, w) in head.as_chunks::<{ super::HEAD_WIDTH }>().0.iter().enumerate() {
                 let hash = w
                     .get(..8)
                     .and_then(|b| <[u8; 8]>::try_from(b).ok())

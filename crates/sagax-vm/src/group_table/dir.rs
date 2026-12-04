@@ -166,12 +166,14 @@ impl Directory {
         Ok(self.find(hash, &mut |_| Ok(true))?.is_some())
     }
 
+    /// Slots of the directory that takes inserts' lookups first (the larger one while growing).
     /// Slots in use.
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.live
     }
 
-    /// Slots of the directory that takes inserts' lookups first (the larger one while growing).
+    #[cfg(test)]
     pub(super) fn capacity(&self) -> usize {
         if self.next_cap == 0 {
             self.cur.len()
@@ -181,6 +183,7 @@ impl Directory {
     }
 
     /// Slots cleared or moved so far, over the life of the directory.
+    #[cfg(test)]
     pub(super) fn touched(&self) -> u64 {
         self.touched
     }

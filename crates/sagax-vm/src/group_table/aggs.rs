@@ -404,7 +404,7 @@ unsafe fn extremes_in_pages(
             }
             continue;
         }
-        let ColumnData::String(v) | ColumnData::Bytes(v) = &c.data else {
+        let (ColumnData::String(v) | ColumnData::Bytes(v)) = &c.data else {
             return Err(wrong_input());
         };
         let view = v.get(row).ok_or_else(short)?;

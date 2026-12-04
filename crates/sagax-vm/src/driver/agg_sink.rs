@@ -90,7 +90,7 @@ impl SpillStore for Counted<'_> {
 }
 
 /// The aggregate sink's state: the group table and what feeds it.
-pub(super) struct GroupSink {
+pub(crate) struct GroupSink {
     table: SpillTable,
     key_srcs: Box<[ColSrc]>,
     agg_srcs: Box<[AggSrc]>,

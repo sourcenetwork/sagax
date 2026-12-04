@@ -61,11 +61,6 @@ impl RowStream {
         self.unapplied
     }
 
-    /// Rows pushed.
-    pub(super) fn rows(&self) -> u64 {
-        self.rows
-    }
-
     /// Bytes of the stream's pages in memory.
     pub(super) fn held(&self) -> usize {
         self.store.held()
@@ -135,16 +130,6 @@ impl RowStream {
         Ok(())
     }
 
-    /// Spill every resident page, the newest too.
-    pub(super) fn spill_all(&mut self, mem: &mut RunMemory, spill: &dyn SpillStore) -> Result<()> {
-        for p in 0..self.store.page_count() {
-            if self.store.is_resident(p) {
-                self.store.spill_page(p, mem, spill)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Pages the stream has (some released).
     pub(super) fn pages(&self) -> usize {
         self.store.page_count()
@@ -179,7 +164,7 @@ impl RowStream {
         out.row_count = n;
         out.selection.reset_flat(n);
         let meta = self.store.region(page, self.meta_col)?;
-        for (i, w) in meta.chunks_exact(META).enumerate() {
+        for (i, w) in meta.as_chunks::<META>().0.iter().enumerate() {
             let word = |o: usize| {
                 w.get(o..o + 8)
                     .and_then(|b| <[u8; 8]>::try_from(b).ok())

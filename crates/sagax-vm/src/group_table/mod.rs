@@ -464,12 +464,6 @@ impl GroupTable {
         self.groups
     }
 
-    /// Slots of the directory.
-    #[cfg(test)]
-    pub(crate) fn directory_capacity(&self) -> usize {
-        self.dir.capacity()
-    }
-
     /// Slots the directory cleared or moved so far.
     #[cfg(test)]
     pub(crate) fn slots_touched(&self) -> u64 {
@@ -489,6 +483,7 @@ impl GroupTable {
     /// # Safety
     /// Every long string or bytes view in the chunk's key and aggregate columns must have live
     /// backing memory, and every valid value of a String key column must be UTF-8.
+    #[cfg(test)]
     pub(crate) unsafe fn update(
         &mut self,
         chunk: &mut DataChunk,

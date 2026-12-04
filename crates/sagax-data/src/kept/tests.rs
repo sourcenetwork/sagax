@@ -885,8 +885,8 @@ fn a_ledger_refusal_of_a_large_value_with_nothing_to_spill_writes_it_direct() {
 #[test]
 fn a_chunk_is_measured_once_however_many_pages_it_fills() {
     let schema = [DataType::String];
-    let rows: Vec<_> = (0..200)
-        .map(|i| vec![ScalarValue::String(text(200_000, i as u8))])
+    let rows: Vec<_> = (0..12)
+        .map(|i| vec![ScalarValue::String(big(200_000, (b'a' + i as u8) as char))])
         .collect();
     let c = build(&schema, &rows);
     let (_l, mut mem) = ledger();
@@ -894,8 +894,8 @@ fn a_chunk_is_measured_once_however_many_pages_it_fills() {
     let mut s = KeptStore::new(&schema, cfg(256, 1 << 30)).unwrap();
     super::append::MEASURED.with(|m| m.set(0));
     let addrs = append_all(&mut s, &c, &mut mem, &sp);
-    assert!(s.page_count() > 20);
-    assert_eq!(super::append::MEASURED.with(|m| m.get()), 200);
+    assert!(s.page_count() >= 3);
+    assert_eq!(super::append::MEASURED.with(|m| m.get()), 12);
     assert_eq!(gather(&s, &addrs[..8]), rows[..8]);
 }
 

@@ -27,6 +27,8 @@ pub struct PageBuf {
     words: Vec<u64>,
     bytes: usize,
     pooled: bool,
+    /// Every byte has been written, so a slice over any range is sound; see [`PageBuf::zero`].
+    init: bool,
 }
 
 impl PageBuf {
@@ -38,6 +40,72 @@ impl PageBuf {
     /// Address of the first byte, for identity checks.
     pub fn as_ptr(&self) -> *const u8 {
         self.words.as_ptr().cast::<u8>()
+    }
+
+    /// Fill a buffer from `src` when `src` covers it up to the 7 bytes of rounding: the tail is
+    /// zeroed, so every byte is initialized afterwards. Any other length is an error.
+    pub fn fill_exact(&mut self, src: &[u8]) -> Result<()> {
+        if src.len() > self.bytes || self.bytes - src.len() >= 8 {
+            return Err(SagaxError::Execution(
+                "a value does not fit the memory page it was given".to_owned(),
+            ));
+        }
+        // SAFETY: `src.len() <= bytes <= capacity * 8`; the destination is the allocation reached
+        // through the Vec's own pointer, and `src` is a separate live slice.
+        unsafe {
+            let dst = self.words.as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+            std::ptr::write_bytes(dst.add(src.len()), 0, self.bytes - src.len());
+        }
+        self.init = true;
+        Ok(())
+    }
+
+    /// Zero every byte. A page is read or written as a slice only after this, so no slice ever
+    /// covers uninitialized memory.
+    pub fn zero(&mut self) {
+        // SAFETY: the destination is the whole allocation of `bytes <= capacity * 8` bytes, reached
+        // through the Vec's own allocation pointer, and nothing else borrows the page (`&mut self`).
+        unsafe { std::ptr::write_bytes(self.words.as_mut_ptr().cast::<u8>(), 0, self.bytes) };
+        self.init = true;
+    }
+
+    fn checked_range(&self, at: usize, len: usize) -> Result<()> {
+        if !self.init {
+            return Err(SagaxError::Execution(
+                "a memory page was used before it was cleared".to_owned(),
+            ));
+        }
+        at.checked_add(len)
+            .filter(|&e| e <= self.bytes)
+            .map(|_| ())
+            .ok_or_else(|| {
+                SagaxError::Execution(
+                    "a value does not fit the memory page it was given".to_owned(),
+                )
+            })
+    }
+
+    /// Borrow `len` bytes at `at` of a page cleared with [`PageBuf::zero`]; a range past the end
+    /// is an error. The slice covers only that range, so a later write elsewhere in the page does
+    /// not invalidate it.
+    pub fn region(&self, at: usize, len: usize) -> Result<&[u8]> {
+        self.checked_range(at, len)?;
+        // SAFETY: the range lies inside the allocation and every byte is initialized (`init`); a
+        // `&mut` over this range needs `&mut self`, which cannot coexist with this borrow.
+        Ok(unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>().add(at), len) })
+    }
+
+    /// Borrow `len` bytes at `at` of a cleared page for writing. Views handed out earlier by
+    /// [`PageBuf::write_at`] or [`PageBuf::region`] cover other ranges and stay valid as long as
+    /// the caller keeps this range off them.
+    pub fn region_mut(&mut self, at: usize, len: usize) -> Result<&mut [u8]> {
+        self.checked_range(at, len)?;
+        // SAFETY: as in `region`; the pointer comes from the Vec's allocation pointer and the
+        // slice spans only the checked range.
+        Ok(unsafe {
+            std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<u8>().add(at), len)
+        })
     }
 
     /// Copy `src` to byte offset `at` and return the address of the copy, which stays valid until
@@ -62,6 +130,16 @@ impl PageBuf {
 
 fn class_of(min_bytes: usize) -> usize {
     min_bytes.max(PAGE_MIN).next_power_of_two()
+}
+
+/// The size of the buffer [`PagePool::take_page`] returns for `min_bytes`: a power of two class,
+/// or `min_bytes` rounded up to 8 above [`PAGE_MAX`].
+pub(crate) fn page_size_for(min_bytes: usize) -> usize {
+    if min_bytes > PAGE_MAX {
+        min_bytes.saturating_add(7) & !7
+    } else {
+        class_of(min_bytes)
+    }
 }
 
 fn out_of_balance() -> SagaxError {
@@ -158,6 +236,7 @@ impl PagePool {
             words,
             bytes,
             pooled,
+            init: false,
         })
     }
 
@@ -282,6 +361,49 @@ impl<T> ChargedVec<T> {
     /// The elements.
     pub fn as_slice(&self) -> &[T] {
         &self.v
+    }
+
+    /// The elements, mutable.
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.v
+    }
+
+    /// Number of elements.
+    pub fn len(&self) -> usize {
+        self.v.len()
+    }
+
+    /// Whether there are no elements.
+    pub fn is_empty(&self) -> bool {
+        self.v.is_empty()
+    }
+
+    /// Drop every element, keeping the charged capacity.
+    pub fn clear(&mut self) {
+        self.v.clear();
+    }
+
+    /// Whether one more element fits the charged capacity.
+    pub fn has_room(&self) -> bool {
+        self.v.len() < self.v.capacity()
+    }
+
+    /// Remove and return the last element.
+    pub fn pop(&mut self) -> Option<T> {
+        self.v.pop()
+    }
+
+    /// Set the length to `len` within the charged capacity, filling with `x`; `false` and no
+    /// change when `len` exceeds it.
+    pub fn resize_within(&mut self, len: usize, x: T) -> bool
+    where
+        T: Clone,
+    {
+        if len > self.v.capacity() {
+            return false;
+        }
+        self.v.resize(len, x);
+        true
     }
 
     /// Append `x` if the charged capacity has room, else hand it back so the caller reserves

@@ -323,11 +323,17 @@ impl JoinTable {
             let src = chunk.columns.get(c).ok_or_else(corrupt)?;
             dst.append_selected(src, &self.pair_sel, None)?;
         }
-        self.store.gather(
-            self.pair_addr.as_slice(),
-            &self.right_cols,
-            &mut self.gather,
-        )?;
+        // SAFETY: the probe runs on a sealed table in memory (a spilled one goes through
+        // `probe_spilled`), so its store neither spills nor appends while the candidate and
+        // output chunks are read; the caller runs the output through the stages after the join
+        // before it calls the table again, and the table outlives them until the pipeline ends.
+        unsafe {
+            self.store.gather(
+                self.pair_addr.as_slice(),
+                &self.right_cols,
+                &mut self.gather,
+            )?;
+        }
         for (dst, src) in self
             .cand
             .columns

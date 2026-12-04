@@ -58,11 +58,17 @@ impl JoinTable {
             col.pad_nulls_to(cnt);
         }
         if cnt > 0 {
-            self.store.gather(
-                self.pair_addr.as_slice(),
-                &self.right_cols,
-                &mut self.gather,
-            )?;
+            // SAFETY: the table is sealed and in memory (checked above), so its store neither
+            // spills nor appends while `out` is read; the caller runs `out` through the stages
+            // after the join before it calls the table again, and the table is released only
+            // when the end of the pipeline has finished with every output chunk.
+            unsafe {
+                self.store.gather(
+                    self.pair_addr.as_slice(),
+                    &self.right_cols,
+                    &mut self.gather,
+                )?;
+            }
             for (dst, src) in out
                 .columns
                 .iter_mut()

@@ -105,6 +105,23 @@ pub trait Dialect: Send + Sync {
         self.compare(a.as_param(), b.as_param())
     }
 
+    /// Whether this dialect's [`Dialect::compare`] and [`Dialect::equals`] on values of `ty` are
+    /// the engine's own order.
+    ///
+    /// A dialect that overrides compare or equals for one of these types returns `false` for it,
+    /// and the engine then never replaces its compare by a primitive for that type.
+    fn engine_order(&self, ty: &DataType) -> bool {
+        matches!(
+            ty,
+            DataType::Bool
+                | DataType::Int64
+                | DataType::Float64
+                | DataType::Timestamp
+                | DataType::String
+                | DataType::Bytes
+        )
+    }
+
     /// Compare two values for equality according to strict or coercing dialect rules.
     fn equals(&self, a: &ScalarValue, b: &ScalarValue, coerce: bool) -> Option<bool> {
         if a.is_null() || b.is_null() {
@@ -634,4 +651,33 @@ fn standard_func_defs() -> Vec<FuncMeta> {
             strict_null: true,
         },
     ]
+}
+
+#[cfg(test)]
+mod engine_order_tests {
+    use super::*;
+
+    #[test]
+    fn default_engine_order_covers_the_primitive_types_only() {
+        let d = StandardDialect::new();
+        for ty in [
+            DataType::Bool,
+            DataType::Int64,
+            DataType::Float64,
+            DataType::Timestamp,
+            DataType::String,
+            DataType::Bytes,
+        ] {
+            assert!(d.engine_order(&ty), "{ty:?}");
+        }
+        for ty in [
+            DataType::Null,
+            DataType::Json,
+            DataType::List(Box::new(DataType::Int64)),
+            DataType::FixedVector(3),
+            DataType::Tuple(vec![DataType::Int64]),
+        ] {
+            assert!(!d.engine_order(&ty), "{ty:?}");
+        }
+    }
 }

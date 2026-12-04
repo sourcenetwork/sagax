@@ -51,7 +51,7 @@ pub enum ColumnData {
 
 /// Store a valid row: appended when `at` is `None`, else written at row `at` of a column already
 /// sized to its chunk width.
-#[inline]
+#[inline(always)]
 pub(crate) fn put_at<T>(
     vals: &mut Vec<T>,
     validity: &mut ValidityBitmap,
@@ -159,50 +159,7 @@ impl ColumnVector {
             self.push_null();
             return Ok(());
         }
-        if self.is_flat() {
-            return self.put_flat_scalar(None, val, arena);
-        }
-        match (&mut self.data, val) {
-            (ColumnData::Json(v), ScalarValue::Json(j)) => {
-                v.push(j.clone());
-                self.validity.push(true);
-            }
-            (ColumnData::List { offsets, child, .. }, ScalarValue::List(items)) => {
-                for item in items {
-                    child.push_scalar(item, arena)?;
-                }
-                offsets.push(child.len() as u32);
-                self.validity.push(true);
-            }
-            (ColumnData::FixedVector { dim, data }, ScalarValue::FixedVector(vec)) => {
-                if vec.len() != *dim as usize {
-                    return Err(SagaxError::Execution(format!(
-                        "expected vector dim {dim}, got {}",
-                        vec.len()
-                    )));
-                }
-                data.extend_from_slice(vec);
-                self.validity.push(true);
-            }
-            (ColumnData::Tuple { fields, rows }, ScalarValue::List(items)) => {
-                if items.len() != fields.len() {
-                    return Err(SagaxError::Execution(format!(
-                        "expected tuple width {}, got {}",
-                        fields.len(),
-                        items.len()
-                    )));
-                }
-                rows.push(items.clone());
-                self.validity.push(true);
-            }
-            _ => {
-                return Err(SagaxError::Execution(format!(
-                    "type mismatch pushing a value into {:?}",
-                    self.data_type
-                )));
-            }
-        }
-        Ok(())
+        self.put_scalar(None, val, arena)
     }
 
     /// Append a null slot (pushing default placeholder payload to keep indices aligned).
@@ -308,12 +265,14 @@ impl ColumnVector {
         if val.is_null() {
             return Ok(());
         }
-        self.put_flat_scalar(at, val, arena)
+        self.put_scalar(at, val, arena)
     }
 
-    /// The one scalar-to-column coercion table for flat columns: append when `at` is `None`,
-    /// else write row `at`.
-    fn put_flat_scalar(
+    /// The one scalar-to-column coercion table. A flat column appends when `at` is `None`, else
+    /// writes row `at`; every other column appends. Inlined into both callers so the append path
+    /// carries no `at` test.
+    #[inline(always)]
+    fn put_scalar(
         &mut self,
         at: Option<usize>,
         val: &ScalarValue,
@@ -337,6 +296,42 @@ impl ColumnVector {
             }
             (ColumnData::Bytes(v), ScalarValue::Bytes(b)) => {
                 put_at(v, validity, at, StringView::from_arena(b, arena))
+            }
+            (ColumnData::Json(v), ScalarValue::Json(j)) => {
+                v.push(j.clone());
+                validity.push(true);
+                Ok(())
+            }
+            (ColumnData::List { offsets, child, .. }, ScalarValue::List(items)) => {
+                for item in items {
+                    child.push_scalar(item, arena)?;
+                }
+                offsets.push(child.len() as u32);
+                validity.push(true);
+                Ok(())
+            }
+            (ColumnData::FixedVector { dim, data }, ScalarValue::FixedVector(vec)) => {
+                if vec.len() != *dim as usize {
+                    return Err(SagaxError::Execution(format!(
+                        "expected vector dim {dim}, got {}",
+                        vec.len()
+                    )));
+                }
+                data.extend_from_slice(vec);
+                validity.push(true);
+                Ok(())
+            }
+            (ColumnData::Tuple { fields, rows }, ScalarValue::List(items)) => {
+                if items.len() != fields.len() {
+                    return Err(SagaxError::Execution(format!(
+                        "expected tuple width {}, got {}",
+                        fields.len(),
+                        items.len()
+                    )));
+                }
+                rows.push(items.clone());
+                validity.push(true);
+                Ok(())
             }
             _ => Err(SagaxError::Execution(format!(
                 "type mismatch pushing a value into {:?}",

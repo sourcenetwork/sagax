@@ -9,6 +9,7 @@
 mod codec;
 mod dfv1;
 mod fallback_row;
+mod gather;
 mod miss;
 mod program;
 #[cfg(feature = "reference-decoder")]
@@ -361,6 +362,7 @@ pub struct DecodeScratch {
     table: SlotTable,
     fallback_set: Vec<bool>,
     fallback_rows: u64,
+    gather: gather::Gather,
 }
 
 impl DecodeScratch {

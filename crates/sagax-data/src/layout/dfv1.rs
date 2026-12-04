@@ -10,9 +10,9 @@ use crate::vector::{ColumnData, ColumnVector};
 
 const MAGIC: &[u8; 4] = b"DFV\x01";
 const KIND_LWW: u8 = 0;
-const KIND_INT64: u8 = 1;
+pub(super) const KIND_INT64: u8 = 1;
 const KIND_FLOAT32: u8 = 2;
-const KIND_FLOAT64: u8 = 3;
+pub(super) const KIND_FLOAT64: u8 = 3;
 const KIND_CUSTOM: u8 = 6;
 
 #[inline]

@@ -4,8 +4,8 @@
 //! Invariants: the framing is matched once per chunk and each arm is its own row loop; the walk
 //! checks every frame to the end of the row (a row's validity never depends on which fields are
 //! wanted) while matching stops once every wanted field is found; a row reaches the fallback at
-//! most once per chunk, as a whole; flat columns are sized to the chunk and written at their row,
-//! the rest append in row order.
+//! most once per chunk, as a whole; flat columns are sized to the chunk and written at their row, the rest append in row
+//! order.
 
 use sagax_core::{Result, SagaxError};
 
@@ -13,12 +13,15 @@ use super::codec::{
     decode_field_payload, decode_field_value_raw, read_byte, read_field_range_from_stream,
     read_uvarint, truncate_vector,
 };
-use super::dfv1::{convert_dfv1_value, walk_dfv1};
+use super::dfv1::{KIND_FLOAT64, KIND_INT64, convert_dfv1_value, walk_dfv1};
+use super::gather::{Gather, load8};
 use super::miss::{DecodeMiss, Miss, check_row_len};
 use super::program::{Conv, DecodeProgram, Framing, RowState, SlotKey, SlotTable};
-use super::{DecodeScratch, DecodeTarget, FallbackDecoder, FallbackRow, LayoutDecoder};
+use super::{
+    DecodeScratch, DecodeTarget, FallbackDecoder, FallbackRow, FieldEncoding, LayoutDecoder,
+};
 use crate::input::RowEntry;
-use crate::vector::ColumnVector;
+use crate::vector::{ColumnData, ColumnVector};
 
 /// Which decode stage of a two-stage [`DecodeProgram`] to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,11 +34,11 @@ pub enum Stage {
 
 /// The rows of a page one stage works on, and where each lands in the destination.
 #[derive(Clone, Copy)]
-struct Rows<'a> {
+pub(super) struct Rows<'a> {
     target: DecodeTarget<'a>,
     page: usize,
     /// Leading selection positions that are valid; a position at or past it fails [`Self::check`].
-    valid: usize,
+    pub(super) valid: usize,
 }
 
 impl<'a> Rows<'a> {
@@ -73,7 +76,7 @@ impl<'a> Rows<'a> {
     }
 
     /// Physical row of selection position `pos`, which must be below `valid`.
-    fn phys(&self, pos: usize) -> usize {
+    pub(super) fn phys(&self, pos: usize) -> usize {
         match self.target {
             DecodeTarget::All => pos,
             DecodeTarget::Dense(sel) | DecodeTarget::AtSelectedRows { selection: sel, .. } => {
@@ -111,7 +114,7 @@ impl<'a> Rows<'a> {
     }
 
     /// Destination row of selection position `pos` whose physical row is `r`.
-    fn dst(&self, pos: usize, r: usize) -> usize {
+    pub(super) fn dst(&self, pos: usize, r: usize) -> usize {
         match self.target {
             DecodeTarget::AtSelectedRows { .. } => r,
             _ => pos,
@@ -119,7 +122,7 @@ impl<'a> Rows<'a> {
     }
 }
 
-fn raw_of<'p>(program: &DecodeProgram, entry: &RowEntry<'p>) -> &'p [u8] {
+pub(super) fn raw_of<'p>(program: &DecodeProgram, entry: &RowEntry<'p>) -> &'p [u8] {
     if program.use_key {
         entry.key
     } else {
@@ -324,8 +327,9 @@ fn convert_payload(
 }
 
 /// Convert one slot of every pending row into a flat column, written at each row's destination.
-/// The conversion kind is matched once per chunk and each arm is its own row loop; the encoding
-/// and column type are still matched per row inside the field decoders.
+/// The slot's conversion and the column type are matched once per chunk: a fixed-width pair runs
+/// the gather pass, every other pair (and every row the gather leaves) the generic row loop.
+#[allow(clippy::too_many_arguments)]
 fn convert_slot(
     program: &DecodeProgram,
     slot: usize,
@@ -334,72 +338,89 @@ fn convert_slot(
     table: &mut SlotTable,
     col: &mut ColumnVector,
     arena: &mut crate::ChunkArena,
+    gather: &mut Gather,
 ) {
     let Some(conv) = program.slots.get(slot).map(|s| s.conv) else {
         return;
     };
-    match conv {
-        Conv::Dfv1 => convert_rows(
-            program,
-            slot,
-            entries,
-            rows,
-            table,
-            col,
-            arena,
-            |k, p, c, at, _| convert_dfv1_value(k, p, c, at),
+    let validity = &mut col.validity;
+    macro_rules! wide {
+        ($vals:expr, $want:expr, $map:expr) => {{
+            gather.run(
+                program, slot, entries, rows, table, $vals, validity, $want, $map,
+            );
+            true
+        }};
+    }
+    use FieldEncoding::{FixedF64Be, FixedF64Le, FixedI64Be, FixedI64Le};
+    let gathered = match (conv, &mut col.data) {
+        (
+            Conv::Stream(FixedI64Le) | Conv::Tagged(FixedI64Le),
+            ColumnData::Int64(v) | ColumnData::Timestamp(v),
+        ) => wide!(v, |_, p| load8(p), |x| x as i64),
+        (
+            Conv::Stream(FixedI64Be) | Conv::Tagged(FixedI64Be),
+            ColumnData::Int64(v) | ColumnData::Timestamp(v),
+        ) => wide!(v, |_, p| load8(p), |x| x.swap_bytes() as i64),
+        (Conv::Stream(FixedF64Le) | Conv::Tagged(FixedF64Le), ColumnData::Float64(v)) => {
+            wide!(v, |_, p| load8(p), f64::from_bits)
+        }
+        (Conv::Stream(FixedF64Be) | Conv::Tagged(FixedF64Be), ColumnData::Float64(v)) => {
+            wide!(v, |_, p| load8(p), |x| f64::from_bits(x.swap_bytes()))
+        }
+        (Conv::Dfv1, ColumnData::Int64(v)) => wide!(
+            v,
+            |k, p| (k == KIND_INT64).then(|| load8(p)).flatten(),
+            |x| x.swap_bytes() as i64
         ),
-        Conv::Tagged(enc) => convert_rows(
-            program,
-            slot,
-            entries,
-            rows,
-            table,
-            col,
-            arena,
-            |_, p, c, at, a| decode_field_payload(enc, p, c, at, a),
+        (Conv::Dfv1, ColumnData::Float64(v)) => wide!(
+            v,
+            |k, p| (k == KIND_FLOAT64).then(|| load8(p)).flatten(),
+            |x| f64::from_bits(x.swap_bytes())
         ),
-        Conv::Stream(enc) => convert_rows(
-            program,
-            slot,
-            entries,
-            rows,
-            table,
-            col,
-            arena,
-            |_, p, c, at, a| decode_field_value_raw(enc, p, c, at, a),
-        ),
+        _ => false,
+    };
+    if gathered {
+        let residual = core::mem::take(&mut gather.residual);
+        for &pos in &residual {
+            convert_one(program, slot, conv, entries, rows, pos, table, col, arena);
+        }
+        gather.residual = residual;
+        return;
+    }
+    for pos in 0..rows.valid {
+        convert_one(program, slot, conv, entries, rows, pos, table, col, arena);
     }
 }
 
+/// Convert slot `slot` of the row at selection position `pos` with the generic decoders.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn convert_rows(
+fn convert_one(
     program: &DecodeProgram,
     slot: usize,
+    conv: Conv,
     entries: &[RowEntry<'_>],
     rows: Rows<'_>,
+    pos: usize,
     table: &mut SlotTable,
     col: &mut ColumnVector,
     arena: &mut crate::ChunkArena,
-    f: impl Fn(u8, &[u8], &mut ColumnVector, Option<usize>, &mut crate::ChunkArena) -> Miss<()>,
 ) {
-    for pos in 0..rows.valid {
-        let r = rows.phys(pos);
-        if table.state(r) != RowState::Pending {
-            continue;
-        }
-        let Some((s, e, kind)) = table.range(slot, r) else {
-            continue;
-        };
-        let Some(entry) = entries.get(r) else { break };
-        let res = match raw_of(program, entry).get(s..e) {
-            Some(payload) => f(kind, payload, col, Some(rows.dst(pos, r)), arena),
-            None => Err(DecodeMiss::Msg("recorded field is outside its row")),
-        };
-        if let Err(miss) = res {
-            table.set_miss(r, miss.in_column(slot), slot as u32);
-        }
+    let r = rows.phys(pos);
+    if table.state(r) != RowState::Pending {
+        return;
+    }
+    let Some((s, e, kind)) = table.range(slot, r) else {
+        return;
+    };
+    let Some(entry) = entries.get(r) else { return };
+    let res = match raw_of(program, entry).get(s..e) {
+        Some(payload) => convert_payload(conv, kind, payload, col, Some(rows.dst(pos, r)), arena),
+        None => Err(DecodeMiss::Msg("recorded field is outside its row")),
+    };
+    if let Err(miss) = res {
+        table.set_miss(r, miss.in_column(slot), slot as u32);
     }
 }
 
@@ -513,7 +534,16 @@ impl LayoutDecoder {
             if let Some(col) = dst.get_mut(slot)
                 && col.is_flat()
             {
-                convert_slot(program, slot, entries, rows, &mut *table, col, arena);
+                convert_slot(
+                    program,
+                    slot,
+                    entries,
+                    rows,
+                    &mut *table,
+                    col,
+                    arena,
+                    &mut scratch.gather,
+                );
             }
         }
         let has_nonflat = dst[range.clone()].iter().any(|c| !c.is_flat());

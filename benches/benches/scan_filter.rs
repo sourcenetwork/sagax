@@ -115,6 +115,7 @@ fn main() {
             ..ExecutionKnobs::default()
         })
         .compile_threshold_ns(1)
+        .force_jit_multi_filter(true)
         .build()
         .expect("build engine");
 

@@ -2,7 +2,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use sagax_cache::cache::CompileSpec;
 use sagax_cache::{
     CacheConfig, FileOps, OsFileOps, PlanRecord, QueryCache, RecordPins, SegmentHeader,
     SegmentRecord,
@@ -166,7 +165,8 @@ fn sgax_persistence_restart_recovery_and_eviction() {
     ));
 
     let compiler = JitCompiler::new().ok();
-    let rec0 = make_test_record(1, &dialect, &layouts, 0);
+    // Five terms: more than four ship native on every tier.
+    let rec0 = make_test_record_with(1, &dialect, &layouts, 0, BinaryOp::Gt, 5);
     let rec1 = make_test_record(1, &dialect, &layouts, 1);
     let key0 = rec0.key.clone();
     let key1 = rec1.key.clone();
@@ -179,10 +179,7 @@ fn sgax_persistence_restart_recovery_and_eviction() {
     assert!(hit0.in_index.load(Ordering::Acquire));
 
     if compiler.is_some() {
-        assert!(cache.request_compile(
-            Arc::clone(&hit0),
-            CompileSpec::FixedDecode { num_fields: 1 }
-        ));
+        assert!(cache.request_compile(Arc::clone(&hit0)));
         while cache.run_job(compiler.as_ref(), 1, &dialect, &layouts) {}
         assert!(hit0.native_slot.load().is_some());
     }
@@ -324,19 +321,14 @@ fn failed_write_stops_repeated_compiles() {
     )
     .unwrap();
 
-    let rec = make_test_record(1, &plugs().0, &plugs().1, 0);
+    let rec = make_test_record_with(1, &plugs().0, &plugs().1, 0, BinaryOp::Gt, 5);
     assert!(cache.submit_add(Arc::clone(&rec)));
-    assert!(cache.request_compile(
-        Arc::clone(&rec),
-        CompileSpec::FixedDecode { num_fields: 1 }
-    ));
+    while cache.run_job(None, 1, &plugs().0, &plugs().1) {}
+    assert!(cache.request_compile(Arc::clone(&rec)));
     while cache.run_job(Some(&comp), 1, &plugs().0, &plugs().1) {}
 
     // A second request_compile must be a no-op because `compile_requested` remains set.
-    assert!(!cache.request_compile(
-        Arc::clone(&rec),
-        CompileSpec::FixedDecode { num_fields: 1 }
-    ));
+    assert!(!cache.request_compile(Arc::clone(&rec)));
     assert_eq!(cache.metrics().write_failures, 1);
     drop(cache);
     let _ = std::fs::remove_dir_all(&dir);

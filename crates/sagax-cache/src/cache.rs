@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use kovan_map::HopscotchMap;
 use kovan_queue::array_queue::ArrayQueue;
-use sagax_core::{Dialect, JobNotifier, Ledger, Result};
+use sagax_core::{Dialect, JobNotifier, Ledger, Result, SimdTier};
 use sagax_data::LayoutRegistry;
 use sagax_jit::{
     CompiledKernel, ExecutableMapping, JitCompiler, KernelClass, LoadMode,
@@ -25,7 +25,7 @@ use crate::dissemination::{
     PlanArtifact, PlanDisseminationCallback, PlanEventKind, artifact_from_record,
     emit_imported_event, emit_record_event,
 };
-pub use crate::heuristic::{CompileSpec, infer_compile_spec_for_program, infer_multi_filter_terms};
+use crate::gate::{Gate, infer_multi_filter_terms, infer_tagged_decode, select_native};
 use crate::record::{LoadedKernel, MappingRelease, PlanRecord, RecordPins, SegmentMapping};
 use crate::sgax_file::{FileOps, OsFileOps};
 use crate::store::{RecoveredRecord, SegmentStore};
@@ -35,12 +35,11 @@ use crate::store::{RecoveredRecord, SegmentStore};
 pub enum CacheJob {
     /// Insert a newly lowered record into the shared index (trimming coldest records first).
     AddRecord(Arc<PlanRecord>),
-    /// Compile `record` to native machine code using `spec` (or lazily verify its persisted code).
+    /// Compile `record` to native machine code for the stages of its native plan (or lazily verify
+    /// its persisted code).
     CompilePlan {
         /// Target plan record.
         record: Arc<PlanRecord>,
-        /// Kernel specialization.
-        spec: CompileSpec,
         /// Scheduling priority (higher = hotter plan, compiled earlier).
         priority: u64,
     },
@@ -100,7 +99,7 @@ pub struct QueryCache {
     index: HopscotchMap<PlanKey, Arc<PlanRecord>, rapidhash::fast::GlobalState>,
     jobs: ArrayQueue<CacheJob>,
     compile_busy: AtomicBool,
-    compile_heap: UnsafeCell<Vec<(u64, Arc<PlanRecord>, CompileSpec)>>,
+    compile_heap: UnsafeCell<Vec<(u64, Arc<PlanRecord>)>>,
     release_queue: Arc<ArrayQueue<MappingRelease>>,
     notifier: Arc<dyn JobNotifier>,
     ledger: Arc<dyn Ledger>,
@@ -108,6 +107,8 @@ pub struct QueryCache {
     store: UnsafeCell<Option<SegmentStore>>,
     load_mode: LoadMode,
     load_mode_reason: &'static str,
+    native_tier: SimdTier,
+    force_multi_filter: bool,
     memory_used: AtomicU64,
     disk_allocated: Arc<AtomicU64>,
     compiles: AtomicU64,
@@ -190,6 +191,8 @@ impl QueryCache {
             store: UnsafeCell::new(store),
             load_mode: resolved_mode,
             load_mode_reason,
+            native_tier: SimdTier::Avx512,
+            force_multi_filter: false,
             memory_used: AtomicU64::new(0),
             disk_allocated,
             compiles: AtomicU64::new(0),
@@ -206,6 +209,31 @@ impl QueryCache {
             epoch: AtomicU64::new(1),
             dissemination,
         })
+    }
+
+    /// Select native stages for the CPU tier `tier`, and for every eligible multi-part filter when
+    /// `force_multi_filter` is set. A cache that is not told selects as the widest tier does, the
+    /// tier [`crate::gate`] measures on first.
+    #[must_use]
+    pub fn with_native_tier(mut self, tier: SimdTier, force_multi_filter: bool) -> Self {
+        self.native_tier = tier;
+        self.force_multi_filter = force_multi_filter;
+        self
+    }
+
+    /// Give `rec` its native plan, once, before any job or worker reserves the record's memory:
+    /// the one place the gate is read, so every reservation and release of a record counts the
+    /// same bytes.
+    fn select_native_plan(&self, rec: &PlanRecord) {
+        if rec.native_plan().is_none() {
+            let gate = Gate::for_tier(self.native_tier, self.force_multi_filter);
+            rec.set_native_plan(select_native(
+                &rec.program,
+                &rec.pins().layouts,
+                self.native_tier,
+                &gate,
+            ));
+        }
     }
 
     /// Return configured optional 32-byte integrity key.
@@ -295,12 +323,13 @@ impl QueryCache {
         if let Some(existing) = self.index.get(rec.key.as_bytes()) {
             return existing;
         }
-        let need = rec.memory_bytes as u64;
+        self.select_native_plan(&rec);
+        let need = rec.memory_bytes() as u64;
         if need > self.config.max_memory {
             let _ = self.submit_add(Arc::clone(&rec));
             return rec;
         }
-        if self.ledger.try_reserve(rec.memory_bytes).is_err() {
+        if self.ledger.try_reserve(rec.memory_bytes()).is_err() {
             let _ = self.submit_add(Arc::clone(&rec));
             return rec;
         }
@@ -315,7 +344,7 @@ impl QueryCache {
                 rec
             }
             Some(existing) => {
-                self.ledger.release(rec.memory_bytes);
+                self.ledger.release(rec.memory_bytes());
                 existing
             }
         }
@@ -330,13 +359,14 @@ impl QueryCache {
         queued
     }
 
-    /// Request native compilation for `record` if no request is already in flight.
-    pub fn request_compile(&self, record: Arc<PlanRecord>, spec: CompileSpec) -> bool {
+    /// Request native compilation for `record` if no request is already in flight. A plan whose
+    /// native plan is empty, or not selected yet, never asks.
+    pub fn request_compile(&self, record: Arc<PlanRecord>) -> bool {
         if self.load_mode == LoadMode::InterpreterOnly {
             return false;
         }
         let record = self.index.get(record.key.as_bytes()).unwrap_or(record);
-        if record.native_slot.load().is_some() {
+        if !record.has_native_plan() || record.native_slot.load().is_some() {
             return false;
         }
         if !record.try_claim_compile() {
@@ -347,11 +377,7 @@ impl QueryCache {
             .use_count
             .load(Ordering::Relaxed)
             .saturating_add(record.counts.rows_processed.load(Ordering::Relaxed));
-        let queued = self.push_job(CacheJob::CompilePlan {
-            record,
-            spec,
-            priority,
-        });
+        let queued = self.push_job(CacheJob::CompilePlan { record, priority });
         if queued {
             self.notifier.nudge();
         }
@@ -455,20 +481,13 @@ impl QueryCache {
                     self.handle_verify_disk(Arc::clone(&record), compiler);
                 }
                 CacheJob::RecompileStaleTag(record) => {
-                    if let Some(spec) = infer_compile_spec_for_program(&record.program, true, false)
-                    {
-                        self.handle_compile_job(record, spec, compiler);
-                    }
+                    self.handle_compile_job(record, compiler);
                 }
                 CacheJob::PersistAndLoad { record, kernel } => {
                     self.handle_persist_and_load(vec![(record, kernel)]);
                 }
-                CacheJob::CompilePlan {
-                    record,
-                    spec,
-                    priority,
-                } => {
-                    self.run_prioritized_compile(priority, record, spec, compiler);
+                CacheJob::CompilePlan { record, priority } => {
+                    self.run_prioritized_compile(priority, record, compiler);
                 }
             }
             return true;
@@ -482,8 +501,8 @@ impl QueryCache {
         {
             let next = unsafe { (&mut *self.compile_heap.get()).pop() };
             self.compile_busy.store(false, Ordering::Release);
-            if let Some((_, rec, spec)) = next {
-                self.handle_compile_job(rec, spec, compiler);
+            if let Some((_, rec)) = next {
+                self.handle_compile_job(rec, compiler);
                 return true;
             }
         }
@@ -495,7 +514,6 @@ impl QueryCache {
         &self,
         priority: u64,
         record: Arc<PlanRecord>,
-        spec: CompileSpec,
         compiler: Option<&JitCompiler>,
     ) {
         if self
@@ -503,11 +521,11 @@ impl QueryCache {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            self.handle_compile_job(record, spec, compiler);
+            self.handle_compile_job(record, compiler);
             return;
         }
         let heap = unsafe { &mut *self.compile_heap.get() };
-        heap.push((priority, record, spec));
+        heap.push((priority, record));
         // Pull up to 16 immediately queued CompilePlan jobs to compile the hottest first.
         for _ in 0..16 {
             let Some(next) = self.jobs.pop() else {
@@ -516,9 +534,8 @@ impl QueryCache {
             match next {
                 CacheJob::CompilePlan {
                     record: r,
-                    spec: s,
                     priority: p,
-                } => heap.push((p, r, s)),
+                } => heap.push((p, r)),
                 other => {
                     self.push_job(other);
                     break;
@@ -529,8 +546,8 @@ impl QueryCache {
         let hottest = heap.pop();
         self.compile_busy.store(false, Ordering::Release);
 
-        if let Some((_, rec, sp)) = hottest {
-            self.handle_compile_job(rec, sp, compiler);
+        if let Some((_, rec)) = hottest {
+            self.handle_compile_job(rec, compiler);
         }
     }
 
@@ -542,8 +559,8 @@ impl QueryCache {
         removed.in_index.store(false, Ordering::Release);
         removed.native_slot.store_none();
         self.memory_used
-            .fetch_sub(removed.memory_bytes as u64, Ordering::AcqRel);
-        self.ledger.release(removed.memory_bytes);
+            .fetch_sub(removed.memory_bytes() as u64, Ordering::AcqRel);
+        self.ledger.release(removed.memory_bytes());
         true
     }
 
@@ -570,11 +587,12 @@ impl QueryCache {
     }
 
     fn insert_with_memory_bound(&self, rec: Arc<PlanRecord>) {
+        self.select_native_plan(&rec);
         let already_in_index = rec.in_index.load(Ordering::Acquire);
         let need = if already_in_index {
             0
         } else {
-            rec.memory_bytes as u64
+            rec.memory_bytes() as u64
         };
         if need > self.config.max_memory {
             return;
@@ -604,7 +622,7 @@ impl QueryCache {
         if already_in_index || self.index.contains_key(rec.key.as_bytes()) {
             return;
         }
-        if self.ledger.try_reserve(rec.memory_bytes).is_err() {
+        if self.ledger.try_reserve(rec.memory_bytes()).is_err() {
             return;
         }
         if self
@@ -615,7 +633,7 @@ impl QueryCache {
             rec.in_index.store(true, Ordering::Release);
             self.memory_used.fetch_add(need, Ordering::AcqRel);
         } else {
-            self.ledger.release(rec.memory_bytes);
+            self.ledger.release(rec.memory_bytes());
         }
     }
 
@@ -770,12 +788,7 @@ impl QueryCache {
         }
     }
 
-    fn handle_compile_job(
-        &self,
-        record: Arc<PlanRecord>,
-        spec: CompileSpec,
-        compiler: Option<&JitCompiler>,
-    ) {
+    fn handle_compile_job(&self, record: Arc<PlanRecord>, compiler: Option<&JitCompiler>) {
         let record = self.index.get(record.key.as_bytes()).unwrap_or(record);
         if record.native_slot.load().is_some() {
             return;
@@ -797,26 +810,40 @@ impl QueryCache {
         let Some(comp) = compiler else {
             return;
         };
+        // vertexia: one class per plan, the first of its stages the classes that shipped before
+        // the gate can build; the generated classes join the same code blob when the entry table
+        // is stored. Upgrade path: compile every stage of the plan into one blob.
+        let Some(stage) = record.native_plan().and_then(|p| {
+            p.entries
+                .iter()
+                .find(|s| matches!(s.class, KernelClass::MultiFilter | KernelClass::LayoutDecode))
+        }) else {
+            return;
+        };
         if !record.try_start_compile() {
             return;
         }
 
         let t0 = Instant::now();
-        let compiled = match &spec {
-            CompileSpec::MultiFilter(terms) => comp.compile_multi_filter(terms),
-            CompileSpec::FixedDecode { num_fields } => comp.compile_fixed_decode(*num_fields),
-            CompileSpec::TaggedDecode(tspec) => comp.compile_tagged_varint_decode(tspec),
+        let compiled = match stage.class {
+            KernelClass::MultiFilter => infer_multi_filter_terms(&record.program)
+                .map(|(_, terms)| comp.compile_multi_filter(&terms)),
+            KernelClass::LayoutDecode => {
+                infer_tagged_decode(&record.program, &record.pins().layouts)
+                    .map(|spec| comp.compile_tagged_varint_decode(&spec))
+            }
+            _ => None,
         };
         let elapsed_ns = t0.elapsed().as_nanos() as u64;
         let kernel = match compiled {
-            Ok(k) => {
+            Some(Ok(k)) => {
                 self.compiles.fetch_add(1, Ordering::Relaxed);
                 let c_idx = k.class.index();
                 self.compile_ns_sum[c_idx].fetch_add(elapsed_ns, Ordering::Relaxed);
                 self.compile_ns_cnt[c_idx].fetch_add(1, Ordering::Relaxed);
                 k
             }
-            Err(_) => {
+            Some(Err(_)) | None => {
                 self.compile_rejections.fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -976,6 +1003,7 @@ impl Drop for QueryCache {
 mod tests {
     use sagax_core::{BYTECODE_VERSION, CappedLedger, Digest32, NoopNotifier, StandardDialect};
     use sagax_data::LayoutRegistry;
+    use sagax_data::native::{NativePlan, NativeStage};
     use sagax_jit::{CodeTag, CompiledKernel, KernelClass};
     use sagax_plan::PlanKey;
     use sagax_vm::BytecodeProgram;
@@ -1070,6 +1098,12 @@ mod tests {
         while cache.jobs.pop().is_some() {}
     }
 
+    fn one_stage_plan() -> NativePlan {
+        NativePlan {
+            entries: Box::new([NativeStage::new(0, KernelClass::MultiFilter)]),
+        }
+    }
+
     fn kernel() -> CompiledKernel {
         CompiledKernel {
             class: KernelClass::LayoutDecode,
@@ -1081,16 +1115,15 @@ mod tests {
     #[test]
     fn a_full_queue_counts_the_drop_of_every_request_and_a_later_run_asks_again() {
         let cache = small_cache();
-        let spec = || CompileSpec::FixedDecode { num_fields: 1 };
-
         // A compile request.
         let rec = record(b"compile");
+        rec.set_native_plan(one_stage_plan());
         fill(&cache);
-        assert!(!cache.request_compile(Arc::clone(&rec), spec()));
+        assert!(!cache.request_compile(Arc::clone(&rec)));
         assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 1);
         drain(&cache);
         assert!(
-            cache.request_compile(Arc::clone(&rec), spec()),
+            cache.request_compile(Arc::clone(&rec)),
             "a later run must be able to ask again"
         );
         drain(&cache);

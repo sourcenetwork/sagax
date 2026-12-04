@@ -474,10 +474,7 @@ mod tests {
     fn a_plan_that_does_not_match_its_shapes_is_rejected() {
         let Ok(c) = JitCompiler::new() else { return };
         let plan = NativePlan {
-            entries: vec![sagax_data::native::NativeStage {
-                op_index: 0,
-                class: KernelClass::LayoutWalk,
-            }]
+            entries: vec![sagax_data::native::NativeStage::new(0, KernelClass::LayoutWalk)]
             .into_boxed_slice(),
         };
         assert!(c.compile_plan(&plan, &[]).is_err());

@@ -156,10 +156,7 @@ fn plan_digests(c: &JitCompiler) -> Vec<(String, [u8; 32])> {
                 by_pos: by_pos.clone(),
             };
             let plan = NativePlan {
-                entries: Box::new([NativeStage {
-                    op_index: 0,
-                    class: KernelClass::LayoutWalk,
-                }]),
+                entries: Box::new([NativeStage::new(0, KernelClass::LayoutWalk)]),
             };
             out.push(digest_of(
                 c,
@@ -170,10 +167,7 @@ fn plan_digests(c: &JitCompiler) -> Vec<(String, [u8; 32])> {
     }
     // FilterLoop: every kind with every operator alone, then mixed shapes
     let filter_plan = NativePlan {
-        entries: Box::new([NativeStage {
-            op_index: 0,
-            class: KernelClass::FilterLoop,
-        }]),
+        entries: Box::new([NativeStage::new(0, KernelClass::FilterLoop)]),
     };
     let ops = [
         PartOp::Eq,
@@ -222,10 +216,7 @@ fn plan_digests(c: &JitCompiler) -> Vec<(String, [u8; 32])> {
     }));
     // KeyLoop: every kind alone, all of them together, and the sides that differ in kind
     let key_plan = NativePlan {
-        entries: Box::new([NativeStage {
-            op_index: 0,
-            class: KernelClass::KeyLoop,
-        }]),
+        entries: Box::new([NativeStage::new(0, KernelClass::KeyLoop)]),
     };
     let key_kinds = [
         KeyKind::Int64,

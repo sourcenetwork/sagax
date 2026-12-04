@@ -135,7 +135,6 @@ pub(crate) struct EngineInner {
     pub(crate) soft_spill_budget: usize,
     workspace_retained_bytes: usize,
     pub(crate) compile_threshold_ns: u64,
-    pub(super) force_jit_multi_filter: bool,
     shadow: Option<ShadowConfig>,
     pub(crate) shadow_mismatches: AtomicU64,
 }
@@ -343,13 +342,15 @@ impl EngineBuilder {
             .cache
             .ok_or_else(|| SagaxError::InvalidCacheConfig("cache config is required".to_owned()))?;
 
+        let simd = SimdTable::detect(self.max_simd);
         let cache = QueryCache::open_with_callback(
             cache_cfg,
             Arc::clone(&ledger),
             jobs,
             self.file_ops,
             self.dissemination,
-        )?;
+        )?
+        .with_native_tier(simd.tier, self.force_jit_multi_filter);
         let compiler = if cache.load_mode() != LoadMode::InterpreterOnly {
             JitCompiler::new().ok()
         } else {
@@ -365,14 +366,13 @@ impl EngineBuilder {
                 ledger,
                 spill,
                 cache,
-                simd: SimdTable::detect(self.max_simd),
+                simd,
                 compiler,
                 helpers: Box::new(HelperTable::new()),
                 knobs: self.knobs,
                 soft_spill_budget: self.soft_spill_budget,
                 workspace_retained_bytes: self.workspace_retained_bytes,
                 compile_threshold_ns: self.compile_threshold_ns,
-                force_jit_multi_filter: self.force_jit_multi_filter,
                 shadow: self.shadow,
                 shadow_mismatches: AtomicU64::new(0),
             }),

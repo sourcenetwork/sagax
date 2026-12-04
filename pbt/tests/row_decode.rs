@@ -354,10 +354,7 @@ fn prop_native_walk_equals_the_interpreter_walk_in_both_stages() {
         let program = DecodeProgram::build(&spec, &wanted, stage1).map_err(|e| e.to_string())?;
         let shape = program.walk_shape();
         let plan = NativePlan {
-            entries: Box::new([NativeStage {
-                op_index: 0,
-                class: KernelClass::LayoutWalk,
-            }]),
+            entries: Box::new([NativeStage::new(0, KernelClass::LayoutWalk)]),
         };
         let compiled = comp
             .compile_plan(&plan, &[StageShape::LayoutWalk(&shape)])

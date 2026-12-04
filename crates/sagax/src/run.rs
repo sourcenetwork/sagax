@@ -11,7 +11,6 @@ use sagax_jit::LoadMode;
 use sagax_vm::state::NativeHooks;
 use sagax_vm::{MemoryRowSink, PipelineDriver, ResumeInput, RowSink, SinkStatus, Step};
 
-use crate::dissemination::infer_engine_compile_spec;
 use crate::engine::{EngineInner, Workspace, hooks_for_kernel, run_env_of};
 
 #[derive(Clone)]
@@ -109,9 +108,9 @@ pub(crate) fn finish_run(engine: &EngineInner, record: &RunRecord<'_>, rows: u64
         let _ = engine.cache.request_verify_disk(record.arc());
     } else if engine.cache.load_mode() != LoadMode::InterpreterOnly
         && !rec.compile_requested.load(Ordering::Acquire)
-        && let Some(spec) = infer_engine_compile_spec(engine, &rec.program, &rec.pins().layouts)
+        && rec.has_native_plan()
     {
-        engine.cache.request_compile(Arc::clone(record.arc()), spec);
+        engine.cache.request_compile(Arc::clone(record.arc()));
     }
 }
 

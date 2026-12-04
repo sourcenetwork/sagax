@@ -8,7 +8,7 @@
 pub mod cache;
 pub mod config;
 pub mod dissemination;
-pub mod heuristic;
+pub mod gate;
 pub mod record;
 pub mod sgax_file;
 pub mod store;
@@ -19,7 +19,9 @@ pub use dissemination::{
     ArtifactOrigin, FnPlanCallback, PLAN_ARTIFACT_MAGIC, PLAN_ARTIFACT_VERSION, PlanArtifact,
     PlanDisseminationCallback, PlanEvent, PlanEventKind,
 };
-pub use heuristic::{CompileSpec, infer_compile_spec_for_program, infer_multi_filter_terms};
+pub use gate::{
+    Gate, NativeEntry, infer_multi_filter_terms, infer_tagged_decode, select_native, table_for,
+};
 pub use record::{
     DiskCodeLoc, LoadedKernel, MappingRelease, PlanRecord, RecordPins, RunCounts, SegmentMapping,
 };

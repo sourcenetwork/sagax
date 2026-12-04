@@ -4,8 +4,10 @@ EXTENDS Naturals, Sequences
 \* Bug is "none" for the real protocol. Each red config injects one bug:
 \*   "double"    a request ignores the claim and the compile gate (a plan compiles twice);
 \*   "keepclaim" a request the full queue drops keeps its claim (the plan never asks again);
-\*   "forget"    a request the full queue drops clears the record's earned mark.
-CONSTANTS Workers, Keys, Bug, Cap, Earned, MaxWork
+\*   "forget"    a request the full queue drops clears the record's earned mark;
+\*   "gate"      a request ignores the selection carrier (a plan with nothing selected compiles).
+\* NoPlan is the set of keys whose selected native plan is empty: they never ask for a compile.
+CONSTANTS Workers, Keys, Bug, Cap, Earned, MaxWork, NoPlan
 
 VARIABLES
     indexCount,      \* [Keys -> 0..2] live index entries per PlanKey (register_or_get)
@@ -57,6 +59,14 @@ SingleCompileAcrossWorkers ==
 
 ReaderSeesValidRecord ==
     \A w \in Workers : seenKey[w] # 0 => indexCount[seenKey[w]] = 1
+
+\* A plan whose selection is empty is never queued, claimed or compiled.
+EmptyPlanNeverCompiles ==
+    \A k \in NoPlan :
+        /\ k \notin QueuedKeys
+        /\ ~compileClaimed[k]
+        /\ totalCompiles[k] = 0
+        /\ activeCompiles[k] = 0
 
 \* A claim is set exactly while the key is queued, compiling, published or rejected: a request the
 \* queue drops releases it, and a rejected compile keeps it.
@@ -141,6 +151,7 @@ RequestCompile(w, k) ==
        \/ k \in earned
     /\ indexCount[k] >= 1
     /\ k \notin compiledKeys
+    /\ (k \notin NoPlan \/ Bug = "gate")
     /\ IF Bug = "double"
        THEN
            /\ totalCompiles[k] < 2

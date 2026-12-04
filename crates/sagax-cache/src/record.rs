@@ -6,17 +6,18 @@
 //! `ArrayQueue`, and a background job unmaps it and returns the disk cap bytes.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use kovan::AtomOption;
 use kovan_queue::array_queue::ArrayQueue;
 use sagax_core::{Dialect, Digest32};
 use sagax_data::LayoutRegistry;
+use sagax_data::native::NativePlan;
 use sagax_jit::{CodeTag, KernelClass};
 use sagax_plan::PlanKey;
 use sagax_vm::BytecodeProgram;
 
-use crate::heuristic::infer_multi_filter_terms;
+use crate::gate::infer_multi_filter_terms;
 
 /// Deferred unmap descriptor queued when the last reference to a [`SegmentMapping`] drops.
 #[derive(Clone, Copy, Debug)]
@@ -229,8 +230,12 @@ pub struct PlanRecord {
     pub plan_bytes: Box<[u8]>,
     /// Verified bytecode program shared across all workers.
     pub program: Arc<BytecodeProgram>,
-    /// Accounted memory footprint of this record in bytes.
-    pub memory_bytes: usize,
+    /// Accounted bytes of the record without its [`NativePlan`], which the cache selects before it
+    /// reserves the record's memory.
+    memory_base: usize,
+    /// The stages of this plan that get native code, set once by the cache before the record's
+    /// memory is reserved and never written afterwards: workers only read it.
+    native_plan: OnceLock<NativePlan>,
     /// Whether this record currently resides in the shared `HopscotchMap`.
     pub in_index: AtomicBool,
     /// Flag set by the first worker requesting native compilation (or permanently on rejection/I/O error).
@@ -267,13 +272,14 @@ impl PlanRecord {
         bytecode_len: usize,
         pins: RecordPins,
     ) -> Self {
-        let memory_bytes =
+        let memory_base =
             key.as_bytes().len() + plan_bytes.len() + bytecode_len + core::mem::size_of::<Self>();
         Self {
             key,
             plan_bytes,
             program,
-            memory_bytes,
+            memory_base,
+            native_plan: OnceLock::new(),
             in_index: AtomicBool::new(false),
             compile_requested: AtomicBool::new(false),
             earned: AtomicBool::new(false),
@@ -291,6 +297,32 @@ impl PlanRecord {
     #[inline]
     pub fn pins(&self) -> &RecordPins {
         &self.pins
+    }
+
+    /// Accounted memory footprint of this record in bytes, its selected native plan included once
+    /// it is set. The cache sets the plan before it reserves this many bytes, so the number it
+    /// reserves is the number it releases.
+    #[inline]
+    pub fn memory_bytes(&self) -> usize {
+        self.memory_base + self.native_plan.get().map_or(0, NativePlan::heap_bytes)
+    }
+
+    /// The stages of this plan that get native code: `None` until the cache has selected them.
+    #[inline]
+    pub fn native_plan(&self) -> Option<&NativePlan> {
+        self.native_plan.get()
+    }
+
+    /// Whether the selected plan has at least one stage, the only plans that ask for a compile.
+    #[inline]
+    pub fn has_native_plan(&self) -> bool {
+        self.native_plan.get().is_some_and(|p| !p.entries.is_empty())
+    }
+
+    /// Keep `plan` as this record's native plan. Returns `false`, and keeps the first, when one is
+    /// already set.
+    pub fn set_native_plan(&self, plan: NativePlan) -> bool {
+        self.native_plan.set(plan).is_ok()
     }
 
     /// Record local run statistics once at query completion; `tick` is the cache epoch the worker

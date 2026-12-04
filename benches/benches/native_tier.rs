@@ -145,10 +145,7 @@ fn filter_lines(comp: &JitCompiler, helpers: &HelperTable, filter: &str) {
                 }],
             };
             let plan = NativePlan {
-                entries: Box::new([NativeStage {
-                    op_index: 0,
-                    class: KernelClass::FilterLoop,
-                }]),
+                entries: Box::new([NativeStage::new(0, KernelClass::FilterLoop)]),
             };
             let compiled = comp
                 .compile_plan(&plan, &[StageShape::FilterLoop(&shape)])
@@ -243,7 +240,7 @@ fn key_lines(comp: &JitCompiler, helpers: &HelperTable, filter: &str) {
                 })
                 .collect();
             let plan = NativePlan {
-                entries: Box::new([NativeStage { op_index: 0, class: KernelClass::KeyLoop }]),
+                entries: Box::new([NativeStage::new(0, KernelClass::KeyLoop)]),
             };
             let shape = KeyShape::same_sides(kinds.clone());
             let compiled = comp
@@ -340,10 +337,7 @@ fn main() {
             let program = DecodeProgram::build(&spec, &wanted, wanted.len()).expect("program");
             let shape = program.walk_shape();
             let plan = NativePlan {
-                entries: Box::new([NativeStage {
-                    op_index: 0,
-                    class: KernelClass::LayoutWalk,
-                }]),
+                entries: Box::new([NativeStage::new(0, KernelClass::LayoutWalk)]),
             };
             let compiled = comp
                 .compile_plan(&plan, &[StageShape::LayoutWalk(&shape)])

@@ -48,10 +48,7 @@ struct Stage {
 fn compile(comp: &JitCompiler, kinds: &[KeyKind]) -> Stage {
     let shape = KeyShape::same_sides(kinds.to_vec());
     let plan = NativePlan {
-        entries: Box::new([NativeStage {
-            op_index: 0,
-            class: KernelClass::KeyLoop,
-        }]),
+        entries: Box::new([NativeStage::new(0, KernelClass::KeyLoop)]),
     };
     let compiled = comp
         .compile_plan(&plan, &[StageShape::KeyLoop(&shape)])
@@ -160,10 +157,7 @@ fn a_shape_with_no_columns_or_unequal_sides_is_rejected() {
         return;
     };
     let plan = NativePlan {
-        entries: Box::new([NativeStage {
-            op_index: 0,
-            class: KernelClass::KeyLoop,
-        }]),
+        entries: Box::new([NativeStage::new(0, KernelClass::KeyLoop)]),
     };
     for shape in [
         KeyShape::same_sides(vec![]),

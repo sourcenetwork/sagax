@@ -132,10 +132,7 @@ mod filter_loop {
 
     fn compile(comp: &JitCompiler, shape: &FilterShape) -> Result<Stage, String> {
         let plan = NativePlan {
-            entries: Box::new([NativeStage {
-                op_index: 0,
-                class: KernelClass::FilterLoop,
-            }]),
+            entries: Box::new([NativeStage::new(0, KernelClass::FilterLoop)]),
         };
         let compiled = comp
             .compile_plan(&plan, &[StageShape::FilterLoop(shape)])
@@ -592,10 +589,7 @@ mod key_loop {
 
     fn compile(comp: &JitCompiler, shape: &KeyShape) -> Result<Stage, String> {
         let plan = NativePlan {
-            entries: Box::new([NativeStage {
-                op_index: 0,
-                class: KernelClass::KeyLoop,
-            }]),
+            entries: Box::new([NativeStage::new(0, KernelClass::KeyLoop)]),
         };
         let compiled = comp
             .compile_plan(&plan, &[StageShape::KeyLoop(shape)])

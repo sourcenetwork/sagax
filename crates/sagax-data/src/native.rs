@@ -74,13 +74,57 @@ impl KernelClass {
     }
 }
 
-/// One stage of a plan that has a native entry: the pipeline operator and its class.
+/// How a row page is framed, the part of a layout's framing a gate entry can name: the same four
+/// shapes as [`WalkFraming`], without the parameters generated code bakes in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FramingKind {
+    /// `DFV\x01` document.
+    Dfv1,
+    /// Tagged part list.
+    Tagged,
+    /// Presence bitmap, then the present fields in declared order.
+    Fixed,
+    /// Declared fields back to back.
+    Key,
+}
+
+/// What a pipeline's input looks like when it reaches a stage: the key of a gate entry beside the
+/// class, because the same class is faster or slower on rows the host lent as columns than on
+/// rows that still have to be cut into fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InputForm {
+    /// Columns the host lent (a batch, host rows, a kept input), or a source with no layout.
+    LentBatch,
+    /// Row pages of the given framing.
+    RowPage(FramingKind),
+}
+
+/// One stage of a plan that has a native entry: the pipeline operator, its class, the input form
+/// the entry was selected for and the chunk size below which the interpreter runs instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeStage {
-    /// Pipeline operator the entry runs in place of the interpreter stage.
+    /// Pipeline operator the entry runs in place of the interpreter stage. A decode has no
+    /// operator of its own: its entry carries the operator of the first stage of its pipeline.
     pub op_index: u16,
     /// Class of the entry.
     pub class: KernelClass,
+    /// Input form the entry is on for.
+    pub form: InputForm,
+    /// Rows a chunk needs for the entry to run: a smaller chunk runs the interpreter.
+    pub min_rows: u32,
+}
+
+impl NativeStage {
+    /// A stage on lent batches with no row floor: what a caller that selects by hand (a test, a
+    /// bench) and the classes that ship without a recorded measurement use.
+    pub const fn new(op_index: u16, class: KernelClass) -> Self {
+        Self {
+            op_index,
+            class,
+            form: InputForm::LentBatch,
+            min_rows: 1,
+        }
+    }
 }
 
 /// The stages of a plan that get native code, in operator order. An empty plan never asks for a
@@ -89,6 +133,13 @@ pub struct NativeStage {
 pub struct NativePlan {
     /// The selected stages.
     pub entries: Box<[NativeStage]>,
+}
+
+impl NativePlan {
+    /// Bytes the plan occupies on the heap, which a record counts in its memory.
+    pub fn heap_bytes(&self) -> usize {
+        core::mem::size_of_val(&*self.entries)
+    }
 }
 
 /// The context table every native stage receives as its first argument (M:341-342): the helper

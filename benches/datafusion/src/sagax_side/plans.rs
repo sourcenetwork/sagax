@@ -1,4 +1,4 @@
-//! Canonical plan bytes for the five queries and the host-combine plans of the N-thread runs.
+//! Canonical plan bytes for the queries and the host-combine plans of the N-thread runs.
 
 use sagax::{
     AggSpec, AggregateKind, BinaryOp, DataType, Expr, FieldId, JoinKind, NullOrder, ParamValue,
@@ -62,7 +62,7 @@ pub enum Role {
 /// Plan for `q` in `role`; `threads > 1` switches group-by to its partial form.
 pub fn spec(q: Query, role: Role, threads: usize) -> PlanSpec {
     let (param_types, root) = match (q, role) {
-        (Query::Filter, _) => (
+        (Query::Filter | Query::ReqFilter, _) => (
             vec![DataType::Int64, DataType::Float64, DataType::String],
             PlanNode::Project {
                 input: Box::new(PlanNode::Filter {
@@ -72,6 +72,16 @@ pub fn spec(q: Query, role: Role, threads: usize) -> PlanSpec {
                         cmp(BinaryOp::Ge, 2, 1),
                         cmp(BinaryOp::Eq, 3, 2),
                     ],
+                }),
+                exprs: vec![col(0), col(1), col(2)],
+            },
+        ),
+        (Query::ReqOne | Query::ReqPoint, _) => (
+            vec![DataType::String],
+            PlanNode::Project {
+                input: Box::new(PlanNode::Filter {
+                    input: scan(ORDERS, &[0, 2, 3]),
+                    predicates: vec![cmp(BinaryOp::Eq, 0, 0)],
                 }),
                 exprs: vec![col(0), col(1), col(2)],
             },
@@ -137,7 +147,7 @@ pub fn spec(q: Query, role: Role, threads: usize) -> PlanSpec {
                 prefix_sorted_len: 0,
             },
         ),
-        (Query::Topk, _) => (
+        (Query::Topk | Query::ReqTopk, _) => (
             vec![DataType::Int64, DataType::Int64],
             PlanNode::TopK {
                 input: orders_sort_input(),
@@ -163,12 +173,15 @@ const FILTER_PARAMS: [ParamValue<'static>; 3] = [
     ParamValue::String("DE"),
 ];
 const TOPK_PARAMS: [ParamValue<'static>; 2] = [ParamValue::Int64(50), ParamValue::Int64(0)];
+const REQ_TOPK_PARAMS: [ParamValue<'static>; 2] = [ParamValue::Int64(25), ParamValue::Int64(0)];
 
-/// Parameter values matching `spec(q, ..).param_types`.
+/// Parameter values matching `spec(q, ..).param_types`; the lookups take the id of each request
+/// instead, so theirs is empty here.
 pub fn params(q: Query) -> &'static [ParamValue<'static>] {
     match q {
-        Query::Filter => &FILTER_PARAMS,
+        Query::Filter | Query::ReqFilter => &FILTER_PARAMS,
         Query::Topk => &TOPK_PARAMS,
+        Query::ReqTopk => &REQ_TOPK_PARAMS,
         _ => &[],
     }
 }

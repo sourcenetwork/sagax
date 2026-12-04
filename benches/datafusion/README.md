@@ -1,7 +1,8 @@
 # sagax-vs-datafusion
 
-SAGAX against Apache DataFusion on five queries (filter, group-by, join, sort, top-k) over
-`orders` (100 million rows by default) and `customers` (`orders / 100`). Standalone crate: its
+SAGAX against Apache DataFusion on five full-table queries (filter, group-by, join, sort, top-k) over
+`orders` (100 million rows by default) and `customers` (`orders / 100`), plus four request rows
+(see "Request rows"). Standalone crate: its
 own workspace and lockfile, so DataFusion appears nowhere else in the repository.
 
 ## Run
@@ -24,7 +25,9 @@ results are not included here; they are added from a full 100 million row run.
 | `SAGAX_BENCH_THREADS` | available parallelism | threads of the multi-thread configuration (1T always runs too) |
 | `SAGAX_BENCH_SAMPLES` | 5 | timed runs per row, after one untimed validating run |
 | `SAGAX_BENCH_PAGE_ROWS` | 8192 | rows per page, a multiple of 8 |
-| `SAGAX_BENCH_QUERIES` | all | comma list of `filter,groupby,join,sort,topk` |
+| `SAGAX_BENCH_QUERIES` | all | comma list of `filter,groupby,join,sort,topk,req_one,req_point,req_filter,req_topk` |
+| `SAGAX_BENCH_REQUEST_ROWS` | 10000 | rows of the request collection, at least 1 |
+| `SAGAX_BENCH_REQUESTS` | 1000 | requests per timed sample of a request row, at least 1 |
 
 ## Reading the report
 
@@ -71,6 +74,41 @@ results are not included here; they are added from a full 100 million row run.
   (unordered queries) or weighted by position with a descending sort-key check (ordered ones).
   Row counts and checksums must match exactly across every configuration. No tolerance.
 - Rates are orders rows per second at the median.
+
+## Request rows
+
+A request row runs one small query over a small in-memory collection, many times back to back,
+the shape of one request served on one core. One timed sample is `SAGAX_BENCH_REQUESTS` complete
+executions; the report shows the median sample divided by that count as the time per request,
+next to the sample median. Request rows always run at one thread, once, whatever
+`SAGAX_BENCH_THREADS` says.
+
+- Collections. `docs` is the first `SAGAX_BENCH_REQUEST_ROWS` rows of `orders` (all of them if the
+  table is smaller); `one` is the first row. Both are zero-copy slices of the main pages, so both
+  engines read the same buffers. Each request row is registered in its own one-partition session
+  as table `orders`, and the SAGAX side reads the same slices as pages checked once.
+- `req_one`: `SELECT id, dept, amount FROM orders WHERE id = '<key>'` over `one`; one row in, one
+  row out, so it shows the per-request overhead of each engine. `req_point`: the same query over
+  `docs`; request `i` asks for the id of row `(i * 7919) % rows`, so every request returns exactly
+  one row. Neither engine has an index: both read every row of the collection. `req_filter`: the
+  filter query above over `docs`. `req_topk`: the top-k query with `LIMIT 25` over `docs`.
+- Timed, on both sides: executing the prepared request and folding every output row into the
+  shared checksum. Not timed on either side: parsing, planning, optimizing, preparing. DataFusion
+  builds one fresh physical plan per request before the clock starts, and the timed region is one
+  runtime entry that executes the plans one after another (one partition, so each stream is
+  consumed directly, with no task per request). SAGAX prepares the plan once and runs it once per
+  request with that request's id as a parameter. Each request is checked on its own and the
+  outcomes are added, so the agreement check covers every request.
+- No shortcut. None of the four queries is a bare aggregate, so nothing can be answered from
+  row-count statistics. The harness fails a DataFusion row unless its plan, executed once, has
+  no `PlaceholderRowExec` or `EmptyExec`, has exactly one leaf (the memory source) with no limit
+  pushed into it and an exact row statistic equal to the collection size. The memory source
+  records no row metric, so the check is structural for every row and measured through the
+  filter's input count for the three filter rows; the top-k row has no measured input count. On
+  the SAGAX side the row fails unless the run statistics (`RunStats::total_rows_in`) report every
+  row read by one request. `SAGAX_BENCH_REQUESTS` is at most 100000 (one plan per request is held).
+- Scope. These rows measure one request on one core over an in-memory columnar collection. They
+  do not measure the row-encoded pages a document database keeps, which DataFusion cannot read.
 
 ## SAGAX host orchestration (bench code, not engine)
 

@@ -1,6 +1,8 @@
 //! End to end: every query, every configuration, one answer.
 
+use datafusion::arrow::array::{Array, AsArray};
 use sagax_vs_datafusion::checksum::Outcome;
+use sagax_vs_datafusion::config::POINT_STRIDE;
 use sagax_vs_datafusion::config::{Config, Query};
 use sagax_vs_datafusion::data::Dataset;
 use sagax_vs_datafusion::df_side::{self, DfSide, Tuning};
@@ -8,7 +10,10 @@ use sagax_vs_datafusion::harness;
 use sagax_vs_datafusion::report::Status;
 
 fn small() -> (Config, Dataset) {
-    let cfg = Config::new(65_536, 4, 1, 1024).expect("valid config");
+    let mut cfg = Config::new(65_536, 4, 1, 1024).expect("valid config");
+    // Three pages of 1024 rows less a short one: the last page of `docs` is a slice.
+    cfg.request_rows = 3000;
+    cfg.requests = 20;
     let ds = Dataset::generate(cfg.rows, cfg.page_rows, cfg.threads);
     (cfg, ds)
 }
@@ -21,9 +26,11 @@ fn all_configurations_agree_on_all_queries() {
     assert!(res.rows.iter().all(|r| r.status == Status::Ok));
     for q in Query::ALL {
         let rows: Vec<_> = res.rows.iter().filter(|r| r.query == q.name()).collect();
-        // datafusion and sagax interp at 1 and 4 threads at the very least.
+        // datafusion and sagax interp at 1 and 4 threads at the very least; a request row runs
+        // at one thread only.
+        let at_least = if q.is_request() { 2 } else { 4 };
         assert!(
-            rows.len() >= 4,
+            rows.len() >= at_least,
             "{}: only {} rows measured",
             q.name(),
             rows.len()
@@ -136,4 +143,97 @@ fn the_hash_table_join_row_is_reported_and_agrees() {
         .collect();
     assert_eq!(hashed.len(), cfg.thread_configs().len());
     assert!(hashed.iter().all(|r| r.status == Status::Ok));
+}
+
+const REQUEST_ROWS: [Query; 4] = [
+    Query::ReqOne,
+    Query::ReqPoint,
+    Query::ReqFilter,
+    Query::ReqTopk,
+];
+
+/// Rows of `orders` whose id is `key`, counted straight from the pages.
+fn rows_with_id(ds: &Dataset, key: &str) -> usize {
+    ds.orders
+        .iter()
+        .map(|p| {
+            let ids = p.column(0).as_string::<i32>();
+            (0..ids.len()).filter(|&i| ids.value(i) == key).count()
+        })
+        .sum()
+}
+
+/// Run the four request rows over `ds` and check every engine and tier agrees; return the rows
+/// of the lookups' outcomes against a count taken from the data.
+fn request_rows_agree(ds: &Dataset, request_rows: usize, requests: usize) {
+    let mut cfg = Config::new(ds.rows, 1, 2, ds.page_rows).expect("valid config");
+    cfg.queries = REQUEST_ROWS.to_vec();
+    cfg.request_rows = request_rows;
+    cfg.requests = requests;
+    let res = harness::run_all(&cfg, ds).expect("harness ran");
+    assert!(res.failures.is_empty(), "{:#?}", res.failures);
+    let docs = ds.head(request_rows);
+    for q in REQUEST_ROWS {
+        let rows: Vec<_> = res.rows.iter().filter(|r| r.query == q.name()).collect();
+        // datafusion and the interpreter always run; the jit row only when a kernel compiled.
+        assert!(rows.len() >= 2, "{}: {} rows", q.name(), rows.len());
+        assert!(
+            rows.iter()
+                .all(|r| r.status == Status::Ok && r.threads == 1)
+        );
+        assert!(
+            rows.iter().all(|r| r.outcome == rows[0].outcome),
+            "{}",
+            q.name()
+        );
+        let out = rows[0].outcome.expect("measured");
+        let expect = match q {
+            Query::ReqOne => Some(requests * rows_with_id(&ds.head(1), &ds.id(0).unwrap())),
+            Query::ReqPoint => Some(
+                (0..requests)
+                    .map(|i| rows_with_id(&docs, &docs.id(i * POINT_STRIDE % docs.rows).unwrap()))
+                    .sum(),
+            ),
+            _ => None,
+        };
+        if let Some(n) = expect {
+            assert_eq!(n, requests, "an id is not unique in the data");
+            assert_eq!(out.rows as usize, n, "{} rows out", q.name());
+        } else {
+            assert!(out.rows > 0, "{} produced no rows", q.name());
+        }
+        if q == Query::ReqTopk {
+            assert_eq!(out.order_violations, 0);
+            assert_eq!(out.rows as usize, requests * 25.min(docs.rows));
+        }
+    }
+}
+
+#[test]
+fn request_rows_agree_on_a_collection_that_ends_in_a_sliced_page() {
+    let ds = Dataset::generate(65_536, 1024, 2);
+    request_rows_agree(&ds, 3000, 30);
+}
+
+#[test]
+fn request_rows_agree_when_the_collection_is_the_whole_table() {
+    let ds = Dataset::generate(2000, 1024, 1);
+    request_rows_agree(&ds, 10_000, 30);
+}
+
+#[test]
+fn request_rows_agree_on_pages_sliced_from_the_middle_of_their_buffers() {
+    let d = Dataset::generate(8192, 1024, 1);
+    // Every page starts 5 rows into its buffers, so string offsets do not start at 0.
+    let orders: Vec<_> = d
+        .orders
+        .iter()
+        .map(|p| p.slice(5, p.num_rows() - 5))
+        .collect();
+    let ds = Dataset {
+        rows: orders.iter().map(|p| p.num_rows()).sum(),
+        orders,
+        ..d
+    };
+    request_rows_agree(&ds, 5000, 30);
 }

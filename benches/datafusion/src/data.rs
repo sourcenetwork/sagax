@@ -8,7 +8,9 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::thread;
 
-use datafusion::arrow::array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::array::{
+    ArrayRef, AsArray, Float64Array, Int64Array, RecordBatch, StringArray,
+};
 use datafusion::arrow::buffer::{Buffer, OffsetBuffer};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
@@ -120,6 +122,49 @@ impl Dataset {
     }
 }
 
+impl Dataset {
+    /// The first `rows` rows of `orders` (all of them when the table is smaller) as a dataset
+    /// of its own: whole pages are shared, the page the cut falls in is a zero-copy slice from
+    /// its start, `customers` is shared. Nothing is copied.
+    pub fn head(&self, rows: usize) -> Self {
+        let rows = rows.min(self.rows);
+        let mut left = rows;
+        let orders = self
+            .orders
+            .iter()
+            .map_while(|p| {
+                let n = p.num_rows().min(left);
+                left -= n;
+                (n > 0).then(|| {
+                    if n == p.num_rows() {
+                        p.clone()
+                    } else {
+                        p.slice(0, n)
+                    }
+                })
+            })
+            .collect();
+        Self {
+            orders,
+            customers: self.customers.clone(),
+            rows,
+            n_customers: self.n_customers,
+            page_rows: self.page_rows,
+        }
+    }
+
+    /// The `orders.id` of row `row`, or `None` past the end.
+    pub fn id(&self, mut row: usize) -> Option<String> {
+        self.orders.iter().find_map(|p| {
+            if row >= p.num_rows() {
+                row -= p.num_rows();
+                return None;
+            }
+            Some(p.column(0).as_string::<i32>().value(row).to_owned())
+        })
+    }
+}
+
 /// The pages of one segment; the generator state runs on across them in row order.
 fn orders_segment(
     seg: usize,
@@ -216,6 +261,24 @@ mod tests {
         assert_eq!(a.orders, c.orders);
         assert_eq!(a.customers, b.customers);
         assert_eq!(a.orders.iter().map(|p| p.num_rows()).sum::<usize>(), rows);
+    }
+
+    #[test]
+    fn head_shares_whole_pages_and_slices_the_cut_page() {
+        let d = Dataset::generate(5000, 64, 2);
+        let h = d.head(150);
+        assert_eq!(h.rows, 150);
+        assert_eq!(
+            h.orders.iter().map(|p| p.num_rows()).collect::<Vec<_>>(),
+            [64, 64, 22]
+        );
+        let values = |p: &RecordBatch| p.column(1).as_primitive::<Int64Type>().values().as_ptr();
+        assert_eq!(values(&h.orders[0]), values(&d.orders[0]));
+        assert_eq!(values(&h.orders[2]), values(&d.orders[2]));
+        assert_eq!(d.head(1).rows, 1);
+        assert_eq!(d.head(1_000_000).rows, 5000);
+        assert_eq!(h.id(149), d.id(149));
+        assert_eq!(h.id(150), None);
     }
 
     #[test]

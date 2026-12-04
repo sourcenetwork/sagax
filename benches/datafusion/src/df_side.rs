@@ -1,15 +1,19 @@
 //! DataFusion side: MemTable partitions over the shared pages, one fresh physical plan per
-//! iteration, and output consumed into the shared checksum.
+//! iteration (per request for the request rows), and output consumed into the shared checksum.
 
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Float64Type, Int64Type};
+use datafusion::common::stats::Precision;
 use datafusion::datasource::MemTable;
 use datafusion::execution::SessionStateBuilder;
+use datafusion::physical_expr_common::metrics::MetricValue;
 use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream, displayable};
+use datafusion::physical_plan::{StatisticsArgs, StatisticsContext};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
 use tokio::runtime::{Builder, Runtime};
@@ -93,11 +97,51 @@ impl DfSide {
         Ok(Self { rt, ctx })
     }
 
+    async fn physical(&self, sql: &str) -> Result<Arc<dyn ExecutionPlan>, Error> {
+        Ok(self.ctx.sql(sql).await?.create_physical_plan().await?)
+    }
+
     /// Build a fresh physical plan so no operator state survives between iterations.
     pub fn plan(&self, q: Query) -> Result<Arc<dyn ExecutionPlan>, Error> {
-        Ok(self
-            .rt
-            .block_on(async { self.ctx.sql(q.sql()).await?.create_physical_plan().await })?)
+        self.rt.block_on(self.physical(q.sql()))
+    }
+
+    /// One fresh physical plan per request of `keys`, with the checksum scratch their consumer
+    /// reuses: the untimed setup of one sample of a request row.
+    pub fn request_plans(&self, q: Query, keys: &[String]) -> Result<RequestPlans, Error> {
+        let plans = self.rt.block_on(async {
+            let mut plans = Vec::with_capacity(keys.len());
+            for key in keys {
+                plans.push(self.physical(&q.request_sql(key)).await?);
+            }
+            Ok::<_, Error>(plans)
+        })?;
+        Ok(RequestPlans {
+            plans,
+            hasher: BatchHasher::with_capacity(BATCH_ROWS),
+        })
+    }
+
+    /// Execute the plans of one sample one after another inside a single runtime entry (one
+    /// partition, so each stream is consumed directly with no task per request), folding every
+    /// output row into the shared checksum. Each request is checked on its own, then added.
+    pub fn run_requests(&self, q: Query, rp: &mut RequestPlans) -> Result<Outcome, Error> {
+        let tc = self.ctx.task_ctx();
+        let RequestPlans { plans, hasher } = rp;
+        self.rt.block_on(async {
+            let mut total = Outcome::default();
+            for plan in plans.iter() {
+                let parts = plan.properties().output_partitioning().partition_count();
+                if parts != 1 {
+                    return Err(Error::from(format!(
+                        "request plan has {parts} output partitions, expected 1"
+                    )));
+                }
+                let stream = plan.execute(0, Arc::clone(&tc))?;
+                total.add(consume_with(hasher, stream, q.ordered()).await?);
+            }
+            Ok::<_, Error>(total)
+        })
     }
 
     /// Execute `plan` and fold every output batch into the shared checksum.
@@ -130,6 +174,81 @@ impl DfSide {
     }
 }
 
+/// Plans of one sample of a request row, see [`DfSide::request_plans`].
+pub struct RequestPlans {
+    /// One plan per request, each to be executed once.
+    pub plans: Vec<Arc<dyn ExecutionPlan>>,
+    hasher: BatchHasher,
+}
+
+/// Fail unless `plan` (executed once) reads the whole collection of `rows` rows: no node that
+/// answers without reading (`PlaceholderRowExec`, `EmptyExec`), exactly one leaf and it is the
+/// memory source, with no limit pushed into it and an exact row statistic equal to `rows`. The
+/// memory source records no row metric, so the measured part is the input count of a `FilterExec`
+/// parent (its `selectivity` ratio total) and top-k plans are checked structurally only.
+pub fn check_full_scan(plan: &Arc<dyn ExecutionPlan>, rows: usize) -> Result<(), Error> {
+    let mut leaves = 0;
+    let mut stack = vec![(plan, None::<&Arc<dyn ExecutionPlan>>)];
+    while let Some((p, parent)) = stack.pop() {
+        if matches!(p.name(), "PlaceholderRowExec" | "EmptyExec") {
+            return Err("DataFusion answered a request without reading the collection".into());
+        }
+        let children = p.children();
+        if children.is_empty() {
+            leaves += 1;
+            check_source(p, parent, rows)?;
+        }
+        stack.extend(children.into_iter().map(|c| (c, Some(p))));
+    }
+    if leaves == 1 {
+        Ok(())
+    } else {
+        Err(format!("a request plan has {leaves} sources, expected 1").into())
+    }
+}
+
+fn check_source(
+    leaf: &Arc<dyn ExecutionPlan>,
+    parent: Option<&Arc<dyn ExecutionPlan>>,
+    rows: usize,
+) -> Result<(), Error> {
+    if leaf.name() != "DataSourceExec" || leaf.fetch().is_some() {
+        return Err("DataFusion's source is not an unlimited memory scan of the collection".into());
+    }
+    match StatisticsContext::new()
+        .compute(leaf.as_ref(), &StatisticsArgs::new())?
+        .num_rows
+    {
+        Precision::Exact(n) if n == rows => {}
+        _ => {
+            return Err(
+                "DataFusion's source does not report the exact collection size, so a full scan cannot be confirmed"
+                    .into(),
+            );
+        }
+    }
+    let Some(filter) = parent.filter(|p| p.downcast_ref::<FilterExec>().is_some()) else {
+        return Ok(());
+    };
+    let input = filter.metrics().and_then(|m| {
+        m.iter().find_map(|m| match m.value() {
+            MetricValue::Ratio {
+                name,
+                ratio_metrics,
+            } if name == "selectivity" => Some(ratio_metrics.total()),
+            _ => None,
+        })
+    });
+    match input {
+        Some(n) if n == rows => Ok(()),
+        Some(n) => Err(format!(
+            "DataFusion's filter read {n} of {rows} rows in one request, so the request is not a full scan"
+        )
+        .into()),
+        None => Err("DataFusion's filter reports no input row count, so a full scan cannot be confirmed".into()),
+    }
+}
+
 /// Every `HashJoinExec` of `plan`, parents before children.
 pub fn hash_joins(plan: &Arc<dyn ExecutionPlan>) -> Vec<&HashJoinExec> {
     let mut found = Vec::new();
@@ -155,20 +274,28 @@ pub fn explain(plan: &Arc<dyn ExecutionPlan>) -> String {
     displayable(plan.as_ref()).indent(false).to_string()
 }
 
-async fn consume(mut s: SendableRecordBatchStream, ordered: bool) -> Result<Outcome, Error> {
+async fn consume(s: SendableRecordBatchStream, ordered: bool) -> Result<Outcome, Error> {
     let mut hasher = BatchHasher::with_capacity(BATCH_ROWS);
+    consume_with(&mut hasher, s, ordered).await
+}
+
+async fn consume_with(
+    hasher: &mut BatchHasher,
+    mut s: SendableRecordBatchStream,
+    ordered: bool,
+) -> Result<Outcome, Error> {
     let (mut unordered, mut ord) = (Outcome::default(), Ordered::default());
     while let Some(batch) = s.next().await {
         let batch = batch?;
-        fold_batch(&mut hasher, &batch)?;
+        fold_batch(hasher, &batch)?;
         if ordered {
             let key = batch
                 .column(Query::SORT_KEY_COL)
                 .as_primitive_opt::<Float64Type>();
             let key = key.ok_or("sort_key column is not Float64")?;
-            ord.add_batch(&hasher, key.values().iter().copied());
+            ord.add_batch(hasher, key.values().iter().copied());
         } else {
-            unordered.add_unordered(&hasher);
+            unordered.add_unordered(hasher);
         }
     }
     Ok(if ordered { ord.outcome() } else { unordered })

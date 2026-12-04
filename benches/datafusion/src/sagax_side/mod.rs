@@ -53,7 +53,6 @@ pub struct SagaxSide<'a> {
     engine: Engine,
     tier: Tier,
     orders: &'a [PageView<'a>],
-    customers: &'a [PageView<'a>],
     /// The same pages, each checked once when the side is built.
     orders_checked: Vec<CheckedBatch<'a>>,
     customers_checked: Vec<CheckedBatch<'a>>,
@@ -102,7 +101,6 @@ impl<'a> SagaxSide<'a> {
             engine,
             tier,
             orders,
-            customers,
             orders_checked: check(orders)?,
             customers_checked: check(customers)?,
         })
@@ -121,20 +119,64 @@ impl<'a> SagaxSide<'a> {
         } else {
             None
         };
-        let mut p = Prepared {
+        let p = Prepared {
             q,
             threads,
             main,
             fin,
             jit_loaded: false,
         };
+        self.warm(p, |p| self.session(p, |s| s.run()))
+    }
+
+    /// Prepare the plan of request row `q` (one thread), warmed like [`SagaxSide::prepare`] with
+    /// one request of `keys`.
+    pub fn prepare_request(&self, q: Query, keys: &[String]) -> Result<Prepared<'_>, Error> {
+        let mut ws = self.engine.workspace();
+        let main = self
+            .engine
+            .prepare(&mut ws, &plans::bytes(q, Role::Main, 1)?)?;
+        let p = Prepared {
+            q,
+            threads: 1,
+            main,
+            fin: None,
+            jit_loaded: false,
+        };
+        self.warm(p, |p| self.requests(p, keys).run(1))
+    }
+
+    /// The default tier's native warm-up around one untimed `run`: drain jobs, run, drain jobs,
+    /// then read `has_native_code`. The interpreter tier has nothing to warm.
+    fn warm<'e>(
+        &'e self,
+        mut p: Prepared<'e>,
+        run: impl FnOnce(&Prepared<'e>) -> Result<Outcome, Error>,
+    ) -> Result<Prepared<'e>, Error> {
         if self.tier == Tier::Default {
             while self.engine.run_job() {}
-            self.session(&p, |s| s.run())?;
+            run(&p)?;
             while self.engine.run_job() {}
             p.jit_loaded = p.main.has_native_code();
         }
         Ok(p)
+    }
+
+    /// Repeated requests of the plan `p` (prepared by [`SagaxSide::prepare_request`]); request
+    /// `i` takes `keys[i]` as its id. Its sinks and workspace are created here, outside any timer.
+    pub fn requests<'s>(
+        &'s self,
+        p: &'s Prepared<'s>,
+        keys: &'s [String],
+    ) -> RequestSession<'s, 'a> {
+        RequestSession {
+            side: self,
+            p,
+            keys,
+            ws: self.engine.workspace(),
+            hash: HashSink::default(),
+            ordered: OrderedSink::default(),
+        }
     }
 
     /// Run `f` with a [`Session`] of `p`: sinks, collectors, merge heap and, for more than one
@@ -196,6 +238,8 @@ impl<'a> SagaxSide<'a> {
             (Query::Groupby, _) => (2, 1, 1000),
             (Query::Sort, _) => (2, 2, 0),
             (Query::Topk, _) => (2, 2, 50),
+            // Request rows run on one thread and never reach this arm.
+            (Query::ReqOne | Query::ReqPoint | Query::ReqFilter | Query::ReqTopk, _) => (0, 0, 0),
         };
         let workers = ranges
             .iter()
@@ -241,6 +285,7 @@ impl<'a> SagaxSide<'a> {
             (CUSTOMERS, Pages::Checked(&self.customers_checked)),
         ];
         self.run_plan(ws, &p.main, plans::params(p.q), &feed, sink)
+            .map(drop)
     }
 
     fn run_plan(
@@ -250,12 +295,13 @@ impl<'a> SagaxSide<'a> {
         params: &[ParamValue<'_>],
         feed: &[(CollectionId, Pages<'_>)],
         sink: &mut dyn RowSink,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let plan = plan.clone();
         let mut run = plan.start_in_workspace(ws, params)?;
         drive(&mut run, feed, sink)?;
+        let read = run.stats().total_rows_in;
         run.recycle_into(ws);
-        Ok(())
+        Ok(read)
     }
 }
 
@@ -429,6 +475,63 @@ impl Session<'_, '_> {
                 Ok(total)
             }
         }
+    }
+}
+
+/// Repeated requests of one prepared plan on one thread over the checked pages, with reusable
+/// sinks: the SAGAX side of a request row.
+pub struct RequestSession<'s, 'a> {
+    side: &'s SagaxSide<'a>,
+    p: &'s Prepared<'s>,
+    keys: &'s [String],
+    ws: Workspace,
+    hash: HashSink,
+    ordered: OrderedSink,
+}
+
+impl RequestSession<'_, '_> {
+    /// Run request `i` into its sink and return the input rows the run's statistics report.
+    fn request(&mut self, i: usize) -> Result<u64, Error> {
+        let (side, p, keys) = (self.side, self.p, self.keys);
+        let key = keys.get(i).ok_or("no key for this request")?;
+        let id = [ParamValue::String(key)];
+        let params: &[ParamValue<'_>] = if p.q.is_lookup() {
+            &id
+        } else {
+            plans::params(p.q)
+        };
+        let feed = [
+            (ORDERS, Pages::Checked(&side.orders_checked)),
+            (CUSTOMERS, Pages::Checked(&side.customers_checked)),
+        ];
+        self.hash.reset();
+        self.ordered.reset();
+        let sink: &mut dyn RowSink = if p.q.ordered() {
+            &mut self.ordered
+        } else {
+            &mut self.hash
+        };
+        side.run_plan(&mut self.ws, &p.main, params, &feed, sink)
+    }
+
+    /// Input rows read by one untimed request, from the run statistics.
+    pub fn rows_scanned(&mut self) -> Result<u64, Error> {
+        self.request(0)
+    }
+
+    /// One timed sample: `n` requests one after another, each folded into its sink and the
+    /// outcomes added. Allocation-free on the bench side once warmed.
+    pub fn run(&mut self, n: usize) -> Result<Outcome, Error> {
+        let mut total = Outcome::default();
+        for i in 0..n {
+            self.request(i)?;
+            total.add(if self.p.q.ordered() {
+                self.ordered.outcome()
+            } else {
+                self.hash.out
+            });
+        }
+        Ok(total)
     }
 }
 

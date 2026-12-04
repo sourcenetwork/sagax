@@ -130,6 +130,7 @@ pub(crate) struct EngineInner {
     helpers: Box<HelperTable>,
     pub(super) knobs: ExecutionKnobs,
     pub(crate) soft_spill_budget: usize,
+    workspace_retained_bytes: usize,
     pub(crate) compile_threshold_ns: u64,
     pub(super) force_jit_multi_filter: bool,
     shadow: Option<ShadowConfig>,
@@ -157,6 +158,7 @@ pub struct EngineBuilder {
     max_simd: SimdTier,
     knobs: ExecutionKnobs,
     soft_spill_budget: usize,
+    workspace_retained_bytes: usize,
     compile_threshold_ns: u64,
     force_jit_multi_filter: bool,
     shadow: Option<ShadowConfig>,
@@ -186,6 +188,7 @@ impl EngineBuilder {
             max_simd: SimdTier::Avx512,
             knobs: ExecutionKnobs::default(),
             soft_spill_budget: 64 * 1024 * 1024,
+            workspace_retained_bytes: DEFAULT_WORKSPACE_RETAINED_BYTES,
             compile_threshold_ns: 50_000,
             force_jit_multi_filter: false,
             shadow: None,
@@ -268,6 +271,13 @@ impl EngineBuilder {
     /// Soft memory ceiling per blocking operator before spilling to `SpillStore`.
     pub fn soft_spill_budget(mut self, bytes: usize) -> Self {
         self.soft_spill_budget = bytes;
+        self
+    }
+
+    /// Idle pooled memory bytes each workspace keeps, charged to the ledger, between runs
+    /// (default 1 MiB). A run's memory above this is freed and released when the run ends.
+    pub fn workspace_retained_bytes(mut self, bytes: usize) -> Self {
+        self.workspace_retained_bytes = bytes;
         self
     }
 
@@ -357,6 +367,7 @@ impl EngineBuilder {
                 helpers: Box::new(HelperTable::new()),
                 knobs: self.knobs,
                 soft_spill_budget: self.soft_spill_budget,
+                workspace_retained_bytes: self.workspace_retained_bytes,
                 compile_threshold_ns: self.compile_threshold_ns,
                 force_jit_multi_filter: self.force_jit_multi_filter,
                 shadow: self.shadow,

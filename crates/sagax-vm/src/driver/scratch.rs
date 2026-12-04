@@ -17,9 +17,8 @@ use crate::bytecode::{BytecodeProgram, PipelineCode, PipelineSource};
 use crate::interpreter::{FilterScratch, ParamCache, PreparedParamTables};
 use crate::state::{ExecutionKnobs, NativeHooks, PipelineState};
 
-/// Idle pooled bytes a worker keeps charged to the ledger between runs.
-// vertexia: a fixed 8 MiB per worker; an engine knob if hosts need to tune it.
-pub(super) const WORKSPACE_RETAINED_BYTES: usize = 8 * 1024 * 1024;
+/// Idle pooled bytes a worker keeps charged to the ledger between runs, unless the host sets it.
+pub const DEFAULT_WORKSPACE_RETAINED_BYTES: usize = 1024 * 1024;
 
 /// Reusable scratch state carried across queries via `Workspace` to avoid per-hit heap allocations.
 ///
@@ -31,6 +30,8 @@ pub(super) const WORKSPACE_RETAINED_BYTES: usize = 8 * 1024 * 1024;
 pub struct DriverScratch<'p> {
     /// Run-owned pages, charged to the engine ledger and kept across runs.
     pub(super) mem: RunMemory,
+    /// Idle pooled bytes kept at the end of a run; the rest is freed and released to the ledger.
+    pub(super) retained_bytes: usize,
     pub(super) chunk: DataChunk,
     pub(super) pools: ChunkPools,
     pub(super) stage_schema: Vec<Vec<Arc<[DataType]>>>,
@@ -100,6 +101,7 @@ impl Default for DriverScratch<'_> {
     fn default() -> Self {
         Self {
             mem: RunMemory::default(),
+            retained_bytes: DEFAULT_WORKSPACE_RETAINED_BYTES,
             chunk: DataChunk::empty(),
             pools: ChunkPools::default(),
             stage_schema: Vec::new(),

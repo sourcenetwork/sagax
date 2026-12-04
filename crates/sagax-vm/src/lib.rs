@@ -19,7 +19,7 @@ pub use bytecode::{
     RegInst, StageOp,
 };
 pub use driver::{
-    DocIdSink, DriverEnv, DriverScratch, HostStepRequest, KeySink, KeysRequest, MemoryRowSink,
+    DEFAULT_WORKSPACE_RETAINED_BYTES, DocIdSink, DriverEnv, DriverScratch, HostStepRequest, KeySink, KeysRequest, MemoryRowSink,
     PageRequest, PipelineDriver, ResumeInput, RowSink, SinkStatus, Step, eval_single_row_filter,
 };
 pub use handle::Shared;

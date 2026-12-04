@@ -1,0 +1,213 @@
+//! On a warm workspace the arena that evaluates computed long-string sort keys, lent once per
+//! chunk, makes no ledger call: a sort on a computed key costs the ledger what a sort on a plain
+//! column costs, at any row count.
+
+use core::alloc::{GlobalAlloc, Layout};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::alloc::System;
+use std::sync::{Arc, Mutex};
+
+use sagax::{
+    CacheConfig, CollectionId, CollectionSchema, ColumnBatch, ColumnBufferRef, DataType, Engine,
+    Expr, FieldId, FieldSchema, Ledger, MemoryCatalog, NullOrder, ParamValue, PlanNode,
+    ResumeInput, RowSink, ScalarValue, SinkStatus, SortDir, StandardDialect, Step, UnlimitedLedger,
+    std_func,
+};
+use sagax_plan::SortKeySpec;
+
+struct CountingAlloc;
+
+static COUNTING: AtomicBool = AtomicBool::new(false);
+static ALLOC_OPS: AtomicU64 = AtomicU64::new(0);
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if COUNTING.load(Ordering::Relaxed) {
+            ALLOC_OPS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Wraps the unlimited ledger and counts every call.
+#[derive(Default)]
+struct CountingLedger {
+    inner: UnlimitedLedger,
+    calls: AtomicUsize,
+}
+
+impl Ledger for CountingLedger {
+    fn try_reserve(&self, bytes: usize) -> sagax::Result<()> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.try_reserve(bytes)
+    }
+
+    fn release(&self, bytes: usize) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.release(bytes);
+    }
+
+    fn used_bytes(&self) -> usize {
+        self.inner.used_bytes()
+    }
+}
+
+struct CountSink(u64);
+
+impl RowSink for CountSink {
+    fn emit_row(&mut self, row: &[ScalarValue]) -> sagax::Result<SinkStatus> {
+        self.0 += row.len() as u64;
+        Ok(SinkStatus::Ok)
+    }
+}
+
+fn plan(computed: bool) -> PlanNode {
+    PlanNode::Sort {
+        input: Box::new(PlanNode::Scan {
+            collection: CollectionId(1),
+            projection: vec![FieldId(1)],
+            reverse: false,
+            include_meta: false,
+        }),
+        keys: vec![SortKeySpec {
+            expr: if computed {
+                Expr::Call {
+                    func: std_func::STR_UPPER,
+                    args: vec![Expr::Column(0)],
+                }
+            } else {
+                Expr::Column(0)
+            },
+            dir: SortDir::Asc,
+            nulls: NullOrder::NullsLast,
+        }],
+        prefix_sorted_len: 0,
+    }
+}
+
+/// (ledger calls, allocations) of the last of two runs over `rows` long strings on one workspace.
+fn warm_run_cost(rows: usize, computed: bool, retained: Option<usize>) -> (usize, u64, usize) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut catalog = MemoryCatalog::new(1);
+    catalog.insert_collection(CollectionSchema {
+        id: CollectionId(1),
+        name: "Docs".to_owned(),
+        fields: vec![FieldSchema {
+            id: FieldId(1),
+            name: "name".to_owned(),
+            data_type: DataType::String,
+            nullable: false,
+        }],
+    });
+    let ledger = Arc::new(CountingLedger::default());
+    let mut builder = Engine::builder();
+    if let Some(bytes) = retained {
+        builder = builder.workspace_retained_bytes(bytes);
+    }
+    let engine = builder
+        .catalog(Arc::new(catalog))
+        .dialect(Arc::new(StandardDialect::new()))
+        .ledger(Arc::clone(&ledger) as Arc<dyn Ledger>)
+        .cache(
+            CacheConfig::memory()
+                .max_memory(4 * 1024 * 1024)
+                .build()
+                .unwrap(),
+        )
+        .compile_threshold_ns(u64::MAX)
+        .build()
+        .unwrap();
+
+    let mut offsets = vec![0i32];
+    let mut bytes = Vec::new();
+    for i in 0..rows {
+        bytes.extend_from_slice(format!("a long document name number {i:08}").as_bytes());
+        offsets.push(bytes.len() as i32);
+    }
+    let cols = [(
+        FieldId(1),
+        ColumnBufferRef::Utf8 {
+            offsets: &offsets,
+            data: &bytes,
+            validity: &[],
+        },
+    )];
+    let root = plan(computed);
+    let mut ws = engine.workspace();
+    let one_run = |ws: &mut sagax::Workspace| {
+        let pb = ws.plan_builder(&[]).unwrap();
+        let _ = pb.finish_node(&root).unwrap();
+        let mut prepared = engine.prepare_workspace(ws).unwrap();
+        let mut sink = CountSink(0);
+        let mut run = prepared
+            .start_in_workspace(ws, &[] as &[ParamValue<'_>])
+            .unwrap();
+        let mut inp = Some(ResumeInput::Batch(ColumnBatch {
+            columns: &cols,
+            len: rows,
+        }));
+        loop {
+            match run.resume(inp.take(), 64, &mut sink).unwrap() {
+                Step::NeedPage(_) => {
+                    inp = Some(ResumeInput::DecodedRows {
+                        rows: Vec::new(),
+                        eof: true,
+                    })
+                }
+                Step::Yield => {}
+                Step::Done => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        run.recycle_into(ws);
+        assert_eq!(sink.0, rows as u64);
+    };
+    {
+        let pb = ws.plan_builder(&[]).unwrap();
+        let _ = pb.finish_node(&root).unwrap();
+    }
+    let _ = engine.prepare_workspace(&mut ws).unwrap();
+    while engine.run_job() {}
+    one_run(&mut ws);
+    one_run(&mut ws);
+    let calls = ledger.calls.load(Ordering::Relaxed);
+    ALLOC_OPS.store(0, Ordering::SeqCst);
+    COUNTING.store(true, Ordering::SeqCst);
+    one_run(&mut ws);
+    COUNTING.store(false, Ordering::SeqCst);
+    (
+        ledger.calls.load(Ordering::Relaxed) - calls,
+        ALLOC_OPS.load(Ordering::SeqCst),
+        ledger.used_bytes(),
+    )
+}
+
+#[test]
+fn evaluating_long_string_sort_keys_in_the_arena_adds_no_ledger_calls() {
+    for rows in [2_000, 20_000] {
+        let (plain, ..) = warm_run_cost(rows, false, None);
+        let (computed, ..) = warm_run_cost(rows, true, None);
+        eprintln!("rows {rows}: plain {plain} computed {computed}");
+        assert_eq!(plain, computed, "the key arena called the ledger");
+    }
+}
+
+#[test]
+fn the_builder_retention_bounds_the_pages_a_workspace_keeps_charged() {
+    let (.., kept) = warm_run_cost(20_000, true, None);
+    let (.., none) = warm_run_cost(20_000, true, Some(0));
+    eprintln!("kept {kept} none {none}");
+    assert!(
+        none < kept,
+        "retention 0 must keep fewer bytes charged than the default"
+    );
+}

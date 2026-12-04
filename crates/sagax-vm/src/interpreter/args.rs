@@ -260,33 +260,53 @@ mod tests {
     }
 
     #[test]
-    fn a_refill_keeps_the_string_and_list_allocations() {
-        let list = strings(&["alpha", "beta"]);
+    fn a_refill_keeps_the_buffers_of_every_heap_type() {
+        let long_list = strings(&["a long enough inner string", "beta"]);
+        let long_bytes = [7u8; 40];
         let mut cache = ParamCache::default();
-        cache.reset(2);
+        cache.reset(3);
         let values = [
             ParamValue::String("a long enough string"),
-            ParamValue::List(&list),
+            ParamValue::Bytes(&long_bytes),
+            ParamValue::List(&long_list),
         ];
-        let ptrs = |c: &ParamCache| {
-            let s = c.slots[0].value.get().map(|v| match v {
-                ScalarValue::String(s) => s.as_ptr() as usize,
-                _ => 0,
-            });
-            let l = c.slots[1].value.get().map(|v| match v {
-                ScalarValue::List(l) => l.as_ptr() as usize,
-                _ => 0,
-            });
-            (s, l)
-        };
         let args = cache.args(&values);
-        let _ = (args.scalar(0), args.scalar(1));
-        let before = ptrs(&cache);
-        let short = strings(&["x"]);
-        cache.reset(2);
-        let values = [ParamValue::String("short"), ParamValue::List(&short)];
+        let _ = (args.scalar(0), args.scalar(1), args.scalar(2));
+        let short_list = strings(&["x", "y"]);
+        cache.reset(3);
+        let values = [
+            ParamValue::String("short"),
+            ParamValue::Bytes(&[1, 2]),
+            ParamValue::List(&short_list),
+        ];
         let args = cache.args(&values);
-        let _ = (args.scalar(0), args.scalar(1));
-        assert_eq!(ptrs(&cache), before);
+        let _ = (args.scalar(0), args.scalar(1), args.scalar(2));
+        let caps = |i: usize| cache.slots[i].value.get();
+        match caps(0) {
+            Some(ScalarValue::String(s)) => {
+                assert_eq!(s.as_str(), "short");
+                assert!(s.capacity() >= 20, "string capacity {}", s.capacity());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match caps(1) {
+            Some(ScalarValue::Bytes(b)) => {
+                assert_eq!(b.as_slice(), [1, 2]);
+                assert!(b.capacity() >= 40, "bytes capacity {}", b.capacity());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match caps(2) {
+            Some(ScalarValue::List(l)) => {
+                assert_eq!(*l, short_list);
+                match &l[0] {
+                    ScalarValue::String(s) => {
+                        assert!(s.capacity() >= 26, "inner capacity {}", s.capacity())
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

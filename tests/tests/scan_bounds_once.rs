@@ -124,6 +124,10 @@ fn engine(bounds: Arc<CountingBounds>) -> Engine {
 }
 
 fn engine_with(bounds: Arc<dyn KeyBounds>) -> Engine {
+    engine_opt(Some(bounds))
+}
+
+fn engine_opt(bounds: Option<Arc<dyn KeyBounds>>) -> Engine {
     let mut catalog = MemoryCatalog::new(1);
     catalog.insert_collection(CollectionSchema {
         id: CollectionId(1),
@@ -144,10 +148,13 @@ fn engine_with(bounds: Arc<dyn KeyBounds>) -> Engine {
             unique: false,
         });
     }
-    Engine::builder()
+    let mut builder = Engine::builder()
         .catalog(Arc::new(catalog))
-        .dialect(Arc::new(StandardDialect::new()))
-        .key_bounds(bounds)
+        .dialect(Arc::new(StandardDialect::new()));
+    if let Some(bounds) = bounds {
+        builder = builder.key_bounds(bounds);
+    }
+    builder
         .cache(
             CacheConfig::memory()
                 .max_memory(4 * 1024 * 1024)
@@ -311,6 +318,33 @@ fn held_request_keeps_its_range() {
     assert_eq!(held.range.lower, ScanBound::Included(b"aa".to_vec()));
     assert_eq!(held.range.upper, ScanBound::Included(b"bb".to_vec()));
     assert_eq!(later[0].range.lower, ScanBound::Included(b"cc".to_vec()));
+}
+
+/// Without a `KeyBounds` plug the driver refills the earlier scan's buffer: no stale bytes may
+/// survive into a later scan of the same workspace.
+#[test]
+fn refill_without_key_bounds_carries_no_stale_bytes() {
+    let engine = engine_opt(None);
+    let mut ws = engine.workspace();
+    let mut keep = Vec::new();
+    let first = [ParamValue::Bytes(b"aa"), ParamValue::Bytes(b"bb")];
+    run_scan(&engine, &mut ws, &first, 2, 1, false, &mut keep).unwrap();
+    assert_eq!(keep[0].range.lower, ScanBound::Included(b"aa".to_vec()));
+    keep.clear();
+    let second = [ParamValue::Bytes(b"cc"), ParamValue::Bytes(b"dd")];
+    run_scan(&engine, &mut ws, &second, 2, 1, false, &mut keep).unwrap();
+    assert_eq!(keep.len(), 2);
+    for req in &keep {
+        assert_eq!(req.range.lower, ScanBound::Included(b"cc".to_vec()));
+        assert_eq!(req.range.upper, ScanBound::Included(b"dd".to_vec()));
+    }
+    keep.clear();
+    let third = [ParamValue::Null, ParamValue::Bytes(b"ee")];
+    run_scan(&engine, &mut ws, &third, 2, 1, false, &mut keep).unwrap();
+    for req in &keep {
+        assert_eq!(req.range.lower, ScanBound::Unbounded);
+        assert_eq!(req.range.upper, ScanBound::Included(b"ee".to_vec()));
+    }
 }
 
 /// Implements only `build_bounds`, so the provided `build_composite_bounds_into` runs.

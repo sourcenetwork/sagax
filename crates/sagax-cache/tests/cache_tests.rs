@@ -309,3 +309,103 @@ fn failed_write_stops_repeated_compiles() {
     drop(cache);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Write one segment holding a plan record whose stored kernel carries `tag`, reopen the cache
+/// and return the metrics and whether the record ends with native code.
+fn reopen_with_stored_tag(
+    name: &str,
+    comp: &JitCompiler,
+    tag: sagax_jit::CodeTag,
+) -> (sagax_cache::CacheMetrics, bool) {
+    let dir = std::env::temp_dir().join(format!("sagax_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let seg_path = dir.join("0000000000000001.sgax");
+    let seg_size = 32 * 1024u64;
+    let fops = OsFileOps;
+    fops.create_preallocated(&seg_path, seg_size).unwrap();
+    let hdr = SegmentHeader {
+        format_version: SGAX_FORMAT_VERSION,
+        endianness: 0,
+        segment_id: 1,
+        page_size: 4096,
+        segment_size: seg_size,
+    }
+    .encode(None);
+    fops.write_at(&seg_path, 0, &hdr).unwrap();
+
+    let layout_d = Digest32::ZERO;
+    let dialect_d = Digest32::ZERO;
+    let rec = make_test_record(1, layout_d, dialect_d, 0);
+    let (_, terms) = sagax_cache::infer_multi_filter_terms(&rec.program).unwrap();
+    let kernel = comp.compile_multi_filter(&terms).unwrap();
+    let code_offset = 4096u64;
+    fops.write_at(&seg_path, code_offset, &kernel.code).unwrap();
+    let mut bc = Vec::new();
+    rec.program.encode(&mut bc).unwrap();
+    let mut seg_rec = SegmentRecord {
+        segment_id: 1,
+        record_offset: 0,
+        plan_key: rec.key.clone(),
+        plan_bytes: rec.plan_bytes.to_vec(),
+        bytecode_bytes: bc,
+        native: Some(sagax_cache::sgax_file::SegmentNativeRef {
+            tag,
+            class: kernel.class,
+            code_offset,
+            code_len: kernel.code.len() as u32,
+            code_digest: sagax_cache::sgax_file::compute_digest(None, &kernel.code),
+        }),
+    };
+    let probe_len = seg_rec.encode(None, None).unwrap().len() as u64;
+    seg_rec.record_offset = seg_size - probe_len;
+    let encoded = seg_rec.encode(None, None).unwrap();
+    fops.write_at(&seg_path, seg_rec.record_offset, &encoded)
+        .unwrap();
+    fops.sync_file(&seg_path).unwrap();
+
+    let cfg = CacheConfig::dir(&dir)
+        .segment_size(32 * 1024)
+        .max_bytes(4 * 32 * 1024)
+        .max_memory(64 * 1024)
+        .warm_on_open(true)
+        .build()
+        .unwrap();
+    let cache = QueryCache::open(
+        cfg,
+        Arc::new(CappedLedger::new(8 * 1024 * 1024)),
+        Arc::new(NoopNotifier),
+        None,
+    )
+    .unwrap();
+    while cache.run_job(Some(comp), 1, layout_d, dialect_d) {}
+    let recovered = cache.lookup(rec.key.as_bytes()).unwrap();
+    let native = recovered
+        .native_slot
+        .load()
+        .map(|k| k.tag.matches(comp.tag()));
+    let metrics = cache.metrics();
+    drop(cache);
+    let _ = std::fs::remove_dir_all(&dir);
+    (metrics, native == Some(true))
+}
+
+#[test]
+fn code_stored_under_the_old_epoch_is_refused_not_loaded() {
+    let Ok(comp) = JitCompiler::new() else {
+        return;
+    };
+    let (current, loaded) = reopen_with_stored_tag("epoch_current", &comp, comp.tag().clone());
+    assert!(loaded);
+    assert_eq!(current.stale_tag_recompiles, 0);
+    assert_eq!(current.disk_verifications, 1);
+
+    let mut old = comp.tag().clone();
+    old.codegen_epoch = sagax_core::CODEGEN_EPOCH - 1;
+    let (stale, native) = reopen_with_stored_tag("epoch_old", &comp, old);
+    assert_eq!(stale.stale_tag_recompiles, 1);
+    assert_eq!(stale.disk_verifications, 0);
+    // The one-term Int64 plan is not shipped native (it is faster interpreted), so the old code
+    // is dropped and nothing replaces it: the old kernel is never what runs.
+    assert!(!native);
+}

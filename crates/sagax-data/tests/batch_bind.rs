@@ -465,3 +465,104 @@ fn a_bound_utf8_window_equals_the_clamped_views_clean_or_not() {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+enum Form {
+    Flat,
+    Sorted,
+    Unsorted,
+    Bits,
+}
+
+/// Binds `count` rows under a selection of the given form over `rows` (which may hold rows at
+/// and past `count`) and returns the 16 bytes of every view.
+fn bound_with_form(
+    offsets: &[i32],
+    data: &[u8],
+    count: usize,
+    form: Form,
+    rows: &[u16],
+) -> Vec<[u8; 16]> {
+    let cols = utf8_batch(offsets, data);
+    let batch = ColumnBatch {
+        columns: &cols,
+        len: offsets.len() - 1,
+    };
+    let mut chunk = DataChunk::with_schema(&[DataType::String], count);
+    chunk.row_count = count;
+    match form {
+        Form::Flat => chunk.selection.reset_flat(rows.len()),
+        Form::Sorted | Form::Unsorted => chunk.selection.set_indices(rows),
+        Form::Bits => {
+            let domain = rows.iter().map(|&r| r as usize + 1).max().unwrap_or(0);
+            let mut words = vec![0u64; domain.div_ceil(64)];
+            rows.iter()
+                .for_each(|&r| words[r as usize / 64] |= 1 << (r % 64));
+            chunk.selection.set_from_bitmap(&words, domain);
+        }
+    }
+    // SAFETY: the buffers outlive the chunk; the data is ASCII.
+    unsafe { batch.bind_range(&[FieldId(0)], 0, count, &mut chunk) }.unwrap();
+    match &chunk.columns[0].data {
+        ColumnData::String(views) => views.iter().map(|v| view_bytes(*v)).collect(),
+        _ => panic!("string column"),
+    }
+}
+
+#[test]
+fn every_selection_form_binds_the_selected_rows_and_leaves_the_rest_empty() {
+    let mut rng = 0x0dd_ba11_cafe_f00du64;
+    let data: Vec<u8> = (0..400)
+        .map(|_| b'a' + (xorshift(&mut rng) % 26) as u8)
+        .collect();
+    for round in 0..300 {
+        let count = 1 + (xorshift(&mut rng) % 150) as usize;
+        let mut offsets = vec![0i32];
+        for _ in 0..count {
+            let step = (xorshift(&mut rng) % 30) as i32;
+            offsets.push((offsets[offsets.len() - 1] + step).min(data.len() as i32));
+        }
+        match round % 4 {
+            1 => offsets[(xorshift(&mut rng) as usize) % (count + 1)] = -3,
+            2 => {
+                let k = (xorshift(&mut rng) as usize) % count;
+                offsets.swap(k, k + 1);
+            }
+            3 => offsets[(xorshift(&mut rng) as usize) % (count + 1)] = 9_999,
+            _ => {}
+        }
+        // Ascending distinct rows, some at and past `count`.
+        let mut sorted: Vec<u16> = (0..count as u16 + 5)
+            .filter(|_| xorshift(&mut rng).is_multiple_of(3))
+            .collect();
+        sorted.push(count as u16 + 2);
+        sorted.dedup();
+        let mut unsorted = sorted.clone();
+        unsorted.reverse();
+        for (form, rows) in [
+            (Form::Flat, (0..count as u16 + 3).collect::<Vec<_>>()),
+            (Form::Sorted, sorted.clone()),
+            (Form::Unsorted, unsorted),
+            (Form::Bits, sorted),
+        ] {
+            let got = bound_with_form(&offsets, &data, count, form, &rows);
+            let want: Vec<[u8; 16]> = (0..count)
+                .map(|i| {
+                    if rows.contains(&(i as u16)) {
+                        // SAFETY: `data` outlives the view.
+                        view_bytes(unsafe {
+                            sagax_core::vector::StringView::from_span(
+                                &data,
+                                offsets[i] as usize,
+                                offsets[i + 1] as usize,
+                            )
+                        })
+                    } else {
+                        view_bytes(sagax_core::vector::StringView::EMPTY)
+                    }
+                })
+                .collect();
+            assert_eq!(got, want, "round {round} count {count} form {form:?}");
+        }
+    }
+}

@@ -350,6 +350,33 @@ fn short_buffer(what: &str) -> SagaxError {
     SagaxError::ColumnBatch(format!("{what} buffer shorter than batch length"))
 }
 
+/// Calls `f(row)` for every selected row below `count`, in order, walking the selection's own
+/// form once: the index slice, the set bits word by word, or `0..len` when flat.
+#[inline(always)]
+fn for_each_selected(sel: &SelectionVector, count: usize, mut f: impl FnMut(usize)) {
+    if let Some(ix) = sel.indices() {
+        ix.iter()
+            .map(|&i| i as usize)
+            .filter(|&i| i < count)
+            .for_each(f);
+    } else if let Some(words) = sel.bitmap_words() {
+        for (wi, &word) in words.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let i = wi * 64 + w.trailing_zeros() as usize;
+                w &= w - 1;
+                if i < count {
+                    f(i);
+                }
+            }
+        }
+    } else {
+        for i in 0..sel.len().min(count) {
+            f(i);
+        }
+    }
+}
+
 /// A selection keeping at least `1 / SEL_VALIDATE_DENOM` of a bind's rows validates the whole
 /// offsets window once and builds its views unclamped; a sparser one clamps per selected row.
 // vertexia: the crossover is not yet measured; measure the window pass against the per-row clamp
@@ -479,20 +506,41 @@ unsafe fn bind_column(
                     dst.resize(count, StringView::EMPTY);
                     let clean = sel.len() * SEL_VALIDATE_DENOM >= count
                         && window_is_clean(offs, data.len());
-                    for p in 0..sel.len() {
-                        let i = sel.get(p) as usize;
-                        let (s, e) = (offs.get(i), offs.get(i + 1));
-                        if let (Some(&s), Some(&e)) = (s, e) {
-                            dst[i] = if clean {
-                                // SAFETY: the window is clean; the data buffer outlives the binding.
+                    // Rows at or past `count` are skipped, so `i < count` bounds `dst` (resized to
+                    // `count`) and `offs` (`count + 1` entries when `count > 0`).
+                    if clean {
+                        for_each_selected(
+                            sel,
+                            count,
+                            #[inline(always)]
+                            |i| {
+                                // SAFETY: `i < count` (see above); the window is clean; the data
+                                // buffer outlives the binding.
                                 unsafe {
-                                    StringView::from_span_unclamped(data, s as usize, e as usize)
+                                    let (s, e) =
+                                        (*offs.get_unchecked(i), *offs.get_unchecked(i + 1));
+                                    *dst.get_unchecked_mut(i) = StringView::from_span_unclamped(
+                                        data, s as usize, e as usize,
+                                    );
                                 }
-                            } else {
-                                // SAFETY: the data buffer outlives the binding.
-                                unsafe { StringView::from_span(data, s as usize, e as usize) }
-                            };
-                        }
+                            },
+                        );
+                    } else {
+                        for_each_selected(
+                            sel,
+                            count,
+                            #[inline(always)]
+                            |i| {
+                                // SAFETY: `i < count` (see above); the data buffer outlives the
+                                // binding; `from_span` clamps the offsets.
+                                unsafe {
+                                    let (s, e) =
+                                        (*offs.get_unchecked(i), *offs.get_unchecked(i + 1));
+                                    *dst.get_unchecked_mut(i) =
+                                        StringView::from_span(data, s as usize, e as usize);
+                                }
+                            },
+                        );
                     }
                 }
             }

@@ -7,6 +7,7 @@ mod common;
 
 use core::cmp::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 use sagax::{
     BinaryOp, CacheConfig, CollectionId, CollectionSchema, DataType, Dialect, Digest32, Engine,
@@ -20,8 +21,9 @@ const BATCHES: usize = 6;
 const PER: usize = 1000;
 const N: usize = BATCHES * PER;
 
-/// The standard dialect, but claiming no engine order for any type.
-struct NoEngineOrder(StandardDialect);
+/// The standard dialect, but claiming no engine order for any type; it records which key types
+/// the engine asked about (bit 0 Int64, bit 1 Float64, bit 2 Timestamp).
+struct NoEngineOrder(StandardDialect, Arc<AtomicU32>);
 
 impl Dialect for NoEngineOrder {
     fn digest(&self) -> Digest32 {
@@ -51,7 +53,14 @@ impl Dialect for NoEngineOrder {
     ) {
         self.0.encode_sort_key(val, dir, nulls, out)
     }
-    fn engine_order(&self, _ty: &DataType) -> bool {
+    fn engine_order(&self, ty: &DataType) -> bool {
+        let bit = match ty {
+            DataType::Int64 => 1,
+            DataType::Float64 => 2,
+            DataType::Timestamp => 4,
+            _ => 0,
+        };
+        self.1.fetch_or(bit, AtomicOrdering::Relaxed);
         false
     }
 }
@@ -64,6 +73,14 @@ enum Kind {
 }
 
 impl Kind {
+    fn ask_bit(self) -> u32 {
+        match self {
+            Self::Int64 => 1,
+            Self::Float64 => 2,
+            Self::Timestamp => 4,
+        }
+    }
+
     fn data_type(self) -> DataType {
         match self {
             Self::Int64 => DataType::Int64,
@@ -186,7 +203,7 @@ fn engine(kind: Kind, nullable: bool, dialect: Arc<dyn Dialect>) -> Engine {
         .unwrap()
 }
 
-fn plan(kind: Kind, dir: SortDir, nulls: NullOrder, expr: bool) -> PlanSpec {
+fn plan(kind: Kind, dir: SortDir, nulls: NullOrder, (expr, filter): (bool, bool)) -> PlanSpec {
     let key = if expr {
         Expr::Binary {
             op: BinaryOp::Add,
@@ -200,15 +217,35 @@ fn plan(kind: Kind, dir: SortDir, nulls: NullOrder, expr: bool) -> PlanSpec {
     if expr {
         param_types.push(kind.data_type());
     }
+    let scan = PlanNode::Scan {
+        collection: CollectionId(1),
+        projection: vec![FieldId(1), FieldId(2)],
+        reverse: false,
+        include_meta: false,
+    };
+    // Keeps two thirds of every batch, so the chunk reaches the sink with an indexed selection.
+    let input = if filter {
+        let base = param_types.len() as u16;
+        param_types.extend([DataType::Int64, DataType::Int64]);
+        PlanNode::Filter {
+            input: Box::new(scan),
+            predicates: vec![Expr::Binary {
+                op: BinaryOp::Ne,
+                left: Box::new(Expr::Binary {
+                    op: BinaryOp::Rem,
+                    left: Box::new(Expr::Column(1)),
+                    right: Box::new(Expr::Param(base)),
+                }),
+                right: Box::new(Expr::Param(base + 1)),
+            }],
+        }
+    } else {
+        scan
+    };
     PlanSpec {
         param_types,
         root: PlanNode::TopK {
-            input: Box::new(PlanNode::Scan {
-                collection: CollectionId(1),
-                projection: vec![FieldId(1), FieldId(2)],
-                reverse: false,
-                include_meta: false,
-            }),
+            input: Box::new(input),
             keys: vec![SortKeySpec {
                 expr: key,
                 dir,
@@ -317,21 +354,31 @@ fn run(
     panic!("did not finish");
 }
 
-fn check_case(kind: Kind, dir: SortDir, nulls: NullOrder, nullable: bool, expr: bool) {
+fn check_case(
+    kind: Kind,
+    dir: SortDir,
+    nulls: NullOrder,
+    nullable: bool,
+    (expr, filter): (bool, bool),
+) {
     let data = make_data(kind, nullable, expr);
-    let spec = plan(kind, dir, nulls, expr);
+    let spec = plan(kind, dir, nulls, (expr, filter));
     let konst = match kind {
         Kind::Float64 => ParamValue::Float64(1.0),
         _ => ParamValue::Int64(1),
     };
+    let asked = Arc::new(AtomicU32::new(0));
     let dialects: [Arc<dyn Dialect>; 2] = [
         Arc::new(StandardDialect::new()),
-        Arc::new(NoEngineOrder(StandardDialect::new())),
+        Arc::new(NoEngineOrder(StandardDialect::new(), asked.clone())),
     ];
     for (limit, offset) in [(0i64, 0i64), (1, 0), (50, 3), (10_000, 0)] {
         let mut params = vec![ParamValue::Int64(limit), ParamValue::Int64(offset)];
         if expr {
             params.push(konst);
+        }
+        if filter {
+            params.extend([ParamValue::Int64(3), ParamValue::Int64(0)]);
         }
         let want = expected(&spec, &data, kind, &params);
         for dialect in &dialects {
@@ -349,7 +396,7 @@ fn check_case(kind: Kind, dir: SortDir, nulls: NullOrder, nullable: bool, expr: 
                 let got: Vec<String> = sink.rows.iter().map(|r| format!("{r:?}")).collect();
                 assert_eq!(
                     got, want,
-                    "{kind:?} {dir:?} {nulls:?} nullable={nullable} expr={expr} limit={limit} offset={offset} budget={budget}"
+                    "{kind:?} {dir:?} {nulls:?} nullable={nullable} expr={expr} filter={filter} limit={limit} offset={offset} budget={budget}"
                 );
             }
             for every in [1usize, 37] {
@@ -366,20 +413,31 @@ fn check_case(kind: Kind, dir: SortDir, nulls: NullOrder, nullable: bool, expr: 
                 let got: Vec<String> = sink.rows.iter().map(|r| format!("{r:?}")).collect();
                 assert_eq!(
                     got, want,
-                    "{kind:?} {dir:?} {nulls:?} nullable={nullable} expr={expr} limit={limit} offset={offset} sink full every {every}"
+                    "{kind:?} {dir:?} {nulls:?} nullable={nullable} expr={expr} filter={filter} limit={limit} offset={offset} sink full every {every}"
                 );
             }
         }
     }
+    asked_about(kind, &asked);
+}
+
+/// With the dialect declining, the engine must have asked about the key's type.
+fn asked_about(kind: Kind, asked: &AtomicU32) {
+    assert!(
+        asked.load(AtomicOrdering::Relaxed) & kind.ask_bit() != 0,
+        "{kind:?}: the engine never asked the dialect about the key type"
+    );
 }
 
 fn check_kind(kind: Kind) {
     for dir in [SortDir::Asc, SortDir::Desc] {
         for nulls in [NullOrder::NullsFirst, NullOrder::NullsLast] {
             for nullable in [false, true] {
-                check_case(kind, dir, nulls, nullable, false);
-                if kind != Kind::Timestamp {
-                    check_case(kind, dir, nulls, nullable, true);
+                for filter in [false, true] {
+                    check_case(kind, dir, nulls, nullable, (false, filter));
+                    if kind != Kind::Timestamp {
+                        check_case(kind, dir, nulls, nullable, (true, filter));
+                    }
                 }
             }
         }

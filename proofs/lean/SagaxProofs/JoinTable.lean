@@ -14,6 +14,18 @@ Formalizes the directory of `crates/sagax-vm/src/blocking/join_table/` for the I
    returns exactly the build rows whose key equals it, in build order. This is the reference's
    definition of the matches of one probe row.
 
+4. `join_eq_reference`: the six join kinds (Inner, Left, Right, Full, Semi, Anti) with an ON filter
+   that may fail. The table's way of producing the output (candidates from the directory, the
+   ON filter over them in batches with the state carried in the cursor, the kind's rule per probe
+   row, matched bits for Right and Full, the drain of the rows no pair passed) equals the
+   reference definition, an ON error included: `scan_eq_evalOn` (a fold over the candidates is
+   the reference's evaluation of the filter on every candidate), `scanBatches_eq_scan` (stopping
+   at a full pair buffer or a spent budget and resuming changes nothing), `dirProbe_eq_cands`
+   (the directory's rows of a key are the reference's candidates, NULL keys matching nothing),
+   `implRow_eq_refRowOf` and `implRows_eq_refRows`. `implRow_short_eq` is the Semi and Anti
+   shortcut: leaving a key's rows at the first passing pair gives the same rows when the filter
+   cannot fail, which is the only case the code takes it in.
+
 The model keeps what the proof needs of a probe sequence: it is a function of the key that equal
 keys share (`seq_resp`, the hash respects equality) and that reaches every slot within `cap`
 steps (`seq_cover`, linear probing over `cap` slots). The code sizes the directory at twice the
@@ -581,5 +593,383 @@ theorem build_then_probe_eq_filter (c : Cfg K) (rows : List (K × R))
   simpa [build] using probe_eq_of_inv c _ _ h k
 
 end Directory
+
+/-! ### The six kinds, the ON filter and the drain
+
+The reference joins a probe row with its candidates (the build rows with an equal key, in build
+order), evaluates the ON filter on every one of them (an error fails the join), and then by the
+kind emits the passing pairs, a padded row when none passed (Left, Full), or the probe row alone
+(Semi when one passed, Anti when none did). Right and Full then emit the build rows no pair passed,
+in build order, with no left side. -/
+
+section Kinds
+
+variable {K A B : Type}
+
+/-- The six join kinds. -/
+inductive Kind where
+  | inner | left | right | full | semi | anti
+
+/-- Whether the kind keeps every build row and marks the ones a pair passed (Right and Full). -/
+def Kind.marks : Kind → Bool
+  | Kind.right => true
+  | Kind.full => true
+  | _ => false
+
+/-- A build row: its number in build order, its key (`none` for NULL) and its values. -/
+structure BRow (K B : Type) where
+  idx : Nat
+  key : Option K
+  val : B
+
+/-- An output row: the left row and the build row's values, either absent (a padded row has no
+right side, an unmatched build row no left side, a Semi or Anti row only the left one). -/
+abbrev Out (A B : Type) := Option A × Option B
+
+/-- The reference's candidates of a probe key: the build rows with an equal key, in build order.
+A NULL key equals nothing, on either side. -/
+def cands (eq : K → K → Bool) (rows : List (BRow K B)) (k : Option K) : List (BRow K B) :=
+  rows.filter (fun r => keyEq eq k r.key)
+
+/-- The ON filter on the candidates in order, as the reference does: the passing ones, or an error
+(`none`) when the filter fails on any candidate. `on` returns `none` for an error, `some true` for
+a pass; `some false` (false or NULL) does not pass. -/
+def evalOn (on : A → B → Option Bool) (l : A) : List (BRow K B) → Option (List (BRow K B))
+  | [] => some []
+  | r :: rs =>
+    match on l r.val with
+    | none => none
+    | some true => (evalOn on l rs).map (fun ps => r :: ps)
+    | some false => evalOn on l rs
+
+/-- What a probe row emits for its passing candidates `ps`, by the reference's rule for the kind. -/
+def refOut (kind : Kind) (l : A) (ps : List (BRow K B)) : List (Out A B) :=
+  match kind with
+  | Kind.inner => ps.map (fun r => (some l, some r.val))
+  | Kind.right => ps.map (fun r => (some l, some r.val))
+  | Kind.left => if ps.isEmpty then [(some l, none)] else ps.map (fun r => (some l, some r.val))
+  | Kind.full => if ps.isEmpty then [(some l, none)] else ps.map (fun r => (some l, some r.val))
+  | Kind.semi => if ps.isEmpty then [] else [(some l, none)]
+  | Kind.anti => if ps.isEmpty then [(some l, none)] else []
+
+/-- The reference's result for one probe row with candidates `cs`: its output rows and the build
+rows (by number) a pair passed, or an error. -/
+def refRowOf (kind : Kind) (on : A → B → Option Bool) (l : A) (cs : List (BRow K B)) :
+    Option (List (Out A B) × List Nat) :=
+  (evalOn on l cs).map (fun ps => (refOut kind l ps, ps.map (fun r => r.idx)))
+
+/-- The reference join of the probe rows in order: each row's output, then the marks of all rows
+(a build row a pair passed). -/
+def refRows (eq : K → K → Bool) (rows : List (BRow K B)) (kind : Kind)
+    (on : A → B → Option Bool) :
+    List (Option K × A) → Option (List (Out A B) × List Nat)
+  | [] => some ([], [])
+  | (k, l) :: rest =>
+    match refRowOf kind on l (cands eq rows k) with
+    | none => none
+    | some (o1, m1) =>
+      match refRows eq rows kind on rest with
+      | none => none
+      | some (o2, m2) => some (o1 ++ o2, m1 ++ m2)
+
+/-- Right and Full: the build rows with no mark, in build order, with no left side. Reading the
+matched bit of each row in page order is this filter. -/
+def drain (kind : Kind) (rows : List (BRow K B)) (m : List Nat) : List (Out A B) :=
+  if kind.marks then
+    (rows.filter (fun r => !(m.contains r.idx))).map (fun r => (none, some r.val))
+  else []
+
+/-- The reference join: the probe rows' outputs, then the drain. -/
+def refJoin (eq : K → K → Bool) (rows : List (BRow K B)) (kind : Kind)
+    (on : A → B → Option Bool) (lefts : List (Option K × A)) : Option (List (Out A B)) :=
+  (refRows eq rows kind on lefts).map (fun p => p.1 ++ drain kind rows p.2)
+
+/-! #### What the table computes -/
+
+/-- The state of a probe row between calls (`ProbeCursor.matched_any`), with the rows it has
+emitted and the build rows it has marked. -/
+structure RowSt (A B : Type) where
+  any : Bool
+  out : List (Out A B)
+  marks : List Nat
+
+def RowSt.init : RowSt A B := ⟨false, [], []⟩
+
+/-- The rows a passing pair adds for the kind: the pair for Inner, Left, Right and Full, nothing
+for Semi and Anti (they emit the probe row alone, when the row is decided). -/
+def pairOut (kind : Kind) (l : A) (r : BRow K B) : List (Out A B) :=
+  match kind with
+  | Kind.semi => []
+  | Kind.anti => []
+  | _ => [(some l, some r.val)]
+
+/-- The pairs of the passing candidates `ps`. -/
+def pairs (kind : Kind) (l : A) (ps : List (BRow K B)) : List (Out A B) :=
+  match kind with
+  | Kind.semi => []
+  | Kind.anti => []
+  | _ => ps.map (fun r => (some l, some r.val))
+
+theorem pairs_cons (kind : Kind) (l : A) (r : BRow K B) (ps : List (BRow K B)) :
+    pairs kind l (r :: ps) = pairOut kind l r ++ pairs kind l ps := by
+  cases kind <;> simp [pairs, pairOut]
+
+/-- One candidate: the filter's error fails the row; a pass sets the state's flag, adds the pair
+and marks the build row. -/
+def step (kind : Kind) (on : A → B → Option Bool) (l : A) (s : RowSt A B) (r : BRow K B) :
+    Option (RowSt A B) :=
+  match on l r.val with
+  | none => none
+  | some false => some s
+  | some true =>
+    some { any := true, out := s.out ++ pairOut kind l r, marks := s.marks ++ [r.idx] }
+
+/-- The candidates of one call in order. With `short`, a row already decided stops taking
+candidates (the Semi and Anti shortcut). -/
+def scan (short : Bool) (kind : Kind) (on : A → B → Option Bool) (l : A) :
+    RowSt A B → List (BRow K B) → Option (RowSt A B)
+  | s, [] => some s
+  | s, r :: rs =>
+    if short && s.any then some s
+    else
+      match step kind on l s r with
+      | none => none
+      | some s' => scan short kind on l s' rs
+
+/-- The calls of one probe row: each takes a batch of its candidates, the state carried between
+them in the cursor. -/
+def scanBatches (short : Bool) (kind : Kind) (on : A → B → Option Bool) (l : A) :
+    RowSt A B → List (List (BRow K B)) → Option (RowSt A B)
+  | s, [] => some s
+  | s, b :: bs =>
+    match scan short kind on l s b with
+    | none => none
+    | some s' => scanBatches short kind on l s' bs
+
+/-- What the kind adds when the row's candidates are done. -/
+def finish (kind : Kind) (l : A) (present : Bool) (out : List (Out A B)) : List (Out A B) :=
+  match kind with
+  | Kind.inner => out
+  | Kind.right => out
+  | Kind.left => if present then out else out ++ [(some l, none)]
+  | Kind.full => if present then out else out ++ [(some l, none)]
+  | Kind.semi => if present then out ++ [(some l, none)] else out
+  | Kind.anti => if present then out else out ++ [(some l, none)]
+
+/-- The table's result for one probe row whose candidates arrive in the batches `bs`. -/
+def implRow (short : Bool) (kind : Kind) (on : A → B → Option Bool) (l : A)
+    (bs : List (List (BRow K B))) : Option (List (Out A B) × List Nat) :=
+  (scanBatches short kind on l RowSt.init bs).map (fun s => (finish kind l s.any s.out, s.marks))
+
+theorem scan_stopped (short : Bool) (kind : Kind) (on : A → B → Option Bool) (l : A)
+    (s : RowSt A B) (h : (short && s.any) = true) :
+    ∀ cs : List (BRow K B), scan short kind on l s cs = some s
+  | [] => by simp [scan]
+  | r :: rs => by simp [scan, h]
+
+/-- Splitting a probe row's candidates between calls changes nothing: the state carried by the
+cursor is all that a call needs. -/
+theorem scan_append (short : Bool) (kind : Kind) (on : A → B → Option Bool) (l : A) :
+    ∀ (xs ys : List (BRow K B)) (s : RowSt A B),
+      scan short kind on l s (xs ++ ys) =
+        (scan short kind on l s xs).bind (fun s' => scan short kind on l s' ys)
+  | [], ys, s => by simp [scan]
+  | x :: xs, ys, s => by
+    by_cases hc : (short && s.any) = true
+    · simp [scan, hc, scan_stopped short kind on l s hc]
+    · cases h : step kind on l s x with
+      | none => simp [scan, hc, h]
+      | some s' => simp [scan, hc, h, scan_append short kind on l xs ys s']
+
+theorem scanBatches_eq_scan (short : Bool) (kind : Kind) (on : A → B → Option Bool) (l : A) :
+    ∀ (bs : List (List (BRow K B))) (s : RowSt A B),
+      scanBatches short kind on l s bs = scan short kind on l s bs.flatten
+  | [], s => by simp [scanBatches, scan]
+  | b :: bs, s => by
+    simp only [scanBatches, List.flatten_cons]
+    rw [scan_append]
+    cases h : scan short kind on l s b with
+    | none => simp
+    | some s' => simp [scanBatches_eq_scan short kind on l bs s']
+
+/-- Taking every candidate through the state is the reference's evaluation of the filter on every
+candidate: the same passing rows, the same error. -/
+theorem scan_eq_evalOn (kind : Kind) (on : A → B → Option Bool) (l : A) :
+    ∀ (cs : List (BRow K B)) (s : RowSt A B),
+      scan false kind on l s cs = (evalOn on l cs).map (fun ps =>
+        ({ any := s.any || !ps.isEmpty,
+           out := s.out ++ pairs kind l ps,
+           marks := s.marks ++ ps.map (fun r => r.idx) } : RowSt A B))
+  | [], s => by cases s; cases kind <;> simp [scan, evalOn, pairs]
+  | r :: rs, s => by
+    cases h : on l r.val with
+    | none => simp [scan, evalOn, step, h]
+    | some b =>
+      cases b with
+      | false => simp [scan, evalOn, step, h, scan_eq_evalOn kind on l rs s]
+      | true =>
+        have ih := scan_eq_evalOn kind on l rs
+          { any := true, out := s.out ++ pairOut kind l r, marks := s.marks ++ [r.idx] }
+        cases he : evalOn on l rs with
+        | none => simp [scan, evalOn, step, h, ih, he]
+        | some ps => simp [scan, evalOn, step, h, ih, he, pairs_cons, List.append_assoc]
+
+/-- The table's row equals the reference's for any split of the candidates into calls. -/
+theorem implRow_eq_refRowOf (kind : Kind) (on : A → B → Option Bool) (l : A)
+    (cs : List (BRow K B)) (bs : List (List (BRow K B))) (hbs : bs.flatten = cs) :
+    implRow false kind on l bs = refRowOf kind on l cs := by
+  unfold implRow refRowOf
+  rw [scanBatches_eq_scan, hbs, scan_eq_evalOn]
+  cases he : evalOn on l cs with
+  | none => simp
+  | some ps =>
+    cases kind <;> cases ps <;> simp [finish, refOut, pairs, RowSt.init]
+
+/-! #### The Semi and Anti shortcut -/
+
+/-- Whether a candidate passes the filter. -/
+def passes (on : A → B → Option Bool) (l : A) (r : BRow K B) : Bool :=
+  match on l r.val with
+  | some true => true
+  | _ => false
+
+theorem evalOn_total (on : A → B → Option Bool) (l : A) (htot : ∀ a b, on a b ≠ none) :
+    ∀ cs : List (BRow K B), evalOn on l cs = some (cs.filter (passes on l))
+  | [] => rfl
+  | r :: rs => by
+    cases hb : on l r.val with
+    | none => exact absurd hb (htot l r.val)
+    | some b =>
+      cases b <;> simp [evalOn, hb, passes, List.filter_cons, evalOn_total on l htot rs]
+
+theorem filter_isEmpty {α : Type} (p : α → Bool) :
+    ∀ cs : List α, (cs.filter p).isEmpty = !(cs.any p)
+  | [] => rfl
+  | a :: as => by
+    cases h : p a <;> simp [List.filter_cons, h, filter_isEmpty p as]
+
+/-- With a filter that cannot fail, a Semi or Anti row that stops at its first passing candidate
+has the flag the full evaluation has, and the rows it had (it adds no pair). -/
+theorem scan_short_any (kind : Kind) (hk : kind = Kind.semi ∨ kind = Kind.anti)
+    (on : A → B → Option Bool) (l : A) (htot : ∀ a b, on a b ≠ none) :
+    ∀ (cs : List (BRow K B)) (s : RowSt A B), ∃ t : RowSt A B,
+      scan true kind on l s cs = some t ∧ t.any = (s.any || cs.any (passes on l)) ∧ t.out = s.out
+  | [], s => ⟨s, by simp [scan], by simp, rfl⟩
+  | r :: rs, s => by
+    by_cases hc : s.any = true
+    · exact ⟨s, by simp [scan, hc], by simp [hc], rfl⟩
+    · have hf : s.any = false := by simpa using hc
+      cases hb : on l r.val with
+      | none => exact absurd hb (htot l r.val)
+      | some b =>
+        cases b with
+        | false =>
+          obtain ⟨t, ht, h1, h2⟩ := scan_short_any kind hk on l htot rs s
+          refine ⟨t, ?_, ?_, h2⟩
+          · simp [scan, hf, step, hb, ht]
+          · simp [h1, hf, passes, hb]
+        | true =>
+          have hp : pairOut kind l r = [] := by rcases hk with rfl | rfl <;> rfl
+          obtain ⟨t, ht, h1, h2⟩ := scan_short_any kind hk on l htot rs
+            { any := true, out := s.out ++ pairOut kind l r, marks := s.marks ++ [r.idx] }
+          refine ⟨t, ?_, ?_, ?_⟩
+          · simp [scan, hf, step, hb, ht]
+          · simp [h1, passes, hb]
+          · simp [h2, hp]
+
+/-- Stopping at the first passing pair emits what the full evaluation emits, when the filter
+cannot fail (the code takes the shortcut in no other case). -/
+theorem implRow_short_eq (kind : Kind) (hk : kind = Kind.semi ∨ kind = Kind.anti)
+    (on : A → B → Option Bool) (l : A) (htot : ∀ a b, on a b ≠ none)
+    (cs : List (BRow K B)) (bs : List (List (BRow K B))) (hbs : bs.flatten = cs) :
+    (implRow true kind on l bs).map Prod.fst = (refRowOf kind on l cs).map Prod.fst := by
+  obtain ⟨t, ht, h1, h2⟩ := scan_short_any kind hk on l htot cs RowSt.init
+  unfold implRow refRowOf
+  rw [scanBatches_eq_scan, hbs, ht, evalOn_total on l htot cs]
+  simp [h1, h2, RowSt.init, filter_isEmpty]
+  rcases hk with rfl | rfl <;> cases cs.any (passes on l) <;> simp [finish, refOut]
+
+/-! #### The whole join -/
+
+/-- The build rows that are in the directory: those with a key, each with it. -/
+def dirRows : List (BRow K B) → List (K × BRow K B)
+  | [] => []
+  | r :: rs =>
+    match r.key with
+    | none => dirRows rs
+    | some k => (k, r) :: dirRows rs
+
+/-- The directory's rows of a key: nothing for a NULL probe key, else the key's slot of the
+directory built over the keyed build rows. -/
+def dirProbe (c : Cfg K) (rows : List (BRow K B)) : Option K → List (BRow K B)
+  | none => []
+  | some k => probe c (build c (dirRows rows)) k
+
+theorem dir_cands_eq (eq : K → K → Bool) (k : K) :
+    ∀ rows : List (BRow K B),
+      ((dirRows rows).filter (fun p => eq k p.1)).map (fun p => p.2) =
+        rows.filter (fun r => keyEq eq (some k) r.key)
+  | [] => rfl
+  | r :: rs => by
+    have ih := dir_cands_eq eq k rs
+    cases hk : r.key with
+    | none => simp [dirRows, hk, keyEq, List.filter_cons, ih]
+    | some k' =>
+      cases he : eq k k' <;> simp [dirRows, hk, keyEq, he, List.filter_cons, ih]
+
+/-- The directory's rows of a key are the reference's candidates: the keyed build rows with an
+equal key in build order, nothing for a NULL probe key, a NULL build key never among them. -/
+theorem dirProbe_eq_cands (c : Cfg K) (rows : List (BRow K B))
+    (hroom : (dirRows rows).length < c.cap) (k : Option K) :
+    dirProbe c rows k = cands c.eq rows k := by
+  cases k with
+  | none =>
+    unfold dirProbe cands
+    exact (filter_nil_of_all_false _ rows (fun r _ => (null_key_never_matches c.eq r.key).1)).symm
+  | some k =>
+    unfold dirProbe cands
+    rw [build_then_probe_eq_filter c (dirRows rows) hroom k]
+    exact dir_cands_eq c.eq k rows
+
+/-- The table's join of the probe rows in order, each row's candidates taken from the directory
+and split into calls by `split`. -/
+def implRows (c : Cfg K) (rows : List (BRow K B)) (kind : Kind) (on : A → B → Option Bool)
+    (split : Option K → A → List (List (BRow K B))) :
+    List (Option K × A) → Option (List (Out A B) × List Nat)
+  | [] => some ([], [])
+  | (k, l) :: rest =>
+    match implRow false kind on l (split k l) with
+    | none => none
+    | some (o1, m1) =>
+      match implRows c rows kind on split rest with
+      | none => none
+      | some (o2, m2) => some (o1 ++ o2, m1 ++ m2)
+
+theorem implRows_eq_refRows (c : Cfg K) (rows : List (BRow K B)) (kind : Kind)
+    (on : A → B → Option Bool) (split : Option K → A → List (List (BRow K B)))
+    (hsplit : ∀ k l, (split k l).flatten = cands c.eq rows k) :
+    ∀ lefts : List (Option K × A),
+      implRows c rows kind on split lefts = refRows c.eq rows kind on lefts
+  | [] => rfl
+  | (k, l) :: rest => by
+    have hrow := implRow_eq_refRowOf kind on l (cands c.eq rows k) (split k l) (hsplit k l)
+    simp only [implRows, refRows, hrow, implRows_eq_refRows c rows kind on split hsplit rest]
+
+/-- The table's join equals the reference's, for each of the six kinds, with an ON filter that may
+fail: probing the directory, the filter over the candidates in any split into calls, the kind's
+rule per probe row, the marks and the drain. -/
+theorem join_eq_reference (c : Cfg K) (rows : List (BRow K B))
+    (hroom : (dirRows rows).length < c.cap) (kind : Kind) (on : A → B → Option Bool)
+    (split : Option K → A → List (List (BRow K B)))
+    (hsplit : ∀ k l, (split k l).flatten = dirProbe c rows k)
+    (lefts : List (Option K × A)) :
+    (implRows c rows kind on split lefts).map (fun p => p.1 ++ drain kind rows p.2) =
+      refJoin c.eq rows kind on lefts := by
+  have h : ∀ k l, (split k l).flatten = cands c.eq rows k :=
+    fun k l => (hsplit k l).trans (dirProbe_eq_cands c rows hroom k)
+  unfold refJoin
+  rw [implRows_eq_refRows c rows kind on split h lefts]
+
+end Kinds
 
 end SagaxProofs.JoinTable

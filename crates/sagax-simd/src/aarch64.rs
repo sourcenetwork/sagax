@@ -38,7 +38,7 @@ pub fn neon_table() -> SimdTable {
         hash_bool: hash_bool_entry,
         hash_view: hash_view_entry,
         agg: crate::agg::SCALAR,
-        prims: crate::prim::scalar_prim_table(),
+        prims: crate::gate::pick(SimdTier::Neon, prims::table()),
     }
 }
 
@@ -421,3 +421,149 @@ unsafe fn mum_xor_neon(a: &mut [u64], b: &[u64]) {
         *x = sagax_core::hash::mum_xor(*x, y);
     }
 }
+
+/// The NEON lanes: two `i64` or `f64` per 128-bit register.
+///
+/// SAFETY of every method: NEON is part of the aarch64 baseline; pointers are valid per the trait.
+struct NeonL;
+
+/// A lane mask: all ones in lane `k` where bit `k` of `m` is set.
+#[inline(always)]
+#[allow(unused_unsafe)]
+unsafe fn lane_mask(m: u32) -> uint64x2_t {
+    unsafe {
+        vcombine_u64(
+            vcreate_u64(0u64.wrapping_sub(u64::from(m & 1))),
+            vcreate_u64(0u64.wrapping_sub(u64::from((m >> 1) & 1))),
+        )
+    }
+}
+
+/// The lanes of a comparison result as bits.
+#[inline(always)]
+#[allow(unused_unsafe)]
+unsafe fn lane_bits(m: uint64x2_t) -> u32 {
+    unsafe { ((vgetq_lane_u64::<0>(m) & 1) | ((vgetq_lane_u64::<1>(m) & 1) << 1)) as u32 }
+}
+
+#[allow(unused_unsafe)]
+impl crate::lanes::Lanes for NeonL {
+    const N: usize = 2;
+    type I = int64x2_t;
+    type F = float64x2_t;
+
+    #[inline(always)]
+    unsafe fn load_i(p: *const i64) -> int64x2_t {
+        unsafe { vld1q_s64(p) }
+    }
+    #[inline(always)]
+    unsafe fn store_i(p: *mut i64, v: int64x2_t) {
+        unsafe { vst1q_s64(p, v) }
+    }
+    #[inline(always)]
+    unsafe fn load_f(p: *const f64) -> float64x2_t {
+        unsafe { vld1q_f64(p) }
+    }
+    #[inline(always)]
+    unsafe fn store_f(p: *mut f64, v: float64x2_t) {
+        unsafe { vst1q_f64(p, v) }
+    }
+    #[inline(always)]
+    unsafe fn splat_i(x: i64) -> int64x2_t {
+        unsafe { vdupq_n_s64(x) }
+    }
+    #[inline(always)]
+    unsafe fn splat_f(x: f64) -> float64x2_t {
+        unsafe { vdupq_n_f64(x) }
+    }
+    #[inline(always)]
+    unsafe fn add_i(a: int64x2_t, b: int64x2_t) -> int64x2_t {
+        unsafe { vaddq_s64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn sub_i(a: int64x2_t, b: int64x2_t) -> int64x2_t {
+        unsafe { vsubq_s64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn and_i(a: int64x2_t, b: int64x2_t) -> int64x2_t {
+        unsafe { vandq_s64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn xor_i(a: int64x2_t, b: int64x2_t) -> int64x2_t {
+        unsafe { veorq_s64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn srl_i<const K: i32>(a: int64x2_t) -> int64x2_t {
+        unsafe { vreinterpretq_s64_u64(vshrq_n_u64::<K>(vreinterpretq_u64_s64(a))) }
+    }
+    #[inline(always)]
+    unsafe fn gt_i(a: int64x2_t, b: int64x2_t) -> u32 {
+        unsafe { lane_bits(vcgtq_s64(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn eq_i(a: int64x2_t, b: int64x2_t) -> u32 {
+        unsafe { lane_bits(vceqq_s64(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn sign_i(a: int64x2_t) -> u32 {
+        unsafe { lane_bits(vshrq_n_u64::<63>(vreinterpretq_u64_s64(a))) }
+    }
+    #[inline(always)]
+    unsafe fn sel_i(m: u32, a: int64x2_t, b: int64x2_t) -> int64x2_t {
+        unsafe { vbslq_s64(lane_mask(m), a, b) }
+    }
+    #[inline(always)]
+    unsafe fn sel_f(m: u32, a: float64x2_t, b: float64x2_t) -> float64x2_t {
+        unsafe { vbslq_f64(lane_mask(m), a, b) }
+    }
+    #[inline(always)]
+    unsafe fn add_f(a: float64x2_t, b: float64x2_t) -> float64x2_t {
+        unsafe { vaddq_f64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn sub_f(a: float64x2_t, b: float64x2_t) -> float64x2_t {
+        unsafe { vsubq_f64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn mul_f(a: float64x2_t, b: float64x2_t) -> float64x2_t {
+        unsafe { vmulq_f64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn div_f(a: float64x2_t, b: float64x2_t) -> float64x2_t {
+        unsafe { vdivq_f64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn eq_f(a: float64x2_t, b: float64x2_t) -> u32 {
+        unsafe { lane_bits(vceqq_f64(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn lt_f(a: float64x2_t, b: float64x2_t) -> u32 {
+        unsafe { lane_bits(vcltq_f64(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn nan_f(a: float64x2_t) -> u32 {
+        unsafe { lane_bits(veorq_u64(vceqq_f64(a, a), vdupq_n_u64(u64::MAX))) }
+    }
+    #[inline(always)]
+    unsafe fn i_as_f(a: int64x2_t) -> float64x2_t {
+        unsafe { vreinterpretq_f64_s64(a) }
+    }
+    #[inline(always)]
+    unsafe fn f_as_i(a: float64x2_t) -> int64x2_t {
+        unsafe { vreinterpretq_s64_f64(a) }
+    }
+    #[inline(always)]
+    unsafe fn mul_lo32(a: int64x2_t, b: int64x2_t) -> int64x2_t {
+        unsafe { vmull_s32(vmovn_s64(a), vmovn_s64(b)) }
+    }
+    #[inline(always)]
+    unsafe fn idx_store(out: *mut u16, lut: *const u16, base: u16) {
+        unsafe { vst1q_u16(out, vaddq_u16(vld1q_u16(lut), vdupq_n_u16(base))) }
+    }
+    #[inline(always)]
+    unsafe fn and128(a: *const u8, b: *const u8, out: *mut u8) {
+        unsafe { vst1q_u8(out, vandq_u8(vld1q_u8(a), vld1q_u8(b))) }
+    }
+}
+
+crate::lanes::tier_prims!(prims, "neon", NeonL);

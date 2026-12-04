@@ -52,7 +52,8 @@ results are not included here; they are added from a full 100 million row run.
 - One copy of the bytes. Data is generated once as Arrow arrays (seeded per segment, identical
   for any thread count), each page with its own compact buffers, so DataFusion's batch
   statistics are the page's real size. DataFusion scans the pages through a `MemTable`; SAGAX
-  reads the same buffers through `ColumnBatch` views precomputed before any timer starts.
+  reads the same buffers through `ColumnBatch` views precomputed before any timer starts. Both sides validate strings once, when the data is built
+  (`StringArray::new` checks offsets and UTF-8; SAGAX's `ColumnBatch::checked` does the same).
 - The dataset depends on `SAGAX_BENCH_PAGE_ROWS`, so checksums differ across page sizes.
 - Same partitions. N threads means contiguous page ranges `[t*P/N, (t+1)*P/N)`: N `MemTable`
   partitions for DataFusion, one range per thread for SAGAX.

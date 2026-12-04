@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use sagax::{
-    CacheConfig, CollectionId, ColumnBatch, ColumnBufferRef, Engine, LoadMode, ParamValue,
+    CacheConfig, CheckedBatch, CollectionId, ColumnBufferRef, Engine, LoadMode, ParamValue,
     PreparedPlan, QueryRun, ResumeInput, RowSink, SagaxEngine, StandardDialect, Step, Workspace,
 };
 
@@ -54,6 +54,28 @@ pub struct SagaxSide<'a> {
     tier: Tier,
     orders: &'a [PageView<'a>],
     customers: &'a [PageView<'a>],
+    /// The same pages, each checked once when the side is built.
+    orders_checked: Vec<CheckedBatch<'a>>,
+    customers_checked: Vec<CheckedBatch<'a>>,
+}
+
+/// The pages one collection is served from.
+#[derive(Clone, Copy)]
+enum Pages<'a> {
+    /// Pages the driver checks itself (built during a run).
+    Views(&'a [PageView<'a>]),
+    /// Pages checked once before any run.
+    Checked(&'a [CheckedBatch<'a>]),
+}
+
+impl<'a> Pages<'a> {
+    /// Page `i` as the input of a resume call.
+    fn input(self, i: usize) -> Option<ResumeInput<'a>> {
+        match self {
+            Self::Views(p) => p.get(i).map(|v| ResumeInput::Batch(v.batch())),
+            Self::Checked(p) => p.get(i).copied().map(ResumeInput::CheckedBatch),
+        }
+    }
 }
 
 impl<'a> SagaxSide<'a> {
@@ -73,11 +95,16 @@ impl<'a> SagaxSide<'a> {
             .cache(cache.build()?)
             .soft_spill_budget(usize::MAX / 2)
             .build()?;
+        let check = |pages: &'a [PageView<'a>]| -> Result<Vec<_>, Error> {
+            pages.iter().map(PageView::checked).collect()
+        };
         Ok(Self {
             engine,
             tier,
             orders,
             customers,
+            orders_checked: check(orders)?,
+            customers_checked: check(customers)?,
         })
     }
 
@@ -210,8 +237,8 @@ impl<'a> SagaxSide<'a> {
     ) -> Result<(), Error> {
         // Every thread serves all customer pages: the build table cannot be shared.
         let feed = [
-            (ORDERS, &self.orders[r.clone()]),
-            (CUSTOMERS, self.customers),
+            (ORDERS, Pages::Checked(&self.orders_checked[r.clone()])),
+            (CUSTOMERS, Pages::Checked(&self.customers_checked)),
         ];
         self.run_plan(ws, &p.main, plans::params(p.q), &feed, sink)
     }
@@ -221,7 +248,7 @@ impl<'a> SagaxSide<'a> {
         ws: &mut Workspace,
         plan: &PreparedPlan<'_>,
         params: &[ParamValue<'_>],
-        feed: &[(CollectionId, &[PageView<'_>])],
+        feed: &[(CollectionId, Pages<'_>)],
         sink: &mut dyn RowSink,
     ) -> Result<(), Error> {
         let plan = plan.clone();
@@ -373,7 +400,10 @@ impl Session<'_, '_> {
                     .for_each(|w| gathered.extend(&w.collect));
                 let view = PageView::from_columns(1, buffers(gathered), gathered.rows());
                 fin_ordered.reset();
-                let feed = [(ORDERS, &[view][..]), (CUSTOMERS, &[][..])];
+                let feed = [
+                    (ORDERS, Pages::Views(&[view])),
+                    (CUSTOMERS, Pages::Views(&[])),
+                ];
                 side.run_plan(ws, &p.main, plans::params(Query::Topk), &feed, fin_ordered)?;
                 Ok(fin_ordered.outcome())
             }
@@ -386,7 +416,10 @@ impl Session<'_, '_> {
                 let view = PageView::from_columns(0, buffers(gathered), gathered.rows());
                 fin_hash.reset();
                 let fin = p.fin.as_ref().ok_or("group-by final plan missing")?;
-                let feed = [(PARTIALS, &[view][..]), (CUSTOMERS, &[][..])];
+                let feed = [
+                    (PARTIALS, Pages::Views(&[view])),
+                    (CUSTOMERS, Pages::Views(&[])),
+                ];
                 side.run_plan(ws, fin, &[], &feed, fin_hash)?;
                 Ok(fin_hash.out)
             }
@@ -401,14 +434,16 @@ impl Session<'_, '_> {
 
 fn drive(
     run: &mut QueryRun,
-    feed: &[(CollectionId, &[PageView<'_>])],
+    feed: &[(CollectionId, Pages<'_>)],
     sink: &mut dyn RowSink,
 ) -> Result<(), Error> {
     // The batch stays with the host and is passed on every call until the next request.
-    let mut current: Option<ColumnBatch<'_>> = None;
+    let mut current: Option<(Pages<'_>, usize)> = None;
     let mut answer: Option<ResumeInput<'_>> = None;
     loop {
-        let input = answer.take().or_else(|| current.map(ResumeInput::Batch));
+        let input = answer
+            .take()
+            .or_else(|| current.and_then(|(p, i)| p.input(i)));
         match run.resume(input, BUDGET, sink)? {
             Step::NeedPage(req) => {
                 let pages = feed
@@ -416,8 +451,9 @@ fn drive(
                     .find(|(c, _)| Some(*c) == req.collection)
                     .map(|(_, pages)| *pages)
                     .ok_or("run requested a collection the host does not serve")?;
-                match pages.get(req.cursor as usize) {
-                    Some(page) => current = Some(page.batch()),
+                let at = req.cursor as usize;
+                match pages.input(at) {
+                    Some(_) => current = Some((pages, at)),
                     None => {
                         current = None;
                         answer = Some(ResumeInput::DecodedRows {

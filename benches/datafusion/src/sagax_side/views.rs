@@ -5,8 +5,8 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::datatypes::{DataType as ArrowType, Float64Type, Int64Type};
 use sagax::{
-    CollectionId, CollectionSchema, ColumnBatch, ColumnBufferRef, DataType, FieldId, FieldSchema,
-    MemoryCatalog,
+    CheckedBatch, CollectionId, CollectionSchema, ColumnBatch, ColumnBufferRef, DataType, FieldId,
+    FieldSchema, MemoryCatalog,
 };
 
 use crate::Error;
@@ -85,6 +85,11 @@ impl<'a> PageView<'a> {
             columns: &self.cols[..self.n],
             len: self.len,
         }
+    }
+
+    /// The page checked once, as the proof `ResumeInput::CheckedBatch` takes.
+    pub fn checked(&self) -> Result<CheckedBatch<'_>, Error> {
+        Ok(self.batch().checked()?)
     }
 
     /// View over host-owned columns (partial aggregates, top-k rows) with field ids

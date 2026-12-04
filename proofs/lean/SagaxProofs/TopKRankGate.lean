@@ -140,3 +140,33 @@ theorem gate_keeps_topk (cmpV : V → V → Ordering) (word : V → Nat) (M : Na
   have h2 : ¬ rankOf word M s w < rankOf word M s x := fun h =>
     hmax x hx (by rw [← hr]; simp [cmpNat, h, Nat.lt_asymm h])
   omega
+
+/-! ## Reject pass then recheck
+
+The feed of one block first marks the rows whose rank is below the limit as it stood at the start
+of the block (the reject pass), then offers only the marked rows to the gate against the live
+limit, which only tightens. `candidates_then_recheck` says that equals offering every row to the
+live gate; `value_below_split` is the per-block split of the 128-bit compare into the class part
+and the 64-bit word part, with `M` the word bound and the limit `c * M + lw`. -/
+
+/-- A row offered to the live gate passes the stale-limit mark and the live gate exactly when it
+passes the live gate, once the live limit is at most the stale one. -/
+theorem candidates_then_recheck (rank stale live : Nat) (h : live ≤ stale) :
+    (rank < stale ∧ rank < live) ↔ rank < live := by
+  omega
+
+/-- A value's rank `M + a` is below a limit with class `c` and word `lw` exactly when the class is
+above the value class, or equal to it with the word below. -/
+theorem value_below_split (M a c lw : Nat) (ha : a < M) (hl : lw < M) :
+    M + a < c * M + lw ↔ (1 < c ∨ (c = 1 ∧ a < lw)) := by
+  rcases c with _ | _ | k
+  · simp <;> omega
+  · simp <;> omega
+  · have h : (k + 1 + 1) * M = k * M + M + M := by
+      simp [Nat.add_mul]
+    rw [h]
+    constructor
+    · intro _
+      exact Or.inl (by omega)
+    · intro _
+      omega

@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use sagax_core::{DataType, FieldId, ParamValue, Result, SagaxError, ScalarValue, ScanRange};
 use sagax_data::{DataChunk, DecodeScratch};
-
 use sagax_simd::SimdTable;
 
 use super::pools::{ChunkPools, schemas_match};

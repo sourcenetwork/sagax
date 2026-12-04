@@ -24,6 +24,12 @@ pub(super) fn load8(payload: &[u8]) -> Option<u64> {
 }
 
 impl Gather {
+    /// Capacities of the two pooled lists.
+    #[cfg(test)]
+    pub(super) fn capacities(&self) -> (usize, usize) {
+        (self.raw.capacity(), self.dst.capacity())
+    }
+
     /// Convert the eligible pending rows of `slot` into `vals`, listing the rest in `residual`.
     /// `want` loads a row's value (kind and payload) and `map` turns the loaded word into a cell.
     #[allow(clippy::too_many_arguments)]
@@ -43,6 +49,13 @@ impl Gather {
         self.raw.clear();
         self.dst.clear();
         self.residual.clear();
+        // Every valid row gathers at most once, so one reserve covers the writes below; a warm
+        // call (pooled capacity kept) reserves nothing.
+        self.raw.reserve(rows.valid);
+        self.dst.reserve(rows.valid);
+        let raw_spare = self.raw.spare_capacity_mut();
+        let dst_spare = self.dst.spare_capacity_mut();
+        let mut n = 0usize;
         for pos in 0..rows.valid {
             let r = rows.phys(pos);
             if table.state(r) != RowState::Pending {
@@ -59,11 +72,21 @@ impl Gather {
                 .and_then(|payload| want(kind, payload));
             match loaded {
                 Some(x) => {
-                    self.raw.push(x);
-                    self.dst.push(d);
+                    // `n` is below `pos + 1 <= rows.valid`, the length reserved above.
+                    if let (Some(r), Some(w)) = (raw_spare.get_mut(n), dst_spare.get_mut(n)) {
+                        r.write(x);
+                        w.write(d);
+                        n += 1;
+                    }
                 }
                 None => self.residual.push(pos),
             }
+        }
+        // SAFETY: the first `n` slots of both lists were initialised above, and `n` never exceeds
+        // the capacity reserved for `rows.valid` rows.
+        unsafe {
+            self.raw.set_len(n);
+            self.dst.set_len(n);
         }
         for (&x, &d) in self.raw.iter().zip(&self.dst) {
             if let Some(cell) = vals.get_mut(d) {

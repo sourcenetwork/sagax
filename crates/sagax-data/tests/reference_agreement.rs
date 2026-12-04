@@ -869,6 +869,78 @@ mod staged_random {
         }
     }
 
+    /// Both stages of `program` over `entries` with the survivors of the second stage, against the
+    /// reference's union decode; the scratch and table are the caller's, so they stay warm.
+    #[allow(clippy::too_many_arguments)]
+    fn check_two_stage(
+        spec: &LayoutSpec,
+        entries: &[RowEntry<'_>],
+        wanted: &[FieldId],
+        stage1: usize,
+        survivors: &[u16],
+        fallback: &Consistent,
+        scratch: &mut DecodeScratch,
+        table: &mut SlotTable,
+        label: &str,
+    ) {
+        let n = entries.len();
+        let program = DecodeProgram::build(spec, wanted, stage1).unwrap();
+        let mut sel = SelectionVector::default();
+        sel.reset_flat(n);
+        sel.set_indices(survivors);
+        let mut out = chunk(spec, wanted, n);
+        for (stage, target) in [
+            (Stage::First, DecodeTarget::All),
+            (
+                Stage::Second,
+                DecodeTarget::AtSelectedRows {
+                    selection: &sel,
+                    row_count: n,
+                },
+            ),
+        ] {
+            LayoutDecoder::decode_staged(
+                &program,
+                entries,
+                stage,
+                target,
+                &mut out.columns,
+                &mut out.arena,
+                Some(fallback),
+                table,
+                scratch,
+            )
+            .unwrap();
+        }
+        let expect = run(
+            true,
+            spec,
+            entries,
+            DecodeTarget::All,
+            wanted,
+            Some(fallback),
+        )
+        .unwrap();
+        for (ci, (got, want)) in out.columns.iter().zip(&expect.columns).enumerate() {
+            for row in 0..n {
+                if ci >= stage1 && !survivors.contains(&(row as u16)) {
+                    continue;
+                }
+                let valid = got.validity.is_valid(row);
+                assert_eq!(
+                    valid,
+                    want.validity.is_valid(row),
+                    "{label} col {ci} row {row}"
+                );
+                if valid {
+                    // SAFETY: both chunks own the arenas their views point into.
+                    let (a, b) = unsafe { (got.get_scalar(row), want.get_scalar(row)) };
+                    assert_eq!(a, b, "{label} col {ci} row {row}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn two_stage_decode_equals_the_reference_union_with_a_consistent_fallback() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -884,68 +956,51 @@ mod staged_random {
                     .map(|_| FieldId(rng.below(N as usize) as u32))
                     .collect();
                 let stage1 = rng.below(len + 1);
-                let program = DecodeProgram::build(&spec, &wanted, stage1).unwrap();
                 let survivors: Vec<u16> = (0..n as u16).filter(|_| rng.below(3) == 0).collect();
-                let mut sel = SelectionVector::default();
-                sel.reset_flat(n);
-                sel.set_indices(&survivors);
-
-                let mut out = chunk(&spec, &wanted, n);
-                let mut scratch = DecodeScratch::default();
-                let mut table = SlotTable::default();
-                let mut all = SelectionVector::default();
-                all.reset_flat(n);
-                for (stage, target) in [
-                    (Stage::First, DecodeTarget::All),
-                    (
-                        Stage::Second,
-                        DecodeTarget::AtSelectedRows {
-                            selection: &sel,
-                            row_count: n,
-                        },
-                    ),
-                ] {
-                    LayoutDecoder::decode_staged(
-                        &program,
-                        &entries,
-                        stage,
-                        target,
-                        &mut out.columns,
-                        &mut out.arena,
-                        Some(&consistent),
-                        &mut table,
-                        &mut scratch,
-                    )
-                    .unwrap();
-                }
-                let expect = run(
-                    true,
+                check_two_stage(
                     &spec,
                     &entries,
-                    DecodeTarget::All,
                     &wanted,
-                    Some(&consistent),
-                )
-                .unwrap();
-                let label = format!("{:?} {wanted:?} stage1 {stage1} set {set}", spec.encoding);
-                for (ci, (got, want)) in out.columns.iter().zip(&expect.columns).enumerate() {
-                    for row in 0..n {
-                        if ci >= stage1 && !survivors.contains(&(row as u16)) {
-                            continue;
-                        }
-                        let valid = got.validity.is_valid(row);
-                        assert_eq!(
-                            valid,
-                            want.validity.is_valid(row),
-                            "{label} col {ci} row {row}"
-                        );
-                        if valid {
-                            // SAFETY: both chunks own the arenas their views point into.
-                            let (a, b) = unsafe { (got.get_scalar(row), want.get_scalar(row)) };
-                            assert_eq!(a, b, "{label} col {ci} row {row}");
-                        }
-                    }
-                }
+                    stage1,
+                    &survivors,
+                    &consistent,
+                    &mut DecodeScratch::default(),
+                    &mut SlotTable::default(),
+                    &format!("{:?} {wanted:?} stage1 {stage1} set {set}", spec.encoding),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_stage_decode_agrees_with_the_reference_at_every_chunk_size_through_one_warm_scratch() {
+        let mut rng = Rng(0x0dd_ba11_5eed_1234);
+        let (mut scratch, mut table) = (DecodeScratch::default(), SlotTable::default());
+        for spec in layouts() {
+            let blobs = rows(&spec, &mut rng);
+            let consistent = Consistent(spec.clone());
+            for size in 1..=1024usize {
+                let page: Vec<&Vec<u8>> = (0..size)
+                    .map(|i| &blobs[(i * 7 + 3) % blobs.len()])
+                    .collect();
+                let entries = entries_of(&spec, &page);
+                let len = 1 + rng.below(6);
+                let wanted: Vec<FieldId> = (0..len)
+                    .map(|_| FieldId(rng.below(N as usize) as u32))
+                    .collect();
+                let stage1 = rng.below(len + 1);
+                let survivors: Vec<u16> = (0..size as u16).filter(|_| rng.below(3) == 0).collect();
+                check_two_stage(
+                    &spec,
+                    &entries,
+                    &wanted,
+                    stage1,
+                    &survivors,
+                    &consistent,
+                    &mut scratch,
+                    &mut table,
+                    &format!("{:?} size {size} {wanted:?} stage1 {stage1}", spec.encoding),
+                );
             }
         }
     }

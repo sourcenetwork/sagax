@@ -159,38 +159,10 @@ impl ColumnVector {
             self.push_null();
             return Ok(());
         }
+        if self.is_flat() {
+            return self.put_flat_scalar(None, val, arena);
+        }
         match (&mut self.data, val) {
-            (ColumnData::Null, _) => {
-                self.validity.push(false);
-            }
-            (ColumnData::Bool(v), ScalarValue::Bool(b)) => {
-                v.push(u8::from(*b));
-                self.validity.push(true);
-            }
-            (ColumnData::Int64(v), ScalarValue::Int64(i)) => {
-                v.push(*i);
-                self.validity.push(true);
-            }
-            (ColumnData::Float64(v), ScalarValue::Float64(f)) => {
-                v.push(*f);
-                self.validity.push(true);
-            }
-            (ColumnData::Float64(v), ScalarValue::Int64(i)) => {
-                v.push(*i as f64);
-                self.validity.push(true);
-            }
-            (ColumnData::Timestamp(v), ScalarValue::Timestamp(t)) => {
-                v.push(*t);
-                self.validity.push(true);
-            }
-            (ColumnData::String(v), ScalarValue::String(s)) => {
-                v.push(StringView::from_arena(s.as_bytes(), arena));
-                self.validity.push(true);
-            }
-            (ColumnData::Bytes(v), ScalarValue::Bytes(b)) => {
-                v.push(StringView::from_arena(b, arena));
-                self.validity.push(true);
-            }
             (ColumnData::Json(v), ScalarValue::Json(j)) => {
                 v.push(j.clone());
                 self.validity.push(true);
@@ -225,8 +197,8 @@ impl ColumnVector {
             }
             _ => {
                 return Err(SagaxError::Execution(format!(
-                    "type mismatch pushing {:?} into {:?}",
-                    val, self.data_type
+                    "type mismatch pushing a value into {:?}",
+                    self.data_type
                 )));
             }
         }
@@ -315,9 +287,25 @@ impl ColumnVector {
         if val.is_null() {
             return Ok(());
         }
+        self.put_flat_scalar(at, val, arena)
+    }
+
+    /// The one scalar-to-column coercion table for flat columns: append when `at` is `None`,
+    /// else write row `at`.
+    fn put_flat_scalar(
+        &mut self,
+        at: Option<usize>,
+        val: &ScalarValue,
+        arena: &mut ChunkArena,
+    ) -> Result<()> {
         let validity = &mut self.validity;
         match (&mut self.data, val) {
-            (ColumnData::Null, _) => Ok(()),
+            (ColumnData::Null, _) => {
+                if at.is_none() {
+                    validity.push(false);
+                }
+                Ok(())
+            }
             (ColumnData::Bool(v), ScalarValue::Bool(b)) => put_at(v, validity, at, u8::from(*b)),
             (ColumnData::Int64(v), ScalarValue::Int64(i)) => put_at(v, validity, at, *i),
             (ColumnData::Float64(v), ScalarValue::Float64(f)) => put_at(v, validity, at, *f),
@@ -330,8 +318,8 @@ impl ColumnVector {
                 put_at(v, validity, at, StringView::from_arena(b, arena))
             }
             _ => Err(SagaxError::Execution(format!(
-                "type mismatch pushing {:?} into {:?}",
-                val, self.data_type
+                "type mismatch pushing a value into {:?}",
+                self.data_type
             ))),
         }
     }

@@ -16,3 +16,10 @@ description = "SAGAX: String views, validity bitmaps, selection vectors, row lay
 sagax-core.workspace = true
 rapidhash.workspace = true
 blake3.workspace = true
+
+[features]
+# Builds `layout::reference`, the decoder tests and benches compare against.
+reference-decoder = []
+
+[dev-dependencies]
+sagax-data = { path = ".", features = ["reference-decoder"] }

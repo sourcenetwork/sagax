@@ -8,6 +8,8 @@
 
 mod codec;
 mod dfv1;
+#[cfg(feature = "reference-decoder")]
+pub mod reference;
 use codec::*;
 pub use codec::{LayoutEncoder, allocate_vectors_for_fields, empty_chunk_for_fields};
 use dfv1::{decode_cbor_scalar_into, decode_defra_dfv1, encode_defra_dfv1};

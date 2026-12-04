@@ -684,6 +684,7 @@ dependencies = [
  "blake3",
  "rapidhash",
  "sagax-core",
+ "sagax-data",
 ]
 
 [[package]]

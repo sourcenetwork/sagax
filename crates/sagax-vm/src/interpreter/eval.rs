@@ -16,7 +16,7 @@ use super::helpers::{
     EvalView, broadcast_into, copy_column_into, eval_binary_into, eval_fused_col_cmp_param,
     is_row_active, prepare_active_bitmap,
 };
-use super::pool::{ExprScratch, RegFile, RegKind, begin, placeholder};
+use super::pool::{ExprScratch, NestBufs, RegFile, RegKind, begin, nested_count, placeholder};
 use super::prepared::PreparedParamTables;
 use crate::bytecode::{ExprCode, RegId, RegInst};
 
@@ -164,11 +164,10 @@ pub(super) struct Env<'a, 'v> {
     pub(super) intern_views: bool,
 }
 
-/// Evaluate `expr` over `view` into a fresh column.
+/// Evaluate `expr` over `view` into a fresh column, with scratch that lives only for the call.
 ///
-/// vertexia: sub-expressions (`Case` arms, the right side of `LogicLazy`, `ListPred` items) and
-/// the by-value wrappers use fresh storage per call; pool them per sub-expression when one
-/// shows up on a hot path.
+/// Only the by-value wrappers use it; the instructions of a pooled evaluation reach the
+/// persistent scratch of their sub-expressions through [`eval_child`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_nested(
     expr: &ExprCode,
@@ -197,6 +196,35 @@ pub(super) fn eval_nested(
         &mut out,
     )?;
     Ok(out)
+}
+
+/// Evaluate sub-expression `expr` over `view` with its own pooled `child` scratch; the column it
+/// produces stays in `child.result` until the next call on the same scratch.
+pub(super) fn eval_child(
+    child: &mut ExprScratch,
+    expr: &ExprCode,
+    view: &EvalView<'_>,
+    env: &Env<'_, '_>,
+    arena: &mut ChunkArena,
+    tables: &mut PreparedParamTables,
+) -> Result<()> {
+    let mut out = core::mem::replace(&mut child.result, placeholder());
+    let res = eval_core(
+        expr,
+        view,
+        env.params,
+        &mut EvalCtx {
+            scratch: &mut *child,
+            tables,
+            arena,
+            dialect: env.dialect,
+            simd: env.simd,
+            intern_views: env.intern_views,
+        },
+        &mut out,
+    );
+    child.result = out;
+    res
 }
 
 /// Destination register of a computing instruction.
@@ -275,8 +303,11 @@ pub(super) fn eval_core(
         kinds,
         active,
         matched,
+        children,
+        bufs,
         ..
     } = &mut **scratch;
+    let mut next_child = 0;
     matched.reserve(row_count);
     let active_bmp = prepare_active_bitmap(view.selection, row_count, active);
     let env = Env {
@@ -314,6 +345,9 @@ pub(super) fn eval_core(
                 // The destination leaves the pool while the sources are read (single assignment).
                 let d = dst_of(inst).0 as usize;
                 let mut dst_col = core::mem::replace(&mut regs[d], placeholder());
+                let n_children = nested_count(inst);
+                let own_children = &mut children[next_child..next_child + n_children];
+                next_child += n_children;
                 let res = {
                     let rf = RegFile {
                         pool: regs,
@@ -322,7 +356,17 @@ pub(super) fn eval_core(
                         params,
                         types: &expr.reg_types,
                     };
-                    exec_inst(inst, expr, &rf, &env, arena, tables, matched, &mut dst_col)
+                    exec_inst(
+                        inst,
+                        expr,
+                        &rf,
+                        &env,
+                        arena,
+                        tables,
+                        (own_children, bufs),
+                        matched,
+                        &mut dst_col,
+                    )
                 };
                 regs[d] = dst_col;
                 res?;
@@ -363,6 +407,7 @@ fn exec_inst(
     env: &Env<'_, '_>,
     scratch_arena: &mut ChunkArena,
     tables: &mut PreparedParamTables,
+    nest: (&mut [ExprScratch], &mut NestBufs),
     matched: &mut Vec<u16>,
     out_col: &mut ColumnVector,
 ) -> Result<()> {
@@ -639,7 +684,7 @@ fn exec_inst(
                 }
             }
         }
-        other => eval_extended_inst(other, expr, rf, env, scratch_arena, tables, out_col)?,
+        other => eval_extended_inst(other, expr, rf, env, scratch_arena, tables, nest, out_col)?,
     }
     Ok(())
 }

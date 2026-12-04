@@ -6,8 +6,9 @@ use std::sync::Arc;
 use ephyra::{Config, Source};
 use sagax::{
     BinaryOp, CacheConfig, CappedLedger, CollectionId, DataType, Engine, ExecutionKnobs, Expr,
-    FieldId, MemoryRowSink, MemorySpillStore, NativeHooks, PipelineDriver, PlanLowerer, PlanNode,
-    PlanSpec, ReferenceEvaluator, RowEntry, ScalarValue, SimdTable, StandardDialect, UnaryOp,
+    FieldId, ListPredKind, MemoryRowSink, MemorySpillStore, NativeHooks, PipelineDriver,
+    PlanLowerer, PlanNode, PlanSpec, ReferenceEvaluator, RowEntry, ScalarValue, SimdTable,
+    StandardDialect, UnaryOp,
 };
 use sagax_pbt::{
     OwnedColumns, SampleHost, borrow_params, check_source, drive_column_batches, drive_row_pages,
@@ -65,7 +66,7 @@ fn prop_interpreter_matches_reference_evaluator() {
 // row pages and on a lent column batch.
 
 /// Projected columns: `0` age (Int64), `1` score (Float64), `2` active (Bool). Arguments:
-/// `0` Int64, `1` Float64, `2` Bool.
+/// `0` Int64, `1` Float64, `2` Bool, `3` Int64 list.
 fn gen_int(g: &mut Source, depth: u32) -> Expr {
     if depth == 0 || g.bool_with(0.3) {
         return match g.int(0u8..=3) {
@@ -73,6 +74,9 @@ fn gen_int(g: &mut Source, depth: u32) -> Expr {
             2 => Expr::Param(0),
             _ => Expr::Null(DataType::Int64),
         };
+    }
+    if g.bool_with(0.15) {
+        return gen_case(g, depth - 1, gen_int);
     }
     if g.bool_with(0.15) {
         return Expr::Unary {
@@ -91,6 +95,41 @@ fn gen_int(g: &mut Source, depth: u32) -> Expr {
         op,
         left: Box::new(gen_int(g, depth - 1)),
         right: Box::new(gen_int(g, depth - 1)),
+    }
+}
+
+/// A `CASE` of one to three arms whose conditions and values may fail, so a nested expression
+/// that ran for a row its parent did not select would show as an error the reference lacks.
+fn gen_case(g: &mut Source, depth: u32, value: fn(&mut Source, u32) -> Expr) -> Expr {
+    Expr::Case {
+        when_then: (0..g.int(1usize..=3))
+            .map(|_| (gen_bool(g, depth), value(g, depth)))
+            .collect(),
+        else_expr: Box::new(value(g, depth)),
+    }
+}
+
+/// `ANY`, `ALL` or `NONE` of the list argument over a predicate on each item (column `0` of the
+/// item schema) that may fail.
+fn gen_list_pred(g: &mut Source) -> Expr {
+    let operand = |g: &mut Source| match g.int(0u8..=2) {
+        0 => Expr::Column(0),
+        1 => Expr::Param(0),
+        _ => Expr::Null(DataType::Int64),
+    };
+    let arith = Expr::Binary {
+        op: *g.pick(&[BinaryOp::Add, BinaryOp::Rem, BinaryOp::Div]),
+        left: Box::new(Expr::Column(0)),
+        right: Box::new(operand(g)),
+    };
+    Expr::ListPred {
+        kind: *g.pick(&[ListPredKind::Any, ListPredKind::All, ListPredKind::None]),
+        list_expr: Box::new(Expr::Param(3)),
+        item_pred: Box::new(Expr::Binary {
+            op: *g.pick(&[BinaryOp::Eq, BinaryOp::Lt, BinaryOp::Ge]),
+            left: Box::new(arith),
+            right: Box::new(operand(g)),
+        }),
     }
 }
 
@@ -137,7 +176,7 @@ fn gen_bool(g: &mut Source, depth: u32) -> Expr {
         left: Box::new(l),
         right: Box::new(r),
     };
-    match g.int(0u8..=6) {
+    match g.int(0u8..=8) {
         0 | 1 => bin(cmp, gen_int(g, depth - 1), gen_int(g, depth - 1)),
         2 => bin(cmp, gen_float(g, depth - 1), gen_float(g, depth - 1)),
         3 => bin(
@@ -161,7 +200,9 @@ fn gen_bool(g: &mut Source, depth: u32) -> Expr {
                 gen_float(g, depth - 1)
             }),
         },
-        _ => bin(BinaryOp::Eq, gen_bool(g, depth - 1), gen_bool(g, depth - 1)),
+        6 => bin(BinaryOp::Eq, gen_bool(g, depth - 1), gen_bool(g, depth - 1)),
+        7 => gen_list_pred(g),
+        _ => gen_case(g, depth - 1, gen_bool),
     }
 }
 
@@ -210,7 +251,12 @@ fn prop_operand_expressions_match_reference_over_many_chunks() {
             };
         }
         let spec = PlanSpec {
-            param_types: vec![DataType::Int64, DataType::Float64, DataType::Bool],
+            param_types: vec![
+                DataType::Int64,
+                DataType::Float64,
+                DataType::Bool,
+                DataType::List(Box::new(DataType::Int64)),
+            ],
             root: PlanNode::Project {
                 input: Box::new(node),
                 exprs: (0..g.int(1usize..=4)).map(|_| gen_any(g)).collect(),
@@ -232,6 +278,18 @@ fn prop_operand_expressions_match_reference_over_many_chunks() {
                 ScalarValue::Null
             } else {
                 ScalarValue::Bool(g.bool())
+            },
+            if g.bool_with(0.1) {
+                ScalarValue::Null
+            } else {
+                ScalarValue::List(
+                    (0..g.int(0usize..=6))
+                        .map(|_| match g.int(0u8..=5) {
+                            0 => ScalarValue::Null,
+                            _ => ScalarValue::Int64(g.int(-3i64..=3)),
+                        })
+                        .collect(),
+                )
             },
         ];
         let params = borrow_params(&param_vals);

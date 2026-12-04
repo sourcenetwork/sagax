@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 use sagax::{
     BinaryOp, CacheConfig, CollectionId, CollectionSchema, ColumnBatch, ColumnBufferRef, DataChunk,
     DataType, Engine, Expr, FieldEncoding, FieldId, FieldSchema, LayoutEncoder, LayoutEncoding,
-    LayoutField, LayoutId, LayoutRegistry, LayoutSpec, MemoryCatalog, MemoryRowSink, ParamValue,
-    PlanNode, PlanSpec, ReferenceEvaluator, ResumeInput, RowEntry, RowPage, RowSink, ScalarValue,
-    SinkStatus, StandardDialect, Step,
+    LayoutField, LayoutId, LayoutRegistry, LayoutSpec, ListPredKind, MemoryCatalog, MemoryRowSink,
+    ParamValue, PlanNode, PlanSpec, ReferenceEvaluator, ResumeInput, RowEntry, RowPage, RowSink,
+    ScalarValue, SinkStatus, StandardDialect, Step,
 };
 
 struct CountingAlloc;
@@ -498,4 +498,249 @@ fn warm_in_and_like_allocation_count_does_not_grow_with_pages() {
     assert_eq!((few_builds, many_builds), (2, 2));
     assert_eq!(few, many, "allocations must not grow with pages");
     assert_eq!(few, 0, "a warm run must not allocate");
+}
+
+fn nested_param_types() -> Vec<DataType> {
+    vec![DataType::Int64, DataType::List(Box::new(DataType::Int64))]
+}
+
+/// `CASE` with two arms over Int64 or Bool values, an AND and an OR whose right side can fail
+/// (a remainder by the column), and list predicates over a list argument.
+fn nested_plan() -> PlanNode {
+    let p0 = || Expr::Param(0);
+    let case_int = Expr::Case {
+        when_then: vec![
+            (
+                bin(BinaryOp::Eq, col(0), p0()),
+                bin(BinaryOp::Add, col(1), p0()),
+            ),
+            (
+                bin(BinaryOp::Gt, col(0), p0()),
+                bin(BinaryOp::Mul, col(1), p0()),
+            ),
+        ],
+        else_expr: Box::new(bin(BinaryOp::Sub, col(1), col(0))),
+    };
+    let case_bool = Expr::Case {
+        when_then: vec![
+            (
+                bin(BinaryOp::Eq, col(0), p0()),
+                bin(BinaryOp::Ge, col(1), p0()),
+            ),
+            (
+                bin(BinaryOp::Gt, col(0), p0()),
+                bin(BinaryOp::Ge, col(1), col(0)),
+            ),
+        ],
+        else_expr: Box::new(Expr::Null(DataType::Bool)),
+    };
+    let rem_ge = || bin(BinaryOp::Ge, bin(BinaryOp::Rem, col(1), col(0)), p0());
+    let and = bin(BinaryOp::And, bin(BinaryOp::Ge, col(0), p0()), rem_ge());
+    let or = bin(BinaryOp::Or, bin(BinaryOp::Lt, col(0), p0()), rem_ge());
+    let list_pred = |kind| Expr::ListPred {
+        kind,
+        list_expr: Box::new(Expr::Param(1)),
+        item_pred: Box::new(bin(BinaryOp::Ge, col(0), p0())),
+    };
+    PlanNode::Project {
+        input: Box::new(PlanNode::Filter {
+            input: Box::new(PlanNode::Scan {
+                collection: DOCS,
+                projection: FIELDS.to_vec(),
+                reverse: false,
+                include_meta: false,
+            }),
+            predicates: vec![
+                case_bool,
+                and.clone(),
+                or.clone(),
+                list_pred(ListPredKind::Any),
+            ],
+        }),
+        exprs: vec![
+            col(2),
+            case_int,
+            and,
+            or,
+            list_pred(ListPredKind::All),
+            list_pred(ListPredKind::None),
+        ],
+    }
+}
+
+fn nested_reference(pages: usize, params: &[ParamValue<'_>]) -> Vec<Vec<ScalarValue>> {
+    let mut host = common::FixtureHost::default();
+    host.col_schemas.insert(DOCS, FIELDS.to_vec());
+    host.collections.insert(
+        DOCS,
+        (0..pages * PAGE_DOCS).map(|i| doc(i % PAGE_DOCS)).collect(),
+    );
+    let spec = PlanSpec {
+        param_types: nested_param_types(),
+        root: nested_plan(),
+    };
+    ReferenceEvaluator::new(&StandardDialect::new(), &host)
+        .eval(&spec, params, None)
+        .unwrap()
+}
+
+/// A Filter and a Project with `CASE`, a failing-right AND and OR, and list predicates: no
+/// allocation per chunk or row, and the rows equal the reference evaluator's.
+#[test]
+fn warm_nested_expressions_allocation_count_does_not_grow_with_pages() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (age_schema, age_layout) = schema(1, 1, "age", DataType::Int64);
+    let (score_schema, score_layout) = schema(2, 2, "score", DataType::Int64);
+    let (name_schema, name_layout) = schema(3, 3, "name", DataType::String);
+    let layout = LayoutSpec {
+        id: LayoutId::CollectionValue(DOCS),
+        encoding: LayoutEncoding::DefraDfv1(vec![
+            "age".to_owned(),
+            "score".to_owned(),
+            "name".to_owned(),
+        ]),
+        fields: vec![age_layout, score_layout, name_layout],
+    };
+    let engine = engine(&layout, vec![age_schema, score_schema, name_schema]);
+
+    let encoded: Vec<Vec<u8>> = (0..PAGE_DOCS)
+        .map(|i| {
+            let mut raw = Vec::new();
+            LayoutEncoder::encode_row(&layout, &doc(i), &mut raw).unwrap();
+            raw
+        })
+        .collect();
+    let entries: Vec<RowEntry<'_>> = encoded
+        .iter()
+        .enumerate()
+        .map(|(i, raw)| RowEntry {
+            key: &[],
+            value: raw,
+            doc_id: None,
+            deleted: false,
+            version: i as u64 + 1,
+        })
+        .collect();
+
+    let max = 32 * PAGE_DOCS;
+    let ages: Vec<i64> = (0..max).map(|i| (i % PAGE_DOCS) as i64 % 4).collect();
+    let scores: Vec<i64> = (0..max).map(|i| (i % PAGE_DOCS) as i64).collect();
+    let mut offsets = vec![0i32];
+    let mut bytes = Vec::new();
+    for i in 0..max {
+        bytes.extend_from_slice(name(i % PAGE_DOCS).as_bytes());
+        offsets.push(bytes.len() as i32);
+    }
+    let cols = [
+        (
+            FIELDS[0],
+            ColumnBufferRef::Int64 {
+                values: &ages,
+                validity: &[],
+            },
+        ),
+        (
+            FIELDS[1],
+            ColumnBufferRef::Int64 {
+                values: &scores,
+                validity: &[],
+            },
+        ),
+        (
+            FIELDS[2],
+            ColumnBufferRef::Utf8 {
+                offsets: &offsets,
+                data: &bytes,
+                validity: &[],
+            },
+        ),
+    ];
+
+    let plan_root = nested_plan();
+    let types = nested_param_types();
+    let mut ws = engine.workspace();
+    {
+        let pb = ws.plan_builder(&types).unwrap();
+        let _ = pb.finish_node(&plan_root).unwrap();
+    }
+    let _ = engine.prepare_workspace(&mut ws).unwrap();
+    while engine.run_job() {}
+
+    let list = [
+        ScalarValue::Int64(1),
+        ScalarValue::Null,
+        ScalarValue::Int64(3),
+    ];
+    let params = [ParamValue::Int64(2), ParamValue::List(&list)];
+    let mut chunk_sink = ChunkSink::default();
+    let mut mem_sink = MemoryRowSink::default();
+    let mut run_pages =
+        |pages: usize, count: bool, lent: bool, collect: bool| -> (u64, Vec<Vec<ScalarValue>>) {
+            let pb = ws.plan_builder(&types).unwrap();
+            let _ = pb.finish_node(&plan_root).unwrap();
+            let mut prepared = engine.prepare_workspace(&mut ws).unwrap();
+            let mut run = prepared.start_in_workspace(&mut ws, &params).unwrap();
+            let sink: &mut dyn RowSink = if collect {
+                &mut mem_sink
+            } else {
+                &mut chunk_sink
+            };
+            ALLOC_OPS.store(0, Ordering::SeqCst);
+            COUNTING.store(count, Ordering::SeqCst);
+            let mut fed = 0usize;
+            let mut inp = None;
+            loop {
+                match run.resume(inp.take(), 1 << 20, &mut *sink).unwrap() {
+                    Step::NeedPage(_) if lent => {
+                        let len = if fed == 0 { pages * PAGE_DOCS } else { 0 };
+                        fed += 1;
+                        inp = Some(ResumeInput::Batch(ColumnBatch {
+                            columns: &cols,
+                            len,
+                        }));
+                    }
+                    Step::NeedPage(_) => {
+                        let page: &[RowEntry<'_>] = if fed < pages { &entries } else { &[] };
+                        fed += 1;
+                        inp = Some(ResumeInput::Page(RowPage {
+                            page_id: fed as u64,
+                            entries: page,
+                        }));
+                    }
+                    Step::Yield => {}
+                    Step::Done => break,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            COUNTING.store(false, Ordering::SeqCst);
+            run.recycle_into(&mut ws);
+            let ops = ALLOC_OPS.load(Ordering::SeqCst);
+            (ops, core::mem::take(&mut mem_sink.rows))
+        };
+
+    for lent in [false, true] {
+        for pages in [3, 32] {
+            let (_, got) = run_pages(pages, false, lent, true);
+            assert!(!got.is_empty());
+            assert_eq!(
+                got,
+                nested_reference(pages, &params),
+                "lent = {lent}, pages = {pages}: rows differ from the reference evaluator"
+            );
+        }
+    }
+
+    for lent in [false, true] {
+        for _ in 0..3 {
+            run_pages(32, false, lent, false);
+        }
+        let (few, _) = run_pages(4, true, lent, false);
+        let (many, _) = run_pages(32, true, lent, false);
+        eprintln!("nested, lent = {lent}: allocation ops 4 pages = {few}, 32 pages = {many}");
+        assert_eq!(
+            few, many,
+            "lent = {lent}: allocations must not grow with pages"
+        );
+        assert_eq!(few, 0, "lent = {lent}: a warm run must not allocate");
+    }
 }

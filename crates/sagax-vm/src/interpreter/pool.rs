@@ -8,9 +8,9 @@ use std::borrow::Cow;
 
 use sagax_core::{DataType, ScalarValue};
 use sagax_data::vector::ColumnData;
-use sagax_data::{ColumnVector, ValidityBitmap};
+use sagax_data::{ColumnVector, DataChunk, SelectionVector, ValidityBitmap};
 
-use crate::bytecode::{BytecodeProgram, ExprCode, RegId, StageOp};
+use crate::bytecode::{BytecodeProgram, ExprCode, RegId, RegInst, StageOp};
 
 /// Where a register's value lives during one evaluation.
 #[derive(Clone, Copy, Debug)]
@@ -116,8 +116,46 @@ pub(super) fn begin(col: &mut ColumnVector, ty: &DataType) {
     }
 }
 
+/// Visit the sub-expressions an instruction evaluates itself, in the order of their slots in
+/// [`ExprScratch::children`]: a `Case` visits its conditions, then its values, then its fallback.
+pub(super) fn for_each_nested(inst: &RegInst, mut f: impl FnMut(&ExprCode)) {
+    match inst {
+        RegInst::Case {
+            arms, else_expr, ..
+        } => {
+            arms.iter().for_each(|(w, _)| f(w));
+            arms.iter().for_each(|(_, t)| f(t));
+            f(else_expr);
+        }
+        RegInst::LogicLazy { right, .. } => f(right),
+        RegInst::ListPred { item_expr, .. } => f(item_expr),
+        _ => {}
+    }
+}
+
+/// Number of [`ExprScratch::children`] slots an instruction uses.
+pub(super) fn nested_count(inst: &RegInst) -> usize {
+    let mut n = 0;
+    for_each_nested(inst, |_| n += 1);
+    n
+}
+
+/// Row lists and the selection that the nested-expression instructions reuse across chunks.
+#[derive(Debug, Default)]
+pub(super) struct NestBufs {
+    pub(super) undecided: Vec<u16>,
+    pub(super) still: Vec<u16>,
+    pub(super) arm_rows: Vec<u16>,
+    /// Arm index taken by each row (`u32::MAX` when none).
+    pub(super) taken: Vec<u32>,
+    pub(super) sel: SelectionVector,
+    /// The items of one list value, laid out as a one-column chunk.
+    pub(super) items: Option<DataChunk>,
+}
+
 /// Pooled storage for evaluating one expression: its computed registers, the Bool register a
 /// filter reads, and the buffers the kernels use. Every buffer keeps its capacity across chunks.
+/// Each sub-expression the expression evaluates itself has its own scratch in `children`.
 #[derive(Debug)]
 pub struct ExprScratch {
     pub(super) regs: Vec<ColumnVector>,
@@ -125,6 +163,8 @@ pub struct ExprScratch {
     pub(super) active: Vec<u64>,
     pub(super) matched: Vec<u16>,
     pub(super) result: ColumnVector,
+    pub(super) children: Vec<ExprScratch>,
+    pub(super) bufs: NestBufs,
 }
 
 impl Default for ExprScratch {
@@ -135,6 +175,8 @@ impl Default for ExprScratch {
             active: Vec::new(),
             matched: Vec::new(),
             result: placeholder(),
+            children: Vec::new(),
+            bufs: NestBufs::default(),
         }
     }
 }
@@ -155,6 +197,22 @@ impl ExprScratch {
         }
         self.kinds.clear();
         self.kinds.resize(expr.reg_types.len(), RegKind::Reg);
+        let nested: usize = expr.insts.iter().map(nested_count).sum();
+        if self.children.len() != nested {
+            self.children.resize_with(nested, ExprScratch::default);
+        }
+    }
+
+    /// [`fit`](Self::fit) `expr` and, recursively, every sub-expression it evaluates itself.
+    fn fit_tree(&mut self, expr: &ExprCode) {
+        self.fit(expr, 0);
+        let mut slot = 0;
+        for inst in &expr.insts {
+            for_each_nested(inst, |sub| {
+                self.children[slot].fit_tree(sub);
+                slot += 1;
+            });
+        }
     }
 }
 
@@ -190,7 +248,7 @@ impl ExprPool {
                 _ => continue,
             };
             for (slot, expr) in self.exprs(op_index, exprs.len()).iter_mut().zip(exprs) {
-                slot.fit(expr, 0);
+                slot.fit_tree(expr);
             }
         }
     }

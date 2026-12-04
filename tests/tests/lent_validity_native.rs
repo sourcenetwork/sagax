@@ -1,5 +1,12 @@
 //! A lent validity window at bit offsets 1 to 7, short or not, filtered through the native
-//! `MultiFilter` kernel agrees with the interpreter and with a row-by-row reference.
+//! `MultiFilter` kernel agrees with the interpreter and with the reference evaluator, and the native
+//! kernel is the one that ran.
+
+mod common;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use sagax::{CollectionId, Expr, FieldId, PlanNode, PlanSpec, ReferenceEvaluator, ScalarValue};
 
 use sagax::jit::{NativeFilterTerm, NativeTermKind};
 use sagax::{BinaryOp, ExecutableMapping, HelperTable, JitCompiler, NativeHooks, SimdTable};
@@ -17,6 +24,27 @@ type Kernel = unsafe extern "C" fn(
     *const u64,
     *mut u8,
 ) -> i32;
+
+static KERNEL: AtomicUsize = AtomicUsize::new(0);
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts each call, then runs the compiled kernel, so a test can tell native code ran.
+unsafe extern "C" fn counting_kernel(
+    helpers: *const core::ffi::c_void,
+    cols: *const *const u8,
+    valids: *const [usize; 2],
+    len: usize,
+    params: *const u64,
+    out: *mut u8,
+) -> i32 {
+    CALLS.fetch_add(1, Ordering::SeqCst);
+    // SAFETY: `KERNEL` holds the address of a kernel compiled with the signature of `Kernel`; the
+    // arguments are the caller's, passed through unchanged.
+    unsafe {
+        let f: Kernel = core::mem::transmute(KERNEL.load(Ordering::SeqCst));
+        f(helpers, cols, valids, len, params, out)
+    }
+}
 
 fn pred(col: u16, op: BinaryOp, param: u16) -> ExprCode {
     ExprCode {
@@ -37,6 +65,68 @@ fn pred(col: u16, op: BinaryOp, param: u16) -> ExprCode {
 
 fn bit(bytes: &[u8], i: usize) -> bool {
     bytes.get(i / 8).is_some_and(|b| b >> (i % 8) & 1 == 1)
+}
+
+/// Reference rows for `c2 >= 2 AND c0 != 5 AND c1 < 9` where a bit clear (or past the bytes) is NULL.
+fn reference(cols: &[(Vec<i64>, &[u8], usize)], n: usize) -> Vec<Vec<ScalarValue>> {
+    let rows = (0..n)
+        .map(|r| {
+            cols.iter()
+                .map(|(vals, bytes, first)| {
+                    if bit(bytes, first + r) {
+                        ScalarValue::Int64(vals[r])
+                    } else {
+                        ScalarValue::Null
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let mut host = common::FixtureHost::default();
+    host.col_schemas
+        .insert(CollectionId(1), vec![FieldId(1), FieldId(2), FieldId(3)]);
+    host.collections.insert(CollectionId(1), rows);
+    let cmp = |op, col, p| Expr::Binary {
+        op,
+        left: Box::new(Expr::Column(col)),
+        right: Box::new(Expr::Param(p)),
+    };
+    let spec = PlanSpec {
+        param_types: vec![DataType::Int64; 3],
+        root: PlanNode::Filter {
+            input: Box::new(PlanNode::Scan {
+                collection: CollectionId(1),
+                projection: vec![FieldId(1), FieldId(2), FieldId(3)],
+                reverse: false,
+                include_meta: false,
+            }),
+            predicates: vec![
+                cmp(BinaryOp::Ge, 2, 0),
+                cmp(BinaryOp::Ne, 0, 1),
+                cmp(BinaryOp::Lt, 1, 2),
+            ],
+        },
+    };
+    let params = [
+        ParamValue::Int64(2),
+        ParamValue::Int64(5),
+        ParamValue::Int64(9),
+    ];
+    ReferenceEvaluator::new(&StandardDialect::new(), &host)
+        .eval(&spec, &params, None)
+        .unwrap()
+}
+
+fn expected_row(cols: &[(Vec<i64>, &[u8], usize)], r: usize) -> Vec<ScalarValue> {
+    cols.iter()
+        .map(|(vals, bytes, first)| {
+            if bit(bytes, first + r) {
+                ScalarValue::Int64(vals[r])
+            } else {
+                ScalarValue::Null
+            }
+        })
+        .collect()
 }
 
 fn run(chunk_cols: &[(Vec<i64>, &[u8], usize)], n: usize, hooks: NativeHooks) -> Vec<u16> {
@@ -112,7 +202,8 @@ fn lent_windows_at_every_bit_offset_agree_across_native_interpreter_and_referenc
     let map = ExecutableMapping::from_copied_bytes(&kernel.code).unwrap();
     let helpers = HelperTable::new();
     // SAFETY: the kernel was compiled with the signature of `Kernel`.
-    let f: Kernel = unsafe { core::mem::transmute(map.as_ptr()) };
+    KERNEL.store(map.as_ptr() as usize, Ordering::SeqCst);
+    let f: Kernel = counting_kernel;
     let hooks = NativeHooks {
         helpers_ptr: (&helpers as *const HelperTable).cast(),
         multi_filter: Some(f),
@@ -145,18 +236,27 @@ fn lent_windows_at_every_bit_offset_agree_across_native_interpreter_and_referenc
         let cols: Vec<(Vec<i64>, &[u8], usize)> = (0..3)
             .map(|c| (vals[c].clone(), bufs[c].as_slice(), firsts[c]))
             .collect();
-        let expected: Vec<u16> = (0..n)
-            .filter(|&r| {
-                (0..3).all(|c| bit(&bufs[c], firsts[c] + r))
-                    && vals[2][r] >= 2
-                    && vals[0][r] != 5
-                    && vals[1][r] < 9
-            })
-            .map(|r| r as u16)
-            .collect();
+        let expected = reference(&cols, n);
+        let rows_of = |picked: Vec<u16>| -> Vec<Vec<ScalarValue>> {
+            picked
+                .into_iter()
+                .map(|r| expected_row(&cols, r as usize))
+                .collect()
+        };
+        let before = CALLS.load(Ordering::SeqCst);
         let interp = run(&cols, n, NativeHooks::default());
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            before,
+            "interpreter leg, round {round}"
+        );
         let native = run(&cols, n, hooks);
-        assert_eq!(interp, expected, "interpreter, round {round}");
-        assert_eq!(native, expected, "native, round {round}");
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            before + 1,
+            "native code did not run, round {round}"
+        );
+        assert_eq!(rows_of(interp), expected, "interpreter, round {round}");
+        assert_eq!(rows_of(native), expected, "native, round {round}");
     }
 }

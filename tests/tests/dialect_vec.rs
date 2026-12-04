@@ -117,7 +117,8 @@ fn engine_run(spec: &PlanSpec, d: Arc<dyn Dialect>, p: &str) -> Vec<Vec<ScalarVa
         .unwrap();
     let mut ws = eng.workspace();
     let prep = eng.prepare(&mut ws, &common::encode_spec(spec)).unwrap();
-    let mut run = prep.start_in_workspace(&mut ws, &[ParamValue::String(p)]).unwrap();
+    let params = [ParamValue::String(p)];
+    let mut run = prep.start_in_workspace(&mut ws, &params).unwrap();
     let mut sink = MemoryRowSink::default();
     let mut sent = false;
     let mut input = None;

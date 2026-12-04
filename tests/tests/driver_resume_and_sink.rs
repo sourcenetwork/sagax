@@ -32,10 +32,6 @@ fn catalog() -> Arc<MemoryCatalog> {
     Arc::new(catalog)
 }
 
-fn engine() -> Engine {
-    engine_with(ExecutionKnobs::default())
-}
-
 fn engine_with(knobs: ExecutionKnobs) -> Engine {
     Engine::builder()
         .knobs(knobs)

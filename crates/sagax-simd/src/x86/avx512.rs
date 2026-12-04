@@ -700,7 +700,7 @@ impl crate::lanes::Lanes for Avx512L {
     }
     #[inline(always)]
     unsafe fn srl_i<const K: i32>(a: __m512i) -> __m512i {
-        unsafe { _mm512_srli_epi64::<K>(a) }
+        unsafe { _mm512_srl_epi64(a, _mm_cvtsi32_si128(K)) }
     }
     #[inline(always)]
     unsafe fn gt_i(a: __m512i, b: __m512i) -> u32 {

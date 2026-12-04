@@ -38,14 +38,6 @@ pub(super) enum Operand<'a> {
 }
 
 impl<'a> Operand<'a> {
-    /// The backing column, or `None` for an argument.
-    #[inline]
-    pub(super) fn vector(&self) -> Option<&'a ColumnVector> {
-        match self {
-            Self::Col(c) | Self::Reg(c) => Some(c),
-            Self::Param(..) => None,
-        }
-    }
 
     /// Declared type of the operand.
     #[inline]

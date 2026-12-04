@@ -272,7 +272,7 @@ fn a_type_the_dialect_orders_differently_takes_the_dialect_equality_and_no_table
     // Other types still use their tables under the same dialect.
     let ints = ScalarValue::List(vec![ScalarValue::Int64(1)]);
     tbl.rebuild(&pv(&ints), &d).unwrap();
-    assert!(tbl.probe_table(&ColumnData::Int64(Vec::new())).is_some());
+    assert!(tbl.probe_table(&ColumnData::Int64(Default::default())).is_some());
     assert_eq!(tbl.contains(list_items(&pv(&ints)), &ScalarValue::Int64(1), &d), Some(true));
 }
 

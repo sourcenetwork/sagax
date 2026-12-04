@@ -7,7 +7,6 @@ mod common;
 use common::*;
 use sagax_core::types::canon_f64_cmp;
 use sagax_core::vector::{BitsRef, CmpOut, NumIn, OverflowOp, PrimError, PrimErrorKind, Sel, SelOut};
-use sagax_core::SimdTier;
 use sagax_simd::{ArithKind, ArithOut, CmpKind, SimdTable, error_message, into_error, scalar};
 
 const I64_EDGES: [i64; 12] = [

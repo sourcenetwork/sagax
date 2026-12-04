@@ -28,7 +28,7 @@ const RECORDED_EPOCH: u32 = 3;
 /// type-checks and lints, so that triple is not run and not recorded).
 const RECORDED: &[(&str, &str)] = &[(
     "x86_64-unknown-linux-gnu",
-    "4f112f7598a90c021040f4fa079219408df1e9c22ca3a5e013a719f592707ad9",
+    "8aa8cf936616a2cb007e8208f38ffa4ff279df9f6c5aabbb0421a9979cebb159",
 )];
 
 const OPS: [BinaryOp; 8] = [

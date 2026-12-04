@@ -56,6 +56,8 @@ pub(super) struct PageEntry {
 /// A value stored out of line: in memory, in spill, or both after a read back.
 pub(super) struct LargeSlot {
     pub(super) len: u32,
+    /// Written by a string column, so its bytes were checked as UTF-8 before they were stored.
+    pub(super) utf8: bool,
     pub(super) mem: Option<PageBuf>,
     pub(super) spilled: Option<(SpillHandle, u64)>,
 }

@@ -163,8 +163,10 @@ impl KeptStore {
         u16::try_from(rows).map_err(|_| damaged())
     }
 
-    /// Check every string of an in-memory page is UTF-8. A large value is checked when it is read
-    /// back, so a large one that is not in memory is skipped here.
+    /// Check every string of an in-memory page is UTF-8. A large value that is not in memory
+    /// cannot be read here, so a string slot may name it only when a string column wrote it (its
+    /// bytes were checked when stored); the flag is one byte per large value, nothing on a store
+    /// that never spills.
     fn check_utf8(&self, p: &Page) -> Result<()> {
         for kc in self.layout.cols.iter().filter(|c| c.kind == Kind::Str) {
             for slot in 0..usize::from(p.rows) {
@@ -175,7 +177,10 @@ impl KeptStore {
                     Loc::Bytes(b) => b,
                     Loc::Large { idx, len } => match self.large_bytes(idx, len)? {
                         Some(b) => b,
-                        None => continue,
+                        None if self.larges.as_slice().get(idx).is_some_and(|l| l.utf8) => {
+                            continue;
+                        }
+                        None => return Err(damaged()),
                     },
                 };
                 core::str::from_utf8(bytes).map_err(|_| damaged())?;

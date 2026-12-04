@@ -160,7 +160,7 @@ impl KeptStore {
                 let row_held = self.larges_held_since(mark);
                 // SAFETY: as above.
                 let Some(idx) =
-                    (unsafe { self.place_large(&value, pi, (floor, row_held), mem, spill)? })
+                    (unsafe { self.place_large(&value, kind == Kind::Str, pi, (floor, row_held), mem, spill)? })
                 else {
                     self.rollback_larges(mark, pi, mem)?;
                     return Ok((i, true));
@@ -220,6 +220,7 @@ impl KeptStore {
     unsafe fn place_large(
         &mut self,
         value: &LargeSrc<'_>,
+        utf8: bool,
         pi: usize,
         (floor, row_held): (usize, usize),
         mem: &mut RunMemory,
@@ -244,6 +245,7 @@ impl KeptStore {
         }
         let mut slot = LargeSlot {
             len,
+            utf8,
             mem: None,
             spilled: None,
         };

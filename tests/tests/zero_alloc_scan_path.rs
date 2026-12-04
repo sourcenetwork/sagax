@@ -486,3 +486,246 @@ fn run_pages(
     run.recycle_into(ws);
     ALLOC_OPS.load(Ordering::SeqCst)
 }
+
+/// Takes a chunk whole, counting the selected rows, the sum of the age column and the bytes of
+/// the valid strings (the chunk is the name and the age).
+#[derive(Default)]
+struct StringChunkSink {
+    rows: u64,
+    age_sum: i64,
+    str_bytes: u64,
+}
+
+impl RowSink for StringChunkSink {
+    fn emit_chunk(&mut self, chunk: &DataChunk) -> sagax::Result<Option<usize>> {
+        let n = chunk.selection.len();
+        self.rows += n as u64;
+        if let [names, ages] = chunk.columns.as_slice()
+            && let (ColumnData::String(views), ColumnData::Int64(values)) =
+                (&names.data, &ages.data)
+        {
+            for pos in 0..n {
+                let r = chunk.selection.get(pos) as usize;
+                if names.validity.is_valid(r) {
+                    self.str_bytes += u64::from(views[r].len());
+                }
+                if ages.validity.is_valid(r) {
+                    self.age_sum = self.age_sum.wrapping_add(values[r]);
+                }
+            }
+        }
+        Ok(Some(n))
+    }
+
+    fn emit_row(&mut self, _row: &[ScalarValue]) -> sagax::Result<SinkStatus> {
+        self.rows += 1;
+        Ok(SinkStatus::Ok)
+    }
+}
+
+/// A warm run over a lent batch of `Int64`, `Float64` and `String` columns with validity buffers,
+/// through a filter on all three and a schema-changing project, allocates nothing, for any batch
+/// length and also when a sink stops the run inside the batch over and over.
+#[test]
+fn warm_lent_batch_with_nulls_allocates_nothing() {
+    let mut catalog = MemoryCatalog::new(1);
+    let field = |id: u32, name: &str, data_type: DataType| FieldSchema {
+        id: FieldId(id),
+        name: name.to_owned(),
+        data_type,
+        nullable: true,
+    };
+    catalog.insert_collection(CollectionSchema {
+        id: CollectionId(5),
+        name: "Docs".to_owned(),
+        fields: vec![
+            field(1, "age", DataType::Int64),
+            field(2, "score", DataType::Float64),
+            field(3, "name", DataType::String),
+        ],
+    });
+    let engine = Engine::builder()
+        .catalog(Arc::new(catalog))
+        .dialect(Arc::new(StandardDialect::new()))
+        .cache(
+            CacheConfig::memory()
+                .max_memory(4 * 1024 * 1024)
+                .build()
+                .unwrap(),
+        )
+        .compile_threshold_ns(u64::MAX)
+        .build()
+        .unwrap();
+    let param_types = [DataType::Int64, DataType::String];
+    let plan_root = PlanNode::Project {
+        input: Box::new(PlanNode::Filter {
+            input: Box::new(PlanNode::Scan {
+                collection: CollectionId(5),
+                projection: vec![FieldId(1), FieldId(2), FieldId(3)],
+                reverse: false,
+                include_meta: false,
+            }),
+            predicates: vec![
+                Expr::Binary {
+                    op: BinaryOp::Ge,
+                    left: Box::new(Expr::Column(0)),
+                    right: Box::new(Expr::Param(0)),
+                },
+                Expr::Unary {
+                    op: sagax::UnaryOp::IsNotNull,
+                    expr: Box::new(Expr::Column(1)),
+                },
+                Expr::Binary {
+                    op: BinaryOp::Ne,
+                    left: Box::new(Expr::Column(2)),
+                    right: Box::new(Expr::Param(1)),
+                },
+            ],
+        }),
+        exprs: vec![Expr::Column(2), Expr::Column(0)],
+    };
+
+    const ROWS: usize = 8192;
+    let n = 4 * ROWS;
+    let ages: Vec<i64> = (0..n as i64).map(|i| i % 10).collect();
+    let scores: Vec<f64> = (0..n).map(|i| i as f64 * 0.5).collect();
+    let names: Vec<String> = (0..n)
+        .map(|i| {
+            if i % 3 == 0 {
+                format!("a_name_longer_than_the_inline_view_{i}")
+            } else {
+                format!("s{}", i % 50)
+            }
+        })
+        .collect();
+    let mut offsets = vec![0i32];
+    let mut data = Vec::new();
+    for s in &names {
+        data.extend_from_slice(s.as_bytes());
+        offsets.push(data.len() as i32);
+    }
+    let bitmap = |f: &dyn Fn(usize) -> bool| {
+        let mut b = vec![0u8; n.div_ceil(8)];
+        (0..n)
+            .filter(|&i| f(i))
+            .for_each(|i| b[i / 8] |= 1 << (i % 8));
+        b
+    };
+    let (age_ok, score_ok, name_ok) = (
+        |i: usize| !i.is_multiple_of(11),
+        |i: usize| !i.is_multiple_of(5),
+        |i: usize| !i.is_multiple_of(7),
+    );
+    let (age_bits, score_bits, name_bits) = (bitmap(&age_ok), bitmap(&score_ok), bitmap(&name_ok));
+    let cols = [
+        (
+            FieldId(1),
+            ColumnBufferRef::Int64 {
+                values: &ages,
+                validity: &age_bits,
+            },
+        ),
+        (
+            FieldId(2),
+            ColumnBufferRef::Float64 {
+                values: &scores,
+                validity: &score_bits,
+            },
+        ),
+        (
+            FieldId(3),
+            ColumnBufferRef::Utf8 {
+                offsets: &offsets,
+                data: &data,
+                validity: &name_bits,
+            },
+        ),
+    ];
+    let params = [ParamValue::Int64(3), ParamValue::String("s7")];
+    let expected = |rows: usize| {
+        let kept = (0..rows).filter(|&i| {
+            age_ok(i) && ages[i] >= 3 && score_ok(i) && name_ok(i) && names[i] != "s7"
+        });
+        kept.fold((0u64, 0i64, 0u64), |(c, a, b), i| {
+            (c + 1, a + ages[i], b + names[i].len() as u64)
+        })
+    };
+
+    let mut ws = engine.workspace();
+    // The stopped runs hand rows to the sink one at a time, and an owned string per row is the
+    // copy `emit_row` keeps for now, so they project the fixed-width age only; the string
+    // columns are still read by the filter.
+    let age_only = match &plan_root {
+        PlanNode::Project { input, .. } => PlanNode::Project {
+            input: input.clone(),
+            exprs: vec![Expr::Column(0)],
+        },
+        other => other.clone(),
+    };
+    let run_once = |ws: &mut Workspace,
+                    plan: &PlanNode,
+                    rows: usize,
+                    sink: &mut dyn RowSink,
+                    budget: usize| {
+        let pb = ws.plan_builder(&param_types).unwrap();
+        let _ = pb.finish_node(plan).unwrap();
+        let prepared = engine.prepare_workspace(ws).unwrap();
+        let mut run = prepared.start_in_workspace(ws, &params).unwrap();
+        let mut batch: Option<ColumnBatch<'_>> = None;
+        let mut fed = 0;
+        ALLOC_OPS.store(0, Ordering::SeqCst);
+        COUNTING.store(true, Ordering::SeqCst);
+        loop {
+            let input = batch.map(ResumeInput::Batch);
+            match run.resume(input, budget, sink).unwrap() {
+                Step::NeedPage(_) => {
+                    batch = Some(ColumnBatch {
+                        columns: &cols,
+                        len: if fed == 0 { rows } else { 0 },
+                    });
+                    fed += 1;
+                }
+                Step::Yield => {}
+                Step::Done => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        COUNTING.store(false, Ordering::SeqCst);
+        run.recycle_into(ws);
+        ALLOC_OPS.load(Ordering::SeqCst)
+    };
+
+    // (a) a whole-chunk sink, 8,192 rows and four times as many.
+    let mut sink = StringChunkSink::default();
+    for _ in 0..3 {
+        run_once(&mut ws, &plan_root, n, &mut sink, 1 << 20);
+    }
+    for rows in [ROWS, n] {
+        let mut got = StringChunkSink::default();
+        let ops = run_once(&mut ws, &plan_root, rows, &mut got, 1 << 20);
+        let (c, a, b) = expected(rows);
+        assert_eq!(
+            (got.rows, got.age_sum, got.str_bytes),
+            (c, a, b),
+            "{rows} rows"
+        );
+        assert_eq!(ops, 0, "a warm lent batch of {rows} rows allocated");
+    }
+
+    // (c) a sink that is full every 7 rows and a budget of 5.
+    let mut cut = FullEverySeventh::default();
+    for _ in 0..3 {
+        run_once(&mut ws, &age_only, ROWS, &mut cut, 5);
+    }
+    let mut counts = Vec::new();
+    for rows in [ROWS, n] {
+        let before = cut.rows;
+        counts.push(run_once(&mut ws, &age_only, rows, &mut cut, 5));
+        assert_eq!(
+            cut.rows - before,
+            expected(rows).0,
+            "stopped run, {rows} rows"
+        );
+    }
+    assert_eq!(counts, [0, 0], "a warm lent batch stopped inside allocated");
+}

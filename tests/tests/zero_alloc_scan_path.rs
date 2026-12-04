@@ -14,9 +14,9 @@ use std::alloc::System;
 use std::sync::Arc;
 
 use sagax::{
-    BinaryOp, CacheConfig, CollectionId, CollectionSchema, ColumnBatch, ColumnBufferRef,
-    ColumnData, DataChunk, DataType, Engine, Expr, FieldEncoding, FieldId, FieldSchema,
-    LayoutEncoder, LayoutEncoding, LayoutField, LayoutId, LayoutRegistry, LayoutSpec,
+    BinaryOp, CacheConfig, CheckedBatch, CollectionId, CollectionSchema, ColumnBatch,
+    ColumnBufferRef, ColumnData, DataChunk, DataType, Engine, Expr, FieldEncoding, FieldId,
+    FieldSchema, LayoutEncoder, LayoutEncoding, LayoutField, LayoutId, LayoutRegistry, LayoutSpec,
     MemoryCatalog, MemoryRowSink, ParamValue, PlanNode, ReferenceEvaluator, ResumeInput, RowEntry,
     RowPage, RowSink, ScalarValue, SinkStatus, StandardDialect, Step, Workspace,
 };
@@ -674,23 +674,33 @@ fn warm_lent_batch_with_nulls_allocates_nothing() {
                     plan: &PlanNode,
                     rows: usize,
                     sink: &mut dyn RowSink,
-                    budget: usize| {
+                    budget: usize,
+                    checked: bool| {
         let pb = ws.plan_builder(&param_types).unwrap();
         let _ = pb.finish_node(plan).unwrap();
         let prepared = engine.prepare_workspace(ws).unwrap();
         let mut run = prepared.start_in_workspace(ws, &params).unwrap();
         let mut batch: Option<ColumnBatch<'_>> = None;
+        let mut proof: Option<CheckedBatch<'_>> = None;
         let mut fed = 0;
         ALLOC_OPS.store(0, Ordering::SeqCst);
         COUNTING.store(true, Ordering::SeqCst);
         loop {
-            let input = batch.map(ResumeInput::Batch);
+            let input = if checked {
+                proof.map(ResumeInput::CheckedBatch)
+            } else {
+                batch.map(ResumeInput::Batch)
+            };
             match run.resume(input, budget, sink).unwrap() {
                 Step::NeedPage(_) => {
-                    batch = Some(ColumnBatch {
+                    let b = ColumnBatch {
                         columns: &cols,
                         len: if fed == 0 { rows } else { 0 },
-                    });
+                    };
+                    batch = Some(b);
+                    if checked {
+                        proof = Some(b.checked().unwrap());
+                    }
                     fed += 1;
                 }
                 Step::Yield => {}
@@ -706,11 +716,11 @@ fn warm_lent_batch_with_nulls_allocates_nothing() {
     // (a) a whole-chunk sink, 8,192 rows and four times as many.
     let mut sink = StringChunkSink::default();
     for _ in 0..3 {
-        run_once(&mut ws, &plan_root, n, &mut sink, 1 << 20);
+        run_once(&mut ws, &plan_root, n, &mut sink, 1 << 20, false);
     }
     for rows in [ROWS, n] {
         let mut got = StringChunkSink::default();
-        let ops = run_once(&mut ws, &plan_root, rows, &mut got, 1 << 20);
+        let ops = run_once(&mut ws, &plan_root, rows, &mut got, 1 << 20, false);
         let (c, a, b) = expected(rows);
         assert_eq!(
             (got.rows, got.age_sum, got.str_bytes),
@@ -723,12 +733,12 @@ fn warm_lent_batch_with_nulls_allocates_nothing() {
     // (c) a sink that is full every 7 rows and a budget of 5.
     let mut cut = FullEverySeventh::default();
     for _ in 0..3 {
-        run_once(&mut ws, &age_only, ROWS, &mut cut, 5);
+        run_once(&mut ws, &age_only, ROWS, &mut cut, 5, false);
     }
     let mut counts = Vec::new();
     for rows in [ROWS, n] {
         let before = cut.rows;
-        counts.push(run_once(&mut ws, &age_only, rows, &mut cut, 5));
+        counts.push(run_once(&mut ws, &age_only, rows, &mut cut, 5, false));
         assert_eq!(
             cut.rows - before,
             expected(rows).0,
@@ -736,4 +746,27 @@ fn warm_lent_batch_with_nulls_allocates_nothing() {
         );
     }
     assert_eq!(counts, [0, 0], "a warm lent batch stopped inside allocated");
+
+    // (d) the same runs over a batch the host checked once.
+    for _ in 0..3 {
+        run_once(&mut ws, &plan_root, n, &mut sink, 1 << 20, true);
+    }
+    for rows in [ROWS, n] {
+        let mut got = StringChunkSink::default();
+        let ops = run_once(&mut ws, &plan_root, rows, &mut got, 1 << 20, true);
+        let (c, a, b) = expected(rows);
+        assert_eq!(
+            (got.rows, got.age_sum, got.str_bytes),
+            (c, a, b),
+            "checked, {rows} rows"
+        );
+        assert_eq!(ops, 0, "a warm checked batch of {rows} rows allocated");
+    }
+    for _ in 0..3 {
+        run_once(&mut ws, &age_only, ROWS, &mut cut, 5, true);
+    }
+    let before = cut.rows;
+    let ops = run_once(&mut ws, &age_only, n, &mut cut, 5, true);
+    assert_eq!(cut.rows - before, expected(n).0, "checked stopped run");
+    assert_eq!(ops, 0, "a warm checked batch stopped inside allocated");
 }

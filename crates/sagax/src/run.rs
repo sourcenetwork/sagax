@@ -47,13 +47,14 @@ pub(crate) type InputIdent = (u8, usize, usize, u64);
 fn input_ident(inp: &ResumeInput<'_>) -> Option<InputIdent> {
     match inp {
         ResumeInput::Page(p) => Some((0, p.entries.as_ptr() as usize, p.entries.len(), p.page_id)),
-        ResumeInput::Batch(b) => Some((
-            1,
-            b.columns.as_ptr() as usize,
-            b.len,
-            b.columns.len() as u64,
-        )),
-        _ => None,
+        other => other.lent_batch().map(|(b, _)| {
+            (
+                1,
+                b.columns.as_ptr() as usize,
+                b.len,
+                b.columns.len() as u64,
+            )
+        }),
     }
 }
 
@@ -384,44 +385,8 @@ fn snapshot_resume_input(inp: &ResumeInput<'_>) -> OwnedShadowInput {
                 .map(|e| (e.key.to_vec(), e.value.to_vec()))
                 .collect(),
         },
-        ResumeInput::Batch(b) => {
-            let fids: Vec<sagax_core::FieldId> = b.columns.iter().map(|(id, _)| *id).collect();
-            let col_types: Vec<DataType> = b
-                .columns
-                .iter()
-                .map(|(_, buf)| match buf {
-                    sagax_data::ColumnBufferRef::Bool { .. } => DataType::Bool,
-                    sagax_data::ColumnBufferRef::Int64 { .. } => DataType::Int64,
-                    sagax_data::ColumnBufferRef::Float64 { .. } => DataType::Float64,
-                    sagax_data::ColumnBufferRef::Timestamp { .. } => DataType::Timestamp,
-                    sagax_data::ColumnBufferRef::Utf8 { .. } => DataType::String,
-                    sagax_data::ColumnBufferRef::Binary { .. } => DataType::Bytes,
-                    sagax_data::ColumnBufferRef::FixedVector { dim, .. } => {
-                        DataType::FixedVector(*dim)
-                    }
-                    sagax_data::ColumnBufferRef::Json { .. } => DataType::Json,
-                    sagax_data::ColumnBufferRef::Null { .. } => DataType::Null,
-                    sagax_data::ColumnBufferRef::List { .. } => {
-                        DataType::List(Box::new(DataType::Null))
-                    }
-                })
-                .collect();
-            let mut chunk = sagax_data::DataChunk::with_schema(&col_types, b.len);
-            let ok = b.check_columns(&fids).is_ok()
-                // SAFETY: just checked; the rows are copied out below, before `b` is released.
-                && unsafe { b.bind_range(&fids, 0, b.len, &mut chunk) }.is_ok();
-            let mut rows = Vec::new();
-            if ok {
-                for ri in 0..b.len {
-                    let mut row = Vec::with_capacity(chunk.columns.len());
-                    for col in &chunk.columns {
-                        row.push(unsafe { col.get_scalar(ri) });
-                    }
-                    rows.push(row);
-                }
-            }
-            OwnedShadowInput::DecodedRows { rows, eof: false }
-        }
+        ResumeInput::Batch(b) => snapshot_batch(b),
+        ResumeInput::CheckedBatch(c) => snapshot_batch(c.batch()),
         ResumeInput::DecodedRows { rows, eof } => OwnedShadowInput::DecodedRows {
             rows: rows.clone(),
             eof: *eof,
@@ -429,6 +394,41 @@ fn snapshot_resume_input(inp: &ResumeInput<'_>) -> OwnedShadowInput {
         ResumeInput::Keys(k) => OwnedShadowInput::Keys(k.clone()),
         ResumeInput::HostColumns(hc) => OwnedShadowInput::HostColumns(hc.clone()),
     }
+}
+
+fn snapshot_batch(b: &sagax_data::ColumnBatch<'_>) -> OwnedShadowInput {
+    let fids: Vec<sagax_core::FieldId> = b.columns.iter().map(|(id, _)| *id).collect();
+    let col_types: Vec<DataType> = b
+        .columns
+        .iter()
+        .map(|(_, buf)| match buf {
+            sagax_data::ColumnBufferRef::Bool { .. } => DataType::Bool,
+            sagax_data::ColumnBufferRef::Int64 { .. } => DataType::Int64,
+            sagax_data::ColumnBufferRef::Float64 { .. } => DataType::Float64,
+            sagax_data::ColumnBufferRef::Timestamp { .. } => DataType::Timestamp,
+            sagax_data::ColumnBufferRef::Utf8 { .. } => DataType::String,
+            sagax_data::ColumnBufferRef::Binary { .. } => DataType::Bytes,
+            sagax_data::ColumnBufferRef::FixedVector { dim, .. } => DataType::FixedVector(*dim),
+            sagax_data::ColumnBufferRef::Json { .. } => DataType::Json,
+            sagax_data::ColumnBufferRef::Null { .. } => DataType::Null,
+            sagax_data::ColumnBufferRef::List { .. } => DataType::List(Box::new(DataType::Null)),
+        })
+        .collect();
+    let mut chunk = sagax_data::DataChunk::with_schema(&col_types, b.len);
+    let ok = b.check_columns(&fids).is_ok()
+        // SAFETY: just checked; the rows are copied out below, before `b` is released.
+        && unsafe { b.bind_range(&fids, 0, b.len, &mut chunk) }.is_ok();
+    let mut rows = Vec::new();
+    if ok {
+        for ri in 0..b.len {
+            let mut row = Vec::with_capacity(chunk.columns.len());
+            for col in &chunk.columns {
+                row.push(unsafe { col.get_scalar(ri) });
+            }
+            rows.push(row);
+        }
+    }
+    OwnedShadowInput::DecodedRows { rows, eof: false }
 }
 
 fn scalar_to_param(s: &ScalarValue) -> ParamValue<'_> {

@@ -54,8 +54,7 @@ impl InputId {
     pub(super) fn of(input: &ResumeInput<'_>) -> Option<Self> {
         match input {
             ResumeInput::Page(p) => Some(Self::page(p)),
-            ResumeInput::Batch(b) => Some(Self::batch(b)),
-            _ => None,
+            other => other.lent_batch().map(|(b, _)| Self::batch(b)),
         }
     }
 }
@@ -232,10 +231,9 @@ impl DriverCore<'_> {
                             }
                             // Every call that continues a batch verifies its buffers, held chunk
                             // or not: the bind reads them again.
-                            (ResumeInput::Batch(b), _) => {
+                            (other, _) => other.lent_batch().is_none_or(|(b, _)| {
                                 HeldSource::Batch(b).equals(&self.scratch.batch_ident)
-                            }
-                            _ => true,
+                            }),
                         };
                         if !same {
                             return Err(SagaxError::Protocol(

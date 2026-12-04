@@ -242,6 +242,9 @@ pub enum ResumeInput<'a> {
     Page(RowPage<'a>),
     /// Column-store lent Arrow-compatible batch.
     Batch(sagax_data::ColumnBatch<'a>),
+    /// A batch the host checked once with [`sagax_data::ColumnBatch::checked`]: the driver makes
+    /// no pass over its buffers. Every other rule is that of [`ResumeInput::Batch`].
+    CheckedBatch(sagax_data::CheckedBatch<'a>),
     /// Pre-decoded rows matching the source projection (for `HostSource`, `KeptInput`, or test hosts).
     DecodedRows {
         /// Rows matching source schema.
@@ -272,5 +275,16 @@ pub(super) fn emit_one_slice(
         SinkMode::DocIds => sink.emit_row(core::slice::from_ref(
             row.first().unwrap_or(&ScalarValue::Null),
         )),
+    }
+}
+
+impl<'a> ResumeInput<'a> {
+    /// The lent batch of a `Batch` or `CheckedBatch` input and whether the host checked it.
+    pub fn lent_batch(&self) -> Option<(&sagax_data::ColumnBatch<'a>, bool)> {
+        match self {
+            Self::Batch(b) => Some((b, false)),
+            Self::CheckedBatch(c) => Some((c.batch(), true)),
+            _ => None,
+        }
     }
 }

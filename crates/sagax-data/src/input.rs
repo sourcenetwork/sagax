@@ -135,7 +135,32 @@ pub struct ColumnBatch<'a> {
     pub len: usize,
 }
 
+/// A [`ColumnBatch`] whose every column was checked once, by [`ColumnBatch::checked`].
+///
+/// The wrapper holds the shared borrows of the batch for `'a`, so the buffers cannot change while
+/// it exists; that is why the check made once stays true. Memory safety never depends on it (the
+/// bind clamps offsets and range-checks buffers at every bind): what it saves is the per-query
+/// UTF-8 and offsets pass over a batch that a host keeps across queries.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckedBatch<'a>(ColumnBatch<'a>);
+
+impl<'a> CheckedBatch<'a> {
+    /// The checked batch.
+    pub fn batch(&self) -> &ColumnBatch<'a> {
+        &self.0
+    }
+}
+
 impl<'a> ColumnBatch<'a> {
+    /// Check every column of the batch for its `len` (see [`ColumnBatch::check_columns`], over all
+    /// columns rather than a projection) and return the batch with the proof of it.
+    pub fn checked(self) -> Result<CheckedBatch<'a>> {
+        for (_, buf) in self.columns {
+            check_buffer(buf, self.len)?;
+        }
+        Ok(CheckedBatch(self))
+    }
+
     /// Check the columns of `projection` once for the whole batch: every buffer covers the batch
     /// length, offsets of `Utf8` and `Binary` columns are non-negative, non-decreasing and inside
     /// `data`, and a `Utf8` column holds valid UTF-8 with every value boundary on a character

@@ -640,6 +640,9 @@ pub struct RunStats {
     pub elapsed_cycles: u64,
     /// Number of malformed/opaque rows handled via `FallbackDecoder`.
     pub fallback_decodes: u64,
+    /// Lent batches the driver checked itself when their cursor opened (a batch the host passed
+    /// as checked is not counted).
+    pub batches_checked: u64,
     /// Per-filter predicate selectivity observations `(pred_slot, evaluated, dropped)`.
     pub filter_stats: Vec<(u16, u64, u64)>,
 }

@@ -277,3 +277,98 @@ fn the_batch_check_equals_per_value_validation() {
     }
     assert!(valid > 2_000 && invalid > 2_000, "{valid} {invalid}");
 }
+
+/// `checked` covers every column of the batch, also one no query projects.
+#[test]
+fn checked_fails_on_a_bad_column_nobody_projects_and_passes_a_valid_or_empty_batch() {
+    let ints: Vec<i64> = (0..4).collect();
+    let euro = "\u{20AC}".as_bytes();
+    let good_data = b"abcdefgh";
+    let good_offsets = [0, 2, 4, 6, 8];
+    let mut euro_data = b"ab".to_vec();
+    euro_data.extend_from_slice(euro);
+    euro_data.extend_from_slice(b"xxxxx");
+    let invalid = [b'a', 0xFF, b'b', b'c', b'd', b'e', b'f', b'g'];
+    let cases: [(&str, &[i32], &[u8], usize); 5] = [
+        ("invalid UTF-8", &good_offsets, &invalid, 4),
+        ("split character", &[0, 3, 4, 6, 10], &euro_data, 4),
+        ("decreasing offsets", &[0, 4, 2, 6, 8], good_data, 4),
+        ("offset past the data", &[0, 2, 4, 6, 100], good_data, 4),
+        ("short values buffer", &good_offsets, good_data, 9),
+    ];
+    for (name, offsets, data, len) in cases {
+        let cols = [
+            (
+                FieldId(0),
+                ColumnBufferRef::Int64 {
+                    values: if name == "short values buffer" {
+                        &ints[..2]
+                    } else {
+                        &ints
+                    },
+                    validity: &[],
+                },
+            ),
+            (
+                FieldId(1),
+                ColumnBufferRef::Utf8 {
+                    offsets,
+                    data,
+                    validity: &[],
+                },
+            ),
+        ];
+        let batch = ColumnBatch {
+            columns: &cols,
+            len: if name == "short values buffer" {
+                4
+            } else {
+                len
+            },
+        };
+        assert!(
+            matches!(batch.checked(), Err(sagax_core::SagaxError::ColumnBatch(_))),
+            "{name}"
+        );
+    }
+    let cols = [
+        (
+            FieldId(0),
+            ColumnBufferRef::Int64 {
+                values: &ints,
+                validity: &[],
+            },
+        ),
+        (
+            FieldId(1),
+            ColumnBufferRef::Utf8 {
+                offsets: &good_offsets,
+                data: good_data,
+                validity: &[],
+            },
+        ),
+    ];
+    let ok = ColumnBatch {
+        columns: &cols,
+        len: 4,
+    }
+    .checked()
+    .unwrap();
+    assert_eq!(ok.batch().len, 4);
+    let empty = [(
+        FieldId(0),
+        ColumnBufferRef::Utf8 {
+            offsets: &[],
+            data: &[],
+            validity: &[],
+        },
+    )];
+    assert!(
+        ColumnBatch {
+            columns: &empty,
+            len: 0
+        }
+        .checked()
+        .is_ok()
+    );
+}

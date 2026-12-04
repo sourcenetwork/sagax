@@ -67,11 +67,11 @@ pub use sagax_core::{
     sort_cmp_column, sort_cmp_column_scalar, std_func,
 };
 pub use sagax_data::{
-    CellRef, ChunkArena, ColumnBatch, ColumnBufferRef, ColumnData, ColumnVector, DEFAULT_CHUNK_CAP,
-    DataChunk, FallbackDecoder, FallbackRow, FieldEncoding, LayoutDecoder, LayoutEncoder,
-    LayoutEncoding, LayoutField, LayoutId, LayoutRegistry, LayoutSpec, RowEntry, RowPage, RowRef,
-    Rows, SelectionMode, SelectionVector, SortKeyEncoder, StringView, TaggedPartHeader,
-    ValidityBitmap,
+    CellRef, CheckedBatch, ChunkArena, ColumnBatch, ColumnBufferRef, ColumnData, ColumnVector,
+    DEFAULT_CHUNK_CAP, DataChunk, FallbackDecoder, FallbackRow, FieldEncoding, LayoutDecoder,
+    LayoutEncoder, LayoutEncoding, LayoutField, LayoutId, LayoutRegistry, LayoutSpec, RowEntry,
+    RowPage, RowRef, Rows, SelectionMode, SelectionVector, SortKeyEncoder, StringView,
+    TaggedPartHeader, ValidityBitmap,
 };
 pub use sagax_jit as jit;
 pub use sagax_jit::{

@@ -18,7 +18,7 @@ pub mod vector;
 pub use bitmap::{SelectionMode, SelectionVector, ValidityBitmap};
 pub use buf::Buf;
 pub use cell::{CellRef, RowRef, Rows};
-pub use input::{ColumnBatch, ColumnBufferRef, RowEntry, RowPage};
+pub use input::{CheckedBatch, ColumnBatch, ColumnBufferRef, RowEntry, RowPage};
 pub use layout::{
     DecodeMiss, DecodeScratch, DecodeTarget, FallbackDecoder, FallbackRow, FieldEncoding,
     LayoutDecoder, LayoutEncoder, LayoutEncoding, LayoutField, LayoutId, LayoutRegistry,

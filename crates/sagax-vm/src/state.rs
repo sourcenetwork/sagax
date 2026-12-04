@@ -127,6 +127,7 @@ impl PipelineState {
                 peak_memory_bytes: 0,
                 elapsed_cycles: 0,
                 fallback_decodes: 0,
+                batches_checked: 0,
                 filter_stats: Vec::new(),
             },
             filter_orders: vec![Vec::new(); n],
@@ -173,6 +174,7 @@ impl PipelineState {
         self.stats.peak_memory_bytes = 0;
         self.stats.elapsed_cycles = 0;
         self.stats.fallback_decodes = 0;
+        self.stats.batches_checked = 0;
         self.stats.filter_stats.clear();
 
         reset_nested_vec(&mut self.filter_orders, n);

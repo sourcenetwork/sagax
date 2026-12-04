@@ -39,8 +39,16 @@ impl DriverCore<'_> {
                 self.process_page(prog, page, fresh, stop_after, budget_left, sink)
             }
             ResumeInput::Batch(batch) => {
-                self.process_batch(prog, batch, fresh, stop_after, budget_left, sink)
+                self.process_batch(prog, (batch, false), fresh, stop_after, budget_left, sink)
             }
+            ResumeInput::CheckedBatch(checked) => self.process_batch(
+                prog,
+                (*checked.batch(), true),
+                fresh,
+                stop_after,
+                budget_left,
+                sink,
+            ),
             ResumeInput::DecodedRows { rows, eof } => {
                 if eof {
                     self.source_eof = true;
@@ -254,7 +262,7 @@ impl DriverCore<'_> {
     fn process_batch(
         &mut self,
         prog: &BytecodeProgram,
-        batch: sagax_data::ColumnBatch<'_>,
+        (batch, checked): (sagax_data::ColumnBatch<'_>, bool),
         fresh: bool,
         stop_after: Option<usize>,
         budget_left: &mut usize,
@@ -272,11 +280,14 @@ impl DriverCore<'_> {
             // Once per batch, before the cursor opens: a batch that fails it opens no cursor, so
             // passing it again fails again. Later calls are tied to these buffers by the cursor's
             // buffer identity, and the bind clamps whatever it reads.
-            if staged {
-                batch.check_columns(&self.scratch.pred_fids)?;
-                batch.check_columns(&self.scratch.out_fids)?;
-            } else if let Some(projection) = Self::batch_projection(source) {
-                batch.check_columns(projection)?;
+            if !checked {
+                self.scratch.state.stats.batches_checked += 1;
+                if staged {
+                    batch.check_columns(&self.scratch.pred_fids)?;
+                    batch.check_columns(&self.scratch.out_fids)?;
+                } else if let Some(projection) = Self::batch_projection(source) {
+                    batch.check_columns(projection)?;
+                }
             }
             self.open_cursor(InputId::batch(&batch), batch.len, stop_after);
             let words = &mut self.scratch.batch_ident;

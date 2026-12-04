@@ -5,11 +5,11 @@
 use std::sync::Arc;
 
 use sagax::{
-    BinaryOp, CacheConfig, CappedLedger, CollectionId, CollectionSchema, ColumnBatch,
+    BinaryOp, CacheConfig, CappedLedger, CheckedBatch, CollectionId, CollectionSchema, ColumnBatch,
     ColumnBufferRef, ColumnData, DataChunk, DataType, Engine, ExecutionKnobs, Expr, FieldId,
-    FieldSchema, MemoryCatalog, MemoryRowSink, MemorySpillStore, NativeHooks, PipelineDriver,
+    FieldSchema, MemoryCatalog, MemoryRowSink, MemorySpillStore, NativeHooks, NullOrder, PipelineDriver,
     PlanLowerer, PlanNode, PlanSpec, ResumeInput, RowSink, SagaxError, ScalarValue, SimdTable,
-    SinkStatus, StandardDialect, Step,
+    SinkStatus, SortDir, SortKeySpec, StandardDialect, Step,
 };
 use sagax_pbt::{OwnedColumns, SampleHost, borrow_params, sample_catalog};
 
@@ -496,4 +496,120 @@ fn a_batch_passed_again_with_other_buffers_is_refused_before_it_is_bound() {
     let r = run.resume(Some(ResumeInput::Batch(again)), 1, &mut sink);
     assert!(matches!(r, Err(SagaxError::Protocol(_))), "{r:?}");
     assert_eq!(sink.outside, 0);
+}
+
+fn sort_plan() -> PlanSpec {
+    PlanSpec {
+        param_types: vec![DataType::Int64],
+        root: PlanNode::Sort {
+            input: Box::new(scan()),
+            keys: vec![SortKeySpec {
+                expr: Expr::Column(1),
+                dir: SortDir::Desc,
+                nulls: NullOrder::NullsFirst,
+            }],
+            prefix_sorted_len: 0,
+        },
+    }
+}
+
+/// Runs `plan` over `batch` with a budget that yields inside it. Returns the rows, the number of
+/// yields and the number of batches the driver checked itself.
+fn run_batch(
+    plan: &PlanSpec,
+    cap: usize,
+    batch: ColumnBatch<'_>,
+    checked: Option<CheckedBatch<'_>>,
+) -> (Vec<Vec<ScalarValue>>, usize, u64) {
+    let params = [ScalarValue::Int64(3)];
+    let p_refs = borrow_params(&params);
+    let host = SampleHost::new(rows());
+    let mut d = driver(plan, &p_refs, &host, cap);
+    let mut sink = MemoryRowSink::new();
+    assert!(matches!(
+        d.resume(None, 2, &mut sink),
+        Ok(Step::NeedPage(_))
+    ));
+    let (mut yields, mut fed) = (0, false);
+    loop {
+        let input = if fed {
+            Some(ResumeInput::DecodedRows {
+                rows: Vec::new(),
+                eof: true,
+            })
+        } else {
+            Some(match checked {
+                Some(c) => ResumeInput::CheckedBatch(c),
+                None => ResumeInput::Batch(batch),
+            })
+        };
+        match d.resume(input, 2, &mut sink).expect("resume") {
+            Step::Yield => yields += 1,
+            Step::NeedPage(_) => fed = true,
+            Step::Done => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    (sink.rows, yields, d.stats().batches_checked)
+}
+
+#[test]
+fn a_checked_batch_runs_like_a_batch_and_the_driver_makes_no_pass_over_it() {
+    let cols = OwnedColumns::from_rows(&rows());
+    let refs = cols.as_refs();
+    let batch = ColumnBatch {
+        columns: &refs,
+        len: cols.len,
+    };
+    let proof = batch.checked().expect("valid batch");
+    for (name, plan) in [("filter", filter_plan()), ("sort", sort_plan())] {
+        for cap in [1, 3, 64] {
+            let (plain, _, plain_checks) = run_batch(&plan, cap, batch, None);
+            let (kept, yields, kept_checks) = run_batch(&plan, cap, batch, Some(proof));
+            assert!(!plain.is_empty(), "{name} cap {cap}");
+            assert_eq!(plain, kept, "{name} cap {cap}");
+            assert_eq!((plain_checks, kept_checks), (1, 0), "{name} cap {cap}");
+            if name == "filter" && cap < 12 {
+                assert!(yields > 0, "{name} cap {cap} never yielded");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_different_checked_batch_after_a_yield_is_a_protocol_error() {
+    let params = [ScalarValue::Int64(0)];
+    let p_refs = borrow_params(&params);
+    let host = SampleHost::new(rows());
+    let (a, b) = (
+        OwnedColumns::from_rows(&rows()),
+        OwnedColumns::from_rows(&rows()),
+    );
+    let (a_refs, b_refs) = (a.as_refs(), b.as_refs());
+    let first = ColumnBatch {
+        columns: &a_refs,
+        len: a.len,
+    }
+    .checked()
+    .unwrap();
+    let other = ColumnBatch {
+        columns: &b_refs,
+        len: b.len,
+    }
+    .checked()
+    .unwrap();
+    for plan in [filter_plan(), scan_plan()] {
+        let mut d = driver(&plan, &p_refs, &host, 4);
+        let mut sink = MemoryRowSink::new();
+        assert!(matches!(
+            d.resume(None, 1, &mut sink),
+            Ok(Step::NeedPage(_))
+        ));
+        let step = d.resume(Some(ResumeInput::CheckedBatch(first)), 1, &mut sink);
+        assert!(matches!(step, Ok(Step::Yield)), "{step:?}");
+        let r = d.resume(Some(ResumeInput::CheckedBatch(other)), 1, &mut sink);
+        assert!(matches!(r, Err(SagaxError::Protocol(_))), "{r:?}");
+        let r = d.resume(None, 1, &mut sink);
+        assert!(matches!(r, Err(SagaxError::Protocol(_))), "{r:?}");
+    }
 }

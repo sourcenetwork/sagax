@@ -304,12 +304,10 @@ impl SegmentRecord {
                     let form = form_from_byte(read_u8(body, &mut pos)?);
                     let offset = read_u32(body, &mut pos)?;
                     match (class, form) {
+                        // An offset outside the code makes this record's code unusable, not the
+                        // segment: its bytecode and every older record still load.
+                        (Some(_), Some(_)) if offset >= code_len => known = false,
                         (Some(class), Some(form)) => {
-                            if offset >= code_len {
-                                return Err(SagaxError::CacheCorrupt(
-                                    "entry offset outside the code".to_owned(),
-                                ));
-                            }
                             entries.push(EntryRef {
                                 op_index,
                                 class,

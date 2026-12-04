@@ -12,13 +12,17 @@
 //! Float64 was seen. Avg keeps the `f64` total in row order and a count, as the reference does.
 //! Min and Max of Int64, Timestamp and Float64 under the engine's order use the primitives; under
 //! a dialect whose order is not the engine's, and for Bool, each value is compared with the
-//! current extreme through the dialect.
+//! current extreme through the dialect. Min and Max of String and Bytes keep a 16-byte extreme
+//! region whose bytes live in the group's page ([`KeptStore::overwrite_bytes`]); Json, List,
+//! Tuple and FixedVector keep their stored form there and decode it to compare. CountDistinct
+//! keeps only a count here: the distinct (group, value) pairs live in a table of their own, and
+//! each new pair adds one.
 
 use core::cmp::Ordering;
 
 use sagax_core::{DataType, Dialect, ParamValue, Result, SagaxError};
-use sagax_data::{ColumnData, ColumnVector};
-use sagax_data::kept::{KeptStore, RowAddr};
+use sagax_data::kept::{EXTREME_WIDTH, KeptStore, RowAddr, RunMemory};
+use sagax_data::{ChunkArena, ColumnData, ColumnVector, StringView};
 use sagax_simd::SimdTable;
 use sagax_simd::agg::{ExtF64, ExtI64, SumF64, SumInt, SumMixed};
 
@@ -44,6 +48,8 @@ pub(crate) enum AggOp {
     Sum(SumInput),
     /// Arithmetic mean.
     Avg,
+    /// Number of distinct non-NULL values of the input.
+    CountDistinct,
     /// Smallest value under the dialect's order.
     Min,
     /// Largest value under the dialect's order.
@@ -110,6 +116,12 @@ enum Via {
     Prim,
     /// The dialect's `compare`, value by value.
     Dialect,
+    /// A String extreme in an extreme region.
+    Str,
+    /// A Bytes extreme in an extreme region.
+    Bytes,
+    /// A Json, List, Tuple or FixedVector extreme, stored encoded in an extreme region.
+    Nested,
 }
 
 /// An aggregate with the region that holds its state.
@@ -143,27 +155,25 @@ impl AggPlan {
             }
             AggOp::Sum(SumInput::Mixed) if numeric => (size_of::<SumMixed>(), Via::None),
             AggOp::Avg if numeric => (size_of::<SumF64>(), Via::None),
-            AggOp::Min | AggOp::Max => {
-                let fixed = matches!(
-                    ty,
-                    DataType::Bool
-                        | DataType::Int64
-                        | DataType::Float64
-                        | DataType::Timestamp
-                        | DataType::Null
-                );
-                if !fixed {
-                    return Err(unsupported("Min or Max over a value that is not a fixed-width type"));
+            AggOp::CountDistinct => (size_of::<i64>(), Via::None),
+            AggOp::Min | AggOp::Max => match ty {
+                DataType::String => (EXTREME_WIDTH, Via::Str),
+                DataType::Bytes => (EXTREME_WIDTH, Via::Bytes),
+                DataType::Json
+                | DataType::List(_)
+                | DataType::FixedVector(_)
+                | DataType::Tuple(_) => (EXTREME_WIDTH, Via::Nested),
+                _ => {
+                    let prim = matches!(
+                        ty,
+                        DataType::Int64 | DataType::Float64 | DataType::Timestamp
+                    ) && dialect.engine_order(ty);
+                    (
+                        size_of::<ExtI64>(),
+                        if prim { Via::Prim } else { Via::Dialect },
+                    )
                 }
-                let prim = matches!(
-                    ty,
-                    DataType::Int64 | DataType::Float64 | DataType::Timestamp
-                ) && dialect.engine_order(ty);
-                (
-                    size_of::<ExtI64>(),
-                    if prim { Via::Prim } else { Via::Dialect },
-                )
-            }
+            },
             _ => return Err(unsupported("a Sum or Avg over a type that is not numeric")),
         };
         if spec.col.is_none() && spec.op != AggOp::Count {
@@ -180,7 +190,7 @@ impl AggPlan {
     /// The type of the output column.
     pub(super) fn out_type(&self) -> DataType {
         match self.spec.op {
-            AggOp::Count => DataType::Int64,
+            AggOp::Count | AggOp::CountDistinct => DataType::Int64,
             AggOp::Avg => DataType::Float64,
             AggOp::Sum(SumInput::Mixed) => DataType::Float64,
             AggOp::Sum(_) | AggOp::Min | AggOp::Max => self.spec.ty.clone(),
@@ -225,25 +235,42 @@ macro_rules! run {
 /// Fold the rows of this chunk that `sel` names (`None`: rows `0..limit`) into the states of the
 /// groups on `page`, `gids[row]` being the slot of a row's group in the page; with no `gids` the
 /// one group is slot 0 (the reduction form).
-pub(super) fn apply(
+///
+/// A CountDistinct changes nothing here: its pairs are folded by the table, which adds one per new
+/// pair. A String, Bytes or nested extreme may charge `mem` for a larger page.
+///
+/// # Safety
+/// Every long view in `col` must have live backing memory.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn apply(
     plan: &AggPlan,
     cx: &Ctx<'_>,
     col: Option<&ColumnVector>,
     store: &mut KeptStore,
+    mem: &mut RunMemory,
     page: usize,
     sel: Option<&[u16]>,
     gids: Option<&[u32]>,
 ) -> Result<()> {
-    let bytes = store.region_mut(page, plan.region)?;
     let limit = cx.limit;
-    let valid = col.and_then(|c| valid_bits(&c.validity, limit));
+    if plan.spec.op == AggOp::CountDistinct {
+        return Ok(());
+    }
     if let Some(c) = col
         && matches!(c.data, ColumnData::Null)
     {
         // A column of nothing but NULL adds no value to any aggregate.
         return Ok(());
     }
+    if matches!(plan.via, Via::Str | Via::Bytes | Via::Nested) {
+        let c = col.ok_or_else(wrong_input)?;
+        // SAFETY: forwarded from this function's contract.
+        return unsafe { extremes_in_pages(plan, cx, c, (store, mem), page, sel, gids) };
+    }
+    let valid = col.and_then(|c| valid_bits(&c.validity, limit));
+    let bytes = store.region_mut(page, plan.region)?;
     match plan.spec.op {
+        AggOp::CountDistinct => Ok(()),
         AggOp::Count => {
             let st = states_mut::<i64>(bytes)?;
             match gids {
@@ -326,6 +353,87 @@ pub(super) fn apply(
             }
         }
     }
+}
+
+/// The Min or Max of a String, Bytes or nested value: each valid selected value is compared with
+/// its group's current extreme (read from the page, decoded when nested) through the engine's
+/// order or the dialect's, and a strictly better one is written with
+/// [`KeptStore::overwrite_bytes`] (over the old bytes when it fits, else appended). The group of
+/// a row is slot `gids[row]` of `page`, or slot 0 with no `gids`.
+///
+/// # Safety
+/// Every long view in `c` must have live backing memory.
+// vertexia: one compare and at most one write per value; a nested value is decoded and built per
+// row, which allocates. A String or Bytes extreme compares borrowed bytes and allocates nothing.
+unsafe fn extremes_in_pages(
+    plan: &AggPlan,
+    cx: &Ctx<'_>,
+    c: &ColumnVector,
+    (store, mem): (&mut KeptStore, &mut RunMemory),
+    page: usize,
+    sel: Option<&[u16]>,
+    gids: Option<&[u32]>,
+) -> Result<()> {
+    let better = if plan.spec.op == AggOp::Max {
+        Ordering::Greater
+    } else {
+        Ordering::Less
+    };
+    let n = sel.map_or(cx.limit, <[u16]>::len);
+    let engine = cx.dialect.engine_order(&plan.spec.ty);
+    for i in 0..n {
+        let row = sel
+            .map_or(Some(i), |s| s.get(i).map(|&r| usize::from(r)))
+            .ok_or_else(short)?;
+        if !c.validity.is_valid(row) {
+            continue;
+        }
+        let g = gids.map_or(Ok(0), |g| g.get(row).copied().ok_or_else(short))?;
+        let addr = RowAddr::new(
+            page,
+            u16::try_from(g).map_err(|_| SagaxError::Execution("a group slot is out of range".to_owned()))?,
+        );
+        if plan.via == Via::Nested {
+            // SAFETY: the caller's contract.
+            let new = unsafe { c.get_scalar(row) };
+            let take = store
+                .extreme_value(addr, plan.region)?
+                .is_none_or(|cur| cx.dialect.compare_scalar(&new, &cur) == better);
+            if take {
+                store.overwrite_value(addr, plan.region, &new, mem)?;
+            }
+            continue;
+        }
+        let ColumnData::String(v) | ColumnData::Bytes(v) = &c.data else {
+            return Err(wrong_input());
+        };
+        let view = v.get(row).ok_or_else(short)?;
+        // SAFETY: the caller's contract.
+        let new = unsafe { view.as_bytes() };
+        let take = match store.extreme_bytes(addr, plan.region)? {
+            None => true,
+            Some(cur) => {
+                let ord = if engine {
+                    new.cmp(cur)
+                } else if plan.via == Via::Str {
+                    let (a, b) = (as_str(new)?, as_str(cur)?);
+                    cx.dialect.compare(ParamValue::String(a), ParamValue::String(b))
+                } else {
+                    cx.dialect.compare(ParamValue::Bytes(new), ParamValue::Bytes(cur))
+                };
+                ord == better
+            }
+        };
+        if take {
+            store.overwrite_bytes(addr, plan.region, new, plan.via == Via::Str, mem)?;
+        }
+    }
+    Ok(())
+}
+
+fn as_str(b: &[u8]) -> Result<&str> {
+    core::str::from_utf8(b)
+        .map_err(|_| SagaxError::Execution("a String value is not valid UTF-8".to_owned()))
 }
 
 /// The value of row `row` of a Bool, Int64 or Timestamp column as the word a state keeps.
@@ -455,6 +563,21 @@ fn push_f64(col: &mut ColumnVector, x: Option<f64>) -> Result<()> {
     })
 }
 
+/// Append a view over `b`, bytes of a group page, to a String or Bytes output column.
+fn push_view(col: &mut ColumnVector, b: &[u8]) -> Result<()> {
+    match &mut col.data {
+        ColumnData::String(v) | ColumnData::Bytes(v) => {
+            // SAFETY: `b` lies in a page of the group store, which stays in memory and is not
+            // written while the output chunk is held: the table writes extremes only while it
+            // takes input, and the caller holds no output chunk then.
+            v.push(unsafe { StringView::from_borrowed(b) });
+            col.validity.push(true);
+            Ok(())
+        }
+        _ => Err(wrong_input()),
+    }
+}
+
 /// The exact total of an Int64 Sum, which must fit Int64 (the check is on the final total, so the
 /// answer does not depend on the order or the split of the values).
 fn checked_total(t: i128) -> Result<i64> {
@@ -468,6 +591,7 @@ pub(super) fn finalize_into(
     store: &KeptStore,
     addrs: &[RowAddr],
     out: &mut ColumnVector,
+    arena: &mut ChunkArena,
 ) -> Result<()> {
     out.clear();
     if matches!(out.data, ColumnData::Null) {
@@ -477,10 +601,27 @@ pub(super) fn finalize_into(
         return Ok(());
     }
     for a in addrs {
+        match plan.via {
+            Via::Str | Via::Bytes => {
+                match store.extreme_bytes(*a, plan.region)? {
+                    None => out.push_null(),
+                    Some(b) => push_view(out, b)?,
+                }
+                continue;
+            }
+            Via::Nested => {
+                match store.extreme_value(*a, plan.region)? {
+                    None => out.push_null(),
+                    Some(v) => out.push_scalar(&v, arena)?,
+                }
+                continue;
+            }
+            Via::None | Via::Prim | Via::Dialect => {}
+        }
         let bytes = store.region(a.page(), plan.region)?;
         let at = a.slot();
         match (plan.spec.op, &plan.spec.ty) {
-            (AggOp::Count, _) => {
+            (AggOp::Count | AggOp::CountDistinct, _) => {
                 let n = states::<i64>(bytes)?.get(at).copied().ok_or_else(empty_region)?;
                 push_i64(out, Some(n))?;
             }

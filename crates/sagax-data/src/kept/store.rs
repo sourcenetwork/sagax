@@ -177,6 +177,12 @@ impl KeptStore {
         usize::from(self.layout.rpp)
     }
 
+    /// Bytes of the buffer of a page with no heap: the fixed part of one page, which is what a
+    /// budget is divided by to count pages.
+    pub fn fixed_page_bytes(&self) -> usize {
+        super::pool::page_size_for(self.layout.heap_start as usize)
+    }
+
     /// Page numbers handed out so far, released ones included.
     pub fn page_count(&self) -> usize {
         self.pages.len()

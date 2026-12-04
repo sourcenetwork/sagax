@@ -131,6 +131,41 @@ impl Directory {
         })
     }
 
+    /// A directory with no slot, charged nothing: what a table keeps after its directory was
+    /// given back. It finds nothing and takes no insert.
+    pub(super) fn dropped() -> Self {
+        Self {
+            cur: ChargedVec::default(),
+            next: ChargedVec::default(),
+            next_cap: 0,
+            pos: 0,
+            live: 0,
+            touched: 0,
+        }
+    }
+
+    /// Bytes of slots held (the directory being built included).
+    pub(super) fn bytes(&self) -> usize {
+        (self.cur.len() + self.next_cap) * core::mem::size_of::<Slot>()
+    }
+
+    /// The bytes a growth would charge at once if `inserts` more slots were taken: the next
+    /// directory's, or 0 when none would start.
+    pub(super) fn growth_bytes(&self, inserts: usize) -> usize {
+        let cap = self.cur.len();
+        if self.next_cap == 0 && (self.live + inserts) * 8 >= cap * 5 {
+            cap.saturating_mul(2) * core::mem::size_of::<Slot>()
+        } else {
+            0
+        }
+    }
+
+    /// Whether any slot of `hash` exists, whatever its address: a row whose hash is here may
+    /// belong to one of the groups this directory holds.
+    pub(super) fn has_hash(&self, hash: u64) -> Result<bool> {
+        Ok(self.find(hash, &mut |_| Ok(true))?.is_some())
+    }
+
     /// Slots in use.
     pub(super) fn len(&self) -> usize {
         self.live

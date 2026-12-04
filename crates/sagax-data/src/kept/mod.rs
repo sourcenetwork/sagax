@@ -9,6 +9,7 @@
 
 mod append;
 mod codec;
+mod extreme;
 mod gather;
 mod layout;
 mod place;
@@ -22,9 +23,12 @@ mod tests;
 #[cfg(test)]
 mod tests_more;
 #[cfg(test)]
+mod tests_extreme;
+#[cfg(test)]
 mod tests_region;
 
 pub use append::{AppendSrc, KeyCol, KeySpec};
+pub use extreme::EXTREME_WIDTH;
 pub use layout::{NO_CUT, RowAddr};
 pub use pool::{ChargedVec, PAGE_MAX, PAGE_MIN, PageBuf, PagePool, RunMemory};
 pub use store::{KeptConfig, KeptStore};

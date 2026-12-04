@@ -15,19 +15,30 @@
 //! turns the pending addresses into real ones. Each aggregate is then updated by one primitive
 //! call per page the chunk's groups lie on, over the rows of that page, with no `ScalarValue`.
 //!
-//! This core holds everything in memory: an update that needs more than the table's budget or the
-//! ledger's grant fails with that error and leaves the table unusable; it is dropped. Spill,
-//! members, CountDistinct, String and Bytes extremes and parts are built on it by later steps.
+//! A CountDistinct keeps a count in the group's row and its distinct (group id, value) pairs in a
+//! second table of this kind, keyed on a synthetic Int64 column holding the group's address and
+//! the value, with no aggregate ([`pairs`]). A pair's hash is the group's stored hash with the
+//! value mixed in, so the group's key is neither hashed, compared nor copied again; a new pair adds
+//! one to its group's count.
+//!
+//! The table itself holds everything in memory: an update that needs more than the table's budget
+//! or the ledger's grant fails with that error and leaves the table unusable; it is dropped. The
+//! spilling table ([`spill`]) wraps tables of this kind, decides before each chunk whether the
+//! chunk fits, and settles what it kept aside ([`settle`]); members and parts are built on it by
+//! later steps.
 
 mod aggs;
 mod dir;
 mod keys;
+mod pairs;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_pairs;
 
 use sagax_core::{DataType, Dialect, Result, SagaxError, SpillStore};
 use sagax_data::kept::{AppendSrc, ChargedVec, KeptConfig, KeptStore, RowAddr, RunMemory};
-use sagax_data::{ColumnVector, DEFAULT_CHUNK_CAP, DataChunk, SelectionVector};
+use sagax_data::{ColumnData, ColumnVector, DEFAULT_CHUNK_CAP, DataChunk, SelectionVector};
 use sagax_simd::SimdTable;
 
 use crate::hash_key::hash_key_columns;
@@ -115,6 +126,12 @@ struct Scratch {
     runsel: ChargedVec<u16>,
     /// The groups of one output chunk.
     fin_addrs: ChargedVec<RowAddr>,
+    /// The arrival (`first_row` of a group the row creates) of each row.
+    arrival: ChargedVec<u64>,
+    /// Hash of a pair of each row: its group's hash with the value mixed in.
+    phash: ChargedVec<u64>,
+    /// The rows of one pair update.
+    psel: ChargedVec<u16>,
 }
 
 fn sized<T: Clone>(mem: &mut RunMemory, n: usize, fill: T) -> Result<ChargedVec<T>> {
@@ -146,6 +163,9 @@ impl Scratch {
             forder: room(mem, CAP)?,
             runsel: room(mem, CAP)?,
             fin_addrs: sized(mem, CAP, RowAddr::new(0, 0))?,
+            arrival: sized(mem, CAP, 0)?,
+            phash: sized(mem, CAP, 0)?,
+            psel: room(mem, CAP)?,
         })
     }
 
@@ -160,7 +180,10 @@ impl Scratch {
         mem.release_vec(self.order)?;
         mem.release_vec(self.forder)?;
         mem.release_vec(self.runsel)?;
-        mem.release_vec(self.fin_addrs)
+        mem.release_vec(self.fin_addrs)?;
+        mem.release_vec(self.arrival)?;
+        mem.release_vec(self.phash)?;
+        mem.release_vec(self.psel)
     }
 }
 
@@ -171,6 +194,10 @@ fn put<T>(v: &mut ChargedVec<T>, x: T) -> Result<()> {
 
 fn at<T: Copy>(v: &ChargedVec<T>, i: usize) -> Result<T> {
     v.as_slice().get(i).copied().ok_or_else(over)
+}
+
+fn at_slice<T: Copy>(v: &[T], i: usize) -> Result<T> {
+    v.get(i).copied().ok_or_else(over)
 }
 
 fn set<T>(v: &mut ChargedVec<T>, i: usize, x: T) -> Result<()> {
@@ -315,6 +342,20 @@ pub(crate) struct GroupTable {
     cursor: (usize, usize),
     news_sel: SelectionVector,
     sc: Scratch,
+    /// For each CountDistinct aggregate, the table of its distinct (group, value) pairs.
+    pairs: Box<[Option<Box<GroupTable>>]>,
+    /// The group-id column of a pair update, held here between chunks.
+    // vertexia: 8 KiB per table outside the ledger, since a column's buffer cannot be charged;
+    // a charged column buffer would put it inside.
+    gid_col: Option<ColumnVector>,
+    pair_sel: SelectionVector,
+}
+
+/// Hashes and arrivals of the rows of a chunk, computed by the caller, indexed by chunk row.
+#[derive(Clone, Copy)]
+struct Given<'g> {
+    hashes: &'g [u64],
+    arrival: &'g [u64],
 }
 
 impl GroupTable {
@@ -359,6 +400,36 @@ impl GroupTable {
             .collect();
         let mut news_sel = SelectionVector::new_flat(0);
         news_sel.set_indices(&[0; CAP]);
+        let mut pairs = Vec::with_capacity(plans.len());
+        for p in &plans {
+            pairs.push(if p.spec.op == AggOp::CountDistinct {
+                let col = p
+                    .spec
+                    .col
+                    .ok_or_else(|| bad("a CountDistinct with no input column"))?;
+                Some(Box::new(Self::new(
+                    &[DataType::Int64, p.spec.ty.clone()],
+                    &[0, col],
+                    &[],
+                    ordinal,
+                    budget,
+                    dialect,
+                    mem,
+                )?))
+            } else {
+                None
+            });
+        }
+        let gid_col = if pairs.iter().any(Option::is_some) {
+            let mut g = ColumnVector::with_capacity(DataType::Int64, CAP);
+            if let ColumnData::Int64(v) = &mut g.data {
+                v.owned_mut().resize(CAP, 0);
+            }
+            g.validity.resize(CAP, true);
+            Some(g)
+        } else {
+            None
+        };
         Ok(Self {
             store,
             dir: Directory::new(mem)?,
@@ -375,6 +446,9 @@ impl GroupTable {
             cursor: (0, 0),
             news_sel,
             sc: Scratch::new(mem)?,
+            pairs: pairs.into(),
+            gid_col,
+            pair_sel: SelectionVector::new_flat(0),
         })
     }
 
@@ -414,6 +488,25 @@ impl GroupTable {
         filters: &[Option<&[u16]>],
         cx: &mut GroupCx<'_>,
     ) -> Result<()> {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { self.update_with(chunk, filters, cx, None) }
+    }
+
+    /// [`GroupTable::update`] with the hash and the arrival of each row given by the caller
+    /// (`given`, indexed by chunk row) instead of computed here: the spilling table hashes a
+    /// chunk once to route it, and a pair update seeds its hashes from its group's.
+    ///
+    /// # Safety
+    /// As [`GroupTable::update`].
+    unsafe fn update_with(
+        &mut self,
+        chunk: &mut DataChunk,
+        filters: &[Option<&[u16]>],
+        cx: &mut GroupCx<'_>,
+        given: Option<Given<'_>>,
+    ) -> Result<()> {
+        self.sc.news.clear();
+        self.sc.news_p.clear();
         if filters.len() != self.aggs.len() {
             return Err(bad("a different number of filters and aggregates"));
         }
@@ -434,18 +527,49 @@ impl GroupTable {
         };
         if self.key_cols.is_empty() {
             self.ensure_single(cx)?;
-            self.update_single(chunk, filters, &acx)?;
-        } else if n > 0 {
             // SAFETY: forwarded from this function's contract.
             unsafe {
-                self.lookup(chunk, n, limit, cx)?;
+                self.update_single(chunk, filters, &acx, cx.mem)?;
+                self.update_pairs(chunk, filters, (n, limit), cx)?;
+            }
+        } else if n > 0 {
+            self.fill_given(chunk, n, given)?;
+            // SAFETY: forwarded from this function's contract.
+            unsafe {
+                self.lookup(chunk, n, limit, given.is_some(), cx)?;
                 self.append_news(chunk, cx)?;
             }
             self.publish_news(chunk, n)?;
             // SAFETY: as above.
-            unsafe { self.update_grouped(chunk, filters, &acx, n)? };
+            unsafe {
+                self.update_grouped(chunk, filters, &acx, n, cx.mem)?;
+                self.update_pairs(chunk, filters, (n, limit), cx)?;
+            }
         }
-        self.rows_seen += n as u64;
+        if given.is_none() {
+            self.rows_seen += n as u64;
+        }
+        Ok(())
+    }
+
+    /// Copy the given hashes and arrivals of the selected rows into the scratch, or give each row
+    /// its arrival (the rows seen before it plus its position) when nothing is given.
+    fn fill_given(
+        &mut self,
+        chunk: &DataChunk,
+        n: usize,
+        given: Option<Given<'_>>,
+    ) -> Result<()> {
+        for p in 0..n {
+            let row = usize::from(chunk.selection.get(p));
+            match given {
+                Some(g) => {
+                    set(&mut self.sc.hashes, row, at_slice(g.hashes, row)?)?;
+                    set(&mut self.sc.arrival, row, at_slice(g.arrival, row)?)?;
+                }
+                None => set(&mut self.sc.arrival, row, self.rows_seen + p as u64)?,
+            }
+        }
         Ok(())
     }
 
@@ -524,16 +648,21 @@ impl GroupTable {
 
     /// The ungrouped update: every aggregate takes its rows into the one group, by its reduction
     /// primitive.
-    fn update_single(
+    ///
+    /// # Safety
+    /// As [`GroupTable::update`].
+    unsafe fn update_single(
         &mut self,
         chunk: &DataChunk,
         filters: &[Option<&[u16]>],
         acx: &Ctx<'_>,
+        mem: &mut RunMemory,
     ) -> Result<()> {
         for (plan, filter) in self.aggs.iter().zip(filters) {
             let col = plan.spec.col.and_then(|c| chunk.columns.get(c));
             let sel = filter.or(chunk.selection.indices());
-            aggs::apply(plan, acx, col, &mut self.store, 0, sel, None)?;
+            // SAFETY: the caller's contract.
+            unsafe { aggs::apply(plan, acx, col, &mut self.store, mem, 0, sel, None)? };
         }
         Ok(())
     }
@@ -548,6 +677,7 @@ impl GroupTable {
         chunk: &DataChunk,
         n: usize,
         limit: usize,
+        hashed: bool,
         cx: &mut GroupCx<'_>,
     ) -> Result<()> {
         let Self {
@@ -559,7 +689,9 @@ impl GroupTable {
         } = self;
         key_refs(chunk, key_cols, |cols| {
             let hashes = sc.hashes.as_mut_slice().get_mut(..limit).ok_or_else(over)?;
-            hash_key_columns(cx.simd, cols, chunk.selection.indices(), hashes)?;
+            if !hashed {
+                hash_key_columns(cx.simd, cols, chunk.selection.indices(), hashes)?;
+            }
             dir.advance(n, cx.mem)?;
             sc.news.clear();
             sc.news_p.clear();
@@ -630,7 +762,7 @@ impl GroupTable {
             let row = usize::from(at(&self.sc.news, i)?);
             let addr = at(&self.sc.new_addrs, i)?;
             let hash = at(&self.sc.hashes, row)?;
-            let first_row = self.rows_seen + u64::from(at(&self.sc.news_p, i)?);
+            let first_row = at(&self.sc.arrival, row)?;
             let bits = addr_bits(addr) + 1;
             set(&mut self.sc.real_of, row, bits)?;
             self.write_head(addr, hash, first_row)?;
@@ -658,6 +790,7 @@ impl GroupTable {
         filters: &[Option<&[u16]>],
         acx: &Ctx<'_>,
         n: usize,
+        mem: &mut RunMemory,
     ) -> Result<()> {
         let Self {
             store, sc, aggs, ..
@@ -680,7 +813,8 @@ impl GroupTable {
             };
             let gids = sc.gids.as_slice();
             drive(store, runs, order, &mut sc.runsel, list, |store, page, sel| {
-                aggs::apply(plan, acx, col, store, page, sel, Some(gids))
+                // SAFETY: the caller's contract.
+                unsafe { aggs::apply(plan, acx, col, store, mem, page, sel, Some(gids)) }
             })?;
         }
         Ok(())
@@ -724,21 +858,34 @@ impl GroupTable {
         }
         self.cursor = (page, slot);
         let addrs = self.sc.fin_addrs.as_slice().get(..n).ok_or_else(over)?;
-        out.reset_for_schema(&self.out_types, CAP);
-        self.store.gather_cols(addrs, &self.key_kept, out, 0)?;
-        let keys = self.key_kept.len();
-        for (plan, col) in self.aggs.iter().zip(out.columns.iter_mut().skip(keys)) {
-            aggs::finalize_into(plan, &self.store, addrs, col)?;
-        }
-        out.row_count = n;
-        out.selection.reset_flat(n);
+        self.finalize_addrs(addrs, out)?;
         self.emitted += n as u64;
         *budget -= n;
         Ok(Finalize::Rows)
     }
 
-    /// Give every page, the directory and the scratch back to the ledger.
+    /// Gather the groups at `addrs` (in-memory pages of this table, at most 1,024) into `out`:
+    /// the keys as first seen, then each aggregate's value.
+    fn finalize_addrs(&self, addrs: &[RowAddr], out: &mut DataChunk) -> Result<()> {
+        out.reset_for_schema(&self.out_types, CAP);
+        self.store.gather_cols(addrs, &self.key_kept, out, 0)?;
+        let keys = self.key_kept.len();
+        let DataChunk {
+            columns, arena, ..
+        } = &mut *out;
+        for (plan, col) in self.aggs.iter().zip(columns.iter_mut().skip(keys)) {
+            aggs::finalize_into(plan, &self.store, addrs, col, arena)?;
+        }
+        out.row_count = addrs.len();
+        out.selection.reset_flat(addrs.len());
+        Ok(())
+    }
+
+    /// Give every page, the directory, the pair tables and the scratch back to the ledger.
     pub(crate) fn release(self, mem: &mut RunMemory, spill: &dyn SpillStore) -> Result<()> {
+        for p in self.pairs.into_vec().into_iter().flatten() {
+            p.release(mem, spill)?;
+        }
         self.dir.release(mem)?;
         self.sc.release(mem)?;
         self.store.release(mem, spill)

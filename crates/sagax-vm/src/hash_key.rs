@@ -67,27 +67,35 @@ pub(crate) fn hash_key_columns(
         }
     }
     for col in cols {
-        let valid = valid_bits(&col.validity, n);
-        match &col.data {
-            ColumnData::Int64(v) => (simd.hash_i64)(v, valid, sel, h),
-            ColumnData::Timestamp(v) => (simd.hash_ts)(v, valid, sel, h),
-            ColumnData::Float64(v) => (simd.hash_f64)(v, valid, sel, h),
-            ColumnData::Bool(v) => (simd.hash_bool)(v, valid, sel, h),
-            // SAFETY: the views' backing memory is live (this function's contract).
-            ColumnData::String(v) | ColumnData::Bytes(v) => unsafe {
-                (simd.hash_view)(raw_views(v), valid, sel, h);
-            },
-            ColumnData::Null => each_selected(sel, h, |_, hh| hash_word(hh, NULL_WORD)),
-            ColumnData::Json(_)
-            | ColumnData::List { .. }
-            | ColumnData::FixedVector { .. }
-            | ColumnData::Tuple { .. } => each_selected(sel, h, |row, hh| {
-                // SAFETY: the views' backing memory is live (this function's contract).
-                unsafe { col.get_scalar(row) }.key_hash(hh)
-            }),
-        }
+        mix_column(simd, col, sel, h);
     }
     Ok(())
+}
+
+/// Mix one key column into the running hash of each selected row of `h` (the body of
+/// [`hash_key_columns`] for one column; a pair of a group's hash and a value calls it with `h`
+/// holding the group's hash). The contract of [`hash_key_columns`] holds: the column holds at
+/// least `h.len()` rows and its long views point at live memory.
+pub(crate) fn mix_column(simd: &SimdTable, col: &ColumnVector, sel: Option<&[u16]>, h: &mut [u64]) {
+    let valid = valid_bits(&col.validity, h.len());
+    match &col.data {
+        ColumnData::Int64(v) => (simd.hash_i64)(v, valid, sel, h),
+        ColumnData::Timestamp(v) => (simd.hash_ts)(v, valid, sel, h),
+        ColumnData::Float64(v) => (simd.hash_f64)(v, valid, sel, h),
+        ColumnData::Bool(v) => (simd.hash_bool)(v, valid, sel, h),
+        // SAFETY: the views' backing memory is live (this function's contract).
+        ColumnData::String(v) | ColumnData::Bytes(v) => unsafe {
+            (simd.hash_view)(raw_views(v), valid, sel, h);
+        },
+        ColumnData::Null => each_selected(sel, h, |_, hh| hash_word(hh, NULL_WORD)),
+        ColumnData::Json(_)
+        | ColumnData::List { .. }
+        | ColumnData::FixedVector { .. }
+        | ColumnData::Tuple { .. } => each_selected(sel, h, |row, hh| {
+            // SAFETY: the views' backing memory is live (this function's contract).
+            unsafe { col.get_scalar(row) }.key_hash(hh)
+        }),
+    }
 }
 
 /// Apply `f(row, running hash)` to each selected row and store the result.

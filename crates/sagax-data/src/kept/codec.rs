@@ -40,6 +40,13 @@ fn put_len(out: &mut impl Sink, n: usize) -> Result<()> {
     out.put(&n.to_le_bytes())
 }
 
+/// The stored form of `v` in a fresh buffer.
+pub(super) fn encode_value(v: &ScalarValue) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    write_scalar(&mut out, v, 0)?;
+    Ok(out)
+}
+
 /// Append the stored form of `cell`.
 ///
 /// # Safety

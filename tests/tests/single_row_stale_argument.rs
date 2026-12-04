@@ -1,5 +1,5 @@
-//! Reviewer probe: a driver run fills the argument cache, then a single-document call on the same
-//! workspace passes a different heap argument to a dialect function.
+//! A single-document call reads its own heap arguments, not the copies a preceding run on the same
+//! workspace left in the argument cache.
 use std::sync::Arc;
 
 use sagax::{
@@ -133,6 +133,5 @@ fn single_doc_after_a_run_reads_the_new_heap_argument() {
         .map(|e| prepared.eval_single_doc(&mut ws, &doc_args, e).unwrap())
         .collect();
     let want: Vec<bool> = names.iter().map(|n| n == "doc-3").collect();
-    eprintln!("RVPROBE single doc after run: got {got:?}");
     assert_eq!(got, want, "single doc reads the arguments of this call");
 }

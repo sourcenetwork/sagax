@@ -5,7 +5,7 @@
 //! as not available and measured nowhere.
 
 use sagax::{
-    ArithKind, ArithOut, BitsRef, CmpKind, CmpOut, NumIn, Sel, SelOut, SimdTable, SimdTier,
+    ArithKind, ArithOut, BitsRef, CmpKind, CmpOut, NumIn, Sel, SelOut, SimdTable, SimdTier, StringView,
 };
 use sagax_benches::{FastRng, run_bench};
 
@@ -58,6 +58,13 @@ fn main() {
                     BitsRef::from_bytes(&bytes, 3, n as u32).expect("exact-length window"),
                 ),
             ];
+            // Strings of 3 to 40 bytes that share a 4-byte head, so the compare reads past it.
+            let text: Vec<Vec<u8>> = (0..n)
+                .map(|_| format!("key-{:0w$}", rng.bound(50), w = 3 + rng.bound(38) as usize).into_bytes())
+                .collect();
+            // SAFETY: `text` outlives every view and is not modified.
+            let views: Vec<StringView> = text.iter().map(|b| unsafe { StringView::from_borrowed(b) }).collect();
+            let needle = unsafe { StringView::from_borrowed(b"key-00000000000000000000025") };
             let mut idx_out = vec![0u16; n];
             let mut vi = vec![0i64; n];
             let mut vf = vec![0f64; n];
@@ -168,6 +175,25 @@ fn main() {
                                         },
                                     )
                                     .map_or(u64::MAX, |e| u64::from(e.is_some()))
+                                },
+                            );
+                        }
+                        for (label, op) in [("eq", CmpKind::Eq), ("lt", CmpKind::Lt)] {
+                            run_bench(
+                                name(&format!("cmp_view_{label}_col_arg"), tier, n, pct, body, vname),
+                                items,
+                                20,
+                                60,
+                                20,
+                                || {
+                                    t.cmp_view(
+                                        op,
+                                        NumIn::Col(&views, valid),
+                                        NumIn::Scalar(needle),
+                                        sel,
+                                        CmpOut::Filter(SelOut::Idx(&mut idx_out)),
+                                    )
+                                    .map_or(u64::MAX, |k| k as u64)
                                 },
                             );
                         }

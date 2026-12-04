@@ -17,7 +17,6 @@ use super::eval_expr_chunk_in_arena;
 use super::pool::{Operand, begin};
 use super::prepared::FilterScratch;
 use super::prims::{self, Form, PrimBufs};
-use super::scalar_ops::view_cmp_scalar;
 use crate::bytecode::{ExprCode, RegInst};
 use crate::state::NativeHooks;
 
@@ -340,20 +339,6 @@ pub(super) fn try_eval_fused_filter_in_place(
             });
             Ok(true)
         }
-        (ColumnData::String(views) | ColumnData::Bytes(views), ParamValue::String(s)) => {
-            let pview = unsafe { StringView::from_borrowed(s.as_bytes()) };
-            selection.filter_in_place(|row| {
-                col.validity.is_valid(row) && unsafe { eval_view_cmp(&views[row], &pview, op) }
-            });
-            Ok(true)
-        }
-        (ColumnData::String(views) | ColumnData::Bytes(views), ParamValue::Bytes(b)) => {
-            let pview = unsafe { StringView::from_borrowed(b) };
-            selection.filter_in_place(|row| {
-                col.validity.is_valid(row) && unsafe { eval_view_cmp(&views[row], &pview, op) }
-            });
-            Ok(true)
-        }
         _ => Ok(false),
     }
 }
@@ -400,33 +385,17 @@ pub(super) fn eval_fused_col_cmp_param(
         return Ok(());
     }
 
-    match (&col.data, param) {
-        (ColumnData::String(views) | ColumnData::Bytes(views), ParamValue::String(s))
-            if is_view_cmp_op(op) =>
-        {
-            eval_fused_view_cmp(col, views, s.as_bytes(), op, dst);
-            Ok(())
+    let pv = arg.scalar();
+    for row in 0..row_count {
+        if !is_row_active(active_bmp, row_count, row) || !col.validity.is_valid(row) {
+            dst.push_null();
+            continue;
         }
-        (ColumnData::String(views) | ColumnData::Bytes(views), ParamValue::Bytes(b))
-            if is_view_cmp_op(op) =>
-        {
-            eval_fused_view_cmp(col, views, b, op, dst);
-            Ok(())
-        }
-        _ => {
-            let pv = arg.scalar();
-            for row in 0..row_count {
-                if !is_row_active(active_bmp, row_count, row) || !col.validity.is_valid(row) {
-                    dst.push_null();
-                    continue;
-                }
-                let lv = unsafe { col.get_scalar(row) };
-                let v = eval_binary_non_null(dialect, op, &lv, &pv)?;
-                dst.push_scalar(&v, arena)?;
-            }
-            Ok(())
-        }
+        let lv = unsafe { col.get_scalar(row) };
+        let v = eval_binary_non_null(dialect, op, &lv, &pv)?;
+        dst.push_scalar(&v, arena)?;
     }
+    Ok(())
 }
 
 /// Evaluate `l op r` into `dst`. A scalar operand is read in place, never broadcast.
@@ -450,52 +419,6 @@ pub(super) fn eval_binary_into(
         prims::Side::of_operand(&r, row_count),
     ) && prims::binary(a, op, b, row_count, view.selection, simd, bufs, dst)?
     {
-        return Ok(());
-    }
-
-    if let (Some(l), Some(r)) = (l.vector(), r.vector()) {
-        // StringView column comparison fast path.
-        if let (
-            ColumnData::String(ls) | ColumnData::Bytes(ls),
-            ColumnData::String(rs) | ColumnData::Bytes(rs),
-        ) = (&l.data, &r.data)
-            && is_view_cmp_op(op)
-        {
-            begin(dst, &DataType::Bool);
-            for row in 0..row_count {
-                if !is_row_active(active_bmp, row_count, row)
-                    || !l.validity.is_valid(row)
-                    || !r.validity.is_valid(row)
-                {
-                    dst.push_null();
-                    continue;
-                }
-                let hit = unsafe { eval_view_cmp(&ls[row], &rs[row], op) };
-                dst.push_scalar(&ScalarValue::Bool(hit), arena)?;
-            }
-            return Ok(());
-        }
-    }
-
-    let param_side = match (l, r) {
-        (Operand::Param(p, _), other) => other.vector().map(|c| (c, p.value, true)),
-        (other, Operand::Param(p, _)) => other.vector().map(|c| (c, p.value, false)),
-        _ => None,
-    };
-    if let Some((col, param, param_left)) = param_side
-        && is_view_cmp_op(op)
-        && let (ColumnData::String(views) | ColumnData::Bytes(views), Some(pbytes)) = (
-            &col.data,
-            match param {
-                ParamValue::String(s) => Some(s.as_bytes()),
-                ParamValue::Bytes(b) => Some(b),
-                _ => None,
-            },
-        )
-    {
-        view_cmp_scalar(
-            col, views, pbytes, param_left, op, active_bmp, row_count, dst,
-        );
         return Ok(());
     }
 
@@ -629,57 +552,4 @@ pub(super) fn broadcast_into(
         out.push_scalar(val, arena)?;
     }
     Ok(())
-}
-
-#[inline]
-pub(super) fn is_view_cmp_op(op: BinaryOp) -> bool {
-    matches!(
-        op,
-        BinaryOp::Eq
-            | BinaryOp::StrictEq
-            | BinaryOp::Ne
-            | BinaryOp::StrictNe
-            | BinaryOp::Lt
-            | BinaryOp::Le
-            | BinaryOp::Gt
-            | BinaryOp::Ge
-    )
-}
-
-fn eval_fused_view_cmp(
-    col: &ColumnVector,
-    views: &[StringView],
-    pbytes: &[u8],
-    op: BinaryOp,
-    out: &mut ColumnVector,
-) {
-    let pview = unsafe { StringView::from_borrowed(pbytes) };
-    let ColumnData::Bool(dst) = &mut out.data else {
-        unreachable!();
-    };
-    dst.reserve(views.len());
-    for (row, view) in views.iter().enumerate() {
-        if !col.validity.is_valid(row) {
-            dst.push(0);
-            out.validity.push(false);
-        } else {
-            let hit = unsafe { eval_view_cmp(view, &pview, op) };
-            dst.push(u8::from(hit));
-            out.validity.push(true);
-        }
-    }
-}
-
-/// # Safety
-/// Both views must point at live backing memory for the duration of the call.
-pub(super) unsafe fn eval_view_cmp(a: &StringView, b: &StringView, op: BinaryOp) -> bool {
-    match op {
-        BinaryOp::Eq | BinaryOp::StrictEq => unsafe { a.eq_bytes(b) },
-        BinaryOp::Ne | BinaryOp::StrictNe => !unsafe { a.eq_bytes(b) },
-        BinaryOp::Lt => (unsafe { a.cmp_bytes(b) }) == core::cmp::Ordering::Less,
-        BinaryOp::Le => (unsafe { a.cmp_bytes(b) }) != core::cmp::Ordering::Greater,
-        BinaryOp::Gt => (unsafe { a.cmp_bytes(b) }) == core::cmp::Ordering::Greater,
-        BinaryOp::Ge => (unsafe { a.cmp_bytes(b) }) != core::cmp::Ordering::Less,
-        _ => false,
-    }
 }

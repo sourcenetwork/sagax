@@ -41,6 +41,7 @@ mod lanes;
 pub mod prim;
 mod prim_call;
 pub mod scalar;
+pub mod text;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub mod wasm;
 #[cfg(target_arch = "x86_64")]

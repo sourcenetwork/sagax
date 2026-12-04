@@ -21,7 +21,6 @@ mod prepared;
 mod prims;
 #[cfg(test)]
 mod prepared_tests;
-mod scalar_ops;
 
 pub use args::{Args, ParamCache};
 pub use eval::{

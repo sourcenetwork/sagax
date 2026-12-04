@@ -7,7 +7,7 @@
 //! reference's rule, held by the primitives). A shape no primitive covers answers `false` and
 //! the caller runs its general path.
 
-use sagax_core::vector::{BitsRef, CmpOut, NumIn, Sel, SelOut};
+use sagax_core::vector::{BitsRef, CmpOut, NumIn, Sel, SelOut, StringView};
 use sagax_core::{DataType, ParamValue, Result, SagaxError};
 use sagax_data::vector::ColumnData;
 use sagax_data::{ColumnVector, SelectionVector, ValidityBitmap};
@@ -79,13 +79,16 @@ pub(super) fn bits_of(v: &ValidityBitmap, rows: usize) -> Option<BitsRef> {
     })
 }
 
-/// One side of a numeric primitive: Int64 and Timestamp values read as `i64`, or Float64.
+/// One side of a primitive: Int64 and Timestamp values read as `i64`, Float64, or String or Bytes
+/// views (the flag is true for Bytes; the reference compares a String only with a String).
 #[derive(Clone, Copy)]
 pub(super) enum Side<'a> {
     /// Int64 or Timestamp.
     Int(NumIn<'a, i64>),
     /// Float64.
     Flt(NumIn<'a, f64>),
+    /// String or Bytes views.
+    Str(NumIn<'a, StringView>, bool),
 }
 
 impl<'a> Side<'a> {
@@ -98,15 +101,22 @@ impl<'a> Side<'a> {
                 Some(Self::Int(NumIn::Col(v.get(..rows)?, valid)))
             }
             ColumnData::Float64(v) => Some(Self::Flt(NumIn::Col(v.get(..rows)?, valid))),
+            ColumnData::String(v) => Some(Self::Str(NumIn::Col(v.get(..rows)?, valid), false)),
+            ColumnData::Bytes(v) => Some(Self::Str(NumIn::Col(v.get(..rows)?, valid), true)),
             _ => None,
         }
     }
 
-    /// An argument value; `None` for NULL and for every non-numeric type.
+    /// An argument value; `None` for NULL and for every other type. A String or Bytes side holds
+    /// a view over the argument's bytes: the argument must outlive every use of the side.
     pub(super) fn of_param(p: ParamValue<'_>) -> Option<Self> {
+        // SAFETY: the view borrows the argument, which every caller holds for the whole call.
+        let view = |b: &[u8]| NumIn::Scalar(unsafe { StringView::from_borrowed(b) });
         match p {
             ParamValue::Int64(v) | ParamValue::Timestamp(v) => Some(Self::Int(NumIn::Scalar(v))),
             ParamValue::Float64(v) => Some(Self::Flt(NumIn::Scalar(v))),
+            ParamValue::String(s) => Some(Self::Str(view(s.as_bytes()), false)),
+            ParamValue::Bytes(b) => Some(Self::Str(view(b), true)),
             _ => None,
         }
     }
@@ -122,7 +132,7 @@ impl<'a> Side<'a> {
     fn is_scalar(&self) -> bool {
         matches!(
             self,
-            Self::Int(NumIn::Scalar(_)) | Self::Flt(NumIn::Scalar(_))
+            Self::Int(NumIn::Scalar(_)) | Self::Flt(NumIn::Scalar(_)) | Self::Str(NumIn::Scalar(_), _)
         )
     }
 }
@@ -214,6 +224,9 @@ fn run_cmp(
     match (a, b) {
         (Side::Int(a), Side::Int(b)) => simd.cmp_i64(ck, a, b, sel, out).map(Some),
         (Side::Flt(a), Side::Flt(b)) => simd.cmp_f64(ck, a, b, sel, out).map(Some),
+        (Side::Str(a, x), Side::Str(b, y)) if x == y => {
+            simd.cmp_view(ck, a, b, sel, out).map(Some)
+        }
         _ => Ok(None),
     }
 }
@@ -288,7 +301,7 @@ pub(super) fn unary(
                 bufs,
                 dst,
             ),
-            None => Ok(false),
+            _ => Ok(false),
         },
         UnaryOp::IsNull | UnaryOp::IsNotNull => {
             // A JSON cell can hold a JSON null while valid, so only validity answers elsewhere.

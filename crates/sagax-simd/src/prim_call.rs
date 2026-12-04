@@ -3,7 +3,7 @@
 //!
 //! Invariant: an entry called from here reads and writes only inside the slices it was given.
 
-use sagax_core::vector::{BitsRef, CmpOut, NumIn, PrimError, Sel, SelOut};
+use sagax_core::vector::{BitsRef, CmpOut, NumIn, PrimError, Sel, SelOut, StringView};
 use sagax_core::{Result, SagaxError};
 
 use crate::prim::{
@@ -84,6 +84,62 @@ pub fn into_error(e: PrimError) -> SagaxError {
     SagaxError::Execution(error_message(e.kind).to_owned())
 }
 
+/// The shared body of every compare wrapper: checks the shapes once, builds the arguments and
+/// calls `entry`. `zero` is the filler of a column operand's scalar slot (never read).
+pub(crate) fn run_cmp<T: Copy>(
+    entry: unsafe extern "C" fn(*const CmpArgs<T>) -> u32,
+    op: u8,
+    a: NumIn<'_, T>,
+    b: NumIn<'_, T>,
+    sel: Sel<'_>,
+    out: CmpOut<'_>,
+    zero: T,
+) -> Result<usize> {
+    let rows = domain_rows(operand_len(&a), operand_len(&b), &sel)?;
+    let words = rows.div_ceil(64);
+    let slot = |n: &NumIn<'_, T>| match n {
+        NumIn::Scalar(v) => *v,
+        NumIn::Col(..) => zero,
+    };
+    let (sa, sb) = (slot(&a), slot(&b));
+    let out_arg = match out {
+        CmpOut::Filter(SelOut::Idx(buf)) if buf.len() >= rows => OutArg {
+            kind: OUT_IDX,
+            cap: buf.len() as u32,
+            a: buf.as_mut_ptr().cast(),
+            b: core::ptr::null_mut(),
+        },
+        CmpOut::Filter(SelOut::Bits(buf)) if buf.len() >= words => OutArg {
+            kind: OUT_BITS,
+            cap: buf.len() as u32,
+            a: buf.as_mut_ptr().cast(),
+            b: core::ptr::null_mut(),
+        },
+        CmpOut::Bool { vals, valid } if vals.len() >= words && valid.len() >= words => OutArg {
+            kind: OUT_BOOL,
+            cap: vals.len().min(valid.len()) as u32,
+            a: vals.as_mut_ptr().cast(),
+            b: valid.as_mut_ptr(),
+        },
+        _ => return Err(bad_shape()),
+    };
+    let args = CmpArgs {
+        op,
+        rows: rows as u32,
+        a: num_arg(&a, rows, &sa)?,
+        b: num_arg(&b, rows, &sb)?,
+        sel: sel_arg(&sel, rows)?,
+        out: out_arg,
+    };
+    // SAFETY: every length was checked above against `rows`, the pointers come from live
+    // slices that outlive the call, and `Idx` bounds are checked by the body.
+    let n = unsafe { entry(&args) };
+    if n == PRIM_BAD {
+        return Err(bad_shape());
+    }
+    Ok(n as usize)
+}
+
 macro_rules! cmp_wrapper {
     ($name:ident, $t:ty, $entry:ident, $doc:literal) => {
         #[doc = $doc]
@@ -99,47 +155,7 @@ macro_rules! cmp_wrapper {
             sel: Sel<'_>,
             out: CmpOut<'_>,
         ) -> Result<usize> {
-            let rows = domain_rows(operand_len(&a), operand_len(&b), &sel)?;
-            let words = rows.div_ceil(64);
-            let (sa, sb) = (a.scalar_slot(), b.scalar_slot());
-            let out_arg = match out {
-                CmpOut::Filter(SelOut::Idx(buf)) if buf.len() >= rows => OutArg {
-                    kind: OUT_IDX,
-                    cap: buf.len() as u32,
-                    a: buf.as_mut_ptr().cast(),
-                    b: core::ptr::null_mut(),
-                },
-                CmpOut::Filter(SelOut::Bits(buf)) if buf.len() >= words => OutArg {
-                    kind: OUT_BITS,
-                    cap: buf.len() as u32,
-                    a: buf.as_mut_ptr().cast(),
-                    b: core::ptr::null_mut(),
-                },
-                CmpOut::Bool { vals, valid } if vals.len() >= words && valid.len() >= words => {
-                    OutArg {
-                        kind: OUT_BOOL,
-                        cap: vals.len().min(valid.len()) as u32,
-                        a: vals.as_mut_ptr().cast(),
-                        b: valid.as_mut_ptr(),
-                    }
-                }
-                _ => return Err(bad_shape()),
-            };
-            let args = CmpArgs {
-                op: op as u8,
-                rows: rows as u32,
-                a: num_arg(&a, rows, &sa)?,
-                b: num_arg(&b, rows, &sb)?,
-                sel: sel_arg(&sel, rows)?,
-                out: out_arg,
-            };
-            // SAFETY: every length was checked above against `rows`, the pointers come from live
-            // slices that outlive the call, and `Idx` bounds are checked by the body.
-            let n = unsafe { (self.prims.$entry)(&args) };
-            if n == PRIM_BAD {
-                return Err(bad_shape());
-            }
-            Ok(n as usize)
+            run_cmp(self.prims.$entry, op as u8, a, b, sel, out, <$t>::default())
         }
     };
 }
@@ -237,6 +253,22 @@ impl SimdTable {
         arith_f64,
         "IEEE Float64 arithmetic under a selection."
     );
+
+    /// Compare two String operands, or two Bytes operands, bytewise under a selection. The same
+    /// body serves every tier; see [`crate::text`].
+    ///
+    /// Returns the rows kept. A row passes only where it is selected and both operands are valid.
+    /// Every view must point at bytes that stay alive and unmoved for the call.
+    pub fn cmp_view(
+        &self,
+        op: CmpKind,
+        a: NumIn<'_, StringView>,
+        b: NumIn<'_, StringView>,
+        sel: Sel<'_>,
+        out: CmpOut<'_>,
+    ) -> Result<usize> {
+        run_cmp(crate::text::cmp_view, op as u8, a, b, sel, out, StringView::EMPTY)
+    }
 
     /// The set rows of `words` below `rows` as ascending indices in `out`; returns the count.
     pub fn mask_to_idx(&self, words: &[u64], rows: usize, out: &mut [u16]) -> Result<usize> {

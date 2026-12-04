@@ -476,8 +476,33 @@ struct TopKEntry {
     approx_bytes: usize,
     row: Vec<ScalarValue>,
     /// Rank of `sort_key` and its kind, when the entry came through `push_ranked`.
-    rank: u128,
-    kind: Option<RankKind>,
+    rank: StoredRank,
+}
+
+/// A rank as 9 bytes: the low 64 bits plus one tag byte (kind in bits 2.., class in bits 0..2),
+/// so an entry stays at 8-byte alignment instead of the 16 a `u128` forces. Tag 0 means no rank.
+#[derive(Clone, Copy, Debug)]
+struct StoredRank {
+    word: u64,
+    tag: u8,
+}
+
+impl StoredRank {
+    const NONE: Self = Self { word: 0, tag: 0 };
+
+    fn new(kind: RankKind, rank: u128) -> Self {
+        Self {
+            word: rank as u64,
+            tag: ((kind as u8 + 1) << 2) | (rank >> 64) as u8,
+        }
+    }
+
+    /// The rank, when it was stored for `kind`.
+    #[inline]
+    fn of(self, kind: RankKind) -> Option<u128> {
+        (self.tag >> 2 == kind as u8 + 1)
+            .then(|| (u128::from(self.tag & 3) << 64) | u128::from(self.word))
+    }
 }
 
 /// What a caller holding the rank of a candidate key may do, from [`BoundedTopK::gate`].
@@ -564,7 +589,7 @@ impl BoundedTopK {
         tie_key: Vec<u8>,
         row: Vec<ScalarValue>,
     ) -> Result<()> {
-        self.push_entry(None, 0, sort_key, tie_key, row)
+        self.push_entry(StoredRank::NONE, sort_key, tie_key, row)
     }
 
     /// [`BoundedTopK::push_full`] that also records the rank of `sort_key` for `kind`, so
@@ -577,7 +602,7 @@ impl BoundedTopK {
         tie_key: Vec<u8>,
         row: Vec<ScalarValue>,
     ) -> Result<()> {
-        self.push_entry(Some(kind), rank, sort_key, tie_key, row)
+        self.push_entry(StoredRank::new(kind, rank), sort_key, tie_key, row)
     }
 
     /// How rows of `kind` are admitted now. With a zero cap nothing is admitted.
@@ -593,16 +618,15 @@ impl BoundedTopK {
         if self.heap.len() < self.cap {
             return TopKGate::Open;
         }
-        match self.heap.peek() {
-            Some(worst) if worst.kind == Some(kind) => TopKGate::Below(worst.rank),
-            _ => TopKGate::ByKey,
+        match self.heap.peek().and_then(|w| w.rank.of(kind)) {
+            Some(r) => TopKGate::Below(r),
+            None => TopKGate::ByKey,
         }
     }
 
     fn push_entry(
         &mut self,
-        kind: Option<RankKind>,
-        rank: u128,
+        rank: StoredRank,
         sort_key: Vec<u8>,
         tie_key: Vec<u8>,
         row: Vec<ScalarValue>,
@@ -626,7 +650,6 @@ impl BoundedTopK {
                 approx_bytes,
                 row,
                 rank,
-                kind,
             });
         } else if let Some(worst) = self.heap.peek()
             && (sort_key.as_slice(), tie_key.as_slice())
@@ -651,7 +674,6 @@ impl BoundedTopK {
                 approx_bytes,
                 row,
                 rank,
-                kind,
             });
         }
         Ok(())
@@ -707,6 +729,21 @@ mod topk_gate_tests {
         assert_eq!(t.gate(RankKind::Int64), TopKGate::Open);
         push(&mut t, RankKind::Int64, 4);
         assert_eq!(t.gate(RankKind::Int64), TopKGate::Below(5));
+    }
+
+    #[test]
+    fn a_stored_rank_round_trips_and_the_entry_stays_small() {
+        for kind in [RankKind::Int64, RankKind::Float64, RankKind::Timestamp] {
+            for r in [0u128, 1, u128::from(u64::MAX), 1 << 64, (2 << 64) | 7] {
+                let s = StoredRank::new(kind, r);
+                assert_eq!(s.of(kind), Some(r));
+                for other in [RankKind::Int64, RankKind::Float64, RankKind::Timestamp] {
+                    assert_eq!(s.of(other).is_some(), other == kind);
+                }
+            }
+        }
+        assert_eq!(StoredRank::NONE.of(RankKind::Int64), None);
+        assert!(core::mem::size_of::<TopKEntry>() <= 104);
     }
 
     #[test]

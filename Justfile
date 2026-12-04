@@ -84,8 +84,10 @@ lean:
         exit 1
     fi
 
+# The arena hands out views into pool blocks; Stacked Borrows violations only Miri reports.
+# Run it after a change to the kept store, the page pool or the string view arena.
 miri:
-    cargo +nightly miri test -p sagax-data --lib lent_tests
+    cargo +nightly miri test -p sagax-data --lib -- kept:: string_view lent_tests
 
 pbt:
     cargo test --manifest-path pbt/Cargo.toml --release --no-fail-fast

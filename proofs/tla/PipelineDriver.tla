@@ -31,15 +31,22 @@ VARIABLES
     held,       \* <<>> or <<start, end, emitPos>>: the chunk in its slot, rows emitPos..end-1 unemitted
     stage,      \* what the driver last returned, or "Run" while a call is in progress
     inCall,     \* TRUE between a host call and the driver's return
-    lent,       \* the driver keeps a borrow into the host's page between calls
-    answer,     \* the current call answers a lookup or host step and carries no page
+    lent,       \* page the pooled columns of the held chunk refer to, 0 none
+    answer,     \* <<>> or <<start, end, next>>: owned rows of a chunk waiting for its NeedKeys or Host answer
+    ansCall,    \* the current call answers a lookup or host step and carries no page
+    deref,      \* page the last step read through a borrow, 0 when it read none
     emitted,    \* row ids in emission order
     budgetLeft, \* rows the current call may still emit
     done,       \* the driver returned Done
     cancelled   \* the host dropped the run, or the driver refused a call
 
-vars == <<page, hostPage, nextRow, held, stage, inCall, lent, answer,
+vars == <<page, hostPage, nextRow, held, stage, inCall, lent, answer, ansCall, deref,
           emitted, budgetLeft, done, cancelled>>
+
+\* Rows a chunk triple still holds.
+Cnt(t) == IF t = <<>> THEN 0 ELSE t[2] - t[3]
+Chunk(t) == t = <<>> \/ (Len(t) = 3 /\ t[1] \in 1..Rows /\ t[2] \in 2..(Rows + 1)
+                         /\ t[3] \in 1..Rows)
 
 RowsLeft == held # <<>> \/ nextRow < PageEnd(page)
 
@@ -47,12 +54,13 @@ TypeOK ==
     /\ page \in 0..NPages
     /\ hostPage \in 0..NPages
     /\ nextRow \in 1..(Rows + 1)
-    /\ held = <<>> \/ (Len(held) = 3 /\ held[1] \in 1..Rows /\ held[2] \in 2..(Rows + 1)
-                       /\ held[3] \in 1..Rows)
+    /\ Chunk(held)
+    /\ Chunk(answer)
     /\ stage \in {"Run", "NeedPage", "NeedKeys", "Host", "Yield"}
     /\ inCall \in BOOLEAN
-    /\ lent \in BOOLEAN
-    /\ answer \in BOOLEAN
+    /\ lent \in 0..NPages
+    /\ ansCall \in BOOLEAN
+    /\ deref \in 0..NPages
     /\ emitted \in Seq(Nat)
     /\ budgetLeft \in 0..Budget
     /\ done \in BOOLEAN
@@ -63,16 +71,17 @@ TypeOK ==
 ExactlyOnceInOrder ==
     /\ Len(emitted) <= Rows
     /\ \A i \in 1..Len(emitted) : emitted[i] = i
+    \* Every admitted row is emitted, held or in answer, exactly once.
+    /\ Len(emitted) + Cnt(held) + Cnt(answer) = nextRow - 1
 
 DoneImpliesComplete == done => Len(emitted) = Rows
 
-\* A borrow into the host's page outlives a call only for a chunk that is still held.
-LentOnlyWhileHeld == lent => held # <<>>
+\* No chunk refers to a page the host released: a borrow is held only for a chunk that is still held.
+LentOnlyWhileHeld ==
+    /\ lent # 0 => (lent = hostPage /\ held # <<>>)
 
-\* The page is read only inside a call, and a borrow kept between calls is of the host's page.
-DerefOnlyInCall ==
-    /\ inCall => stage = "Run"
-    /\ lent => (page # 0 /\ hostPage = page)
+\* The page is read only inside a call, and only the page that call carries.
+DerefOnlyInCall == deref # 0 => (inCall /\ stage = "Run" /\ deref = hostPage)
 
 Init ==
     /\ page = 0
@@ -81,8 +90,10 @@ Init ==
     /\ held = <<>>
     /\ stage = "NeedPage"
     /\ inCall = FALSE
-    /\ lent = FALSE
-    /\ answer = FALSE
+    /\ lent = 0
+    /\ answer = <<>>
+    /\ ansCall = FALSE
+    /\ deref = 0
     /\ emitted = <<>>
     /\ budgetLeft = 0
     /\ done = FALSE
@@ -99,52 +110,56 @@ Deliver ==
     /\ hostPage' = hostPage + 1
     /\ page' = hostPage + 1
     /\ nextRow' = PageStart(hostPage + 1)
-    /\ held' = <<>>
-    /\ stage' = "Run" /\ inCall' = TRUE /\ answer' = FALSE
+    /\ held' = IF Bug = "KeepLent" THEN held ELSE <<>>
+    /\ lent' = IF Bug = "KeepLent" THEN lent ELSE 0
+    /\ stage' = "Run" /\ inCall' = TRUE /\ ansCall' = FALSE /\ deref' = 0
     /\ budgetLeft' = Budget
-    /\ UNCHANGED <<lent, emitted, done, cancelled>>
+    /\ UNCHANGED <<answer, emitted, done, cancelled>>
 
 \* After a Yield the host passes the page it still holds again.
 Repass ==
     /\ Live /\ ~inCall /\ stage = "Yield"
     /\ page # 0 /\ hostPage = page
-    /\ stage' = "Run" /\ inCall' = TRUE /\ answer' = FALSE
+    /\ stage' = "Run" /\ inCall' = TRUE /\ ansCall' = FALSE /\ deref' = 0
     /\ budgetLeft' = Budget
-    /\ UNCHANGED <<page, hostPage, nextRow, held, lent, emitted, done, cancelled>>
+    /\ UNCHANGED <<page, hostPage, nextRow, held, lent, answer, emitted, done, cancelled>>
 
-\* The host answers a keyed lookup or a host step: no page goes with this call.
+\* The host answers a keyed lookup or a host step: no page goes with this call, and the waiting
+\* owned rows come out of the stage.
 Answer ==
     /\ Live /\ ~inCall /\ stage \in {"NeedKeys", "Host"}
-    /\ stage' = "Run" /\ inCall' = TRUE /\ answer' = TRUE
+    /\ stage' = "Run" /\ inCall' = TRUE /\ ansCall' = TRUE /\ deref' = 0
+    /\ held' = answer /\ answer' = <<>>
     /\ budgetLeft' = Budget
-    /\ UNCHANGED <<page, hostPage, nextRow, held, lent, emitted, done, cancelled>>
+    /\ UNCHANGED <<page, hostPage, nextRow, lent, emitted, done, cancelled>>
 
 \* The host drops the run between calls.
 Cancel ==
     /\ Live /\ ~inCall
     /\ cancelled' = TRUE
-    /\ UNCHANGED <<page, hostPage, nextRow, held, stage, inCall, lent, answer, emitted,
-                   budgetLeft, done>>
+    /\ UNCHANGED <<page, hostPage, nextRow, held, stage, inCall, lent, answer, ansCall, deref,
+                   emitted, budgetLeft, done>>
 
 \* The host passes a different page while the current one is unfinished: the driver refuses
 \* the call with a protocol error and the run ends without emitting anything.
 PassOther ==
     /\ Live /\ ~inCall /\ stage = "Yield" /\ page # 0 /\ RowsLeft
     /\ cancelled' = TRUE
-    /\ UNCHANGED <<page, hostPage, nextRow, held, stage, inCall, lent, answer, emitted,
-                   budgetLeft, done>>
+    /\ UNCHANGED <<page, hostPage, nextRow, held, stage, inCall, lent, answer, ansCall, deref,
+                   emitted, budgetLeft, done>>
 
 (* Driver actions, all inside a call. *)
 
 \* Admit the next chunk of the page into its slot. A call that carries no page cannot.
 Admit ==
-    /\ Live /\ inCall /\ stage = "Run" /\ ~answer
+    /\ Live /\ inCall /\ stage = "Run" /\ ~ansCall
     /\ held = <<>> /\ budgetLeft > 0
     /\ nextRow < PageEnd(page)
     /\ LET n == Min(Cap, PageEnd(page) - nextRow)
        IN /\ held' = <<nextRow, nextRow + n, nextRow>>
           /\ nextRow' = nextRow + n
-    /\ UNCHANGED <<page, hostPage, stage, inCall, lent, answer, emitted, budgetLeft, done,
+    /\ lent' = page /\ deref' = page
+    /\ UNCHANGED <<page, hostPage, stage, inCall, answer, ansCall, emitted, budgetLeft, done,
                    cancelled>>
 
 \* Emit the held chunk's next row.
@@ -154,8 +169,9 @@ EmitRow ==
     /\ emitted' = Append(emitted, held[3])
     /\ held' = IF held[3] + 1 = held[2] THEN <<>> ELSE <<held[1], held[2], held[3] + 1>>
     /\ budgetLeft' = budgetLeft - 1
-    /\ lent' = IF Bug = "KeepLent" THEN lent ELSE (lent /\ held[3] + 1 < held[2])
-    /\ UNCHANGED <<page, hostPage, nextRow, stage, inCall, answer, done, cancelled>>
+    /\ lent' = IF held[3] + 1 = held[2] THEN 0 ELSE lent
+    /\ deref' = lent
+    /\ UNCHANGED <<page, hostPage, nextRow, stage, inCall, answer, ansCall, done, cancelled>>
 
 \* The sink takes the row and answers Full: the call must stop after it.
 SinkFull ==
@@ -164,40 +180,42 @@ SinkFull ==
     /\ emitted' = Append(emitted, held[3])
     /\ held' = IF held[3] + 1 = held[2] THEN <<>> ELSE <<held[1], held[2], held[3] + 1>>
     /\ budgetLeft' = 0
-    /\ lent' = IF Bug = "KeepLent" THEN lent ELSE (lent /\ held[3] + 1 < held[2])
-    /\ UNCHANGED <<page, hostPage, nextRow, stage, inCall, answer, done, cancelled>>
+    /\ lent' = IF held[3] + 1 = held[2] THEN 0 ELSE lent
+    /\ deref' = lent
+    /\ UNCHANGED <<page, hostPage, nextRow, stage, inCall, answer, ansCall, done, cancelled>>
 
 \* The chunk's remaining rows move to a stage that needs an answer. The cursor keeps its place.
 StageStep ==
-    /\ Live /\ inCall /\ stage = "Run" /\ ~answer
-    /\ held # <<>>
+    /\ Live /\ inCall /\ stage = "Run" /\ ~ansCall
+    /\ held # <<>> /\ answer = <<>>
     /\ \E s \in {"NeedKeys", "Host"} : stage' = s
     /\ inCall' = FALSE
-    /\ lent' = FALSE
-    /\ UNCHANGED <<page, hostPage, nextRow, held, answer, emitted, budgetLeft, done, cancelled>>
+    /\ answer' = held /\ held' = <<>>
+    /\ lent' = 0 /\ deref' = 0
+    /\ UNCHANGED <<page, hostPage, nextRow, ansCall, emitted, budgetLeft, done, cancelled>>
 
 \* Leave the call with Yield or NeedPage. A chunk still held keeps its slot and its position.
 Return ==
     /\ Live /\ inCall /\ stage = "Run"
-    /\ \/ /\ (budgetLeft = 0 \/ (answer /\ held = <<>>))
+    /\ \/ /\ (budgetLeft = 0 \/ (ansCall /\ held = <<>>))
           /\ stage' = "Yield"
-       \/ /\ ~RowsLeft /\ page < NPages
+       \/ /\ (~RowsLeft \/ Bug = "KeepLent") /\ page < NPages
           /\ stage' = "NeedPage"
     /\ held' = IF Bug = "DropRest" THEN <<>>
                ELSE IF Bug = "RepeatRest" /\ held # <<>> THEN <<held[1], held[2], held[1]>>
                ELSE held
-    /\ lent' = IF Bug = "KeepLent" THEN lent \/ held' # <<>> ELSE held' # <<>>
-    /\ inCall' = FALSE
-    /\ UNCHANGED <<page, hostPage, nextRow, answer, emitted, budgetLeft, done, cancelled>>
+    /\ lent' = IF held' = <<>> THEN 0 ELSE lent
+    /\ inCall' = FALSE /\ deref' = 0
+    /\ UNCHANGED <<page, hostPage, nextRow, answer, ansCall, emitted, budgetLeft, done, cancelled>>
 
 \* The last page is fully admitted and emitted: the driver is done.
 Finish ==
     /\ Live /\ inCall /\ stage = "Run"
     /\ page = NPages /\ held = <<>> /\ nextRow = PageEnd(page)
     /\ done' = TRUE
-    /\ inCall' = FALSE
-    /\ UNCHANGED <<page, hostPage, nextRow, held, stage, lent, answer, emitted, budgetLeft,
-                   cancelled>>
+    /\ inCall' = FALSE /\ deref' = 0
+    /\ UNCHANGED <<page, hostPage, nextRow, held, stage, lent, answer, ansCall, emitted,
+                   budgetLeft, cancelled>>
 
 \* Terminal self-loop once the run is over.
 Terminal ==
@@ -209,8 +227,8 @@ BugEmitAfterDone ==
     /\ Bug = "EmitAfterDone"
     /\ done
     /\ emitted' = Append(emitted, 1)
-    /\ UNCHANGED <<page, hostPage, nextRow, held, stage, inCall, lent, answer, budgetLeft,
-                   done, cancelled>>
+    /\ UNCHANGED <<page, hostPage, nextRow, held, stage, inCall, lent, answer, ansCall, deref,
+                   budgetLeft, done, cancelled>>
 
 Next ==
     \/ Deliver \/ Repass \/ Answer \/ Cancel \/ PassOther

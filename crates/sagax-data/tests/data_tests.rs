@@ -907,3 +907,267 @@ fn defra_dfv1_roundtrip_staged_and_fallback() {
         ScalarValue::Int64(777)
     );
 }
+
+struct FixedFallback(Vec<ScalarValue>);
+impl FallbackDecoder for FixedFallback {
+    fn decode_fallback(
+        &self,
+        _layout_id: LayoutId,
+        _entry: &RowEntry<'_>,
+        _wanted: &[FieldId],
+    ) -> sagax_core::Result<Vec<ScalarValue>> {
+        Ok(self.0.clone())
+    }
+}
+
+fn entries_of(blobs: &[Vec<u8>]) -> Vec<RowEntry<'_>> {
+    blobs
+        .iter()
+        .enumerate()
+        .map(|(i, raw)| RowEntry {
+            key: &[],
+            value: raw,
+            doc_id: None,
+            deleted: false,
+            version: i as u64 + 1,
+        })
+        .collect()
+}
+
+fn decode_with(
+    spec: &LayoutSpec,
+    entries: &[RowEntry<'_>],
+    wanted: &[FieldId],
+    target: DecodeTarget<'_>,
+    fb: Option<&dyn FallbackDecoder>,
+) -> DataChunk {
+    let mut chunk =
+        sagax_data::layout::empty_chunk_for_fields(spec, wanted, entries.len().max(1)).unwrap();
+    let mut scratch = sagax_data::DecodeScratch::default();
+    LayoutDecoder::decode_stage_with_scratch(
+        spec,
+        entries,
+        wanted,
+        target,
+        &mut chunk.columns,
+        &mut chunk.arena,
+        fb,
+        &mut scratch,
+    )
+    .unwrap();
+    chunk
+}
+
+/// `AtSelectedRows` must equal the dense decode spread over the survivors' rows.
+fn compare_placed_dense(
+    spec: &LayoutSpec,
+    entries: &[RowEntry<'_>],
+    wanted: &[FieldId],
+    rows: &[u16],
+    fb: Option<&dyn FallbackDecoder>,
+) {
+    let n = entries.len();
+    let mut sel = SelectionVector::default();
+    sel.reset_flat(n);
+    sel.set_indices(rows);
+    let dense = decode_with(spec, entries, wanted, DecodeTarget::Dense(&sel), fb);
+    let placed = decode_with(
+        spec,
+        entries,
+        wanted,
+        DecodeTarget::AtSelectedRows {
+            selection: &sel,
+            row_count: n,
+        },
+        fb,
+    );
+    for ci in 0..wanted.len() {
+        let got: Vec<ScalarValue> = (0..placed.columns[ci].len())
+            .map(|r| unsafe { placed.columns[ci].get_scalar(r) })
+            .collect();
+        let want: Vec<ScalarValue> = (0..n)
+            .map(|r| {
+                rows.iter()
+                    .position(|&s| s as usize == r)
+                    .map_or(ScalarValue::Null, |k| unsafe {
+                        dense.columns[ci].get_scalar(k)
+                    })
+            })
+            .collect();
+        assert_eq!(got, want, "col {ci} selection {rows:?}");
+    }
+}
+
+fn field(id: u32, data_type: DataType, encoding: FieldEncoding) -> LayoutField {
+    LayoutField {
+        field_id: FieldId(id),
+        wire_tag: id,
+        data_type,
+        encoding,
+    }
+}
+
+fn fixed_tuple(fields: Vec<LayoutField>) -> LayoutSpec {
+    LayoutSpec {
+        id: LayoutId::CollectionValue(CollectionId(1)),
+        encoding: LayoutEncoding::FixedTuple,
+        fields,
+    }
+}
+
+fn encode_rows(spec: &LayoutSpec, rows: &[Vec<ScalarValue>]) -> Vec<Vec<u8>> {
+    rows.iter()
+        .map(|row| {
+            let mut raw = Vec::new();
+            LayoutEncoder::encode_row(spec, row, &mut raw).unwrap();
+            raw
+        })
+        .collect()
+}
+
+/// Tag 2 (one-byte integer) is valid host input that the encoder never emits.
+#[test]
+fn decode_at_selected_rows_self_describing_one_byte_int() {
+    for ty in [DataType::Int64, DataType::Float64] {
+        let spec = fixed_tuple(vec![field(1, ty, FieldEncoding::SelfDescribingScalar)]);
+        let blobs: Vec<Vec<u8>> = (0..4u8).map(|i| vec![0x01, 2, i + 10]).collect();
+        compare_placed_dense(&spec, &entries_of(&blobs), &[FieldId(1)], &[1, 3], None);
+    }
+    // Null-typed column: a tag 2 value is dropped, never appended past the chunk.
+    let spec = fixed_tuple(vec![field(
+        1,
+        DataType::Null,
+        FieldEncoding::SelfDescribingScalar,
+    )]);
+    let blobs: Vec<Vec<u8>> = (0..4u8).map(|i| vec![0x01, 2, i + 10]).collect();
+    compare_placed_dense(&spec, &entries_of(&blobs), &[FieldId(1)], &[1, 3], None);
+}
+
+/// A row writes a flat slot, then fails in a later column; the fallback nulls the first.
+#[test]
+fn decode_at_selected_rows_partial_row_failure_clears_written_slot() {
+    let spec = fixed_tuple(vec![
+        field(1, DataType::Int64, FieldEncoding::FixedI64Le),
+        field(2, DataType::String, FieldEncoding::LengthPrefixedString),
+    ]);
+    let rows: Vec<Vec<ScalarValue>> = (0..6i64)
+        .map(|i| {
+            vec![
+                ScalarValue::Int64(i * 11),
+                ScalarValue::String(format!("value_{i}_longer_than_twelve")),
+            ]
+        })
+        .collect();
+    let mut blobs = encode_rows(&spec, &rows);
+    let n = blobs[2].len();
+    blobs[2][n - 1] = 0xff;
+    blobs[2][n - 2] = 0xfe;
+    let fb = FixedFallback(vec![
+        ScalarValue::Null,
+        ScalarValue::String("fallback_text_longer_than_twelve".to_owned()),
+    ]);
+    compare_placed_dense(
+        &spec,
+        &entries_of(&blobs),
+        &[FieldId(1), FieldId(2)],
+        &[1, 2, 4],
+        Some(&fb),
+    );
+}
+
+/// Flat and owned columns together, whole-row and mid-row failures, several selections.
+#[test]
+fn decode_at_selected_rows_owned_column_with_failures() {
+    let spec = fixed_tuple(vec![
+        field(1, DataType::Int64, FieldEncoding::FixedI64Le),
+        field(
+            2,
+            DataType::List(Box::new(DataType::Int64)),
+            FieldEncoding::List,
+        ),
+        field(3, DataType::String, FieldEncoding::LengthPrefixedString),
+    ]);
+    let rows: Vec<Vec<ScalarValue>> = (0..12i64)
+        .map(|i| {
+            let list = if i % 3 == 1 {
+                ScalarValue::Null
+            } else {
+                ScalarValue::List(vec![ScalarValue::Int64(i), ScalarValue::Int64(i + 100)])
+            };
+            let int = if i % 4 == 3 {
+                ScalarValue::Null
+            } else {
+                ScalarValue::Int64(i * 5)
+            };
+            vec![
+                int,
+                list,
+                ScalarValue::String(format!("text_{i}_longer_than_twelve")),
+            ]
+        })
+        .collect();
+    let mut blobs = encode_rows(&spec, &rows);
+    blobs[5] = vec![0xff, 0xfe, 0xfd];
+    let n = blobs[8].len();
+    blobs[8][n - 1] = 0xff;
+    blobs[8][n - 2] = 0xfe;
+    let entries = entries_of(&blobs);
+    let fb = FixedFallback(vec![
+        ScalarValue::Int64(777),
+        ScalarValue::List(vec![ScalarValue::Int64(9)]),
+        ScalarValue::String("fallback_text_longer_than_twelve".to_owned()),
+    ]);
+    let wanted = [FieldId(1), FieldId(2), FieldId(3)];
+    for sel in [
+        vec![],
+        (0..12u16).collect::<Vec<_>>(),
+        vec![2, 5, 8, 10],
+        vec![5],
+        vec![8, 9],
+        vec![0, 11],
+    ] {
+        compare_placed_dense(&spec, &entries, &wanted, &sel, Some(&fb));
+    }
+    let fb_null = FixedFallback(vec![ScalarValue::Null; 3]);
+    compare_placed_dense(&spec, &entries, &wanted, &[3, 5, 8, 9], Some(&fb_null));
+}
+
+/// Bool, Float64, Timestamp and Bytes columns through `AtSelectedRows`.
+#[test]
+fn decode_at_selected_rows_remaining_flat_types() {
+    let spec = fixed_tuple(vec![
+        field(1, DataType::Bool, FieldEncoding::BoolByte),
+        field(2, DataType::Float64, FieldEncoding::FixedF64Le),
+        field(3, DataType::Timestamp, FieldEncoding::FixedI64Le),
+        field(4, DataType::Bytes, FieldEncoding::LengthPrefixedBytes),
+    ]);
+    let rows: Vec<Vec<ScalarValue>> = (0..10i64)
+        .map(|i| {
+            vec![
+                if i % 4 == 0 {
+                    ScalarValue::Null
+                } else {
+                    ScalarValue::Bool(i % 2 == 0)
+                },
+                ScalarValue::Float64(i as f64 * 1.5),
+                if i % 3 == 0 {
+                    ScalarValue::Null
+                } else {
+                    ScalarValue::Timestamp(i * 1000)
+                },
+                ScalarValue::Bytes(vec![i as u8; (i as usize) * 3]),
+            ]
+        })
+        .collect();
+    let blobs = encode_rows(&spec, &rows);
+    let entries = entries_of(&blobs);
+    let wanted = [FieldId(1), FieldId(2), FieldId(3), FieldId(4)];
+    for sel in [
+        vec![],
+        (0..10u16).collect::<Vec<_>>(),
+        vec![1, 4, 8],
+        vec![9],
+    ] {
+        compare_placed_dense(&spec, &entries, &wanted, &sel, None);
+    }
+}

@@ -357,7 +357,7 @@ fn decode_self_describing_scalar(
         }
         2 => {
             let b = read_byte(payload, &mut pos)? as i8;
-            col.push_scalar(&ScalarValue::Int64(i64::from(b)), arena)?;
+            col.push_scalar_at(at, &ScalarValue::Int64(i64::from(b)), arena)?;
         }
         3 => {
             let end = pos

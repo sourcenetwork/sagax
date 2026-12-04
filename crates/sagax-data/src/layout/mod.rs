@@ -465,8 +465,15 @@ impl LayoutDecoder {
                     next = row_idx + 1;
                 }
                 Self::pad_owned(dst, row_count);
-                for col in dst.iter_mut().filter(|c| c.is_flat()) {
-                    col.validity.recompute_all_valid();
+                for col in dst.iter_mut() {
+                    if col.len() != row_count {
+                        return Err(SagaxError::Layout(
+                            "decoded column does not match the chunk row count".to_owned(),
+                        ));
+                    }
+                    if col.is_flat() {
+                        col.validity.recompute_all_valid();
+                    }
                 }
             }
         }

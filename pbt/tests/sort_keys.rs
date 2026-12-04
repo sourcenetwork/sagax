@@ -145,11 +145,57 @@ fn prop_key_rank_matches_key_bytes() {
             NullOrder::NullsLast
         };
         let ranker = KeyRanker::new(dir, nulls);
-        let draw = |g: &mut Source| -> (ScalarValue, u128) {
-            if g.bool_with(0.1) {
+        // Raw bits: an edge value, or uniform, so NaN payloads, infinities, zeros, subnormals and
+        // the ends of the integer range all appear; the second key repeats or nudges the first.
+        let f_edges: [f64; 20] = [
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            -f64::NAN,
+            f64::from_bits(0x7ff0_0000_0000_0001),
+            f64::from_bits(0xfff8_0000_0000_1234),
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            9_223_372_036_854_775_808.0,
+            -9_223_372_036_854_775_808.0,
+            9_223_372_036_854_777_856.0,
+            9_223_372_036_854_774_784.0,
+            f64::MAX,
+            f64::MIN,
+            0.5,
+            -1.5,
+        ];
+        let i_edges = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX];
+        let bits_a = if g.bool_with(0.3) {
+            if kind == 2 {
+                g.pick(&f_edges).to_bits()
+            } else {
+                *g.pick(&i_edges) as u64
+            }
+        } else {
+            g.int::<u64>(..)
+        };
+        let bits_b = match g.index(10) {
+            0 | 1 => bits_a,
+            2 => bits_a ^ 1,
+            _ if g.bool_with(0.3) => {
+                if kind == 2 {
+                    g.pick(&f_edges).to_bits()
+                } else {
+                    *g.pick(&i_edges) as u64
+                }
+            }
+            _ => g.int::<u64>(..),
+        };
+        let (null_a, null_b) = (g.bool_with(0.1), g.bool_with(0.1));
+        let make = |bits: u64, null: bool| -> (ScalarValue, u128) {
+            if null {
                 return (ScalarValue::Null, ranker.null());
             }
-            let bits = g.int::<u64>(..);
             match kind {
                 0 => (
                     ScalarValue::Int64(bits as i64),
@@ -165,8 +211,8 @@ fn prop_key_rank_matches_key_bytes() {
                 }
             }
         };
-        let (a, ra) = draw(g);
-        let (b, rb) = draw(g);
+        let (a, ra) = make(bits_a, null_a);
+        let (b, rb) = make(bits_b, null_b);
         let (mut ka, mut kb) = (Vec::new(), Vec::new());
         SortKeyEncoder::encode_one(&a, dir, nulls, &mut ka);
         SortKeyEncoder::encode_one(&b, dir, nulls, &mut kb);

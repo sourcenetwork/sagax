@@ -401,22 +401,92 @@ fn dialect_paths_equal_the_reference_and_copy_an_argument_once_per_run() {
     while engine.run_job() {}
 
     // `chunks` lent batches of `rows` rows each: the rows and the copies made for dialect calls.
-    let mut run_batches = |chunks: usize, rows: usize| -> (Vec<Vec<ScalarValue>>, u64) {
+    let mut run_batches =
+        |chunks: usize, rows: usize, params: &[ParamValue<'_>]| -> (Vec<Vec<ScalarValue>>, u64) {
+            let pb = ws.plan_builder(&spec.param_types).unwrap();
+            let _ = pb.finish_node(&spec.root).unwrap();
+            let mut prepared = engine.prepare_workspace(&mut ws).unwrap();
+            let mut run = prepared.start_in_workspace(&mut ws, params).unwrap();
+            let mut sink = MemoryRowSink::default();
+            let mut fed = 0usize;
+            let mut inp = None;
+            loop {
+                match run.resume(inp.take(), 1 << 20, &mut sink).unwrap() {
+                    Step::NeedPage(_) => {
+                        let len = if fed < chunks { rows } else { 0 };
+                        fed += 1;
+                        let batch_cols = &cols;
+                        inp = Some(ResumeInput::Batch(ColumnBatch {
+                            columns: batch_cols,
+                            len,
+                        }));
+                    }
+                    Step::Yield => {}
+                    Step::Done => break,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            let fills = run.param_cache_fills();
+            run.recycle_into(&mut ws);
+            (sink.rows, fills)
+        };
+
+    // One batch of every row is several chunks; a second run over the same batch twice reads the
+    // same rows again, so its rows are the reference's rows twice.
+    let (rows, fills) = run_batches(1, ROWS, &params);
+    assert_eq!(rows, reference(&spec, ROWS, &params));
+    assert_eq!(fills, 1, "the String argument is copied once for its slot");
+
+    let (rows, fills) = run_batches(3, ROWS, &params);
+    let once = reference(&spec, ROWS, &params);
+    assert_eq!(rows, [once.clone(), once.clone(), once].concat());
+    assert_eq!(fills, 1, "more chunks must not copy the argument again");
+
+    // A later run with a different String argument must not read the earlier run's cached copy.
+    let other = [ParamValue::String("-other"), ParamValue::Int64(42)];
+    let (rows, fills) = run_batches(1, ROWS, &other);
+    assert_eq!(rows, reference(&spec, ROWS, &other));
+    assert_eq!(fills, 1);
+}
+
+/// `$0 = $1` reaches the generic row loop with a heap argument on both sides; each argument is
+/// copied once for the whole run.
+#[test]
+fn an_argument_only_comparison_matches_the_reference_and_copies_each_argument_once() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine();
+    let spec = PlanSpec {
+        param_types: vec![DataType::String, DataType::String],
+        root: PlanNode::Project {
+            input: Box::new(scan()),
+            exprs: vec![Expr::Binary {
+                op: BinaryOp::Eq,
+                left: Box::new(Expr::Param(0)),
+                right: Box::new(Expr::Param(1)),
+            }],
+        },
+    };
+    let data = Data::new(ROWS);
+    let cols = data.cols();
+    let mut ws = engine.workspace();
+    for params in [
+        [ParamValue::String("same"), ParamValue::String("same")],
+        [ParamValue::String("one"), ParamValue::String("two")],
+    ] {
         let pb = ws.plan_builder(&spec.param_types).unwrap();
         let _ = pb.finish_node(&spec.root).unwrap();
         let mut prepared = engine.prepare_workspace(&mut ws).unwrap();
         let mut run = prepared.start_in_workspace(&mut ws, &params).unwrap();
         let mut sink = MemoryRowSink::default();
-        let mut fed = 0usize;
+        let mut fed = false;
         let mut inp = None;
         loop {
             match run.resume(inp.take(), 1 << 20, &mut sink).unwrap() {
                 Step::NeedPage(_) => {
-                    let len = if fed < chunks { rows } else { 0 };
-                    fed += 1;
-                    let batch_cols = &cols;
+                    let len = if fed { 0 } else { ROWS };
+                    fed = true;
                     inp = Some(ResumeInput::Batch(ColumnBatch {
-                        columns: batch_cols,
+                        columns: &cols,
                         len,
                     }));
                 }
@@ -425,19 +495,8 @@ fn dialect_paths_equal_the_reference_and_copy_an_argument_once_per_run() {
                 other => panic!("unexpected {other:?}"),
             }
         }
-        let fills = run.param_cache_fills();
+        assert_eq!(sink.rows, reference(&spec, ROWS, &params));
+        assert_eq!(run.param_cache_fills(), 2);
         run.recycle_into(&mut ws);
-        (sink.rows, fills)
-    };
-
-    // One batch of every row is several chunks; a second run over the same batch twice reads the
-    // same rows again, so its rows are the reference's rows twice.
-    let (rows, fills) = run_batches(1, ROWS);
-    assert_eq!(rows, reference(&spec, ROWS, &params));
-    assert_eq!(fills, 1, "the String argument is copied once for its slot");
-
-    let (rows, fills) = run_batches(3, ROWS);
-    let once = reference(&spec, ROWS, &params);
-    assert_eq!(rows, [once.clone(), once.clone(), once].concat());
-    assert_eq!(fills, 1, "more chunks must not copy the argument again");
+    }
 }

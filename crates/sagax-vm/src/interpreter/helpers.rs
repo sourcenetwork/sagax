@@ -1,5 +1,7 @@
 //! Helper kernels, SIMD/bitmap fused paths, and arena-backed expression evaluation.
 
+use std::borrow::Cow;
+
 use sagax_core::types::canon_f64_cmp;
 use sagax_core::{DataType, Dialect, ParamValue, Result, SagaxError, ScalarValue};
 use sagax_data::vector::ColumnData;
@@ -725,13 +727,22 @@ pub(super) fn eval_binary_into(
         }
     };
     begin(dst, &out_ty);
+    // An argument side is resolved once, not per row.
+    let lp = match l {
+        Operand::Param(a, _) => Some(a.scalar()),
+        _ => None,
+    };
+    let rp = match r {
+        Operand::Param(a, _) => Some(a.scalar()),
+        _ => None,
+    };
     for row in 0..row_count {
         if !is_row_active(active_bmp, row_count, row) {
             dst.push_null();
             continue;
         }
-        let lv = l.at(row);
-        let rv = r.at(row);
+        let lv = lp.as_deref().map_or_else(|| l.at(row), Cow::Borrowed);
+        let rv = rp.as_deref().map_or_else(|| r.at(row), Cow::Borrowed);
         match op {
             BinaryOp::And => {
                 if matches!(*lv, ScalarValue::Bool(false))

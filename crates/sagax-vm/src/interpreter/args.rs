@@ -4,7 +4,7 @@
 //! The one copy is [`ParamCache`], for the paths that must hand a `&ScalarValue` to a dialect.
 
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, OnceCell};
 
 use sagax_core::{ParamValue, ScalarValue};
 
@@ -16,29 +16,48 @@ use sagax_core::{ParamValue, ScalarValue};
 // vertexia: one owned copy per argument per run on the dialect paths (a fallback binary
 // operator, Cast, CallDialect, a broadcast argument); dialect functions that take vectors would
 // read the borrowed argument and remove this cache.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ParamCache {
-    slots: Vec<OnceCell<ScalarValue>>,
-    /// The previous run's copy of each slot, whose buffers the next fill reuses.
-    spare: RefCell<Vec<ScalarValue>>,
+    slots: Vec<Slot>,
     fills: Cell<u64>,
+}
+
+/// One argument's owned copy and the previous run's copy, whose buffers the next fill reuses.
+struct Slot {
+    value: OnceCell<ScalarValue>,
+    spare: Cell<ScalarValue>,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self {
+            value: OnceCell::new(),
+            spare: Cell::new(ScalarValue::Null),
+        }
+    }
+}
+
+impl std::fmt::Debug for ParamCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParamCache")
+            .field("slots", &self.slots.len())
+            .field("fills", &self.fills.get())
+            .finish()
+    }
 }
 
 impl ParamCache {
     /// Empty every slot and size the cache for `n` arguments, keeping the buffers of the last
     /// copies so a warm run that fills a slot allocates nothing for a String, Bytes or scalar List.
     pub fn reset(&mut self, n: usize) {
-        let spare = self.spare.get_mut();
-        spare.resize_with(n.max(self.slots.len()), || ScalarValue::Null);
         self.slots
-            .resize_with(n.max(self.slots.len()), OnceCell::new);
-        for (slot, keep) in self.slots.iter_mut().zip(spare.iter_mut()) {
-            if let Some(v) = slot.take() {
-                *keep = v;
+            .resize_with(n.max(self.slots.len()), Slot::default);
+        for slot in &mut self.slots {
+            if let Some(v) = slot.value.take() {
+                slot.spare.set(v);
             }
         }
         self.slots.truncate(n);
-        spare.truncate(n);
         self.fills.set(0);
     }
 
@@ -125,15 +144,9 @@ impl<'a> Arg<'a> {
             ParamValue::Float64(f) => Cow::Owned(ScalarValue::Float64(f)),
             ParamValue::Timestamp(t) => Cow::Owned(ScalarValue::Timestamp(t)),
             heap => match self.cache.slots.get(self.slot) {
-                Some(slot) => Cow::Borrowed(slot.get_or_init(|| {
+                Some(slot) => Cow::Borrowed(slot.value.get_or_init(|| {
                     self.cache.fills.set(self.cache.fills.get() + 1);
-                    let prev = self
-                        .cache
-                        .spare
-                        .borrow_mut()
-                        .get_mut(self.slot)
-                        .map(|p| core::mem::replace(p, ScalarValue::Null));
-                    copy_reusing(heap, prev)
+                    copy_reusing(heap, Some(slot.spare.replace(ScalarValue::Null)))
                 })),
                 None => Cow::Owned(heap.to_owned()),
             },
@@ -244,5 +257,36 @@ mod tests {
             *cache.args(&values).scalar(0),
             ScalarValue::List(grown.clone())
         );
+    }
+
+    #[test]
+    fn a_refill_keeps_the_string_and_list_allocations() {
+        let list = strings(&["alpha", "beta"]);
+        let mut cache = ParamCache::default();
+        cache.reset(2);
+        let values = [
+            ParamValue::String("a long enough string"),
+            ParamValue::List(&list),
+        ];
+        let ptrs = |c: &ParamCache| {
+            let s = c.slots[0].value.get().map(|v| match v {
+                ScalarValue::String(s) => s.as_ptr() as usize,
+                _ => 0,
+            });
+            let l = c.slots[1].value.get().map(|v| match v {
+                ScalarValue::List(l) => l.as_ptr() as usize,
+                _ => 0,
+            });
+            (s, l)
+        };
+        let args = cache.args(&values);
+        let _ = (args.scalar(0), args.scalar(1));
+        let before = ptrs(&cache);
+        let short = strings(&["x"]);
+        cache.reset(2);
+        let values = [ParamValue::String("short"), ParamValue::List(&short)];
+        let args = cache.args(&values);
+        let _ = (args.scalar(0), args.scalar(1));
+        assert_eq!(ptrs(&cache), before);
     }
 }

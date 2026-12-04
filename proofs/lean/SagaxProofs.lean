@@ -21,3 +21,4 @@ import SagaxProofs.ViewCompare
 import SagaxProofs.InProbe
 import SagaxProofs.MixedCompare
 import SagaxProofs.KeyLoop
+import SagaxProofs.NativeRefCodec

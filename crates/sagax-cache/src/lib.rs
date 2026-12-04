@@ -20,10 +20,12 @@ pub use dissemination::{
     PlanDisseminationCallback, PlanEvent, PlanEventKind,
 };
 pub use gate::{
-    Gate, NativeEntry, infer_multi_filter_terms, infer_tagged_decode, select_native, table_for,
+    Gate, NativeEntry, StageInput, infer_multi_filter_terms, infer_tagged_decode, select_native,
+    stage_inputs, table_for,
 };
 pub use record::{
-    DiskCodeLoc, LoadedKernel, MappingRelease, PlanRecord, RecordPins, RunCounts, SegmentMapping,
+    DiskCodeLoc, EntryRef, LoadedKernel, MappingRelease, PlanCode, PlanRecord, RecordPins,
+    RunCounts, SegmentMapping, entries_match_plan,
 };
 pub use sgax_file::{
     FileOps, OsFileOps, SegmentHeader, SegmentRecord, parse_segment_filename, segment_filename,

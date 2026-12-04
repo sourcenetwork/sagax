@@ -12,10 +12,14 @@
 //! their old ship rule inside [`select_native`], so no line gets slower while their replacements
 //! are measured.
 
-use sagax_core::{DataType, SimdTier};
+use sagax_core::{DataType, Result, SagaxError, SimdTier};
 use sagax_data::layout::{FieldEncoding, LayoutEncoding};
-use sagax_data::native::{FramingKind, InputForm, KernelClass, NativePlan, NativeStage};
+use sagax_data::native::{
+    FilterPart, FilterShape, FramingKind, InputForm, KernelClass, KeyKind, KeyShape, NativePlan,
+    NativeStage, PartKind, PartOp,
+};
 use sagax_data::{LayoutId, LayoutRegistry};
+use sagax_jit::StageShape;
 use sagax_jit::compiler::{NativeFilterTerm, NativeTermKind, TaggedDecodeSpec};
 use sagax_plan::BinaryOp;
 use sagax_vm::bytecode::{ExprCode, PipelineCode, PipelineSink, PipelineSource, StageOp};
@@ -406,5 +410,193 @@ pub fn select_native(
     stages.sort_by_key(|s| s.op_index);
     NativePlan {
         entries: stages.into_boxed_slice(),
+    }
+}
+
+/// What the compiler reads of one selected stage, derived from the record's program: owned data
+/// that [`StageInput::shape`] lends to `compile_plan`.
+#[derive(Debug)]
+pub enum StageInput {
+    /// The terms of the multi-part filter class.
+    MultiFilter(Vec<NativeFilterTerm>),
+    /// The wire layout of the tagged decode class.
+    LayoutDecode(TaggedDecodeSpec),
+    /// The parts of a generated filter loop.
+    FilterLoop(FilterShape),
+    /// The key columns of a generated key loop.
+    KeyLoop(KeyShape),
+}
+
+impl StageInput {
+    /// The borrowed shape `JitCompiler::compile_plan` takes.
+    pub fn shape(&self) -> StageShape<'_> {
+        match self {
+            Self::MultiFilter(terms) => StageShape::MultiFilter(terms),
+            Self::LayoutDecode(spec) => StageShape::LayoutDecode(spec),
+            Self::FilterLoop(shape) => StageShape::FilterLoop(shape),
+            Self::KeyLoop(shape) => StageShape::KeyLoop(shape),
+        }
+    }
+}
+
+fn part_kind(ty: &DataType) -> Option<PartKind> {
+    match ty {
+        DataType::Int64 | DataType::Timestamp => Some(PartKind::Int64),
+        DataType::Float64 => Some(PartKind::Float64),
+        DataType::Bool => Some(PartKind::Bool),
+        DataType::String => Some(PartKind::String),
+        DataType::Bytes => Some(PartKind::Bytes),
+        _ => None,
+    }
+}
+
+fn part_op(op: BinaryOp) -> Option<PartOp> {
+    match op {
+        BinaryOp::Eq | BinaryOp::StrictEq => Some(PartOp::Eq),
+        BinaryOp::Ne | BinaryOp::StrictNe => Some(PartOp::Ne),
+        BinaryOp::Lt => Some(PartOp::Lt),
+        BinaryOp::Le => Some(PartOp::Le),
+        BinaryOp::Gt => Some(PartOp::Gt),
+        BinaryOp::Ge => Some(PartOp::Ge),
+        _ => None,
+    }
+}
+
+fn key_kind(ty: &DataType) -> Option<KeyKind> {
+    match ty {
+        DataType::Int64 => Some(KeyKind::Int64),
+        DataType::Timestamp => Some(KeyKind::Timestamp),
+        DataType::Float64 => Some(KeyKind::Float64),
+        DataType::Bool => Some(KeyKind::Bool),
+        DataType::String => Some(KeyKind::String),
+        DataType::Bytes => Some(KeyKind::Bytes),
+        _ => None,
+    }
+}
+
+fn key_kinds(keys: &[ExprCode]) -> Option<Vec<KeyKind>> {
+    keys.iter().map(|k| key_kind(&k.result_type)).collect()
+}
+
+/// The parts of the filter stage `op`, one per predicate in plan order: `col` is the input column
+/// and `param` the parameter slot of the predicate, as the multi-part filter terms read them.
+fn filter_shape(program: &BytecodeProgram, op: u16) -> Option<FilterShape> {
+    let (pipe, predicates) = program.pipelines.iter().find_map(|pipe| {
+        pipe.stages.iter().find_map(|stage| match stage {
+            StageOp::Filter {
+                op_index,
+                predicates,
+            } if *op_index == op => Some((pipe, predicates)),
+            _ => None,
+        })
+    })?;
+    let schema = pipe.source.schema();
+    let parts = predicates
+        .iter()
+        .map(|pred| {
+            let [RegInst::FusedColCmpParam { col, op, param, .. }] = pred.insts.as_slice() else {
+                return None;
+            };
+            Some(FilterPart {
+                col: *col,
+                param: *param,
+                kind: part_kind(schema.get(usize::from(*col))?)?,
+                op: part_op(*op)?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(FilterShape { parts })
+}
+
+/// The key columns of the probe stage `op` and of the build side it probes.
+fn key_shape(program: &BytecodeProgram, op: u16) -> Option<KeyShape> {
+    let (table_id, left_keys) = program.pipelines.iter().find_map(|pipe| {
+        pipe.stages.iter().find_map(|stage| match stage {
+            StageOp::HashJoinProbe {
+                op_index,
+                table_id,
+                left_keys,
+                ..
+            } if *op_index == op => Some((*table_id, left_keys)),
+            _ => None,
+        })
+    })?;
+    let right_keys = program.pipelines.iter().find_map(|pipe| match &pipe.sink {
+        PipelineSink::HashJoinBuild {
+            table_id: t,
+            right_keys,
+        } if *t == table_id => Some(right_keys),
+        _ => None,
+    })?;
+    Some(KeyShape {
+        cols: key_kinds(left_keys)?,
+        build_cols: key_kinds(right_keys)?,
+    })
+}
+
+/// The input of every stage of `plan`, in plan order, derived from `program` and `layouts`.
+/// Fails when a stage's input cannot be derived, which discards the compile and leaves the plan
+/// interpreted.
+pub fn stage_inputs(
+    program: &BytecodeProgram,
+    layouts: &LayoutRegistry,
+    plan: &NativePlan,
+) -> Result<Vec<StageInput>> {
+    let missing = |class: KernelClass| {
+        SagaxError::JitRejected(format!("no input for a {class:?} stage in this plan"))
+    };
+    plan.entries
+        .iter()
+        .map(|stage| {
+            let input = match stage.class {
+            KernelClass::MultiFilter => infer_multi_filter_terms(program)
+                .filter(|(op, _)| *op == stage.op_index)
+                .map(|(_, terms)| StageInput::MultiFilter(terms)),
+            KernelClass::LayoutDecode => {
+                infer_tagged_decode(program, layouts).map(StageInput::LayoutDecode)
+            }
+            KernelClass::FilterLoop => {
+                filter_shape(program, stage.op_index).map(StageInput::FilterLoop)
+            }
+            KernelClass::KeyLoop => key_shape(program, stage.op_index).map(StageInput::KeyLoop),
+            // vertexia: the walk shape of a scan depends on the predicate and output columns
+            // the driver gives its decode program at the first chunk of a run, which the
+            // wiring of the walk class fixes; until then a selected walk stage has no input.
+            // Upgrade path: derive it from the program the driver builds, in one function the
+            // driver and this module both call.
+            KernelClass::LayoutWalk => None,
+            };
+            input.ok_or_else(|| missing(stage.class))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod stage_input_tests {
+    use super::*;
+
+    #[test]
+    fn a_walk_stage_has_no_input_and_names_its_class() {
+        let program = BytecodeProgram {
+            version: sagax_core::BYTECODE_VERSION,
+            param_types: Vec::new(),
+            pipelines: Vec::new(),
+            num_buffers: 0,
+            num_join_tables: 0,
+            num_nest_states: 0,
+            num_set_states: 0,
+            num_rf_states: 0,
+            num_ops: 0,
+            final_schema: Vec::new(),
+        };
+        let plan = NativePlan {
+            entries: Box::new([NativeStage::new(0, KernelClass::LayoutWalk)]),
+        };
+        let err = stage_inputs(&program, &LayoutRegistry::new(), &plan).unwrap_err();
+        assert!(err.to_string().contains("LayoutWalk"), "{err}");
+        let plan = NativePlan {
+            entries: Box::new([NativeStage::new(0, KernelClass::FilterLoop)]),
+        };
+        assert!(stage_inputs(&program, &LayoutRegistry::new(), &plan).is_err());
     }
 }

@@ -8,12 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kovan_queue::array_queue::ArrayQueue;
-use sagax_core::{Ledger, Result, SGAX_FORMAT_VERSION, SagaxError};
+use sagax_core::{Digest32, Ledger, Result, SGAX_FORMAT_VERSION, SagaxError};
 use sagax_jit::loader::os_page_size;
-use sagax_jit::{CompiledKernel, ExecutableMapping, LoadMode, SegmentReservation};
+use sagax_jit::{ExecutableMapping, LoadMode, SegmentReservation};
 
 use crate::config::CacheConfig;
-use crate::record::{DiskCodeLoc, LoadedKernel, MappingRelease, PlanRecord, SegmentMapping};
+use crate::record::{
+    DiskCodeLoc, LoadedKernel, MappingRelease, PlanCode, PlanRecord, SegmentMapping,
+};
 use crate::sgax_file::{
     DirLock, FileOps, RECORD_TRAILER_BYTES, SegmentHeader, SegmentRecord, compute_digest,
     parse_segment_filename, segment_filename,
@@ -36,6 +38,8 @@ struct ActiveSegment {
 struct SealedSegment {
     id: u64,
     path: PathBuf,
+    /// Format version of the segment's header: its records are read as that version.
+    format_version: u32,
     size: u64,
     mappings: Vec<Arc<SegmentMapping>>,
     records: Vec<Arc<PlanRecord>>,
@@ -54,7 +58,7 @@ pub struct RecoveredRecord {
 /// Extracted hot entry saved prior to segment unlink for carry-over into the next segment.
 struct CarryOverItem {
     record: Arc<PlanRecord>,
-    kernel: CompiledKernel,
+    kernel: PlanCode,
 }
 
 /// Disk segment manager owned exclusively by background jobs.
@@ -86,6 +90,7 @@ fn read_segment_records(
     file_ops: &dyn FileOps,
     config: &CacheConfig,
     seg_id: u64,
+    format_version: u32,
     path: &Path,
     len: u64,
     page_size: u64,
@@ -106,8 +111,9 @@ fn read_segment_records(
         let Ok(rec_slice) = file_ops.read_at(path, rec_start, total_rec_len) else {
             break;
         };
-        match SegmentRecord::decode_at(
+        match SegmentRecord::decode_at_version(
             &rec_slice,
+            format_version,
             seg_id,
             rec_start,
             config.integrity_key.as_ref(),
@@ -120,7 +126,7 @@ fn read_segment_records(
                     code_len: n.code_len as usize,
                     code_digest: n.code_digest,
                     code_tag: n.tag.clone(),
-                    kernel_class: n.class,
+                    entries: n.entries.clone().into_boxed_slice(),
                     verified: false,
                 });
                 recovered.push(RecoveredRecord {
@@ -209,6 +215,7 @@ impl SegmentStore {
             sealed.push(SealedSegment {
                 id: seg_id,
                 path,
+                format_version: hdr.format_version,
                 size: len,
                 mappings: Vec::new(),
                 records: Vec::new(),
@@ -259,6 +266,7 @@ impl SegmentStore {
                 &*self.file_ops,
                 &self.config,
                 id,
+                seg.format_version,
                 &seg.path,
                 seg.size,
                 self.page_size,
@@ -364,10 +372,9 @@ impl SegmentStore {
 
         Ok(LoadedKernel::new(
             mapping,
-            0,
             loc.code_len,
             loc.code_tag.clone(),
-            loc.kernel_class,
+            loc.entries.clone(),
         ))
     }
 
@@ -375,7 +382,7 @@ impl SegmentStore {
     /// syncing once per segment touched and returning loaded kernels.
     pub fn write_batch(
         &mut self,
-        batch: &[(Arc<PlanRecord>, CompiledKernel)],
+        batch: &[(Arc<PlanRecord>, PlanCode)],
         ledger: &dyn Ledger,
         live_keys: &dyn Fn(&[u8]) -> bool,
     ) -> Result<Vec<(Arc<PlanRecord>, LoadedKernel)>> {
@@ -398,7 +405,7 @@ impl SegmentStore {
     fn write_single_no_sync(
         &mut self,
         rec: &Arc<PlanRecord>,
-        kernel: &CompiledKernel,
+        kernel: &PlanCode,
         ledger: &dyn Ledger,
         live_keys: &dyn Fn(&[u8]) -> bool,
     ) -> Result<(PathBuf, LoadedKernel)> {
@@ -407,20 +414,7 @@ impl SegmentStore {
         let code_aligned = align_up_u64(kernel.code.len() as u64, self.page_size);
         let code_digest = compute_digest(self.config.integrity_key.as_ref(), &kernel.code);
 
-        let dummy_rec = SegmentRecord {
-            segment_id: 0,
-            record_offset: 0,
-            plan_key: rec.key.clone(),
-            plan_bytes: rec.plan_bytes.to_vec(),
-            bytecode_bytes: bc_bytes.clone(),
-            native: Some(crate::sgax_file::SegmentNativeRef {
-                tag: kernel.tag.clone(),
-                class: kernel.class,
-                code_offset: 0,
-                code_len: kernel.code.len() as u32,
-                code_digest,
-            }),
-        };
+        let dummy_rec = segment_record(rec, bc_bytes.clone(), 0, 0, kernel, 0, code_digest);
         let estimated_rec_len = dummy_rec
             .encode(
                 self.config.integrity_key.as_ref(),
@@ -454,7 +448,7 @@ impl SegmentStore {
     fn write_raw_into_active(
         &mut self,
         rec: &Arc<PlanRecord>,
-        kernel: &CompiledKernel,
+        kernel: &PlanCode,
         ledger: &dyn Ledger,
     ) -> Result<(PathBuf, LoadedKernel)> {
         let mut bc_bytes = Vec::new();
@@ -462,20 +456,7 @@ impl SegmentStore {
         let code_aligned = align_up_u64(kernel.code.len() as u64, self.page_size);
         let code_digest = compute_digest(self.config.integrity_key.as_ref(), &kernel.code);
 
-        let dummy_rec = SegmentRecord {
-            segment_id: 0,
-            record_offset: 0,
-            plan_key: rec.key.clone(),
-            plan_bytes: rec.plan_bytes.to_vec(),
-            bytecode_bytes: bc_bytes.clone(),
-            native: Some(crate::sgax_file::SegmentNativeRef {
-                tag: kernel.tag.clone(),
-                class: kernel.class,
-                code_offset: 0,
-                code_len: kernel.code.len() as u32,
-                code_digest,
-            }),
-        };
+        let dummy_rec = segment_record(rec, bc_bytes.clone(), 0, 0, kernel, 0, code_digest);
         let rec_len = dummy_rec
             .encode(
                 self.config.integrity_key.as_ref(),
@@ -501,20 +482,7 @@ impl SegmentStore {
         let mut padded_code = vec![0u8; code_aligned as usize];
         padded_code[..kernel.code.len()].copy_from_slice(&kernel.code);
 
-        let real_rec = SegmentRecord {
-            segment_id: seg_id,
-            record_offset: rec_offset,
-            plan_key: rec.key.clone(),
-            plan_bytes: rec.plan_bytes.to_vec(),
-            bytecode_bytes: bc_bytes,
-            native: Some(crate::sgax_file::SegmentNativeRef {
-                tag: kernel.tag.clone(),
-                class: kernel.class,
-                code_offset,
-                code_len: kernel.code.len() as u32,
-                code_digest,
-            }),
-        };
+        let real_rec = segment_record(rec, bc_bytes, seg_id, rec_offset, kernel, code_offset, code_digest);
         let rec_bytes = real_rec.encode(
             self.config.integrity_key.as_ref(),
             self.config.plan_encryption_key.as_ref(),
@@ -533,7 +501,7 @@ impl SegmentStore {
             code_len: kernel.code.len(),
             code_digest,
             code_tag: kernel.tag.clone(),
-            kernel_class: kernel.class,
+            entries: kernel.entries.clone(),
             verified: true,
         };
         rec.disk_loc.store_some(loc);
@@ -554,10 +522,9 @@ impl SegmentStore {
             path,
             LoadedKernel::new(
                 mapping,
-                0,
                 kernel.code.len(),
                 kernel.tag.clone(),
-                kernel.class,
+                kernel.entries.clone(),
             ),
         ))
     }
@@ -653,6 +620,7 @@ impl SegmentStore {
             self.sealed.push(SealedSegment {
                 id: old_act.id,
                 path: old_act.path,
+                format_version: SGAX_FORMAT_VERSION,
                 size: self.config.segment_size as u64,
                 mappings: old_act.mappings,
                 records: old_act.records_written,
@@ -747,10 +715,10 @@ impl SegmentStore {
                 if digest == loc.code_digest {
                     carried.push(CarryOverItem {
                         record: rec,
-                        kernel: CompiledKernel {
-                            class: loc.kernel_class,
+                        kernel: PlanCode {
                             tag: loc.code_tag,
                             code,
+                            entries: loc.entries,
                         },
                     });
                     used_carry += est;
@@ -789,6 +757,34 @@ impl SegmentStore {
         }
         self.evicted_segments += 1;
         Ok(carried)
+    }
+}
+
+/// The segment record that stores `rec` with the code of `kernel` written at `code_offset` of
+/// segment `seg_id`, the record itself at `record_offset`.
+fn segment_record(
+    rec: &PlanRecord,
+    bytecode_bytes: Vec<u8>,
+    seg_id: u64,
+    record_offset: u64,
+    kernel: &PlanCode,
+    code_offset: u64,
+    code_digest: Digest32,
+) -> SegmentRecord {
+    SegmentRecord {
+        segment_id: seg_id,
+        record_offset,
+        plan_key: rec.key.clone(),
+        plan_bytes: rec.plan_bytes.to_vec(),
+        bytecode_bytes,
+        native: Some(crate::sgax_file::SegmentNativeRef {
+            tag: kernel.tag.clone(),
+            entries: kernel.entries.to_vec(),
+            code_offset,
+            code_len: kernel.code.len() as u32,
+            code_digest,
+        }),
+        code_dropped: false,
     }
 }
 

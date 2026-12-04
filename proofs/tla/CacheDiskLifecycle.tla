@@ -1,7 +1,7 @@
 ------------------------- MODULE CacheDiskLifecycle -------------------------
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS SegIds, RecIds, InjectBug
+CONSTANTS SegIds, RecIds, InjectBug, UpgradeBug
 
 VARIABLES
     segState,      \* [SegIds -> {"Unused", "Active", "Sealed", "Evicted"}]
@@ -10,9 +10,14 @@ VARIABLES
     synced,        \* [RecIds -> BOOLEAN]
     unlinked,      \* [SegIds -> BOOLEAN]
     readers,       \* [SegIds -> 0..2] live reader mapping refcount
-    recovered      \* SUBSET RecIds resurrected after a simulated crash
+    recovered,     \* SUBSET RecIds resurrected after a simulated crash
+    segVersion,    \* [SegIds -> 1..2] .sgax format a segment was opened under
+    buildVersion,  \* 1..2 format the running build writes (2 after Upgrade)
+    codeKept       \* [RecIds -> BOOLEAN] stored native code is still trusted
 
-vars == <<segState, codeWritten, recWritten, synced, unlinked, readers, recovered>>
+upg == <<segVersion, buildVersion, codeKept>>
+
+vars == <<segState, codeWritten, recWritten, synced, unlinked, readers, recovered, segVersion, buildVersion, codeKept>>
 
 TypeOK ==
     /\ segState \in [SegIds -> {"Unused", "Active", "Sealed", "Evicted"}]
@@ -22,12 +27,26 @@ TypeOK ==
     /\ unlinked \in [SegIds -> BOOLEAN]
     /\ readers \in [SegIds -> 0..2]
     /\ recovered \subseteq RecIds
+    /\ segVersion \in [SegIds -> 1..2]
+    /\ buildVersion \in 1..2
+    /\ codeKept \in [RecIds -> BOOLEAN]
 
 UnmapSafety ==
     \A s \in SegIds : segState[s] = "Evicted" => readers[s] = 0
 
 CrashPrefixSoundness ==
     \A r \in recovered : synced[r] = TRUE
+
+\* After an upgrade a synced record of an older-format segment keeps its bytecode (the segment is read, not deleted).
+UpgradeKeepsBytecode ==
+    \A r \in RecIds :
+        (buildVersion = 2 /\ synced[r] /\ codeWritten[r] # 0 /\ segVersion[codeWritten[r]] = 1)
+            => ~unlinked[codeWritten[r]]
+
+\* Native code written under an older format is never trusted: the record asks for a fresh compile.
+OldCodeNeverKept ==
+    \A r \in RecIds :
+        codeKept[r] => (codeWritten[r] # 0 /\ segVersion[codeWritten[r]] = buildVersion)
 
 Init ==
     /\ segState = [s \in SegIds |-> "Unused"]
@@ -37,54 +56,59 @@ Init ==
     /\ unlinked = [s \in SegIds |-> FALSE]
     /\ readers = [s \in SegIds |-> 0]
     /\ recovered = {}
+    /\ segVersion = [s \in SegIds |-> 1]
+    /\ buildVersion = 1
+    /\ codeKept = [r \in RecIds |-> FALSE]
 
 OpenSegment(s) ==
     /\ segState[s] = "Unused"
     /\ \A other \in SegIds : segState[other] # "Active"
     /\ segState' = [segState EXCEPT ![s] = "Active"]
-    /\ UNCHANGED <<codeWritten, recWritten, synced, unlinked, readers, recovered>>
+    /\ segVersion' = [segVersion EXCEPT ![s] = buildVersion]
+    /\ UNCHANGED <<buildVersion, codeKept, codeWritten, recWritten, synced, unlinked, readers, recovered>>
 
 WriteCode(r, s) ==
     /\ segState[s] = "Active"
     /\ codeWritten[r] = 0
     /\ codeWritten' = [codeWritten EXCEPT ![r] = s]
-    /\ UNCHANGED <<segState, recWritten, synced, unlinked, readers, recovered>>
+    /\ codeKept' = [codeKept EXCEPT ![r] = TRUE]
+    /\ UNCHANGED <<segVersion, buildVersion, segState, recWritten, synced, unlinked, readers, recovered>>
 
 WriteRecord(r) ==
     /\ codeWritten[r] # 0
     /\ segState[codeWritten[r]] = "Active"
     /\ ~recWritten[r]
     /\ recWritten' = [recWritten EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<segState, codeWritten, synced, unlinked, readers, recovered>>
+    /\ UNCHANGED <<upg, segState, codeWritten, synced, unlinked, readers, recovered>>
 
 SyncRecord(r) ==
     /\ recWritten[r]
     /\ ~synced[r]
     /\ synced' = [synced EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<segState, codeWritten, recWritten, unlinked, readers, recovered>>
+    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, unlinked, readers, recovered>>
 
 SealSegment(s) ==
     /\ segState[s] = "Active"
     /\ segState' = [segState EXCEPT ![s] = "Sealed"]
-    /\ UNCHANGED <<codeWritten, recWritten, synced, unlinked, readers, recovered>>
+    /\ UNCHANGED <<upg, codeWritten, recWritten, synced, unlinked, readers, recovered>>
 
 AcquireMapping(s) ==
     /\ segState[s] \in {"Active", "Sealed"}
     /\ ~unlinked[s]
     /\ readers[s] < 2
     /\ readers' = [readers EXCEPT ![s] = @ + 1]
-    /\ UNCHANGED <<segState, codeWritten, recWritten, synced, unlinked, recovered>>
+    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, unlinked, recovered>>
 
 ReleaseMapping(s) ==
     /\ readers[s] > 0
     /\ readers' = [readers EXCEPT ![s] = @ - 1]
-    /\ UNCHANGED <<segState, codeWritten, recWritten, synced, unlinked, recovered>>
+    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, unlinked, recovered>>
 
 UnlinkSegment(s) ==
     /\ segState[s] = "Sealed"
     /\ ~unlinked[s]
     /\ unlinked' = [unlinked EXCEPT ![s] = TRUE]
-    /\ UNCHANGED <<segState, codeWritten, recWritten, synced, readers, recovered>>
+    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, readers, recovered>>
 
 \* Background release job only marks Evicted/unmapped after unlinked AND readers = 0 (unless InjectBug).
 ReclaimSegment(s) ==
@@ -92,20 +116,32 @@ ReclaimSegment(s) ==
     /\ unlinked[s]
     /\ (InjectBug \/ readers[s] = 0)
     /\ segState' = [segState EXCEPT ![s] = "Evicted"]
-    /\ UNCHANGED <<codeWritten, recWritten, synced, unlinked, readers, recovered>>
+    /\ UNCHANGED <<upg, codeWritten, recWritten, synced, unlinked, readers, recovered>>
 
 \* Crash recovery walks backward and accepts only synced intact records (unless InjectBug).
 Recover ==
     /\ IF InjectBug
        THEN recovered' = {r \in RecIds : recWritten[r]}
        ELSE recovered' = {r \in RecIds : synced[r] /\ codeWritten[r] # 0 /\ ~unlinked[codeWritten[r]]}
-    /\ UNCHANGED <<segState, codeWritten, recWritten, synced, unlinked, readers>>
+    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, unlinked, readers>>
+
+\* Restart under a newer build: older-format segments are read, their records keep bytecode and lose code
+\* (UpgradeBug deletes them instead). Happens once, with no reader mapping an older segment.
+Upgrade ==
+    /\ buildVersion = 1
+    /\ buildVersion' = 2
+    /\ codeKept' = [r \in RecIds |-> codeKept[r] /\ codeWritten[r] # 0 /\ segVersion[codeWritten[r]] = 2]
+    /\ unlinked' = IF UpgradeBug
+                   THEN [s \in SegIds |-> unlinked[s] \/ segVersion[s] = 1]
+                   ELSE unlinked
+    /\ UNCHANGED <<segState, codeWritten, recWritten, synced, readers, recovered, segVersion>>
 
 Next ==
     \/ \E s \in SegIds : OpenSegment(s) \/ SealSegment(s) \/ AcquireMapping(s) \/ ReleaseMapping(s) \/ UnlinkSegment(s) \/ ReclaimSegment(s)
     \/ \E r \in RecIds, s \in SegIds : WriteCode(r, s)
     \/ \E r \in RecIds : WriteRecord(r) \/ SyncRecord(r)
     \/ Recover
+    \/ Upgrade
 
 Spec == Init /\ [][Next]_vars
 

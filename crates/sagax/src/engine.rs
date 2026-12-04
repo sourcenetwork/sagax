@@ -836,37 +836,39 @@ pub(crate) fn hooks_for_kernel(engine: &EngineInner, kernel: &LoadedKernel) -> N
         helpers_ptr,
         ..NativeHooks::default()
     };
-    let ptr = kernel.entry_ptr();
-    unsafe {
-        match kernel.class {
-            KernelClass::MultiFilter => {
-                hooks.multi_filter_op = kernel.multi_filter_op;
-                hooks.multi_filter = Some(core::mem::transmute::<
-                    *const u8,
-                    unsafe extern "C" fn(
-                        *const core::ffi::c_void,
-                        *const *const u8,
-                        *const [usize; 2],
-                        usize,
-                        *const u64,
-                        *mut u8,
-                    ) -> i32,
-                >(ptr));
-            }
-            KernelClass::LayoutDecode => {
-                hooks.layout_decode = Some(core::mem::transmute::<
-                    *const u8,
-                    unsafe extern "C" fn(
-                        *const core::ffi::c_void,
+    for entry in kernel.entries.iter() {
+        let ptr = kernel.entry_ptr(entry);
+        unsafe {
+            match entry.class {
+                KernelClass::MultiFilter => {
+                    hooks.multi_filter_op = kernel.multi_filter_op;
+                    hooks.multi_filter = Some(core::mem::transmute::<
                         *const u8,
-                        usize,
-                        *mut i64,
-                        *mut u8,
-                    ) -> i32,
-                >(ptr));
+                        unsafe extern "C" fn(
+                            *const core::ffi::c_void,
+                            *const *const u8,
+                            *const [usize; 2],
+                            usize,
+                            *const u64,
+                            *mut u8,
+                        ) -> i32,
+                    >(ptr));
+                }
+                KernelClass::LayoutDecode => {
+                    hooks.layout_decode = Some(core::mem::transmute::<
+                        *const u8,
+                        unsafe extern "C" fn(
+                            *const core::ffi::c_void,
+                            *const u8,
+                            usize,
+                            *mut i64,
+                            *mut u8,
+                        ) -> i32,
+                    >(ptr));
+                }
+                // These run through the stage table of a compiled plan, not through a hook.
+                KernelClass::LayoutWalk | KernelClass::FilterLoop | KernelClass::KeyLoop => {}
             }
-            // These run through the stage table of a compiled plan, not through a hook.
-            KernelClass::LayoutWalk | KernelClass::FilterLoop | KernelClass::KeyLoop => {}
         }
     }
     hooks

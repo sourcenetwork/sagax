@@ -14,8 +14,7 @@ use kovan_queue::array_queue::ArrayQueue;
 use sagax_core::{Dialect, JobNotifier, Ledger, Result, SimdTier, counter_hz, cycles};
 use sagax_data::LayoutRegistry;
 use sagax_jit::{
-    CompiledKernel, ExecutableMapping, JitCompiler, KernelClass, LoadMode,
-    probe_load_mode_with_reason,
+    ExecutableMapping, JitCompiler, KernelClass, LoadMode, StageShape, probe_load_mode_with_reason,
 };
 use sagax_plan::PlanKey;
 use sagax_vm::BytecodeProgram;
@@ -25,8 +24,11 @@ use crate::dissemination::{
     PlanArtifact, PlanDisseminationCallback, PlanEventKind, artifact_from_record,
     emit_imported_event, emit_record_event,
 };
-use crate::gate::{Gate, infer_multi_filter_terms, infer_tagged_decode, select_native};
-use crate::record::{LoadedKernel, MappingRelease, PlanRecord, RecordPins, SegmentMapping};
+use crate::gate::{Gate, NativeEntry, StageInput, select_native, stage_inputs};
+use crate::record::{
+    LoadedKernel, MappingRelease, PlanCode, PlanRecord, RecordPins, SegmentMapping,
+    entries_match_plan,
+};
 use crate::sgax_file::{FileOps, OsFileOps};
 use crate::store::{RecoveredRecord, SegmentStore};
 
@@ -55,12 +57,12 @@ pub enum CacheJob {
     RecompileStaleTag(Arc<PlanRecord>),
     /// Drop the records whose pinned dialect or layout snapshot is no longer the current one.
     EvictStalePins,
-    /// Persist a compiled kernel into `.sgax` segments and publish `native_slot`.
+    /// Persist a compiled plan into `.sgax` segments and publish `native_slot`.
     PersistAndLoad {
         /// Target plan record.
         record: Arc<PlanRecord>,
-        /// Compiled kernel bytes + tag.
-        kernel: CompiledKernel,
+        /// Compiled blob, its tag and its entry table.
+        kernel: PlanCode,
     },
 }
 
@@ -77,7 +79,8 @@ pub struct CacheMetrics {
     pub compiles: u64,
     /// Native kernels discarded due to relocation/trap check or compiler error.
     pub compile_rejections: u64,
-    /// Requests dropped because the bounded job queue was full.
+    /// Requests dropped because the bounded job queue was full, or because the ledger refused the
+    /// working memory of a compile.
     pub dropped_jobs: u64,
     /// Unrecognized non-`.sgax` files observed in the cache directory.
     pub stray_files: u64,
@@ -93,10 +96,44 @@ pub struct CacheMetrics {
     pub disk_verifications: u64,
     /// Recovered records queued for background recompilation due to `CodeTag` mismatch.
     pub stale_tag_recompiles: u64,
+    /// Recovered or checked records whose stored code was unusable and that were queued for a
+    /// new compile: written by an older format, naming a class this build does not know, or built
+    /// for stages the gate does not select today.
+    pub unusable_code_recompiles: u64,
     /// Average compile latency (ns) per [`sagax_jit::KernelClass`] (indexed by class byte).
     pub avg_compile_ns_by_class: [u64; KernelClass::COUNT],
     /// Diagnostic reason for resolved [`LoadMode`].
     pub load_mode_reason: &'static str,
+}
+
+/// Peak working memory in bytes a compile reserves from the ledger per class, indexed by
+/// [`KernelClass::index`]. Not measured yet: a class is charged nothing until its peak is
+/// measured and recorded here, and [`QueryCache::with_compile_working_bytes`] sets the numbers a
+/// host or a test knows better.
+pub const COMPILE_WORKING_BYTES: [usize; KernelClass::COUNT] = [0; KernelClass::COUNT];
+
+/// Bytes reserved from the ledger for one compile job, released when it drops.
+struct WorkingReservation<'a> {
+    ledger: &'a dyn Ledger,
+    bytes: usize,
+}
+
+impl<'a> WorkingReservation<'a> {
+    /// Reserve `bytes` (nothing for 0); an error when the ledger refuses.
+    fn take(ledger: &'a dyn Ledger, bytes: usize) -> Result<Self> {
+        if bytes > 0 {
+            ledger.try_reserve(bytes)?;
+        }
+        Ok(Self { ledger, bytes })
+    }
+}
+
+impl Drop for WorkingReservation<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.ledger.release(self.bytes);
+        }
+    }
 }
 
 /// Single shared query cache owned by an `Engine`.
@@ -118,6 +155,10 @@ pub struct QueryCache {
     load_mode_reason: &'static str,
     native_tier: SimdTier,
     force_multi_filter: bool,
+    /// Gate entries that replace the tier's table, for a test or a bench that gates by hand.
+    gate_entries: Option<&'static [NativeEntry]>,
+    /// Working memory a compile job reserves from the ledger per class, in bytes.
+    compile_working: [usize; KernelClass::COUNT],
     memory_used: AtomicU64,
     disk_allocated: Arc<AtomicU64>,
     compiles: AtomicU64,
@@ -126,6 +167,7 @@ pub struct QueryCache {
     write_failures: AtomicU64,
     disk_verifications: AtomicU64,
     stale_tag_recompiles: AtomicU64,
+    unusable_code_recompiles: AtomicU64,
     compile_ns_sum: [AtomicU64; KernelClass::COUNT],
     compile_ns_cnt: [AtomicU64; KernelClass::COUNT],
     evicted_segments_snap: AtomicU64,
@@ -208,6 +250,8 @@ impl QueryCache {
             load_mode_reason,
             native_tier: SimdTier::Avx512,
             force_multi_filter: false,
+            gate_entries: None,
+            compile_working: COMPILE_WORKING_BYTES,
             memory_used: AtomicU64::new(0),
             disk_allocated,
             compiles: AtomicU64::new(0),
@@ -216,6 +260,7 @@ impl QueryCache {
             write_failures: AtomicU64::new(0),
             disk_verifications: AtomicU64::new(0),
             stale_tag_recompiles: AtomicU64::new(0),
+            unusable_code_recompiles: AtomicU64::new(0),
             compile_ns_sum: [const { AtomicU64::new(0) }; KernelClass::COUNT],
             compile_ns_cnt: [const { AtomicU64::new(0) }; KernelClass::COUNT],
             evicted_segments_snap: AtomicU64::new(0),
@@ -239,12 +284,34 @@ impl QueryCache {
         self
     }
 
+    /// Select native stages from `entries` instead of the table of the tier, for a test or a bench
+    /// that gates by hand.
+    #[must_use]
+    pub fn with_gate_entries(mut self, entries: &'static [NativeEntry]) -> Self {
+        self.gate_entries = Some(entries);
+        self
+    }
+
+    /// Set the working memory a compile job reserves from the ledger for each class of its plan,
+    /// in bytes, indexed by [`KernelClass::index`]: the peak the compiler is measured to use.
+    #[must_use]
+    pub fn with_compile_working_bytes(mut self, bytes: [usize; KernelClass::COUNT]) -> Self {
+        self.compile_working = bytes;
+        self
+    }
+
     /// Give `rec` its native plan, once, before any job or worker reserves the record's memory:
     /// the one place the gate is read, so every reservation and release of a record counts the
     /// same bytes.
     fn select_native_plan(&self, rec: &PlanRecord) {
         if rec.native_plan().is_none() {
-            let gate = Gate::for_tier(self.native_tier, self.force_multi_filter);
+            let gate = match self.gate_entries {
+                Some(entries) => Gate {
+                    entries,
+                    force_multi_filter: self.force_multi_filter,
+                },
+                None => Gate::for_tier(self.native_tier, self.force_multi_filter),
+            };
             rec.set_native_plan(select_native(
                 &rec.program,
                 &rec.pins().layouts,
@@ -719,6 +786,7 @@ impl QueryCache {
             return;
         }
         let seg_id = r.segment_id;
+        let code_dropped = r.code_dropped;
         let rec = Arc::new(PlanRecord::new(
             r.plan_key,
             r.plan_bytes.into_boxed_slice(),
@@ -743,9 +811,18 @@ impl QueryCache {
 
         self.insert_with_memory_bound(Arc::clone(&rec));
 
-        if let Some(loc) = recov.disk_loc {
+        if code_dropped {
+            // Written by an older format or naming a class this build does not know: the record
+            // keeps its bytecode and earns its code again, newest first.
+            self.drop_unusable_code(&rec, compiler);
+        } else if let Some(loc) = recov.disk_loc {
             let tag_matches = compiler.is_some_and(|c| loc.code_tag.matches(c.tag()));
-            if tag_matches {
+            let plan_matches = rec
+                .native_plan()
+                .is_some_and(|p| entries_match_plan(&loc.entries, p));
+            if tag_matches && !plan_matches {
+                self.drop_unusable_code(&rec, compiler);
+            } else if tag_matches {
                 rec.disk_loc.store_some(loc);
                 rec.disk_unchecked.store(true, Ordering::Release);
                 if self.config.warm_on_open && rec.try_claim_verify() {
@@ -760,6 +837,20 @@ impl QueryCache {
                     self.push_job(CacheJob::RecompileStaleTag(rec));
                 }
             }
+        }
+    }
+
+    /// A record whose stored code cannot run here: it had earned its compile, so it asks for one
+    /// without the estimate test until its code is published. Counts the record, and queues the
+    /// compile unless this build does not compile.
+    fn drop_unusable_code(&self, rec: &Arc<PlanRecord>, compiler: Option<&JitCompiler>) {
+        if compiler.is_none() || self.load_mode == LoadMode::InterpreterOnly {
+            return;
+        }
+        self.unusable_code_recompiles.fetch_add(1, Ordering::Relaxed);
+        rec.earned.store(true, Ordering::Release);
+        if rec.try_claim_compile() {
+            self.push_job(CacheJob::RecompileStaleTag(Arc::clone(rec)));
         }
     }
 
@@ -799,6 +890,17 @@ impl QueryCache {
             if record.try_claim_compile() {
                 self.push_job(CacheJob::RecompileStaleTag(record));
             }
+            return;
+        }
+        // Code compiled under another gate, tier cap or layout never loads: the stored table must
+        // be the plan the gate selects now.
+        self.select_native_plan(&record);
+        if !record
+            .native_plan()
+            .is_some_and(|p| entries_match_plan(&loc.entries, p))
+        {
+            record.clear_disk_loc();
+            self.drop_unusable_code(&record, compiler);
             return;
         }
         if self
@@ -852,44 +954,50 @@ impl QueryCache {
         let Some(comp) = compiler else {
             return;
         };
-        // vertexia: one class per plan, the first of its stages the classes that shipped before
-        // the gate can build; the generated classes join the same code blob when the entry table
-        // is stored. Upgrade path: compile every stage of the plan into one blob.
-        let Some(stage) = record.native_plan().and_then(|p| {
-            p.entries
-                .iter()
-                .find(|s| matches!(s.class, KernelClass::MultiFilter | KernelClass::LayoutDecode))
-        }) else {
+        let Some(plan) = record.native_plan().filter(|p| !p.entries.is_empty()) else {
             return;
         };
         if !record.try_start_compile() {
             return;
         }
+        let Ok(inputs) = stage_inputs(&record.program, &record.pins().layouts, plan) else {
+            self.compile_rejections.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        // The compiler's working memory is charged before it exists and released when this job
+        // ends, whichever way it ends. A refusal is not a verdict on the plan: the claim goes
+        // back, so a later run asks again.
+        let working: usize = plan
+            .entries
+            .iter()
+            .map(|s| self.compile_working[s.class.index()])
+            .sum();
+        let Ok(_working) = WorkingReservation::take(&*self.ledger, working) else {
+            self.dropped_jobs.fetch_add(1, Ordering::Relaxed);
+            record.release_compile_claim();
+            return;
+        };
 
+        let shapes: Vec<StageShape<'_>> = inputs.iter().map(StageInput::shape).collect();
         let t0 = Instant::now();
-        let compiled = match stage.class {
-            KernelClass::MultiFilter => infer_multi_filter_terms(&record.program)
-                .map(|(_, terms)| comp.compile_multi_filter(&terms)),
-            KernelClass::LayoutDecode => {
-                infer_tagged_decode(&record.program, &record.pins().layouts)
-                    .map(|spec| comp.compile_tagged_varint_decode(&spec))
-            }
-            _ => None,
-        };
+        let compiled = comp
+            .compile_plan(plan, &shapes)
+            .ok()
+            .and_then(|c| PlanCode::from_compiled(plan, c));
         let elapsed_ns = t0.elapsed().as_nanos() as u64;
-        let kernel = match compiled {
-            Some(Ok(k)) => {
-                self.compiles.fetch_add(1, Ordering::Relaxed);
-                let c_idx = k.class.index();
-                self.compile_ns_sum[c_idx].fetch_add(elapsed_ns, Ordering::Relaxed);
-                self.compile_ns_cnt[c_idx].fetch_add(1, Ordering::Relaxed);
-                k
-            }
-            Some(Err(_)) | None => {
-                self.compile_rejections.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
+        let Some(kernel) = compiled else {
+            self.compile_rejections.fetch_add(1, Ordering::Relaxed);
+            return;
         };
+        self.compiles.fetch_add(1, Ordering::Relaxed);
+        // vertexia: the plan's compile time is split equally over its entries, so a class's
+        // average is off when its stages differ in size. Upgrade path: time each function inside
+        // the compiler and report it per entry.
+        let share = elapsed_ns / kernel.entries.len().max(1) as u64;
+        for e in kernel.entries.iter() {
+            self.compile_ns_sum[e.class.index()].fetch_add(share, Ordering::Relaxed);
+            self.compile_ns_cnt[e.class.index()].fetch_add(1, Ordering::Relaxed);
+        }
 
         if self.config.dir.is_some() {
             let mut batch = vec![(record, kernel)];
@@ -932,7 +1040,7 @@ impl QueryCache {
                     Arc::clone(&self.release_queue),
                 ));
                 let loaded =
-                    LoadedKernel::new(mapping, 0, kernel.code.len(), kernel.tag, kernel.class);
+                    LoadedKernel::new(mapping, kernel.code.len(), kernel.tag, kernel.entries);
                 record.publish_kernel(loaded);
                 self.emit_dissemination(&record, PlanEventKind::Compiled, elapsed_ns);
             } else {
@@ -941,7 +1049,7 @@ impl QueryCache {
         }
     }
 
-    fn handle_persist_and_load(&self, mut batch: Vec<(Arc<PlanRecord>, CompiledKernel)>) {
+    fn handle_persist_and_load(&self, mut batch: Vec<(Arc<PlanRecord>, PlanCode)>) {
         if batch.is_empty() {
             return;
         }
@@ -998,14 +1106,14 @@ impl QueryCache {
     /// Return current atomic metrics snapshot.
     pub fn metrics(&self) -> CacheMetrics {
         let mut avg = [0u64; KernelClass::COUNT];
-        for i in 0..3 {
-            let cnt = self.compile_ns_cnt[i].load(Ordering::Relaxed);
-            if let Some(a) = self.compile_ns_sum[i]
+        for (slot, (sum, cnt)) in avg
+            .iter_mut()
+            .zip(self.compile_ns_sum.iter().zip(&self.compile_ns_cnt))
+        {
+            *slot = sum
                 .load(Ordering::Relaxed)
-                .checked_div(cnt)
-            {
-                avg[i] = a;
-            }
+                .checked_div(cnt.load(Ordering::Relaxed))
+                .unwrap_or(0);
         }
         CacheMetrics {
             index_len: self.index.len(),
@@ -1021,6 +1129,7 @@ impl QueryCache {
             carried_over_records: self.carried_over_snap.load(Ordering::Relaxed),
             disk_verifications: self.disk_verifications.load(Ordering::Relaxed),
             stale_tag_recompiles: self.stale_tag_recompiles.load(Ordering::Relaxed),
+            unusable_code_recompiles: self.unusable_code_recompiles.load(Ordering::Relaxed),
             avg_compile_ns_by_class: avg,
             load_mode_reason: self.load_mode_reason,
         }
@@ -1057,12 +1166,12 @@ mod tests {
     use sagax_core::{BYTECODE_VERSION, CappedLedger, Digest32, NoopNotifier, StandardDialect};
     use sagax_data::LayoutRegistry;
     use sagax_data::native::{NativePlan, NativeStage};
-    use sagax_jit::{CodeTag, CompiledKernel, KernelClass};
+    use sagax_jit::{CodeTag, KernelClass};
     use sagax_plan::PlanKey;
     use sagax_vm::BytecodeProgram;
 
     use super::*;
-    use crate::record::{DiskCodeLoc, RecordPins};
+    use crate::record::{DiskCodeLoc, PlanCode, RecordPins};
 
     fn record(key: &[u8]) -> Arc<PlanRecord> {
         let program = Arc::new(BytecodeProgram {
@@ -1109,7 +1218,7 @@ mod tests {
             code_len: 0,
             code_digest: Digest32([0; 32]),
             code_tag: CodeTag::current("", "", ""),
-            kernel_class: KernelClass::LayoutDecode,
+            entries: Box::new([]),
             verified: false,
         });
         assert!(rec.try_claim_verify());
@@ -1166,11 +1275,11 @@ mod tests {
         }
     }
 
-    fn kernel() -> CompiledKernel {
-        CompiledKernel {
-            class: KernelClass::LayoutDecode,
+    fn kernel() -> PlanCode {
+        PlanCode {
             tag: CodeTag::current("", "", ""),
             code: Vec::new(),
+            entries: Box::new([]),
         }
     }
 

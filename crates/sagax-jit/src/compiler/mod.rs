@@ -68,6 +68,10 @@ pub enum StageShape<'a> {
     FilterLoop(&'a FilterShape),
     /// The key columns of a [`KernelClass::KeyLoop`] stage.
     KeyLoop(&'a KeyShape),
+    /// The terms of a [`KernelClass::MultiFilter`] stage.
+    MultiFilter(&'a [NativeFilterTerm]),
+    /// The wire layout of a [`KernelClass::LayoutDecode`] stage.
+    LayoutDecode(&'a TaggedDecodeSpec),
 }
 
 /// Scalar column representation supported by [`KernelClass::MultiFilter`].
@@ -253,15 +257,23 @@ impl JitCompiler {
             }
             let mut stages = Vec::with_capacity(shapes.len());
             for (stage, shape) in plan.entries.iter().zip(shapes) {
-                let ctx = match (stage.class, shape) {
+                let code = match (stage.class, shape) {
                     (KernelClass::LayoutWalk, StageShape::LayoutWalk(walk)) => {
-                        layout_walk::build_layout_walk(self, walk)?
+                        self.compile_function(layout_walk::build_layout_walk(self, walk)?, false)?
                     }
                     (KernelClass::FilterLoop, StageShape::FilterLoop(parts)) => {
-                        filter_loop::build_filter_loop(self, parts)?
+                        self.compile_function(filter_loop::build_filter_loop(self, parts)?, false)?
                     }
                     (KernelClass::KeyLoop, StageShape::KeyLoop(keys)) => {
-                        key_loop::build_key_loop(self, keys)?
+                        self.compile_function(key_loop::build_key_loop(self, keys)?, false)?
+                    }
+                    // The two classes that shipped before the generated ones build and check
+                    // their function themselves; their bytes join the blob like any other.
+                    (KernelClass::MultiFilter, StageShape::MultiFilter(terms)) => {
+                        self.compile_multi_filter(terms)?.code
+                    }
+                    (KernelClass::LayoutDecode, StageShape::LayoutDecode(spec)) => {
+                        self.compile_tagged_varint_decode(spec)?.code
                     }
                     _ => {
                         return Err(SagaxError::JitRejected(
@@ -269,9 +281,9 @@ impl JitCompiler {
                         ));
                     }
                 };
-                stages.push((stage.op_index, stage.class, ctx));
+                stages.push((stage.op_index, stage.class, code));
             }
-            self.assemble(stages)
+            self.lay_out(stages)
         }
         #[cfg(not(feature = "jit"))]
         {
@@ -282,16 +294,25 @@ impl JitCompiler {
         }
     }
 
-    /// Compile each function and lay the results end to end at 16-byte boundaries.
+    /// Compile each function of `stages` and lay the results end to end at 16-byte boundaries.
     #[cfg(feature = "jit")]
     fn assemble(
         &self,
         stages: Vec<(u16, KernelClass, cranelift_codegen::Context)>,
     ) -> Result<CompiledPlan> {
+        let mut compiled = Vec::with_capacity(stages.len());
+        for (op_index, class, ctx) in stages {
+            compiled.push((op_index, class, self.compile_function(ctx, false)?));
+        }
+        self.lay_out(compiled)
+    }
+
+    /// Lay the checked machine code of each stage end to end at 16-byte boundaries.
+    #[cfg(feature = "jit")]
+    fn lay_out(&self, stages: Vec<(u16, KernelClass, Vec<u8>)>) -> Result<CompiledPlan> {
         let mut code = Vec::new();
         let mut entries = Vec::with_capacity(stages.len());
-        for (op_index, class, ctx) in stages {
-            let bytes = self.compile_function(ctx, false)?;
+        for (op_index, class, bytes) in stages {
             code.resize(code.len().next_multiple_of(16), 0);
             let offset = u32::try_from(code.len())
                 .map_err(|_| SagaxError::JitRejected("the native code is too large".to_owned()))?;

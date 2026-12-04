@@ -12,8 +12,8 @@ use kovan::AtomOption;
 use kovan_queue::array_queue::ArrayQueue;
 use sagax_core::{Dialect, Digest32, SampleCounts};
 use sagax_data::LayoutRegistry;
-use sagax_data::native::NativePlan;
-use sagax_jit::{CodeTag, KernelClass};
+use sagax_data::native::{InputForm, NativePlan};
+use sagax_jit::{CodeTag, CompiledPlan, KernelClass};
 use sagax_plan::PlanKey;
 use sagax_vm::BytecodeProgram;
 
@@ -119,6 +119,74 @@ impl Drop for SegmentMapping {
     }
 }
 
+/// One stage's entry in a code blob: the operator it runs in place of, its class, the input form
+/// it was selected for and where its function starts. A blob's table is in plan order, so one
+/// compare against the plan [`select_native`](crate::gate::select_native) returns, by
+/// [`entries_match_plan`], says whether the code was built for the plan the gate gives today.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryRef {
+    /// Pipeline operator the entry runs in place of the interpreter stage.
+    pub op_index: u16,
+    /// Class of the entry.
+    pub class: KernelClass,
+    /// Input form the entry was selected for.
+    pub form: InputForm,
+    /// Byte offset of the function inside the blob.
+    pub offset: u32,
+}
+
+/// Whether `entries` were built for exactly the stages of `plan`: the same `(op_index, class,
+/// form)` in the same order. Recovery and the disk check both ask this one function, so code
+/// compiled under another gate, tier cap or layout never loads.
+pub fn entries_match_plan(entries: &[EntryRef], plan: &NativePlan) -> bool {
+    entries.len() == plan.entries.len()
+        && entries
+            .iter()
+            .zip(plan.entries.iter())
+            .all(|(e, s)| e.op_index == s.op_index && e.class == s.class && e.form == s.form)
+}
+
+/// The machine code of one plan with its table, ready to be written to a segment or mapped.
+#[derive(Clone, Debug)]
+pub struct PlanCode {
+    /// Full code tag of the compiler that produced the code.
+    pub tag: CodeTag,
+    /// Reloc-free, trap-free machine code of every entry.
+    pub code: Vec<u8>,
+    /// The entry of each stage, in plan order.
+    pub entries: Box<[EntryRef]>,
+}
+
+impl PlanCode {
+    /// Pair each compiled entry with the input form of the plan stage it was compiled for.
+    /// `None` when `compiled` does not hold exactly one entry per stage of `plan`, in order.
+    pub fn from_compiled(plan: &NativePlan, compiled: CompiledPlan) -> Option<Self> {
+        if compiled.entries.len() != plan.entries.len() {
+            return None;
+        }
+        let entries = plan
+            .entries
+            .iter()
+            .zip(compiled.entries.iter())
+            .map(|(stage, entry)| {
+                (stage.op_index == entry.op_index && stage.class == entry.class).then_some(
+                    EntryRef {
+                        op_index: entry.op_index,
+                        class: entry.class,
+                        form: stage.form,
+                        offset: entry.offset,
+                    },
+                )
+            })
+            .collect::<Option<Box<[EntryRef]>>>()?;
+        Some(Self {
+            tag: compiled.tag,
+            code: compiled.code,
+            entries,
+        })
+    }
+}
+
 /// On-disk location and integrity metadata for compiled native code inside a `.sgax` segment.
 #[derive(Clone, Debug)]
 pub struct DiskCodeLoc {
@@ -132,8 +200,8 @@ pub struct DiskCodeLoc {
     pub code_digest: Digest32,
     /// Native code tag.
     pub code_tag: CodeTag,
-    /// Kernel class.
-    pub kernel_class: KernelClass,
+    /// The entry table of the blob.
+    pub entries: Box<[EntryRef]>,
     /// Whether `code_digest` has been verified in this process.
     pub verified: bool,
 }
@@ -148,14 +216,12 @@ static KERNEL_GENERATION: AtomicU64 = AtomicU64::new(1);
 pub struct LoadedKernel {
     /// Reference-counted segment mapping keeping the underlying pages live.
     pub mapping: Arc<SegmentMapping>,
-    /// Offset in bytes inside `mapping` where this kernel's entrypoint resides.
-    pub entry_offset: usize,
     /// Machine code length.
     pub code_len: usize,
     /// Verified code tag.
     pub tag: CodeTag,
-    /// Kernel class.
-    pub class: KernelClass,
+    /// The entry table of the blob: one entry per stage of the plan, in plan order.
+    pub entries: Box<[EntryRef]>,
     /// Number given when the kernel is published by [`PlanRecord::publish_kernel`]; `0` before.
     pub generation: u64,
     /// For a [`KernelClass::MultiFilter`] kernel, the pipeline operator whose predicates it
@@ -167,26 +233,26 @@ impl LoadedKernel {
     /// A kernel not yet published: [`PlanRecord::publish_kernel`] gives it its generation.
     pub fn new(
         mapping: Arc<SegmentMapping>,
-        entry_offset: usize,
         code_len: usize,
         tag: CodeTag,
-        class: KernelClass,
+        entries: Box<[EntryRef]>,
     ) -> Self {
         Self {
             mapping,
-            entry_offset,
             code_len,
             tag,
-            class,
+            entries,
             generation: 0,
             multi_filter_op: None,
         }
     }
 
-    /// Compute the executable function pointer for this loaded kernel.
+    /// The executable function pointer of `entry`, one of this kernel's [`Self::entries`].
     #[inline]
-    pub fn entry_ptr(&self) -> *const u8 {
-        unsafe { self.mapping.base_ptr().add(self.entry_offset) }
+    pub fn entry_ptr(&self, entry: &EntryRef) -> *const u8 {
+        // SAFETY: an entry's offset lies inside the blob (checked when the table is decoded or
+        // compiled), and the mapping holds the whole blob for as long as `self` lives.
+        unsafe { self.mapping.base_ptr().add(entry.offset as usize) }
     }
 }
 
@@ -370,12 +436,12 @@ impl PlanRecord {
     /// already matched the kernel's tag against the compiler of this process, so a run checks none.
     pub fn publish_kernel(&self, mut kernel: LoadedKernel) {
         kernel.generation = KERNEL_GENERATION.fetch_add(1, Ordering::Relaxed);
-        kernel.multi_filter_op = match kernel.class {
-            KernelClass::MultiFilter => {
-                infer_multi_filter_terms(&self.program).map(|(op_index, _)| op_index)
-            }
-            _ => None,
-        };
+        kernel.multi_filter_op = kernel
+            .entries
+            .iter()
+            .any(|e| e.class == KernelClass::MultiFilter)
+            .then(|| infer_multi_filter_terms(&self.program).map(|(op_index, _)| op_index))
+            .flatten();
         self.native_slot.store_some(kernel);
         self.earned.store(false, Ordering::Release);
         self.disk_unchecked.store(false, Ordering::Release);

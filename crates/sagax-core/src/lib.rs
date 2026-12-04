@@ -34,5 +34,9 @@ pub const BYTECODE_VERSION: u32 = 2;
 /// Code generation epoch encoded into every native code tag.
 pub const CODEGEN_EPOCH: u32 = 7;
 
-/// `.sgax` segment file format version.
-pub const SGAX_FORMAT_VERSION: u32 = 1;
+/// `.sgax` segment file format version a build writes.
+pub const SGAX_FORMAT_VERSION: u32 = 2;
+
+/// Oldest `.sgax` segment format version a build still reads: its records keep their bytecode and
+/// lose their code.
+pub const SGAX_OLDEST_FORMAT_VERSION: u32 = 1;

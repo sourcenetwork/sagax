@@ -390,13 +390,13 @@ impl SortMergeCursor {
         &mut self,
         row: Vec<ScalarValue>,
         out: &mut Vec<Vec<ScalarValue>>,
-        emitted: &mut usize,
+        worked: &mut usize,
     ) {
+        *worked += 1;
         if self.skip > 0 {
             self.skip -= 1;
         } else {
             out.push(row);
-            *emitted += 1;
         }
     }
 
@@ -410,21 +410,22 @@ impl SortMergeCursor {
         self.peak_held_bytes
     }
 
-    /// Emit up to `budget_rows` sorted rows into `out`. Returns `true` when exhausted.
+    /// Pop up to `budget_rows` sorted rows, kept or skipped by the offset, into `out`.
+    /// Returns `true` when exhausted.
     pub fn next_batch(
         &mut self,
         budget_rows: usize,
         out: &mut Vec<Vec<ScalarValue>>,
     ) -> Result<bool> {
-        let mut emitted = 0usize;
-        while emitted < budget_rows {
+        let mut worked = 0usize;
+        while worked < budget_rows {
             if let Some(row) = self.prefix_ready.pop_front() {
-                self.emit(row, out, &mut emitted);
+                self.emit(row, out, &mut worked);
                 continue;
             }
             if let Some(it) = &mut self.in_mem_only {
                 if let Some(kr) = it.next() {
-                    self.emit(kr.row, out, &mut emitted);
+                    self.emit(kr.row, out, &mut worked);
                     continue;
                 }
                 self.in_mem_only = None;
@@ -436,7 +437,7 @@ impl SortMergeCursor {
                 return Ok(true);
             };
             let s_idx = top.stream_idx;
-            self.emit(top.kr.row, out, &mut emitted);
+            self.emit(top.kr.row, out, &mut worked);
             if let Some(next) = self.streams[s_idx].next_row()? {
                 self.heap.push(MergeEntry {
                     kr: next,

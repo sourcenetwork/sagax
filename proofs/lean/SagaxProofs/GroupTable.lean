@@ -73,33 +73,27 @@ theorem mem_pairsOf (rows : List (Nat × Int)) (r : Nat × Int) :
     r ∈ pairsOf rows ↔ r ∈ rows := by
   have key : ∀ (ps : List (Nat × Int)) (rs : List (Nat × Int)),
       r ∈ rs.foldl addPair ps ↔ r ∈ ps ∨ r ∈ rs := by
+    have hadd : ∀ (ps : List (Nat × Int)) (hd : Nat × Int),
+        r ∈ addPair ps hd ↔ r ∈ ps ∨ r = hd := by
+      intro ps hd
+      by_cases hc : ps.contains hd = true
+      · have hm : hd ∈ ps := by simpa using hc
+        rw [show addPair ps hd = ps by unfold addPair; rw [if_pos hc]]
+        constructor
+        · exact Or.inl
+        · rintro (h | h)
+          · exact h
+          · subst h; exact hm
+      · rw [show addPair ps hd = hd :: ps by unfold addPair; rw [if_neg hc]]
+        rw [List.mem_cons]
+        exact or_comm
     intro ps rs
     induction rs generalizing ps with
     | nil => simp
     | cons hd tl ih =>
       simp only [List.foldl_cons, List.mem_cons]
-      rw [ih]
-      by_cases hc : ps.contains hd
-      · have hm : hd ∈ ps := by simpa using hc
-        simp only [addPair, hc, ↓reduceIte]
-        constructor
-        · rintro (h | h)
-          · exact Or.inl h
-          · exact Or.inr (Or.inr h)
-        · rintro (h | h | h)
-          · exact Or.inl h
-          · subst h; exact Or.inl hm
-          · exact Or.inr h
-      · simp only [addPair, hc, Bool.false_eq_true, ↓reduceIte, List.mem_cons]
-        constructor
-        · rintro (h | h | h)
-          · exact Or.inr (Or.inl h)
-          · exact Or.inl h
-          · exact Or.inr (Or.inr h)
-        · rintro (h | h | h)
-          · exact Or.inr (Or.inl h)
-          · exact Or.inl h
-          · exact Or.inr (Or.inr h)
+      rw [ih, hadd]
+      exact or_assoc
   have := key [] rows
   simpa [pairsOf] using this
 
@@ -228,9 +222,9 @@ theorem partition_merge_by_arrival_eq (l : List Nat) (h : l.Pairwise (· < ·)) 
     have iht := ih h.2
     by_cases hp : p a = true
     · simp only [List.filter_cons, hp, if_true, Bool.not_true, Bool.false_eq_true, if_false]
-      rw [merge_left a _ _ (fun y hy => h.1 y (List.mem_of_mem_filter hy)), iht]
+      rw [merge_left a _ _ (fun y hy => h.1 y ((List.mem_filter.mp hy).1)), iht]
     · have hf : p a = false := by simpa using hp
       simp only [List.filter_cons, hf, Bool.false_eq_true, if_false, Bool.not_false, if_true]
-      rw [merge_right a _ _ (fun x hx => h.1 x (List.mem_of_mem_filter hx)), iht]
+      rw [merge_right a _ _ (fun x hx => h.1 x ((List.mem_filter.mp hx).1)), iht]
 
 end SagaxProofs.GroupTable

@@ -98,27 +98,40 @@ pub(crate) fn finish_run(
     let rec = record.get();
     rec.record_run(rows.max(1), sample, engine.cache.epoch());
 
+    // The cheap exits come first: the estimate test of `Averages` does a wide division.
+    if !rec.in_index.load(Ordering::Acquire) || rec.native_slot.load().is_some() {
+        return;
+    }
     let earned = rec.earned.load(Ordering::Relaxed);
     let disk_unchecked =
         rec.disk_unchecked.load(Ordering::Relaxed) && !rec.verify_requested.load(Ordering::Relaxed);
-    let hot = wide
+    let hot = !(earned || disk_unchecked)
+        && wide
         && match engine.compile_policy {
             CompilePolicy::FirstRun => rec.has_native_plan(),
             CompilePolicy::Averages => engine.cache.earns_compile(rec),
         };
-    if !(earned || disk_unchecked || hot)
-        || !rec.in_index.load(Ordering::Acquire)
-        || rec.native_slot.load().is_some()
-    {
+    if !(earned || disk_unchecked || hot) {
         return;
     }
-    if rec.disk_loc.load().is_some() {
+    let queued = if rec.disk_loc.load().is_some() {
         let _ = engine.cache.request_verify_disk(record.arc());
+        false
     } else if engine.cache.load_mode() != LoadMode::InterpreterOnly
         && !rec.compile_requested.load(Ordering::Acquire)
         && rec.has_native_plan()
     {
-        engine.cache.request_compile(Arc::clone(record.arc()));
+        engine.cache.request_compile(Arc::clone(record.arc()))
+    } else {
+        false
+    };
+    // The estimate test may have claimed the first compile of a class: one that was not queued
+    // gives it back.
+    if hot
+        && !queued
+        && let Some(plan) = rec.native_plan()
+    {
+        engine.cache.release_seeding(plan);
     }
 }
 
@@ -188,7 +201,14 @@ impl QueryRun<'_> {
         let generation = guard.as_ref().map_or(0, |k| k.generation);
         if generation != self.generation {
             match guard.as_ref() {
-                Some(k) => load_kernel(self.engine, &mut self.driver, k)?,
+                Some(k) => {
+                    // A refusal of the ledger leaves the run interpreted, and the generation is
+                    // kept below so it does not retry at every resume.
+                    if load_kernel(self.engine, &mut self.driver, k).is_err() {
+                        self.driver.unload_native();
+                        self.engine.cache.note_native_refusal();
+                    }
+                }
                 None => self.driver.unload_native(),
             }
             self.generation = generation;

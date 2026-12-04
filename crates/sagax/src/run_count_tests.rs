@@ -40,6 +40,16 @@ fn setup_with(
     policy: crate::CompilePolicy,
     measured: &[crate::KernelClass],
 ) -> (Engine, Vec<u8>, Vec<u8>) {
+    setup_ledger(interpreter_only, policy, measured, None)
+}
+
+/// As [`setup_with`], over `ledger` when there is one.
+pub(crate) fn setup_ledger(
+    interpreter_only: bool,
+    policy: crate::CompilePolicy,
+    measured: &[crate::KernelClass],
+    ledger: Option<Arc<dyn crate::Ledger>>,
+) -> (Engine, Vec<u8>, Vec<u8>) {
     let (age_schema, age_layout) = field(1, 1, "age");
     let (score_schema, score_layout) = field(2, 2, "score");
     let mut catalog = MemoryCatalog::new(1);
@@ -55,7 +65,11 @@ fn setup_with(
     };
     let mut layouts = LayoutRegistry::new();
     layouts.register(layout.clone());
-    let engine = Engine::builder()
+    let mut builder = Engine::builder();
+    if let Some(ledger) = ledger {
+        builder = builder.ledger(ledger);
+    }
+    let engine = builder
         .catalog(Arc::new(catalog))
         .dialect(Arc::new(StandardDialect::new()))
         .layouts(Arc::new(layouts))
@@ -103,7 +117,7 @@ fn setup_with(
     (engine, bytes, raw)
 }
 
-fn entry(raw: &[u8]) -> RowEntry<'_> {
+pub(crate) fn entry(raw: &[u8]) -> RowEntry<'_> {
     RowEntry {
         key: &[],
         value: raw,
@@ -114,7 +128,11 @@ fn entry(raw: &[u8]) -> RowEntry<'_> {
 }
 
 /// The plan, prepared and indexed, so runs borrow the shared record.
-fn indexed<'e>(engine: &'e Engine, ws: &mut Workspace, bytes: &[u8]) -> crate::PreparedPlan<'e> {
+pub(crate) fn indexed<'e>(
+    engine: &'e Engine,
+    ws: &mut Workspace,
+    bytes: &[u8],
+) -> crate::PreparedPlan<'e> {
     let _ = engine.prepare(ws, bytes).unwrap();
     while engine.run_job() {}
     engine.prepare(ws, bytes).unwrap()
@@ -314,6 +332,28 @@ fn first_run_asks_at_the_end_of_the_first_run_and_not_before() {
     }
     drop(run);
     assert!(prep.record.compile_requested.load(Ordering::Acquire));
+}
+
+#[test]
+fn a_single_document_call_that_holds_native_code_is_not_counted_as_an_interpreted_call() {
+    let walk = [crate::KernelClass::LayoutWalk];
+    let (engine, bytes, raw) = setup_with(false, crate::CompilePolicy::FirstRun, &walk);
+    let mut ws = engine.workspace();
+    let prep = indexed(&engine, &mut ws, &bytes);
+    let params = [ParamValue::Int64(2)];
+    prep.eval_single_doc(&mut ws, &params, &entry(&raw))
+        .unwrap();
+    while engine.run_job() {}
+    assert!(prep.has_native_code());
+    let before = prep.record.counts.kernel_calls.load(Ordering::Relaxed);
+    let sampled = prep.record.counts.sampled_calls.load(Ordering::Relaxed);
+    for _ in 0..20 {
+        prep.eval_single_doc(&mut ws, &params, &entry(&raw))
+            .unwrap();
+    }
+    let counts = &prep.record.counts;
+    assert_eq!(counts.kernel_calls.load(Ordering::Relaxed), before);
+    assert_eq!(counts.sampled_calls.load(Ordering::Relaxed), sampled);
 }
 
 #[test]

@@ -811,11 +811,19 @@ pub(crate) fn begin_run<'p>(
         engine.soft_spill_budget,
         scratch,
     )?;
-    if let Some(plan) = record.get().native_plan() {
-        driver.set_native_plan(&engine.ledger, &plan.entries)?;
-    }
-    if let Some(kernel) = guard.as_ref() {
-        load_kernel(engine, &mut driver, kernel)?;
+    // A refusal of the ledger leaves the run interpreted: it is counted, not an error, and the
+    // generation read above is the one the run keeps, so it does not retry at every resume.
+    let planned = match record.get().native_plan() {
+        Some(plan) => driver.set_native_plan(&engine.ledger, &plan.entries),
+        None => Ok(()),
+    };
+    let loaded = match (planned, guard.as_ref()) {
+        (Ok(()), Some(kernel)) => load_kernel(engine, &mut driver, kernel),
+        (planned, _) => planned,
+    };
+    if loaded.is_err() {
+        driver.unload_native();
+        engine.cache.note_native_refusal();
     }
     drop(guard);
 
@@ -889,23 +897,37 @@ pub(crate) fn load_kernel(
 }
 
 /// Fill `table` for one single-document call: the rows of the record's plan, and the entries of
-/// its code when `kernel` is loaded. The table keeps nothing from an earlier call.
+/// its code when `kernel` is loaded. The table keeps nothing from an earlier call, and a table
+/// still holding the rows and entries of this kernel (one generation, one number per publish) is
+/// left as it is. A refusal of the ledger leaves the call interpreted and is counted.
 pub(crate) fn fill_single_stages(
     engine: &EngineInner,
     table: &mut StageTable,
     plan: Option<&NativePlan>,
     kernel: Option<&LoadedKernel>,
-) -> Result<()> {
-    table.set_plan(&engine.ledger, plan.map_or(&[], |p| &p.entries))?;
-    match kernel {
-        Some(k) => table.load(
-            &engine.ledger,
-            engine.helpers.native_ctx(),
-            stage_entries(k),
-        ),
-        None => {
+) {
+    let generation = kernel.map_or(0, |k| k.generation);
+    if generation != 0 && table.filled_for() == generation {
+        return;
+    }
+    let filled = table
+        .set_plan(&engine.ledger, plan.map_or(&[], |p| &p.entries))
+        .and_then(|()| match kernel {
+            Some(k) => table.load(
+                &engine.ledger,
+                engine.helpers.native_ctx(),
+                stage_entries(k),
+            ),
+            None => {
+                table.unload();
+                Ok(())
+            }
+        });
+    match filled {
+        Ok(()) => table.mark_filled(generation),
+        Err(_) => {
             table.unload();
-            Ok(())
+            engine.cache.note_native_refusal();
         }
     }
 }

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use sagax_cache::PlanRecord;
-use sagax_core::{ParamValue, Result, ScalarValue};
+use sagax_core::{ParamValue, Result, SampleCounts, ScalarValue};
 use sagax_data::{DataChunk, FallbackDecoder, RowEntry, RowPage};
 use sagax_vm::gate::finish as sample_finish;
 use sagax_vm::{ResumeInput, RowSink, SinkStatus, Step, eval_single_row_filter_with};
@@ -24,16 +24,32 @@ pub(crate) fn eval_single_doc<'a>(
     let record = run_record(engine, record, settled);
     let rec = record.get();
 
-    let (fast_res, call_start) = {
+    let (fast_res, call_start, interpreted) = {
         let scratch = workspace.scratch.get_or_insert_with(Box::default);
-        // A single-document request is one kernel call, timed when the sampler says so.
-        let call_start = scratch.sampler().start();
+        // The code is read under a guard held for this call only, as a resume holds it. A plan
+        // with no native entry has none, so it reads no slot and fills no stage table that is
+        // already clear.
+        let has_entry = rec.has_native_plan();
+        let kernel = if has_entry {
+            rec.native_slot.load()
+        } else {
+            None
+        };
+        // A call that runs no native entry is one interpreted kernel call, timed when the
+        // sampler says so; a native one is not counted, as in a resume.
+        let interpreted = kernel.is_none();
+        let call_start = if interpreted {
+            scratch.sampler().start()
+        } else {
+            None
+        };
         let pins = rec.pins();
         let fallback: Option<&dyn FallbackDecoder> = engine.fallback.as_deref();
-        // The code is read under a guard held for this call only, as a resume holds it.
-        let kernel = rec.native_slot.load();
         let mut fill = |table: &mut sagax_vm::state::StageTable| {
-            fill_single_stages(engine, table, rec.native_plan(), kernel.as_deref())
+            if has_entry || !table.is_clear() {
+                fill_single_stages(engine, table, rec.native_plan(), kernel.as_deref());
+            }
+            Ok(())
         };
         let res = eval_single_row_filter_with(
             &rec.program,
@@ -47,7 +63,7 @@ pub(crate) fn eval_single_doc<'a>(
             scratch,
             &mut fill,
         )?;
-        (res, call_start)
+        (res, call_start, interpreted)
     };
 
     if let Some(matched) = fast_res {
@@ -56,7 +72,11 @@ pub(crate) fn eval_single_doc<'a>(
             engine,
             &record,
             1,
-            sample_finish(call_start),
+            if interpreted {
+                sample_finish(call_start)
+            } else {
+                SampleCounts::default()
+            },
             one_row_is_wide(rec.native_plan()),
         );
         return Ok(matched);

@@ -34,6 +34,8 @@ mod dissemination;
 pub mod engine;
 #[cfg(test)]
 mod epoch_tests;
+#[cfg(test)]
+mod refused_stage_tests;
 mod run;
 #[cfg(test)]
 mod run_count_tests;

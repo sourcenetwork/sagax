@@ -641,6 +641,14 @@ impl BytecodeProgram {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         decode::decode_program(bytes)
     }
+
+    /// The key under which the generated decode of pipeline `pipe_idx` is selected, loaded and
+    /// looked up: a decode has no operator of its own, so each pipeline gets a key past every
+    /// operator index (`num_ops + pipe_idx`), which no stage entry uses and no other pipeline
+    /// shares. `None` when the key does not fit, and that pipeline decodes in the interpreter.
+    pub fn decode_key(&self, pipe_idx: usize) -> Option<u16> {
+        u16::try_from(usize::from(self.num_ops).checked_add(pipe_idx)?).ok()
+    }
 }
 
 #[cfg(test)]

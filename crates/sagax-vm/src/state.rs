@@ -104,6 +104,9 @@ impl Drop for Charge {
     }
 }
 
+/// Bytes the ledger is charged for each stage row of a run's table.
+pub const STAGE_ROW_BYTES: usize = core::mem::size_of::<StageRow>();
+
 /// One stage of the run's plan: where it runs, the chunk size it needs and its entry point once
 /// code is loaded.
 #[derive(Clone, Copy, Debug)]
@@ -112,6 +115,7 @@ struct StageRow {
     class: KernelClass,
     form: InputForm,
     min_rows: u32,
+    width: u16,
     func: Option<StageFn>,
 }
 
@@ -131,6 +135,9 @@ pub struct StageTable {
     /// An interpreted stage call met a chunk of at least the rows its entry needs.
     wide: bool,
     charge: Option<Charge>,
+    /// Generation of the kernel the rows and entries were filled from by a single-document call;
+    /// 0 once anything else has changed the table.
+    filled_for: u64,
 }
 
 impl core::fmt::Debug for StageTable {
@@ -149,6 +156,7 @@ impl core::fmt::Debug for StageTable {
 impl StageTable {
     /// Forget the previous run: rows, flag and context. The buffer and its charge stay.
     pub(crate) fn reset(&mut self, hooks: NativeHooks) {
+        self.filled_for = 0;
         self.ctx = hooks.ctx;
         self.rows.clear();
         self.wide = false;
@@ -156,6 +164,7 @@ impl StageTable {
 
     /// Replace the context, keeping the rows.
     pub(crate) fn set_hooks(&mut self, hooks: NativeHooks) {
+        self.filled_for = 0;
         self.ctx = hooks.ctx;
     }
 
@@ -164,7 +173,7 @@ impl StageTable {
         if self.rows.capacity() >= total {
             return Ok(());
         }
-        let want = total.saturating_mul(core::mem::size_of::<StageRow>());
+        let want = total.saturating_mul(STAGE_ROW_BYTES);
         match &mut self.charge {
             Some(c) if Arc::ptr_eq(&c.ledger, ledger) => {
                 if want > c.bytes {
@@ -189,6 +198,7 @@ impl StageTable {
     /// Fill the rows from the stages of the record's plan, with no code loaded: a run reads the
     /// chunk size each stage needs from here whether or not its code exists yet.
     pub fn set_plan(&mut self, ledger: &Arc<dyn Ledger>, stages: &[NativeStage]) -> Result<()> {
+        self.filled_for = 0;
         self.rows.clear();
         self.wide = false;
         self.reserve_rows(ledger, stages.len())?;
@@ -197,6 +207,7 @@ impl StageTable {
             class: s.class,
             form: s.form,
             min_rows: s.min_rows,
+            width: s.width,
             func: None,
         }));
         Ok(())
@@ -210,6 +221,7 @@ impl StageTable {
         I: ExactSizeIterator<Item = StageEntry>,
     {
         self.unload();
+        self.filled_for = 0;
         self.ctx = Some(ctx);
         for e in entries {
             if let Some(r) = self
@@ -229,6 +241,7 @@ impl StageTable {
                 class: e.class,
                 form: e.form,
                 min_rows: 1,
+                width: 0,
                 func: None,
             });
             if let Some(r) = self.rows.last_mut() {
@@ -240,10 +253,29 @@ impl StageTable {
 
     /// Drop every entry point and the context: the run is interpreted again. The rows stay.
     pub fn unload(&mut self) {
+        self.filled_for = 0;
         self.ctx = None;
         for r in &mut self.rows {
             r.func = None;
         }
+    }
+
+    /// Whether the table holds no rows and no code: a call of a plan with no entry needs no fill.
+    #[inline]
+    pub fn is_clear(&self) -> bool {
+        self.rows.is_empty() && self.ctx.is_none()
+    }
+
+    /// The generation the table was last marked as filled from, 0 if it changed since.
+    #[inline]
+    pub fn filled_for(&self) -> u64 {
+        self.filled_for
+    }
+
+    /// Record that the table now holds the rows and entries of kernel `generation`.
+    #[inline]
+    pub fn mark_filled(&mut self, generation: u64) {
+        self.filled_for = generation;
     }
 
     /// The context native stages are called with, once code is loaded.
@@ -260,22 +292,55 @@ impl StageTable {
             .and_then(|r| r.func)
     }
 
-    /// The entry of `class` at `op_index` when code is loaded and `rows` is at least the chunk
-    /// size its stage needs: the one compare a stage call makes. `None` runs the interpreter.
+    /// The entry of `class` at `op_index` for `form` when code is loaded and `rows` is at least
+    /// the chunk size its stage needs: the one compare a stage call makes. `None` runs the
+    /// interpreter.
     #[inline]
-    pub fn callable(&self, op_index: u16, class: KernelClass, rows: usize) -> Option<StageFn> {
+    pub fn callable(
+        &self,
+        op_index: u16,
+        class: KernelClass,
+        form: InputForm,
+        rows: usize,
+    ) -> Option<StageFn> {
+        self.rows
+            .iter()
+            .find(|r| r.op_index == op_index && r.class == class && r.form == form)
+            .and_then(|r| r.func.filter(|_| rows >= r.min_rows as usize))
+    }
+
+    /// [`Self::callable`] for the class that has one entry per operator whatever its input form
+    /// (the old multi-part filter, whose form is the scan's below the decode).
+    #[inline]
+    pub fn callable_any_form(
+        &self,
+        op_index: u16,
+        class: KernelClass,
+        rows: usize,
+    ) -> Option<StageFn> {
         self.rows
             .iter()
             .find(|r| r.op_index == op_index && r.class == class)
             .and_then(|r| r.func.filter(|_| rows >= r.min_rows as usize))
     }
 
-    /// The generated walk of the decode at `op_index`, ready to run a chunk of `rows` rows: loaded,
-    /// at least as wide as the stage needs, and with the context it is called with.
+    /// The generated walk of the decode at `op_index` for `form`, ready to run a chunk of `rows`
+    /// rows: loaded, at least as wide as the stage needs, generated for `width` slots (the slots
+    /// of the running scan, or the code would write past its tables), and with the context it is
+    /// called with.
     #[inline]
-    pub fn walk(&self, op_index: u16, rows: usize) -> Option<NativeWalk<'_>> {
+    pub fn walk(
+        &self,
+        op_index: u16,
+        form: InputForm,
+        width: usize,
+        rows: usize,
+    ) -> Option<NativeWalk<'_>> {
+        if !self.width_is(op_index, KernelClass::LayoutWalk, form, width) {
+            return None;
+        }
         match (
-            self.callable(op_index, KernelClass::LayoutWalk, rows)?,
+            self.callable(op_index, KernelClass::LayoutWalk, form, rows)?,
             self.ctx.as_ref(),
         ) {
             (StageFn::Stage(entry), Some(ctx)) => Some(NativeWalk { ctx, entry }),
@@ -283,13 +348,31 @@ impl StageTable {
         }
     }
 
-    /// The entry of `class` anywhere in the plan, for the class that has one per plan.
+    /// The tagged row decode of the decode at `op_index` for `form`, when it was generated for
+    /// `width` fields: the fields of the running scan.
     #[inline]
-    pub fn any_of(&self, class: KernelClass) -> Option<StageFn> {
+    pub fn tagged_decode(
+        &self,
+        op_index: u16,
+        form: InputForm,
+        width: usize,
+    ) -> Option<TaggedDecodeFn> {
+        if !self.width_is(op_index, KernelClass::LayoutDecode, form, width) {
+            return None;
+        }
+        match self.find(op_index, KernelClass::LayoutDecode, form)? {
+            StageFn::TaggedDecode(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// Whether the row of `class` at `op_index` for `form` was selected for `width` columns.
+    #[inline]
+    fn width_is(&self, op_index: u16, class: KernelClass, form: InputForm, width: usize) -> bool {
         self.rows
             .iter()
-            .find(|r| r.class == class)
-            .and_then(|r| r.func)
+            .find(|r| r.op_index == op_index && r.class == class && r.form == form)
+            .is_some_and(|r| usize::from(r.width) == width)
     }
 
     /// Note an interpreted stage call of `class` at `op_index` over `rows` rows: a chunk at least
@@ -594,7 +677,8 @@ mod stage_table_tests {
         let mut t = StageTable::default();
         t.set_plan(&ledger, &plan(64)).unwrap();
         assert!(
-            t.callable(2, KernelClass::FilterLoop, 1000).is_none(),
+            t.callable(2, KernelClass::FilterLoop, InputForm::LentBatch, 1000)
+                .is_none(),
             "no code yet"
         );
         t.load(
@@ -604,17 +688,23 @@ mod stage_table_tests {
         )
         .unwrap();
         assert!(
-            t.callable(2, KernelClass::FilterLoop, 63).is_none(),
+            t.callable(2, KernelClass::FilterLoop, InputForm::LentBatch, 63)
+                .is_none(),
             "below min_rows"
         );
-        assert!(t.callable(2, KernelClass::FilterLoop, 64).is_some());
         assert!(
-            t.callable(3, KernelClass::FilterLoop, 64).is_none(),
+            t.callable(2, KernelClass::FilterLoop, InputForm::LentBatch, 64)
+                .is_some()
+        );
+        assert!(
+            t.callable(3, KernelClass::FilterLoop, InputForm::LentBatch, 64)
+                .is_none(),
             "other operator"
         );
         t.unload();
         assert!(
-            t.callable(2, KernelClass::FilterLoop, 64).is_none(),
+            t.callable(2, KernelClass::FilterLoop, InputForm::LentBatch, 64)
+                .is_none(),
             "unloaded"
         );
         assert!(t.ctx().is_none());
@@ -646,6 +736,59 @@ mod stage_table_tests {
             t.find(5, KernelClass::LayoutWalk, InputForm::LentBatch)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_walk_is_found_only_for_its_form_and_the_width_it_was_selected_for() {
+        let ledger: Arc<dyn Ledger> = Arc::new(UnlimitedLedger::new());
+        let mut t = StageTable::default();
+        let page = InputForm::RowPage(sagax_data::native::FramingKind::Tagged);
+        let plan = [NativeStage {
+            form: page,
+            width: 3,
+            ..NativeStage::new(5, KernelClass::LayoutWalk)
+        }];
+        t.set_plan(&ledger, &plan).unwrap();
+        let mut walk = entry(5, KernelClass::LayoutWalk);
+        walk.form = page;
+        t.load(&ledger, ctx(), [walk].into_iter()).unwrap();
+        assert!(t.walk(5, page, 3, 1).is_some());
+        assert!(t.walk(5, page, 2, 1).is_none(), "another slot count");
+        assert!(t.walk(5, page, 4, 1).is_none(), "another slot count");
+        assert!(
+            t.walk(5, InputForm::LentBatch, 3, 1).is_none(),
+            "another form"
+        );
+        assert!(t.walk(6, page, 3, 1).is_none(), "another key");
+        assert!(
+            t.callable(5, KernelClass::LayoutWalk, InputForm::LentBatch, 1)
+                .is_none(),
+            "another form"
+        );
+    }
+
+    #[test]
+    fn a_table_remembers_the_kernel_it_was_filled_from_until_anything_changes_it() {
+        let ledger: Arc<dyn Ledger> = Arc::new(UnlimitedLedger::new());
+        let mut t = StageTable::default();
+        assert!(t.is_clear());
+        t.set_plan(&ledger, &plan(1)).unwrap();
+        assert!(!t.is_clear());
+        t.mark_filled(7);
+        assert_eq!(t.filled_for(), 7);
+        t.load(
+            &ledger,
+            ctx(),
+            [entry(2, KernelClass::FilterLoop)].into_iter(),
+        )
+        .unwrap();
+        assert_eq!(t.filled_for(), 0, "a load forgets the mark");
+        t.mark_filled(7);
+        t.unload();
+        assert_eq!(t.filled_for(), 0);
+        t.mark_filled(7);
+        t.set_plan(&ledger, &plan(1)).unwrap();
+        assert_eq!(t.filled_for(), 0);
     }
 
     #[test]
@@ -686,7 +829,10 @@ mod stage_table_tests {
             )
             .is_err()
         );
-        assert!(t.callable(2, KernelClass::FilterLoop, 1000).is_none());
+        assert!(
+            t.callable(2, KernelClass::FilterLoop, InputForm::LentBatch, 1000)
+                .is_none()
+        );
     }
 
     #[test]

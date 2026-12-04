@@ -17,10 +17,10 @@
 
 use sagax_core::{Digest32, FieldId, Result, SagaxError};
 use sagax_data::layout::{DecodeProgram, LayoutSpec, NativeWalk, SlotTable, Stage};
-use sagax_data::native::WalkShape;
+use sagax_data::native::{FramingKind, InputForm, WalkShape};
 use sagax_data::{
-    ColumnVector, DataChunk, DecodeScratch, DecodeTarget, FallbackDecoder, LayoutDecoder, LayoutId,
-    LayoutRegistry, RowEntry,
+    ColumnVector, DataChunk, DecodeScratch, DecodeTarget, FallbackDecoder, LayoutDecoder,
+    LayoutEncoding, LayoutId, LayoutRegistry, RowEntry,
 };
 
 use crate::bytecode::PipelineSource;
@@ -154,6 +154,11 @@ impl PipeProgram {
     /// Whether the scan decodes its stages as two programs, which a generated walk cannot carry.
     pub(super) fn is_split(&self) -> bool {
         self.split
+    }
+
+    /// Slots of the program of an unsplit scan: what a generated walk is checked against.
+    pub(super) fn main_slots(&self) -> usize {
+        self.main.slot_count()
     }
 
     /// Whether the program decodes any field.
@@ -292,6 +297,27 @@ pub fn walk_shape_of(
         _ => return None,
     }
     (!program.split).then(|| program.main.walk_shape())
+}
+
+/// The input form of a pipeline that starts at `source`: row pages of the layout's framing when
+/// the host feeds rows of a declared layout, lent columns otherwise. The gate's selection and the
+/// driver's lookup both read it.
+pub fn input_form(source: &PipelineSource, layouts: &LayoutRegistry) -> InputForm {
+    let id = match source {
+        PipelineSource::Scan { collection, .. } | PipelineSource::KeyLookup { collection, .. } => {
+            LayoutId::CollectionValue(*collection)
+        }
+        PipelineSource::IndexScan { index, .. } => LayoutId::IndexKey(*index),
+        _ => return InputForm::LentBatch,
+    };
+    layouts.get(id).map_or(InputForm::LentBatch, |spec| {
+        InputForm::RowPage(match spec.encoding {
+            LayoutEncoding::DefraDfv1(_) => FramingKind::Dfv1,
+            LayoutEncoding::TaggedPartList(_) => FramingKind::Tagged,
+            LayoutEncoding::FixedTuple => FramingKind::Fixed,
+            LayoutEncoding::KeyTuple => FramingKind::Key,
+        })
+    })
 }
 
 fn slot_range() -> SagaxError {

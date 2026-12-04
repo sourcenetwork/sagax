@@ -7,13 +7,13 @@ use sagax_data::{DataChunk, FallbackDecoder, LayoutId, RowEntry, RowPage};
 
 use super::cursor::{HeldChunk, HeldSource, InputCursor, InputId};
 use super::pools::Slot;
-use super::row_program::PipeProgram;
+use super::row_program::{PipeProgram, input_form};
 use super::sinks::{chunk_to_rows, fill_chunk_from_rows, fill_meta_cols};
 use super::stages::emit_shape;
 use super::{DriverCore, KeysRequest, PipeStageWait, ResumeInput, RowSink, Step};
 use crate::bytecode::{BytecodeProgram, PipelineSource, StageOp};
 use crate::interpreter::eval_filter_stage_with_scratch;
-use crate::state::{StageFn, TaggedDecodeFn};
+use crate::state::TaggedDecodeFn;
 use sagax_data::native::KernelClass;
 
 /// Size a pooled source chunk for `rows` rows of `schema`, every row selected.
@@ -612,11 +612,11 @@ impl DriverCore<'_> {
             prog.pipelines[pipe_idx].stages.first(),
             Some(StageOp::Filter { .. })
         );
-        // A decode has no operator of its own: its entry carries the first stage's (0 with none).
-        let decode_op = prog.pipelines[pipe_idx]
-            .stages
-            .first()
-            .map_or(0, StageOp::op_index);
+        // A decode has no operator of its own: its entry carries the key of its pipeline, which
+        // matches no stage, so a decode never runs on another pipeline (`u16::MAX` when the key
+        // does not fit: no entry).
+        let decode_op = prog.decode_key(pipe_idx).unwrap_or(u16::MAX);
+        let form = input_form(source, &self.layouts);
         for class in [KernelClass::LayoutWalk, KernelClass::LayoutDecode] {
             self.scratch
                 .state
@@ -675,7 +675,7 @@ impl DriverCore<'_> {
                         let native = s
                             .state
                             .native
-                            .walk(decode_op, entries.len())
+                            .walk(decode_op, form, program.main_slots(), entries.len())
                             .filter(|_| !program.is_split());
                         s.state.stats.native_calls += u64::from(native.is_some());
                         program.first_stage(
@@ -716,7 +716,7 @@ impl DriverCore<'_> {
                         let native = s
                             .state
                             .native
-                            .walk(decode_op, entries.len())
+                            .walk(decode_op, form, program.main_slots(), entries.len())
                             .filter(|_| !program.is_split());
                         let chunk = s.pools.chunk(pipe_idx, Slot::Source);
                         if program.has_second_stage() && !chunk.selection.is_empty() {
@@ -746,10 +746,11 @@ impl DriverCore<'_> {
 
                 // Native tagged-i64 LayoutDecode fast path when available. FixedTuple rows carry a presence
                 // bitmap the native kernels do not read, so they stay on the interpreter decoder.
-                let tagged = match self.scratch.state.native.any_of(KernelClass::LayoutDecode) {
-                    Some(StageFn::TaggedDecode(f)) => Some(f),
-                    _ => None,
-                };
+                let tagged =
+                    self.scratch
+                        .state
+                        .native
+                        .tagged_decode(decode_op, form, projection.len());
                 let can_native = tagged.is_some()
                     && matches!(spec.encoding, LayoutEncoding::TaggedPartList(_))
                     && !projection.is_empty()
@@ -778,10 +779,13 @@ impl DriverCore<'_> {
                     self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
                 {
                     let s = &mut *self.scratch;
-                    let native = s.state.native.walk(decode_op, entries.len());
-                    s.state.stats.native_calls += u64::from(native.is_some());
                     let program = Self::row_program(&mut s.row_programs, pipe_idx)?;
                     program.ensure_identity(spec, digest, projection)?;
+                    let native =
+                        s.state
+                            .native
+                            .walk(decode_op, form, program.main_slots(), entries.len());
+                    s.state.stats.native_calls += u64::from(native.is_some());
                     program.first_stage(
                         entries,
                         s.pools.chunk(pipe_idx, Slot::Source),
@@ -824,10 +828,13 @@ impl DriverCore<'_> {
                 let fb_before = self.scratch.decode_scratch.fallback_rows();
                 {
                     let s = &mut *self.scratch;
-                    let native = s.state.native.walk(decode_op, entries.len());
-                    s.state.stats.native_calls += u64::from(native.is_some());
                     let program = Self::row_program(&mut s.row_programs, pipe_idx)?;
                     program.ensure_identity(spec, digest, key_fields)?;
+                    let native =
+                        s.state
+                            .native
+                            .walk(decode_op, form, program.main_slots(), entries.len());
+                    s.state.stats.native_calls += u64::from(native.is_some());
                     program.first_stage(
                         entries,
                         s.pools.chunk(pipe_idx, Slot::Source),

@@ -6,6 +6,7 @@ use sagax_data::{FallbackDecoder, LayoutId, LayoutRegistry, RowEntry};
 use sagax_simd::SimdTable;
 
 use super::DriverScratch;
+use super::row_program::input_form;
 use crate::bytecode::{BytecodeProgram, PipelineSink, PipelineSource, RegInst, StageOp};
 use crate::interpreter::eval_filter_stage_with_scratch;
 use crate::state::{ExecutionKnobs, StageTable};
@@ -151,7 +152,8 @@ pub fn eval_single_row_filter_with(
     // the program of a run, which decodes the output columns as its second stage, so the program
     // is built in that form while the walk runs and in the predicate-only form otherwise.
     fill(&mut scratch.state.native)?;
-    let decode_op = pipe.stages.first().map_or(0, StageOp::op_index);
+    let decode_op = program.decode_key(0).unwrap_or(u16::MAX);
+    let form = input_form(&pipe.source, layouts);
     let leading_filter = matches!(pipe.stages.first(), Some(StageOp::Filter { .. }));
     let out_has_fields = out_cols.iter().any(|&c| usize::from(c) < projection.len());
     let walk = leading_filter
@@ -159,7 +161,7 @@ pub fn eval_single_row_filter_with(
         && scratch
             .state
             .native
-            .callable(decode_op, KernelClass::LayoutWalk, 1)
+            .callable(decode_op, KernelClass::LayoutWalk, form, 1)
             .is_some();
     let prog_out: &[u16] = if walk { out_cols } else { &[] };
 
@@ -207,7 +209,7 @@ pub fn eval_single_row_filter_with(
         let native = scratch
             .state
             .native
-            .walk(decode_op, 1)
+            .walk(decode_op, form, scratch.single_program.main_slots(), 1)
             .filter(|_| walk && !scratch.single_program.is_split());
         scratch.state.stats.native_calls += u64::from(native.is_some());
         scratch.single_program.first_stage(

@@ -32,7 +32,7 @@ pub use types::{
 pub const BYTECODE_VERSION: u32 = 2;
 
 /// Code generation epoch encoded into every native code tag.
-pub const CODEGEN_EPOCH: u32 = 8;
+pub const CODEGEN_EPOCH: u32 = 9;
 
 /// `.sgax` segment file format version a build writes.
 pub const SGAX_FORMAT_VERSION: u32 = 2;

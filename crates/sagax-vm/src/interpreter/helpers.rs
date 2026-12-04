@@ -149,7 +149,7 @@ pub(super) fn try_eval_native_multi_filter(
     scratch: &mut FilterScratch,
 ) -> bool {
     let Some(StageFn::MultiFilter(f)) =
-        native.callable(op_index, KernelClass::MultiFilter, chunk.row_count)
+        native.callable_any_form(op_index, KernelClass::MultiFilter, chunk.row_count)
     else {
         return false;
     };

@@ -112,6 +112,9 @@ pub struct NativeStage {
     pub form: InputForm,
     /// Rows a chunk needs for the entry to run: a smaller chunk runs the interpreter.
     pub min_rows: u32,
+    /// Columns the code was generated to write (0 for a class that does not decode): the run
+    /// calls a decode only when its own scan has this many.
+    pub width: u16,
 }
 
 impl NativeStage {
@@ -123,6 +126,7 @@ impl NativeStage {
             class,
             form: InputForm::LentBatch,
             min_rows: 1,
+            width: 0,
         }
     }
 }

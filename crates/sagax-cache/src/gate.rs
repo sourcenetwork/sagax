@@ -23,7 +23,7 @@ use sagax_jit::StageShape;
 use sagax_jit::compiler::{NativeFilterTerm, NativeTermKind, TaggedDecodeSpec};
 use sagax_plan::BinaryOp;
 use sagax_vm::bytecode::{ExprCode, PipelineCode, PipelineSink, PipelineSource, StageOp};
-use sagax_vm::{BytecodeProgram, RegInst, walk_shape_of};
+use sagax_vm::{BytecodeProgram, RegInst, input_form, walk_shape_of};
 
 /// One row of a gate table: a class on one input form, on or off, with the chunk size it needs and
 /// the measurement that says so.
@@ -135,30 +135,15 @@ impl Gate<'_> {
     }
 }
 
-/// The input form of a pipeline that starts at `source`: row pages of the layout's framing when
-/// the host feeds rows of a declared layout, lent columns otherwise.
-fn input_form(source: &PipelineSource, layouts: &LayoutRegistry) -> InputForm {
-    let id = match source {
-        PipelineSource::Scan { collection, .. } | PipelineSource::KeyLookup { collection, .. } => {
-            LayoutId::CollectionValue(*collection)
-        }
-        PipelineSource::IndexScan { index, .. } => LayoutId::IndexKey(*index),
-        _ => return InputForm::LentBatch,
-    };
-    layouts.get(id).map_or(InputForm::LentBatch, |spec| {
-        InputForm::RowPage(match spec.encoding {
-            LayoutEncoding::DefraDfv1(_) => FramingKind::Dfv1,
-            LayoutEncoding::TaggedPartList(_) => FramingKind::Tagged,
-            LayoutEncoding::FixedTuple => FramingKind::Fixed,
-            LayoutEncoding::KeyTuple => FramingKind::Key,
-        })
-    })
-}
-
-/// The operator a decode entry carries: a decode has none of its own, so it is the first stage of
-/// its pipeline, which the decoded chunk feeds (0 for a pipeline with no stage).
-fn decode_op(pipe: &PipelineCode) -> u16 {
-    pipe.stages.first().map_or(0, StageOp::op_index)
+/// The pipeline whose generated decode is keyed `key`: the inverse of
+/// [`BytecodeProgram::decode_key`], so the compile's input is read from the pipeline the selection
+/// chose it for.
+fn decode_pipeline(program: &BytecodeProgram, key: u16) -> Option<&PipelineCode> {
+    let idx = usize::from(key).checked_sub(usize::from(program.num_ops))?;
+    program
+        .pipelines
+        .get(idx)
+        .filter(|_| program.decode_key(idx) == Some(key))
 }
 
 /// The walk shape of the decode `pipe` starts, from the same program the driver builds: `None`
@@ -243,56 +228,55 @@ pub fn infer_multi_filter_terms(program: &BytecodeProgram) -> Option<(u16, Vec<N
 /// The first scan of the program that decodes a `TaggedPartList` collection into all-`Int64`
 /// columns whose fields are fixed little-endian words: its pipeline and the layout the
 /// tagged decode class is compiled for.
-fn first_tagged_decode<'p>(
-    program: &'p BytecodeProgram,
+fn first_tagged_decode(
+    program: &BytecodeProgram,
     layouts: &LayoutRegistry,
-) -> Option<(&'p PipelineCode, TaggedDecodeSpec)> {
-    for pipe in &program.pipelines {
-        let PipelineSource::Scan {
-            collection,
-            projection,
-            schema,
-            ..
-        } = &pipe.source
-        else {
-            continue;
-        };
-        let Some(lspec) = layouts.get(LayoutId::CollectionValue(*collection)) else {
-            continue;
-        };
-        let LayoutEncoding::TaggedPartList(hdr) = &lspec.encoding else {
-            continue;
-        };
-        if projection.is_empty()
-            || !schema
-                .get(..projection.len())
-                .is_some_and(|s| s.iter().all(|t| *t == DataType::Int64))
-        {
-            continue;
-        }
-        let tags: Option<Vec<u32>> = projection
-            .iter()
-            .map(|fid| {
-                lspec
-                    .fields
-                    .iter()
-                    .find(|f| f.field_id == *fid && f.encoding == FieldEncoding::FixedI64Le)
-                    .map(|f| f.wire_tag)
-            })
-            .collect();
-        if let Some(expected_tags) = tags {
-            return Some((
-                pipe,
-                TaggedDecodeSpec {
-                    magic: hdr.magic.clone(),
-                    has_priority: hdr.has_priority,
-                    has_name: hdr.has_name,
-                    expected_tags,
-                },
-            ));
-        }
+) -> Option<(usize, TaggedDecodeSpec)> {
+    program
+        .pipelines
+        .iter()
+        .enumerate()
+        .find_map(|(i, pipe)| Some((i, tagged_decode_of(pipe, layouts)?)))
+}
+
+/// The tagged decode class's layout for the scan `pipe` starts, when it fits.
+fn tagged_decode_of(pipe: &PipelineCode, layouts: &LayoutRegistry) -> Option<TaggedDecodeSpec> {
+    let PipelineSource::Scan {
+        collection,
+        projection,
+        schema,
+        ..
+    } = &pipe.source
+    else {
+        return None;
+    };
+    let lspec = layouts.get(LayoutId::CollectionValue(*collection))?;
+    let LayoutEncoding::TaggedPartList(hdr) = &lspec.encoding else {
+        return None;
+    };
+    if projection.is_empty()
+        || !schema
+            .get(..projection.len())
+            .is_some_and(|s| s.iter().all(|t| *t == DataType::Int64))
+    {
+        return None;
     }
-    None
+    let expected_tags: Option<Vec<u32>> = projection
+        .iter()
+        .map(|fid| {
+            lspec
+                .fields
+                .iter()
+                .find(|f| f.field_id == *fid && f.encoding == FieldEncoding::FixedI64Le)
+                .map(|f| f.wire_tag)
+        })
+        .collect();
+    Some(TaggedDecodeSpec {
+        magic: hdr.magic.clone(),
+        has_priority: hdr.has_priority,
+        has_name: hdr.has_name,
+        expected_tags: expected_tags?,
+    })
 }
 
 /// The layout the tagged row decode class is compiled for, when the program has a scan it fits.
@@ -362,6 +346,7 @@ fn native_stage(op_index: u16, class: KernelClass, form: InputForm, min_rows: u3
         class,
         form,
         min_rows,
+        width: 0,
     }
 }
 
@@ -378,19 +363,19 @@ pub fn select_native(
     gate: &Gate<'_>,
 ) -> NativePlan {
     let mut stages: Vec<NativeStage> = Vec::new();
-    for pipe in &program.pipelines {
+    for (pipe_idx, pipe) in program.pipelines.iter().enumerate() {
         let form = input_form(&pipe.source, layouts);
         if matches!(form, InputForm::RowPage(_))
             && !pipe.stages.is_empty()
-            && pipe_walk_shape(pipe, layouts).is_some()
+            && let Some(key) = program.decode_key(pipe_idx)
+            && let Some(shape) = pipe_walk_shape(pipe, layouts)
+            && let Ok(width) = u16::try_from(shape.slots.len())
             && let Some(e) = gate.entry(KernelClass::LayoutWalk, form)
         {
-            stages.push(native_stage(
-                decode_op(pipe),
-                KernelClass::LayoutWalk,
-                form,
-                e.min_rows,
-            ));
+            stages.push(NativeStage {
+                width,
+                ..native_stage(key, KernelClass::LayoutWalk, form, e.min_rows)
+            });
         }
         if let Some(e) = gate.entry(KernelClass::FilterLoop, form) {
             let schema = pipe.source.schema();
@@ -439,14 +424,19 @@ pub fn select_native(
         }
     }
     if !stages.iter().any(|s| s.class == KernelClass::MultiFilter)
-        && let Some((pipe, _)) = first_tagged_decode(program, layouts)
+        && let Some((pipe_idx, spec)) = first_tagged_decode(program, layouts)
+        && let Some(key) = program.decode_key(pipe_idx)
+        && let Ok(width) = u16::try_from(spec.expected_tags.len())
     {
-        stages.push(native_stage(
-            decode_op(pipe),
-            KernelClass::LayoutDecode,
-            InputForm::RowPage(FramingKind::Tagged),
-            1,
-        ));
+        stages.push(NativeStage {
+            width,
+            ..native_stage(
+                key,
+                KernelClass::LayoutDecode,
+                InputForm::RowPage(FramingKind::Tagged),
+                1,
+            )
+        });
     }
 
     stages.sort_by_key(|s| s.op_index);
@@ -597,17 +587,15 @@ pub fn stage_inputs(
                 KernelClass::MultiFilter => infer_multi_filter_terms(program)
                     .filter(|(op, _)| *op == stage.op_index)
                     .map(|(_, terms)| StageInput::MultiFilter(terms)),
-                KernelClass::LayoutDecode => {
-                    infer_tagged_decode(program, layouts).map(StageInput::LayoutDecode)
-                }
+                KernelClass::LayoutDecode => decode_pipeline(program, stage.op_index)
+                    .and_then(|p| tagged_decode_of(p, layouts))
+                    .map(StageInput::LayoutDecode),
                 KernelClass::FilterLoop => {
                     filter_shape(program, stage.op_index).map(StageInput::FilterLoop)
                 }
                 KernelClass::KeyLoop => key_shape(program, stage.op_index).map(StageInput::KeyLoop),
-                KernelClass::LayoutWalk => program
-                    .pipelines
-                    .iter()
-                    .find(|p| decode_op(p) == stage.op_index && !p.stages.is_empty())
+                KernelClass::LayoutWalk => decode_pipeline(program, stage.op_index)
+                    .filter(|p| !p.stages.is_empty())
                     .and_then(|p| pipe_walk_shape(p, layouts))
                     .map(StageInput::LayoutWalk),
             };

@@ -7,7 +7,6 @@ use std::alloc::System;
 use std::sync::Arc;
 
 use sagax_core::{Ledger, UnlimitedLedger};
-use sagax_data::StringView;
 use sagax_data::kept::RunMemory;
 
 struct CountingAlloc;

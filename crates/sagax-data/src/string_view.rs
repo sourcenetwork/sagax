@@ -148,20 +148,6 @@ impl ChunkArena {
         self.blocks.iter().any(|b| b.used != 0)
     }
 
-    /// A view of `bytes`: stored inline when `<= 12` bytes, else copied into this arena.
-    #[inline]
-    pub fn view(&mut self, bytes: &[u8]) -> StringView {
-        if bytes.len() <= 12 {
-            // SAFETY: bytes <= 12 are copied inline and do not retain the input pointer.
-            unsafe { StringView::from_borrowed(bytes) }
-        } else {
-            let capped = &bytes[..bytes.len().min(u32::MAX as usize)];
-            let stable_slice = self.alloc_bytes(capped);
-            // SAFETY: arena blocks never reallocate once allocated and live until `reset`/`drop`.
-            unsafe { StringView::from_borrowed(stable_slice) }
-        }
-    }
-
     /// Total heap capacity currently owned by this arena in bytes.
     pub fn capacity_bytes(&self) -> usize {
         self.blocks.iter().map(|b| b.buf.len_bytes()).sum()
@@ -209,17 +195,14 @@ mod span_tests {
 }
 
 impl sagax_core::vector::ByteArena for ChunkArena {
-    /// A zeroed block of `max(block_size, at_least)` bytes, charged to the ledger. Its length is
-    /// its capacity, so no later `alloc_bytes` places a value inside the region a vector function
-    /// is filling.
+    /// A block of at least `max(block_size, at_least)` bytes from the pool, charged to the ledger.
+    /// It is marked fully used, so no later `view` places a value inside the region a vector
+    /// function is filling.
     fn next_block(&mut self, at_least: usize) -> Result<(*mut u8, usize)> {
-        let cap = self.block_size.max(at_least);
-        if let Some(ledger) = &self.ledger {
-            self.grants
-                .push(MemoryGrant::try_new(Arc::clone(ledger), cap)?);
-        }
-        self.blocks.push(vec![0u8; cap]);
-        let block = self.blocks.last_mut().unwrap_or_else(|| unreachable!());
-        Ok((block.as_mut_ptr(), cap))
+        let mut buf = self.pool.take_page(self.block_size.max(at_least))?;
+        let cap = buf.len_bytes();
+        let ptr = buf.region_mut(0, cap)?.as_mut_ptr();
+        self.blocks.push(Block { buf, used: cap });
+        Ok((ptr, cap))
     }
 }

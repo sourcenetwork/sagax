@@ -1,17 +1,11 @@
-//! Pipeline sink initialization, boundary finalization, and Grace-hash outer/spilled draining.
+//! Pipeline sink initialization and boundary finalization.
 
-use std::sync::Arc;
-
-use sagax_core::{NullOrder, ParamValue, Result, SagaxError, ScalarValue, SortDir};
-use sagax_plan::JoinKind;
+use sagax_core::{NullOrder, ParamValue, Result, SagaxError, SortDir};
 
 use super::agg_sink::{GroupSink, roomy_ledger};
 use super::pools::Slot;
-use super::sinks::eval_hash_join_over_table;
-use super::{BlockingSinkState, DriverCore, PipeStageWait, RowSink, SpilledPartition, Step};
-use crate::blocking::{
-    BoundedTopK, DistinctState, ExternalHashGroupBy, ExternalSort, HashJoinTable, NestJoinState,
-};
+use super::{BlockingSinkState, DriverCore, PipeStageWait, RowSink, Step};
+use crate::blocking::{BoundedTopK, DistinctState, ExternalHashGroupBy, ExternalSort, NestJoinState};
 use crate::bytecode::{BytecodeProgram, PipelineSink, PipelineSource, StageOp};
 
 impl DriverCore<'_> {
@@ -25,10 +19,7 @@ impl DriverCore<'_> {
         self.pending_chunks.clear();
         self.limit_seen = 0;
         self.limit_emitted = 0;
-        self.spilled_join_part = 0;
-        self.scratch.spilled_join_open = None;
-        self.spilled_join_nulls_done = false;
-        self.right_outer_drained = false;
+        self.scratch.join.reset_end();
         self.scratch.pack_active = false;
         self.scratch.pack_input_views = false;
         self.scratch.scan_range_built = false;
@@ -135,17 +126,7 @@ impl DriverCore<'_> {
                     self.soft_spill_budget,
                 )))
             }
-            PipelineSink::HashJoinBuild { .. } => {
-                let width = prog.pipelines[self.scratch.state.pipeline_idx]
-                    .output_schema
-                    .len();
-                Some(BlockingSinkState::HashBuild(HashJoinTable::new_with_spill(
-                    self.ledger.clone(),
-                    self.spill.clone(),
-                    self.soft_spill_budget,
-                    width,
-                )))
-            }
+            sink @ PipelineSink::HashJoinBuild { .. } => Some(self.new_join_table(prog, &sink)?),
             PipelineSink::NestJoinChild {
                 child_sort,
                 child_limit_param,
@@ -196,8 +177,8 @@ impl DriverCore<'_> {
         // 1. Flush any sparse packed batch buffered before a blocking sink.
         self.flush_packed_blocking_chunk(prog)?;
 
-        // 2. Drain any spilled Grace-hash join partitions or Right/Full unmatched right rows.
-        if let Some(step) = self.drain_pending_hash_join_eof(prog, budget_left, sink)? {
+        // 2. Finish the join probes of the pipeline: spilled passes and unmatched build rows.
+        if let Some(step) = self.finish_joins(prog, budget_left, sink)? {
             return Ok(Some(step));
         }
 
@@ -237,11 +218,15 @@ impl DriverCore<'_> {
                 PipelineSink::HashJoinBuild { table_id, .. },
                 Some(BlockingSinkState::HashBuild(mut tbl)),
             ) => {
-                tbl.seal()?;
-                self.scratch.state.record_spill(tbl.spill_bytes());
-                self.scratch
-                    .state
-                    .record_peak_memory(tbl.peak_held_bytes() as u64);
+                // A table that spilled ends its build with `finish_build`, in one call; one that
+                // did not seals in steps the budget bounds, and the next call comes back here.
+                if tbl.is_spilled() {
+                    tbl.finish_build(&mut self.scratch.mem, &*self.spill)?;
+                } else if !tbl.seal(&mut self.scratch.mem, budget_left)? {
+                    self.scratch.active_sink = Some(BlockingSinkState::HashBuild(tbl));
+                    self.scratch.wait = PipeStageWait::FinishingPipeline;
+                    return Ok(Some(Step::Yield));
+                }
                 self.join_tables[table_id as usize] = Some(tbl);
             }
             (
@@ -302,217 +287,6 @@ impl DriverCore<'_> {
         }
         self.advance_pipeline();
         Ok(None)
-    }
-
-    fn drain_pending_hash_join_eof(
-        &mut self,
-        prog: &BytecodeProgram,
-        budget_left: &mut usize,
-        sink: &mut dyn RowSink,
-    ) -> Result<Option<Step>> {
-        if self.join_tables.is_empty() {
-            return Ok(None);
-        }
-        let pipe_idx = self.scratch.state.pipeline_idx;
-        let pipe = &prog.pipelines[pipe_idx];
-        if !pipe
-            .stages
-            .iter()
-            .any(|s| matches!(s, StageOp::HashJoinProbe { .. }))
-        {
-            return Ok(None);
-        }
-        let mut found = None;
-        for (stage_idx, stage) in pipe.stages.iter().enumerate() {
-            if let StageOp::HashJoinProbe {
-                op_index,
-                table_id,
-                on_filter,
-                right_schema,
-                kind,
-                ..
-            } = stage
-            {
-                // The pooled input schema of the probe: the probe's left side.
-                let left_schema = Arc::clone(&self.scratch.stage_schema[pipe_idx][stage_idx]);
-                found = Some((
-                    stage_idx,
-                    *op_index,
-                    *table_id,
-                    on_filter.clone(),
-                    right_schema.clone(),
-                    *kind,
-                    left_schema,
-                ));
-                break;
-            }
-        }
-        let Some((stage_idx, op_index, table_id, on_filter, right_schema, kind, left_schema)) =
-            found
-        else {
-            return Ok(None);
-        };
-        let left_width = left_schema.len();
-
-        let is_spilled = self.join_tables[table_id as usize]
-            .as_ref()
-            .is_some_and(HashJoinTable::is_spilled);
-        if is_spilled {
-            let cap = self.scratch.state.knobs.chunk_cap.max(1);
-            loop {
-                let Some(open) = self.scratch.spilled_join_open.as_mut() else {
-                    if self.spilled_join_part >= 16 {
-                        break;
-                    }
-                    if *budget_left == 0 {
-                        self.scratch.wait = PipeStageWait::FinishingPipeline;
-                        return Ok(Some(Step::Yield));
-                    }
-                    let p = self.spilled_join_part;
-                    self.spilled_join_part += 1;
-                    let tbl = self.join_tables[table_id as usize]
-                        .as_mut()
-                        .ok_or_else(|| {
-                            SagaxError::Execution("missing HashJoin build table".to_owned())
-                        })?;
-                    self.scratch.spilled_join_open =
-                        tbl.take_spilled_partition(p)?
-                            .map(|(table, probe)| SpilledPartition {
-                                table,
-                                probe,
-                                probed: 0,
-                            });
-                    continue;
-                };
-                if *budget_left == 0 {
-                    self.scratch.wait = PipeStageWait::FinishingPipeline;
-                    return Ok(Some(Step::Yield));
-                }
-                // One chunk of probe rows read back and charged once.
-                let n = cap.min(open.probe.len() - open.probed);
-                let mut join_arena = self.scratch.mem.lend_arena()?;
-                let joined = eval_hash_join_over_table(
-                    &mut open.table,
-                    &open.probe[open.probed..open.probed + n],
-                    on_filter.as_ref(),
-                    kind,
-                    &left_schema,
-                    &right_schema,
-                    self.scratch.param_cache.args(self.params),
-                    &*self.dialect,
-                    &self.scratch.simd,
-                    &mut self.scratch.param_tables,
-                    &mut self.scratch.join,
-                    &mut join_arena,
-                    &mut self.scratch.join_on_chunk,
-                );
-                self.scratch.mem.reclaim_arena(join_arena)?;
-                let (hits, misses) = joined?;
-                let mut out_rows = core::mem::take(&mut self.scratch.join.out_rows);
-                open.probed += n;
-                *budget_left = budget_left.saturating_sub(n);
-                let unmatched = if open.probed >= open.probe.len() {
-                    let done = self.scratch.spilled_join_open.take();
-                    match done {
-                        Some(d) if matches!(kind, JoinKind::Right | JoinKind::Full) => {
-                            d.table.unmatched_right_rows(left_width)
-                        }
-                        _ => Vec::new(),
-                    }
-                } else {
-                    Vec::new()
-                };
-                self.scratch.state.record_probe(op_index, hits, misses);
-                self.scratch.state.record_op(op_index, n, out_rows.len());
-                self.scratch.state.record_op(op_index, 0, unmatched.len());
-                let stopped = if out_rows.is_empty() {
-                    None
-                } else {
-                    self.continue_stages_from(prog, stage_idx + 1, &out_rows, sink)?
-                };
-                out_rows.clear();
-                self.scratch.join.out_rows = out_rows;
-                if let Some(step) = stopped {
-                    if !unmatched.is_empty() {
-                        self.pending_chunks
-                            .push_back((unmatched.into_iter(), stage_idx + 1));
-                    }
-                    return Ok(Some(step));
-                }
-                if let Some(step) =
-                    self.drain_rows_chunked(prog, stage_idx + 1, unmatched, budget_left, sink)?
-                {
-                    return Ok(Some(step));
-                }
-            }
-            if !self.spilled_join_nulls_done {
-                self.spilled_join_nulls_done = true;
-                let (null_probe, null_right, spill_b) = {
-                    let tbl = self.join_tables[table_id as usize]
-                        .as_mut()
-                        .ok_or_else(|| {
-                            SagaxError::Execution("missing HashJoin build table".to_owned())
-                        })?;
-                    let np = tbl.take_spilled_null_probe()?;
-                    let nr = tbl.take_spilled_null_right()?;
-                    let sb = tbl.spill_bytes();
-                    (np, nr, sb)
-                };
-                self.scratch.state.record_spill(spill_b);
-                let mut extra = Vec::new();
-                if matches!(kind, JoinKind::Left | JoinKind::Full | JoinKind::Anti) {
-                    for mut lr in null_probe {
-                        if matches!(kind, JoinKind::Left | JoinKind::Full) {
-                            lr.resize(left_width + right_schema.len(), ScalarValue::Null);
-                        }
-                        extra.push(lr);
-                    }
-                }
-                if matches!(kind, JoinKind::Right | JoinKind::Full) {
-                    for rr in null_right {
-                        let mut combined = vec![ScalarValue::Null; left_width];
-                        combined.extend(rr);
-                        extra.push(combined);
-                    }
-                }
-                return self.drain_rows_chunked(prog, stage_idx + 1, extra, budget_left, sink);
-            }
-            return Ok(None);
-        }
-
-        if matches!(kind, JoinKind::Right | JoinKind::Full) && !self.right_outer_drained {
-            self.right_outer_drained = true;
-            let unmatched = self.join_tables[table_id as usize]
-                .as_ref()
-                .map_or_else(Vec::new, |t| t.unmatched_right_rows(left_width));
-            self.scratch.state.record_op(op_index, 0, unmatched.len());
-            return self.drain_rows_chunked(prog, stage_idx + 1, unmatched, budget_left, sink);
-        }
-        Ok(None)
-    }
-
-    /// Admit `rows` through the stages from `stage` a chunk at a time, charging each chunk. Rows
-    /// the budget leaves behind stay pending and the pipeline resumes finishing after them.
-    fn drain_rows_chunked(
-        &mut self,
-        prog: &BytecodeProgram,
-        stage: usize,
-        rows: Vec<Vec<ScalarValue>>,
-        budget_left: &mut usize,
-        sink: &mut dyn RowSink,
-    ) -> Result<Option<Step>> {
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        self.pending_chunks.push_back((rows.into_iter(), stage));
-        if let Some(step) = self.drain_pending_chunks(prog, budget_left, sink)? {
-            return Ok(Some(step));
-        }
-        if self.pending_chunks.is_empty() {
-            return Ok(None);
-        }
-        self.scratch.wait = PipeStageWait::FinishingPipeline;
-        Ok(Some(Step::Yield))
     }
 
     pub(super) fn scan_stop_bound(&self, prog: &BytecodeProgram) -> Option<usize> {

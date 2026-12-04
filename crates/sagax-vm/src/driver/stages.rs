@@ -1,22 +1,19 @@
-//! Streaming stage execution, vectorized hash join probe, sparse packing, and zero-alloc sink feeding.
+//! Streaming stage execution, sparse packing, and zero-alloc sink feeding.
 
 use sagax_core::{DataType, Dialect, ParamValue, Result, SagaxError, ScalarValue};
-use sagax_plan::{JoinKind, SinkMode, UnnestMode, tokenize_text};
+use sagax_plan::{SinkMode, UnnestMode, tokenize_text};
 
 use super::cursor::PendingHold;
 use super::pools::Slot;
 use super::sinks::{
-    chunk_to_rows, chunk_to_rows_range, collect_leaves, eval_hash_join_over_table,
-    fill_chunk_from_rows, unnest_col_type,
+    chunk_to_rows, chunk_to_rows_range, collect_leaves, fill_chunk_from_rows, unnest_col_type,
 };
 use super::{
     DriverCore, HostStepRequest, KeysRequest, PipeStageWait, RowSink, SinkStatus, Step,
     emit_one_slice,
 };
 use crate::bytecode::{BytecodeProgram, PipelineCode, PipelineSink, RegInst, StageOp};
-use crate::interpreter::{
-    eval_expr_chunk_with_tables, eval_expr_into, eval_filter_stage_with_scratch,
-};
+use crate::interpreter::{eval_expr_into, eval_filter_stage_with_scratch};
 
 /// How a pipeline's rows reach the host sink.
 #[derive(Clone, Copy)]
@@ -241,108 +238,10 @@ impl DriverCore<'_> {
                         projection: right_projection.clone(),
                     })));
                 }
-                StageOp::HashJoinProbe {
-                    op_index,
-                    table_id,
-                    left_keys,
-                    on_filter,
-                    right_schema,
-                    kind,
-                } => {
-                    let chunk = self.scratch.pools.chunk(pipe_idx, cur);
-                    let rows_in = chunk.active_len();
-                    let mut eval_arena = self.scratch.mem.lend_arena()?;
-                    let mut eval_keys = Vec::with_capacity(left_keys.len());
-                    for lk in left_keys {
-                        let key = eval_expr_chunk_with_tables(
-                            lk,
-                            chunk,
-                            self.scratch.param_cache.args(self.params),
-                            dialect,
-                            &self.scratch.simd,
-                            &mut eval_arena,
-                            false,
-                            &mut self.scratch.param_tables,
-                        );
-                        match key {
-                            Ok(k) => eval_keys.push(k),
-                            Err(e) => {
-                                drop(eval_keys);
-                                self.scratch.mem.reclaim_arena(eval_arena)?;
-                                return Err(e);
-                            }
-                        }
-                    }
-                    let lrows = chunk_to_rows(chunk);
-                    let mut probe_pairs = Vec::with_capacity(lrows.len());
-                    for (pos, lrow) in lrows.into_iter().enumerate() {
-                        let phys = chunk.selection.get(pos) as usize;
-                        let key: Vec<ScalarValue> = eval_keys
-                            .iter()
-                            .map(|kv| unsafe { kv.get_scalar(phys) })
-                            .collect();
-                        probe_pairs.push((key, lrow));
-                    }
-                    drop(eval_keys);
-                    self.scratch.mem.reclaim_arena(eval_arena)?;
-
-                    let left_schema: Vec<DataType> =
-                        chunk.columns.iter().map(|c| c.data_type.clone()).collect();
-                    let mut combined_schema = left_schema.clone();
-                    if matches!(
-                        *kind,
-                        JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
-                    ) {
-                        combined_schema.extend(right_schema.iter().cloned());
-                    }
-
-                    let table = self.join_tables[*table_id as usize]
-                        .as_mut()
-                        .ok_or_else(|| {
-                            SagaxError::Execution("missing HashJoin build table".to_owned())
-                        })?;
-                    if table.is_spilled() {
-                        for (key, lrow) in probe_pairs {
-                            table.spill_probe_row(key, lrow)?;
-                        }
-                        self.scratch.state.record_op(*op_index, rows_in, 0);
-                        return Ok(None);
-                    }
-
-                    let mut join_arena = self.scratch.mem.lend_arena()?;
-                    let joined = eval_hash_join_over_table(
-                        table,
-                        &probe_pairs,
-                        on_filter.as_ref(),
-                        *kind,
-                        &left_schema,
-                        right_schema,
-                        self.scratch.param_cache.args(self.params),
-                        dialect,
-                        &self.scratch.simd,
-                        &mut self.scratch.param_tables,
-                        &mut self.scratch.join,
-                        &mut join_arena,
-                        &mut self.scratch.join_on_chunk,
-                    );
-                    self.scratch.mem.reclaim_arena(join_arena)?;
-                    let (hits, misses) = joined?;
-                    let out_rows = core::mem::take(&mut self.scratch.join.out_rows);
-                    self.scratch.state.record_probe(*op_index, hits, misses);
-                    self.scratch
-                        .state
-                        .record_op(*op_index, rows_in, out_rows.len());
-                    // vertexia: ceiling is one owned row vector per output row; upgrade is for the stage to
-                    // hand over columns of views instead of rows.
-                    let out = self.scratch.pools.chunk(pipe_idx, Slot::Stage(idx));
-                    fill_chunk_from_rows(out, &out_rows, &combined_schema)?;
-                    let mut out_rows = out_rows;
-                    out_rows.clear();
-                    self.scratch.join.out_rows = out_rows;
-                    cur = Slot::Stage(idx);
-                    if out.selection.is_empty() {
-                        return Ok(None);
-                    }
+                StageOp::HashJoinProbe { .. } => {
+                    // The probe writes its output into the slot of its own stage and runs the
+                    // stages after it itself, a chunk at a time, so it ends this walk.
+                    return self.run_join_stage(prog, idx, cur, hold, None, sink);
                 }
                 StageOp::Unnest {
                     op_index,
@@ -451,12 +350,18 @@ impl DriverCore<'_> {
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
         let pipe_idx = self.scratch.state.pipeline_idx;
+        // The rows enter the slot of the stage before, not the source's: a probe parked inside a
+        // chunk may still read the source chunk, and the stage that waited wrote nothing to its.
+        let slot = match start_stage {
+            0 => Slot::Source,
+            n => Slot::Stage(n - 1),
+        };
         fill_chunk_from_rows(
-            self.scratch.pools.chunk(pipe_idx, Slot::Source),
+            self.scratch.pools.chunk(pipe_idx, slot),
             rows,
             &self.scratch.stage_schema[pipe_idx][start_stage],
         )?;
-        self.run_chunk_through_stages(prog, Slot::Source, start_stage, false, sink)
+        self.run_chunk_through_stages(prog, slot, start_stage, false, sink)
     }
 
     /// Feed the pooled chunk in `slot` to the blocking sink of pipeline `pipe_idx`. The sink
@@ -469,7 +374,11 @@ impl DriverCore<'_> {
         pipe_sink: &PipelineSink,
     ) -> Result<()> {
         let mut chunk = core::mem::take(self.scratch.pools.chunk(pipe_idx, slot));
-        let res = self.feed_blocking_sink_inner(&mut chunk, pipe_sink);
+        let res = if matches!(pipe_sink, PipelineSink::HashJoinBuild { .. }) {
+            self.feed_join_build(&mut chunk, pipe_sink)
+        } else {
+            self.feed_blocking_sink_inner(&mut chunk, pipe_sink)
+        };
         *self.scratch.pools.chunk(pipe_idx, slot) = chunk;
         res
     }
@@ -625,6 +534,7 @@ impl DriverCore<'_> {
                 self.scratch.pending_hold = Some(PendingHold {
                     slot: cur,
                     emit_pos: pos,
+                    stage: None,
                 });
             }
         } else {

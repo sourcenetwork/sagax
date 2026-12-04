@@ -1,4 +1,4 @@
-//! Blocking sink ingestion, vectorized hash-join probe helper, and chunk/row conversion.
+//! Blocking sink ingestion and chunk/row conversion.
 
 use core::ops::Deref;
 use std::borrow::Cow;
@@ -6,13 +6,11 @@ use std::borrow::Cow;
 use sagax_core::{DataType, Dialect, NullOrder, Result, SagaxError, ScalarValue, SortDir};
 use sagax_data::vector::ColumnData;
 use sagax_data::{ChunkArena, ColumnVector, DataChunk, RowEntry, SortKeyEncoder, StringView};
-use sagax_plan::{JoinKind, UnnestMode};
+use sagax_plan::UnnestMode;
 use sagax_simd::SimdTable;
 
 use super::{BlockingSinkState, DriverCore, topk_rank};
-use crate::blocking::{
-    HashJoinTable, HashableKey, encode_composite_sort_key, encode_prefixed_sort_key,
-};
+use crate::blocking::{HashableKey, encode_composite_sort_key, encode_prefixed_sort_key};
 use crate::bytecode::{ExprCode, PipelineCode, PipelineSink, RegInst, StageOp, unnest_output_type};
 use crate::interpreter::{Args, PreparedParamTables, eval_expr_chunk_with_tables};
 
@@ -327,34 +325,11 @@ impl DriverCore<'_> {
                 }
                 Ok(())
             }
-            PipelineSink::HashJoinBuild { right_keys, .. } => {
-                let mut kcols = Vec::with_capacity(right_keys.len());
-                for rk in right_keys {
-                    kcols.push(eval_expr_chunk_with_tables(
-                        rk,
-                        chunk,
-                        self.scratch.param_cache.args(self.params),
-                        dialect,
-                        &self.scratch.simd,
-                        eval_arena,
-                        false,
-                        &mut self.scratch.param_tables,
-                    )?);
-                }
-                let rows = chunk_to_rows(chunk);
-                let Some(BlockingSinkState::HashBuild(tbl)) = &mut self.scratch.active_sink else {
-                    return Err(SagaxError::Execution("missing HashBuild state".to_owned()));
-                };
-                for (pos, row) in rows.into_iter().enumerate() {
-                    let phys = chunk.selection.get(pos) as usize;
-                    let key: Vec<ScalarValue> = kcols
-                        .iter()
-                        .map(|kc| unsafe { kc.get_scalar(phys) })
-                        .collect();
-                    tbl.push_build_row(key, row)?;
-                }
-                Ok(())
-            }
+            // The build side takes pages from the ledger, which the lent arena of this call
+            // forbids, so `feed_slot_to_blocking_sink` hands its chunks to `feed_join_build`.
+            PipelineSink::HashJoinBuild { .. } => Err(SagaxError::Execution(
+                "a join build chunk reached the generic sink feed".to_owned(),
+            )),
             PipelineSink::NestJoinChild {
                 child_key,
                 child_sort,
@@ -482,119 +457,6 @@ impl DriverCore<'_> {
             }
         }
     }
-}
-
-/// Buffers a hash join probe reuses from one chunk to the next, so a probe allocates only the
-/// rows it produces.
-// vertexia: the worker keeps the largest candidate pair count one chunk produced, uncharged to the
-// ledger. Charge the pair scratch to the ledger when the join moves onto the partitioned table.
-#[derive(Debug, Default)]
-pub(super) struct JoinScratch {
-    cand_pairs: Vec<(usize, usize, Vec<ScalarValue>)>,
-    pair_ranges: Vec<(usize, usize)>,
-    pair_passed: Vec<bool>,
-    comb_schema: Vec<DataType>,
-    all_comb: Vec<Vec<ScalarValue>>,
-    /// The rows the last probe produced; the caller takes them and puts the vector back.
-    pub(super) out_rows: Vec<Vec<ScalarValue>>,
-}
-
-/// Probe `table` with `probe_rows`, leaving the produced rows in `js.out_rows`. Returns the
-/// probe hits and misses.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn eval_hash_join_over_table(
-    table: &mut HashJoinTable,
-    probe_rows: &[(Vec<ScalarValue>, Vec<ScalarValue>)],
-    on_filter: Option<&ExprCode>,
-    kind: JoinKind,
-    left_schema: &[DataType],
-    right_schema: &[DataType],
-    params: Args<'_>,
-    dialect: &dyn Dialect,
-    simd: &SimdTable,
-    tables: &mut PreparedParamTables,
-    js: &mut JoinScratch,
-    arena: &mut ChunkArena,
-    on_chunk: &mut DataChunk,
-) -> Result<(usize, usize)> {
-    let JoinScratch {
-        cand_pairs,
-        pair_ranges,
-        pair_passed,
-        comb_schema,
-        all_comb,
-        out_rows,
-    } = js;
-    cand_pairs.clear();
-    pair_ranges.clear();
-    out_rows.clear();
-    arena.reset();
-    for (p_idx, (key, lrow)) in probe_rows.iter().enumerate() {
-        let start = cand_pairs.len();
-        for (r_idx, rrow) in table.probe_indices(key) {
-            let mut combined = lrow.clone();
-            combined.extend(rrow.iter().cloned());
-            cand_pairs.push((p_idx, r_idx, combined));
-        }
-        pair_ranges.push((start, cand_pairs.len()));
-    }
-
-    pair_passed.clear();
-    pair_passed.resize(cand_pairs.len(), true);
-    if let Some(on) = on_filter
-        && !cand_pairs.is_empty()
-    {
-        comb_schema.clear();
-        comb_schema.extend(left_schema.iter().cloned());
-        comb_schema.extend(right_schema.iter().cloned());
-        all_comb.clear();
-        all_comb.extend(cand_pairs.iter().map(|(_, _, c)| c.clone()));
-        fill_chunk_from_rows_in(on_chunk, all_comb, comb_schema, arena)?;
-        let fv =
-            eval_expr_chunk_with_tables(on, on_chunk, params, dialect, simd, arena, false, tables)?;
-        for (i, slot) in pair_passed.iter_mut().enumerate() {
-            *slot = matches!(unsafe { fv.get_scalar(i) }, ScalarValue::Bool(true));
-        }
-    }
-
-    let mut hits = 0usize;
-    let mut misses = 0usize;
-    for (p_idx, (_, lrow)) in probe_rows.iter().enumerate() {
-        let (start, end) = pair_ranges[p_idx];
-        let mut any_match = false;
-        for c_idx in start..end {
-            if !pair_passed[c_idx] {
-                continue;
-            }
-            any_match = true;
-            let r_idx = cand_pairs[c_idx].1;
-            table.mark_matched(r_idx);
-            if matches!(
-                kind,
-                JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
-            ) {
-                out_rows.push(core::mem::take(&mut cand_pairs[c_idx].2));
-            }
-        }
-        if any_match {
-            hits += 1;
-            if matches!(kind, JoinKind::Semi) {
-                out_rows.push(lrow.clone());
-            }
-        } else {
-            misses += 1;
-            match kind {
-                JoinKind::Left | JoinKind::Full => {
-                    let mut combined = lrow.clone();
-                    combined.resize(combined.len() + table.right_width(), ScalarValue::Null);
-                    out_rows.push(combined);
-                }
-                JoinKind::Anti => out_rows.push(lrow.clone()),
-                _ => {}
-            }
-        }
-    }
-    Ok((hits, misses))
 }
 
 pub(super) fn schema_for_pipeline(pipe: &PipelineCode, stage_count: usize) -> Vec<DataType> {
@@ -726,23 +588,6 @@ pub(super) fn fill_chunk_from_rows(
 /// Refill the scratch `chunk` with `rows`, keeping its columns when `schema` is unchanged. String
 /// bytes go to `arena`, the run's lent arena, so they are pooled and charged; the chunk's own
 /// arena stays untouched and `arena` must outlive every read of the chunk.
-fn fill_chunk_from_rows_in(
-    chunk: &mut DataChunk,
-    rows: &[Vec<ScalarValue>],
-    schema: &[DataType],
-    arena: &mut ChunkArena,
-) -> Result<()> {
-    chunk.reset_for_schema(schema, rows.len().max(1));
-    for row in rows {
-        for (col, val) in chunk.columns.iter_mut().zip(row.iter()) {
-            col.push_scalar(val, arena)?;
-        }
-    }
-    chunk.row_count = rows.len();
-    chunk.selection.reset_flat(rows.len());
-    Ok(())
-}
-
 /// The selected rows of `chunk` as owned values: the holder that outlives a page (pending rows,
 /// kept rows, blocking sinks, index keys) takes its rows through here, so no view of a lent page
 /// is kept (contract P, layout/program.rs).
@@ -799,140 +644,5 @@ fn fill_agg_inputs(
         } else {
             out.push(Some(ScalarValue::Int64(1)));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bytecode::RegId;
-    use crate::handle::Shared;
-    use crate::interpreter::ParamCache;
-    use sagax_core::{CostClass, FuncId, FuncMeta, StandardDialect, UnlimitedLedger};
-    use std::sync::Arc;
-
-    const LONG: u32 = 1;
-    const TRUTH: u32 = 2;
-
-    /// `StandardDialect` plus a function that returns a string longer than the inline view and
-    /// one that accepts it.
-    struct LongStrings(StandardDialect, Vec<FuncMeta>);
-
-    impl Dialect for LongStrings {
-        fn digest(&self) -> sagax_core::Digest32 {
-            sagax_core::Digest32([9; 32])
-        }
-        fn function_meta(&self, id: sagax_core::FuncId) -> Option<&FuncMeta> {
-            self.1.iter().find(|m| m.id == id)
-        }
-        fn eval_scalar(
-            &self,
-            id: sagax_core::FuncId,
-            _args: &[ScalarValue],
-        ) -> Result<ScalarValue> {
-            Ok(match id.0 {
-                LONG => ScalarValue::String("x".repeat(4096)),
-                _ => ScalarValue::Bool(true),
-            })
-        }
-        fn equals(&self, a: &ScalarValue, b: &ScalarValue, coerce: bool) -> Option<bool> {
-            self.0.equals(a, b, coerce)
-        }
-    }
-
-    fn meta(id: u32, ret: DataType) -> FuncMeta {
-        FuncMeta {
-            id: FuncId(id),
-            name: format!("f{id}"),
-            arg_types: vec![DataType::Int64],
-            return_type: ret,
-            cost: CostClass::Cheap,
-            fallible: false,
-            strict_null: false,
-        }
-    }
-
-    /// The probe scratch arena does not grow with the number of probe chunks.
-    #[test]
-    fn join_probe_arena_does_not_grow_with_chunks() -> Result<()> {
-        let dialect = LongStrings(
-            StandardDialect::new(),
-            vec![meta(LONG, DataType::String), meta(TRUTH, DataType::Bool)],
-        );
-        let ledger: Arc<dyn sagax_core::Ledger> = Arc::new(UnlimitedLedger::default());
-        let mut table = HashJoinTable::new(Shared::owned(ledger), 1);
-        for k in 0..4 {
-            table.push_build_row(vec![ScalarValue::Int64(k)], vec![ScalarValue::Int64(k)])?;
-        }
-        table.seal()?;
-        let on = ExprCode {
-            num_regs: 3,
-            reg_types: vec![DataType::Int64, DataType::String, DataType::Bool],
-            insts: vec![
-                RegInst::LoadCol {
-                    dst: RegId(0),
-                    col: 0,
-                },
-                RegInst::CallDialect {
-                    dst: RegId(1),
-                    func: FuncId(LONG),
-                    args: vec![RegId(0)],
-                    ret_type: DataType::String,
-                    fallible: false,
-                },
-                RegInst::CallDialect {
-                    dst: RegId(2),
-                    func: FuncId(TRUTH),
-                    args: vec![RegId(1)],
-                    ret_type: DataType::Bool,
-                    fallible: false,
-                },
-            ],
-            result_reg: RegId(2),
-            result_type: DataType::Bool,
-            cost: CostClass::Cheap,
-            fallible: false,
-        };
-        let probe: Vec<_> = (0..64)
-            .map(|i| {
-                (
-                    vec![ScalarValue::Int64(i % 4)],
-                    vec![ScalarValue::Int64(i % 4)],
-                )
-            })
-            .collect();
-        let schema = [DataType::Int64];
-        let simd = SimdTable::scalar();
-        let mut tables = PreparedParamTables::default();
-        let mut cache = ParamCache::default();
-        cache.reset(0);
-        let mut js = JoinScratch::default();
-        let mut arena = ChunkArena::default();
-        let mut on_chunk = DataChunk::empty();
-        let mut caps = Vec::new();
-        for _ in 0..40 {
-            eval_hash_join_over_table(
-                &mut table,
-                &probe,
-                Some(&on),
-                JoinKind::Inner,
-                &schema,
-                &schema,
-                cache.args(&[]),
-                &dialect,
-                &simd,
-                &mut tables,
-                &mut js,
-                &mut arena,
-                &mut on_chunk,
-            )?;
-            caps.push(arena.capacity_bytes());
-        }
-        assert!(caps[0] > 0, "the ON filter must allocate in the arena");
-        assert!(
-            caps.iter().all(|c| *c == caps[0]),
-            "arena capacity grew across chunks: {caps:?}"
-        );
-        Ok(())
     }
 }

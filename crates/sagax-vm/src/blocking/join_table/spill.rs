@@ -128,6 +128,11 @@ impl Meta {
         self.bytes.as_slice().get(p).copied().ok_or_else(corrupt)
     }
 
+    /// Bytes of the pages recorded.
+    pub(super) fn total_bytes(&self) -> u64 {
+        self.bytes.as_slice().iter().map(|&b| u64::from(b)).sum()
+    }
+
     fn push(&mut self, mem: &mut RunMemory, rows: u32, bytes: u32) -> Result<()> {
         push_vec(&mut self.rows, mem, rows)?;
         push_vec(&mut self.bytes, mem, bytes)
@@ -832,5 +837,20 @@ impl ProbeSide {
             b.release(mem, spill)?;
         }
         Ok(())
+    }
+}
+
+impl JoinTable {
+    /// Bytes of pages the join wrote to the spill store: the table's own pages and the build and
+    /// probe partitions. Merge runs and matched-bit streams are not counted, so a join that
+    /// merges reports less than it wrote. Zero for a join that never spilled.
+    pub(crate) fn spilled_bytes(&self) -> u64 {
+        let Some(sp) = self.sp.as_deref() else {
+            return 0;
+        };
+        let parts = |v: &[PartStore]| v.iter().map(|p| p.meta.total_bytes()).sum::<u64>();
+        sp.r0.total_bytes()
+            + parts(&sp.parts)
+            + sp.probe.as_ref().map_or(0, |p| parts(&p.parts))
     }
 }

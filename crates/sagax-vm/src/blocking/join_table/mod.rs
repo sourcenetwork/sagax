@@ -225,6 +225,10 @@ pub(crate) struct JoinTable {
     hits: ChargedVec<u16>,
     /// A selection parked while the stage's own is used.
     spare_sel: SelectionVector,
+    /// Probe rows with and without a build entry for their key, over the in-memory probes. A
+    /// spilled join does not count: its rows are matched by segment passes, not once.
+    probe_hits: u64,
+    probe_misses: u64,
     /// The spill of the build side and the passes over it; `None` until the build side spills.
     sp: Option<Box<Spill>>,
 }
@@ -303,6 +307,8 @@ impl JoinTable {
             pass_mode: false,
             hits: ChargedVec::default(),
             spare_sel: SelectionVector::default(),
+            probe_hits: 0,
+            probe_misses: 0,
             sp: None,
         };
         // The scratch is charged once here and sized to one chunk, so no chunk charges the ledger.
@@ -326,6 +332,15 @@ impl JoinTable {
     /// Rows kept in the store, rows with a NULL key included when the table keeps them.
     pub(crate) fn rows(&self) -> u64 {
         self.rows
+    }
+
+    /// The probe rows with and without a build entry for their key since the last call, which
+    /// resets the counts. Rows of a spilled join are not counted.
+    pub(crate) fn take_probe_counts(&mut self) -> (u64, u64) {
+        (
+            core::mem::take(&mut self.probe_hits),
+            core::mem::take(&mut self.probe_misses),
+        )
     }
 
     /// Whether seal has finished, so the table can be probed.
@@ -470,6 +485,8 @@ impl JoinTable {
             seg_rows: _,
             pass_mode: _,
             spare_sel: _,
+            probe_hits: _,
+            probe_misses: _,
             width: _,
             keys: _,
             kind: _,

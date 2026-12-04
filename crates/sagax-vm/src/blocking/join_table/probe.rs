@@ -195,6 +195,13 @@ impl JoinTable {
                 self.find(at(&self.hash, r)?, cols.as_slice(), r)?
             };
             self.matched.push(m).map_err(|_| corrupt())?;
+            if !self.pass_mode && self.sp.is_none() {
+                if m == NO_MATCH {
+                    self.probe_misses += 1;
+                } else {
+                    self.probe_hits += 1;
+                }
+            }
         }
         *budget_left = budget_left.saturating_sub(n);
         Ok(())

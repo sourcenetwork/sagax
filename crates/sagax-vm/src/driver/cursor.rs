@@ -68,7 +68,8 @@ pub(super) struct HeldChunk {
     pub(super) end: usize,
     /// Pool slot that holds the chunk.
     pub(super) slot: Slot,
-    /// Stage the chunk resumes at: the number of stages, as only emission stops inside a chunk.
+    /// Stage the chunk resumes at: the number of stages for an emission stop, or the probe stage
+    /// of a join that stopped inside the chunk (see `join.rs`).
     pub(super) next_stage: usize,
     /// Position, in selection order, of the next row to emit.
     pub(super) emit_pos: usize,
@@ -193,6 +194,9 @@ impl InputCursor {
 pub(super) struct PendingHold {
     pub(super) slot: Slot,
     pub(super) emit_pos: usize,
+    /// The probe stage a join stopped in, for a hold that resumes the probe; `None` for an
+    /// emission stop.
+    pub(super) stage: Option<usize>,
 }
 
 impl DriverCore<'_> {
@@ -280,7 +284,10 @@ impl DriverCore<'_> {
 
     /// Whether the current pipeline's source is exhausted and all of its rows were taken.
     pub(super) fn can_finish(&self) -> bool {
-        self.source_eof && self.pending_chunks.is_empty() && !self.input_open()
+        self.source_eof
+            && self.pending_chunks.is_empty()
+            && !self.input_open()
+            && self.scratch.join.holds.is_empty()
     }
 
     /// Admit the next chunk of at most `cap` rows of the current input: returns its row range and
@@ -356,7 +363,7 @@ impl DriverCore<'_> {
                 start,
                 end,
                 slot: p.slot,
-                next_stage: stages,
+                next_stage: p.stage.unwrap_or(stages),
                 emit_pos: p.emit_pos,
             });
         }

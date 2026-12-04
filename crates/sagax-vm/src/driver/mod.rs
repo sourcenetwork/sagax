@@ -4,6 +4,7 @@ mod agg_sink;
 mod cursor;
 mod decode;
 mod exec;
+mod join;
 #[cfg(test)]
 mod pack_tests;
 mod pools;
@@ -42,7 +43,7 @@ pub use types::{
 
 use crate::blocking::{
     BoundedTopK, DistinctState, ExternalHashGroupBy, ExternalSort, GroupFinalizeCursor,
-    HashJoinTable, HashableKey, NestJoinState, RankFusionState, SetOpState, SortMergeCursor,
+    HashableKey, JoinTable, NestJoinState, RankFusionState, SetOpState, SortMergeCursor,
 };
 use crate::bytecode::{BytecodeProgram, PipelineSink, PipelineSource};
 use crate::state::{ExecutionKnobs, NativeHooks};
@@ -95,14 +96,6 @@ pub(super) enum PipeStageWait<'p> {
     },
 }
 
-/// A spilled Grace join partition read back: its build table, its probe rows and how many of
-/// them were probed.
-pub(super) struct SpilledPartition<'p> {
-    table: HashJoinTable<'p>,
-    probe: Vec<(Vec<ScalarValue>, Vec<ScalarValue>)>,
-    probed: usize,
-}
-
 pub(super) enum BlockingSinkState<'p> {
     Sort(ExternalSort<'p>, Vec<(SortDir, NullOrder)>, u16),
     TopK(BoundedTopK<'p>, Vec<(SortDir, NullOrder)>),
@@ -113,7 +106,7 @@ pub(super) enum BlockingSinkState<'p> {
     Aggregate(ExternalHashGroupBy<'p>),
     /// Every other aggregate, on the group table.
     Group(Box<agg_sink::GroupSink>),
-    HashBuild(HashJoinTable<'p>),
+    HashBuild(Box<JoinTable>),
     NestChild(NestJoinState<'p>, bool, Option<usize>, usize),
     Distinct(DistinctState<'p>),
 }
@@ -138,7 +131,7 @@ pub(super) struct DriverCore<'p> {
     pub(super) ledger: Shared<'p, dyn Ledger>,
     pub(super) spill: Shared<'p, dyn SpillStore>,
     pub(super) scratch: Box<DriverScratch<'p>>,
-    pub(super) join_tables: Vec<Option<HashJoinTable<'p>>>,
+    pub(super) join_tables: Vec<Option<Box<JoinTable>>>,
     pub(super) nest_states: Vec<Option<NestJoinState<'p>>>,
     pub(super) set_states: Vec<Option<SetOpState<'p>>>,
     pub(super) rf_states: Vec<Option<RankFusionState<'p>>>,
@@ -151,9 +144,6 @@ pub(super) struct DriverCore<'p> {
     pub(super) limit_seen: usize,
     pub(super) limit_emitted: usize,
     pub(super) soft_spill_budget: usize,
-    pub(super) spilled_join_part: usize,
-    pub(super) spilled_join_nulls_done: bool,
-    pub(super) right_outer_drained: bool,
 }
 
 impl core::fmt::Debug for PipeStageWait<'_> {
@@ -178,12 +168,6 @@ impl core::fmt::Debug for PipeStageWait<'_> {
                 .finish(),
             _ => f.write_str("PipeStageWait"),
         }
-    }
-}
-
-impl core::fmt::Debug for SpilledPartition<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("SpilledPartition")
     }
 }
 
@@ -250,8 +234,9 @@ impl<'p> PipelineDriver<'p> {
     }
 
     /// Recover the reusable [`DriverScratch`] back into a worker workspace after completion.
-    pub fn into_scratch(self) -> Box<DriverScratch<'static>> {
+    pub fn into_scratch(mut self) -> Box<DriverScratch<'static>> {
         // An abandoned run releases its blocking state (and ledger charges) here, not at the next run.
+        self.core.release_join_state();
         self.core.scratch.into_idle()
     }
 
@@ -417,6 +402,7 @@ impl DriverCore<'_> {
         sink: &mut dyn RowSink,
     ) -> Result<Step> {
         let mut budget_left = budget_rows.max(1);
+        self.scratch.join.allowance = budget_left;
         let fresh = self.enter_input(&mut input)?;
         loop {
             self.scratch
@@ -430,8 +416,9 @@ impl DriverCore<'_> {
             // 1. Resume any pending drain, blocking finalization, or async continuation first.
             match core::mem::replace(&mut self.scratch.wait, PipeStageWait::Idle) {
                 PipeStageWait::FinishingPipeline => {
-                    // Rows a drain left pending go first (step 1b), then the finish resumes.
-                    if self.pending_chunks.is_empty() {
+                    // Probes and rows a drain left pending go first (steps 1a and 1b), then the
+                    // finish resumes.
+                    if self.pending_chunks.is_empty() && self.scratch.join.holds.is_empty() {
                         if let Some(step) =
                             self.finish_current_pipeline(prog, &mut budget_left, sink)?
                         {
@@ -752,6 +739,21 @@ impl DriverCore<'_> {
                     }
                 }
                 PipeStageWait::Idle => {}
+            }
+
+            // 1a. Continue a probe that stopped inside an owned chunk; one inside a chunk of the
+            // host's input continues with that input (`emit_held`).
+            if self
+                .scratch
+                .join
+                .holds
+                .last()
+                .is_some_and(|h| !h.input_bound)
+            {
+                if let Some(step) = self.resume_join_hold(prog, false, sink)? {
+                    return Ok(step);
+                }
+                continue;
             }
 
             // 1b. Drain any remaining buffered slices from an earlier oversized page/batch.

@@ -11,8 +11,8 @@ use sagax_simd::SimdTable;
 use super::cursor::{InputCursor, PendingHold};
 use super::pools::{ChunkPools, schemas_match};
 use super::row_program::{ColPerm, PipeProgram};
-use super::sinks::JoinScratch;
-use super::{BlockingSinkState, PipeStageWait, SpilledPartition};
+use super::join::JoinRun;
+use super::{BlockingSinkState, PipeStageWait};
 use crate::bytecode::{BytecodeProgram, PipelineCode, PipelineSource};
 use crate::interpreter::{FilterScratch, ParamCache, PreparedParamTables};
 use crate::state::{ExecutionKnobs, NativeHooks, PipelineState};
@@ -22,7 +22,7 @@ pub const DEFAULT_WORKSPACE_RETAINED_BYTES: usize = 1024 * 1024;
 
 /// Reusable scratch state carried across queries via `Workspace` to avoid per-hit heap allocations.
 ///
-/// Fields typed by `'p` are run state: `active_sink`, `wait` and `spilled_join_open`; the input
+/// Fields typed by `'p` are run state: `active_sink` and `wait`; the input
 /// cursor and the held chunk are run state too, kept here so the run's own size stays small. An idle scratch (typed
 /// `'static`, as the workspace keeps it) holds none of them; `clear_run` resets
 /// every one and is the only way a scratch becomes idle.
@@ -45,8 +45,6 @@ pub struct DriverScratch<'p> {
     /// Lent-batch binding targets: the row path decodes straight into the source chunk and no
     /// longer uses them.
     pub(super) batch_pred_chunk: DataChunk,
-    /// Candidate rows of a hash join probe with an ON filter, refilled per probe chunk.
-    pub(super) join_on_chunk: DataChunk,
     pub(super) batch_out_chunk: DataChunk,
     pub(super) state: PipelineState,
     pub(super) decode_scratch: DecodeScratch,
@@ -61,7 +59,7 @@ pub struct DriverScratch<'p> {
     pub(super) filter_scratch: FilterScratch,
     pub(super) param_tables: PreparedParamTables,
     pub(super) param_cache: ParamCache,
-    pub(super) join: JoinScratch,
+    pub(super) join: JoinRun,
     pub(super) buffers: Vec<Vec<Vec<ScalarValue>>>,
     pub(super) emit_row_buf: Vec<ScalarValue>,
     /// Address and length words of the bytes a held chunk points into, refilled at each stop.
@@ -98,8 +96,6 @@ pub struct DriverScratch<'p> {
     pub(super) cursor: Option<InputCursor>,
     /// The emit position a sink stop asks the held chunk to resume at.
     pub(super) pending_hold: Option<PendingHold>,
-    /// The spilled join partition being probed, with the probe rows done so far.
-    pub(super) spilled_join_open: Option<SpilledPartition<'p>>,
 }
 
 impl DriverScratch<'_> {
@@ -121,7 +117,6 @@ impl Default for DriverScratch<'_> {
             pack_active: false,
             pack_input_views: false,
             batch_pred_chunk: DataChunk::empty(),
-            join_on_chunk: DataChunk::empty(),
             batch_out_chunk: DataChunk::empty(),
             state: PipelineState::new(0, ExecutionKnobs::default(), NativeHooks::default()),
             decode_scratch: DecodeScratch::default(),
@@ -132,7 +127,7 @@ impl Default for DriverScratch<'_> {
             filter_scratch: FilterScratch::default(),
             param_tables: PreparedParamTables::default(),
             param_cache: ParamCache::default(),
-            join: JoinScratch::default(),
+            join: JoinRun::default(),
             buffers: Vec::new(),
             emit_row_buf: Vec::new(),
             held_ident: Vec::new(),
@@ -161,7 +156,6 @@ impl Default for DriverScratch<'_> {
             wait: PipeStageWait::Idle,
             cursor: None,
             pending_hold: None,
-            spilled_join_open: None,
         }
     }
 }
@@ -174,7 +168,7 @@ impl DriverScratch<'static> {
                 && matches!(self.wait, PipeStageWait::Idle)
                 && self.cursor.is_none()
                 && self.pending_hold.is_none()
-                && self.spilled_join_open.is_none()
+                && self.join.holds.is_empty()
         );
         self
     }
@@ -207,7 +201,6 @@ impl<'p> DriverScratch<'p> {
             group_mem: _,
             retained_bytes: _,
             chunk: _,
-            join_on_chunk: _,
             pools: _,
             stage_schema: _,
             pack_active: _,
@@ -219,7 +212,7 @@ impl<'p> DriverScratch<'p> {
             filter_scratch: _,
             param_tables: _,
             param_cache: _,
-            join: _,
+            join,
             buffers: _,
             emit_row_buf: _,
             held_ident: _,
@@ -252,13 +245,12 @@ impl<'p> DriverScratch<'p> {
             wait,
             cursor,
             pending_hold,
-            spilled_join_open,
         } = self;
         *active_sink = None;
         *wait = PipeStageWait::Idle;
         *cursor = None;
         *pending_hold = None;
-        *spilled_join_open = None;
+        join.reset();
     }
 
     /// End a run: clear its state and retype the box as idle.
@@ -387,13 +379,11 @@ mod tests {
     use sagax_plan::UnnestMode;
 
     use super::*;
-    use crate::blocking::HashJoinTable;
     use crate::bytecode::StageOp;
     use crate::driver::cursor::InputId;
+    use crate::driver::join::JoinHold;
     use crate::driver::pools::Slot;
     use crate::driver::pools::tests::program;
-    use crate::handle::Shared;
-    use sagax_core::UnlimitedLedger;
 
     #[test]
     fn same_address_program_with_another_schema_is_not_matched() {
@@ -450,18 +440,19 @@ mod tests {
         scratch.pending_hold = Some(PendingHold {
             slot: Slot::Source,
             emit_pos: 0,
+            stage: None,
         });
-        let ledger: Arc<dyn sagax_core::Ledger> = Arc::new(UnlimitedLedger::default());
-        scratch.spilled_join_open = Some(SpilledPartition {
-            table: HashJoinTable::new(Shared::owned(ledger), 1),
-            probe: Vec::new(),
-            probed: 0,
+        scratch.join.holds.push(JoinHold {
+            stage: 0,
+            slot: Slot::Source,
+            input_bound: false,
+            cursor: crate::blocking::ProbeCursor::default(),
         });
         let idle = scratch.into_idle();
         assert!(idle.active_sink.is_none());
         assert!(matches!(idle.wait, PipeStageWait::Idle));
         assert!(idle.cursor.is_none());
         assert!(idle.pending_hold.is_none());
-        assert!(idle.spilled_join_open.is_none());
+        assert!(idle.join.holds.is_empty());
     }
 }

@@ -175,6 +175,22 @@ impl DriverCore<'_> {
         };
         let pipe_idx = self.scratch.state.pipeline_idx;
         let pipe = &prog.pipelines[pipe_idx];
+        if held.next_stage < pipe.stages.len() && held.start < held.end {
+            // A join stopped inside the chunk: the probes continue, deepest stage first.
+            let step = self.resume_join_hold(prog, true, sink)?;
+            if step.is_some()
+                && let Some(p) = self.scratch.pending_hold.take()
+                && let Some(c) = self.scratch.cursor.as_mut()
+            {
+                c.held = Some(HeldChunk {
+                    emit_pos: p.emit_pos,
+                    slot: p.slot,
+                    next_stage: p.stage.unwrap_or(pipe.stages.len()),
+                    ..held
+                });
+            }
+            return Ok(step);
+        }
         let shape = emit_shape(pipe)
             .filter(|_| held.next_stage == pipe.stages.len() && held.start < held.end);
         let Some(shape) = shape else {

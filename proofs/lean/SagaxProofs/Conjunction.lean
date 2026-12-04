@@ -218,10 +218,10 @@ theorem selFilter_ok_iff' (ps : List (Part Row E)) (rows l : List Row) :
     constructor
     · rintro rfl
       refine ⟨fun r _ => ⟨true, rfl⟩, ?_⟩
-      simp [keepRow, refRow]
+      exact (List.filter_eq_self.2 fun r _ => rfl).symm
     · rintro ⟨-, hl⟩
       rw [hl]
-      simp [keepRow, refRow]
+      exact (List.filter_eq_self.2 fun r _ => rfl).symm
   | cons p ps ih =>
     cases hpf : partFilter p rows with
     | error e =>

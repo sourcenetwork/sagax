@@ -61,7 +61,7 @@ theorem mem_bitsToIdx (bs : List Bool) (r : Nat) :
 
 theorem bitsToIdx_sorted (bs : List Bool) : (bitsToIdx bs).Pairwise (· < ·) := by
   unfold bitsToIdx
-  exact (List.pairwise_lt_range bs.length).filter _
+  exact List.pairwise_lt_range.filter _
 
 /-- Two strictly increasing lists with the same members are equal. -/
 theorem sorted_ext : ∀ (l1 l2 : List Nat), l1.Pairwise (· < ·) → l2.Pairwise (· < ·) →
@@ -137,7 +137,10 @@ theorem idxToBits_bitsToIdx (bs : List Bool) : idxToBits bs.length (bitsToIdx bs
     · have : ¬ bs.getD i false = true := by
         simp [List.getD_eq_getElem?_getD, hi, hb]
       simp [hm, this, hb]
-  · simp [idxToBits, hi]
+      intro _
+      simpa [List.getElem?_eq_getElem hi] using hb
+  · unfold idxToBits
+    rw [List.getElem?_eq_none (by simp; omega), List.getElem?_eq_none (by omega)]
 
 /-- The AND of two bit forms selects the rows both select. -/
 theorem and_bits_rows_aux : ∀ (a b : List Bool) (r : Nat),

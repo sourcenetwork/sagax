@@ -67,7 +67,7 @@ theorem cmpRef_idx {α : Type} (n : Nat) (idx : List Nat) (hs : idx.Pairwise (·
       = idx.filter fun r => (va r && vb r) && cmp (a r) (b r) := by
   apply sorted_ext
   · unfold cmpRef
-    exact (List.pairwise_lt_range n).filter _
+    exact List.pairwise_lt_range.filter _
   · exact hs.filter _
   · intro r
     unfold cmpRef
@@ -161,7 +161,7 @@ theorem safeDiv_total (a b : Int) (act : Bool) :
     · simp [h] at hf
     · simp [h.1, h.2] at hf
   · simp only [h, if_false]
-    refine ⟨?_, fun _ _ => rfl⟩
+    refine ⟨?_, fun _ _ => trivial⟩
     intro hb
     exact h (Or.inr (Or.inl hb))
 
@@ -216,7 +216,7 @@ theorem block_cons_inactive (op : Op) (a b : Nat → Int) (act : Nat → Bool) (
     blockArith op a b act (r :: rs) = (blockArith op a b act rs).map (0 :: ·) := by
   unfold blockArith
   simp only [List.find?_cons, hact, Bool.false_and]
-  cases h : rs.find? (fun r => act r && failFlag op (a r) (b r)) <;> simp [hact]
+  cases h : rs.find? (fun r => act r && failFlag op (a r) (b r)) <;> simp [hact] <;> rfl
 
 theorem block_cons_ok (op : Op) (a b : Nat → Int) (act : Nat → Bool) (r : Nat) (rs : List Nat)
     (hact : act r = true) (hf : failFlag op (a r) (b r) = false) :
@@ -224,7 +224,7 @@ theorem block_cons_ok (op : Op) (a b : Nat → Int) (act : Nat → Bool) (r : Na
       = (blockArith op a b act rs).map (denseVal op (a r) (b r) true :: ·) := by
   unfold blockArith
   simp only [List.find?_cons, hf, Bool.and_false]
-  cases h : rs.find? (fun r => act r && failFlag op (a r) (b r)) <;> simp [hact]
+  cases h : rs.find? (fun r => act r && failFlag op (a r) (b r)) <;> simp [hact] <;> rfl
 
 /-- The block body equals the reference over any row list; over `List.range n` the first
 failure is the least row. -/

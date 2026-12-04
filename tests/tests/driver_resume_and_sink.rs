@@ -171,6 +171,16 @@ fn lent_batch_resumes_remainder_staged_filter_path() {
 }
 
 #[test]
+fn lent_batch_resumes_remainder_projecting_the_predicate_column() {
+    // Column 1 is read by the predicate and emitted: its values must survive a mid-batch stop.
+    let root = PlanNode::Project {
+        input: Box::new(filtered()),
+        exprs: vec![Expr::Column(1), Expr::Column(0)],
+    };
+    check_batch(spec(root), &[ParamValue::Int64(50)]);
+}
+
+#[test]
 fn lent_batch_resumes_remainder_plain_project_path() {
     let root = PlanNode::Project {
         input: Box::new(scan()),

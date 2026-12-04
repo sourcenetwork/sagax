@@ -432,7 +432,8 @@ impl DriverCore {
                             .iter()
                             .enumerate()
                             .map(|(ci, c)| {
-                                if out_cols.contains(&(ci as u16)) {
+                                let ci = ci as u16;
+                                if out_cols.contains(&ci) || pred_cols.contains(&ci) {
                                     unsafe { c.get_scalar(phys) }
                                 } else {
                                     ScalarValue::Null

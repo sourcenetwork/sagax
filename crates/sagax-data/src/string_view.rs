@@ -377,7 +377,7 @@ impl ChunkArena {
     /// Whether any byte was allocated since the last [`ChunkArena::reset`], so a view of this
     /// chunk may point into the arena.
     pub fn holds_bytes(&self) -> bool {
-        self.blocks.iter().any(|b| !b.is_empty())
+        self.blocks.iter().any(|b| b.used != 0)
     }
 
     /// Total heap capacity currently owned by this arena in bytes.

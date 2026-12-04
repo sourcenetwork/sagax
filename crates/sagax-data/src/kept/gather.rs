@@ -145,7 +145,7 @@ impl KeptStore {
                 }
             }
             ColumnData::Int64(v) | ColumnData::Timestamp(v) => {
-                let v = v.get_mut(..n).ok_or_else(damaged)?;
+                let v = v.owned_mut().get_mut(..n).ok_or_else(damaged)?;
                 for (i, (d, r)) in v.iter_mut().zip(rows).enumerate() {
                     if is_valid(r) {
                         *d = i64::from_le_bytes(word(r));
@@ -154,7 +154,7 @@ impl KeptStore {
                 }
             }
             ColumnData::Float64(v) => {
-                let v = v.get_mut(..n).ok_or_else(damaged)?;
+                let v = v.owned_mut().get_mut(..n).ok_or_else(damaged)?;
                 for (i, (d, r)) in v.iter_mut().zip(rows).enumerate() {
                     if is_valid(r) {
                         *d = f64::from_le_bytes(word(r));

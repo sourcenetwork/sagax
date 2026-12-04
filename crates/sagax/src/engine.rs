@@ -870,3 +870,69 @@ pub(crate) fn hooks_for_kernel(
     }
     Some(hooks)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kovan_queue::array_queue::ArrayQueue;
+    use sagax_cache::SegmentMapping;
+    use sagax_core::{CODEGEN_EPOCH, MemoryCatalog, StandardDialect};
+
+    fn empty_program() -> BytecodeProgram {
+        BytecodeProgram {
+            version: sagax_core::BYTECODE_VERSION,
+            param_types: Vec::new(),
+            pipelines: Vec::new(),
+            num_buffers: 0,
+            num_join_tables: 0,
+            num_nest_states: 0,
+            num_set_states: 0,
+            num_rf_states: 0,
+            num_ops: 0,
+            final_schema: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn kernel_stored_under_an_old_epoch_gets_no_hooks() {
+        let dir = std::env::temp_dir().join(format!("sagax_hooks_epoch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = CacheConfig::dir(&dir)
+            .segment_size(32 * 1024)
+            .max_bytes(4 * 32 * 1024)
+            .max_memory(1024 * 1024)
+            .build()
+            .unwrap();
+        let engine = Engine::builder()
+            .catalog(Arc::new(MemoryCatalog::new(1)))
+            .dialect(Arc::new(StandardDialect::new()))
+            .cache(cfg)
+            .build()
+            .unwrap();
+        if let Some(comp) = &engine.inner.compiler {
+            static CODE: [u8; 16] = [0; 16];
+            let mapping = Arc::new(SegmentMapping::new(
+                CODE.as_ptr(),
+                CODE.len(),
+                0,
+                Arc::new(ArrayQueue::new(4)),
+            ));
+            let current = LoadedKernel {
+                mapping,
+                entry_offset: 0,
+                code_len: CODE.len(),
+                tag: comp.tag().clone(),
+                class: KernelClass::MultiFilter,
+            };
+            let program = empty_program();
+            assert!(hooks_for_kernel(&engine.inner, &program, &current).is_some());
+
+            let mut old = current.clone();
+            old.tag.codegen_epoch = CODEGEN_EPOCH - 1;
+            assert!(hooks_for_kernel(&engine.inner, &program, &old).is_none());
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

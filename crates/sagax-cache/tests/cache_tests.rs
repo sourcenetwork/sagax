@@ -329,12 +329,12 @@ fn failed_write_stops_repeated_compiles() {
 }
 
 /// Write one segment holding a plan record whose stored kernel carries `tag`, reopen the cache
-/// and return the metrics and whether the record ends with native code.
+/// and return the metrics and the native slot: `None` when empty, else whether its tag is current.
 fn reopen_with_stored_tag(
     name: &str,
     comp: &JitCompiler,
     tag: sagax_jit::CodeTag,
-) -> (sagax_cache::CacheMetrics, bool) {
+) -> (sagax_cache::CacheMetrics, Option<bool>) {
     let dir = std::env::temp_dir().join(format!("sagax_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -404,7 +404,7 @@ fn reopen_with_stored_tag(
     let metrics = cache.metrics();
     drop(cache);
     let _ = std::fs::remove_dir_all(&dir);
-    (metrics, native == Some(true))
+    (metrics, native)
 }
 
 #[test]
@@ -413,7 +413,7 @@ fn code_stored_under_the_old_epoch_is_refused_not_loaded() {
         return;
     };
     let (current, loaded) = reopen_with_stored_tag("epoch_current", &comp, comp.tag().clone());
-    assert!(loaded);
+    assert_eq!(loaded, Some(true));
     assert_eq!(current.stale_tag_recompiles, 0);
     assert_eq!(current.disk_verifications, 1);
 
@@ -424,7 +424,7 @@ fn code_stored_under_the_old_epoch_is_refused_not_loaded() {
     assert_eq!(stale.disk_verifications, 0);
     // The one-term Int64 plan is not shipped native (it is faster interpreted), so the old code
     // is dropped and nothing replaces it: the old kernel is never what runs.
-    assert!(!native);
+    assert!(native.is_none());
 }
 
 #[test]

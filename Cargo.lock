@@ -641,6 +641,7 @@ name = "sagax"
 version = "0.1.0"
 dependencies = [
  "kovan",
+ "kovan-queue",
  "rapidhash",
  "sagax-cache",
  "sagax-core",

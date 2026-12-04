@@ -26,3 +26,6 @@ sagax-jit.workspace = true
 sagax-cache.workspace = true
 kovan.workspace = true
 rapidhash.workspace = true
+
+[dev-dependencies]
+kovan-queue.workspace = true

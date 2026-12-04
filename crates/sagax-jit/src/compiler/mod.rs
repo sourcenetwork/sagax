@@ -4,11 +4,13 @@ mod decode;
 mod filter;
 mod hash;
 #[cfg(feature = "jit")]
+mod filter_loop;
+#[cfg(feature = "jit")]
 mod layout_walk;
 
 use sagax_core::{Result, SagaxError};
 pub use sagax_data::native::KernelClass;
-use sagax_data::native::{NativePlan, WalkShape};
+use sagax_data::native::{FilterShape, NativePlan, WalkShape};
 use sagax_plan::BinaryOp;
 
 use crate::tag::CodeTag;
@@ -58,6 +60,8 @@ pub struct CompiledEntry {
 pub enum StageShape<'a> {
     /// The decode program of a [`KernelClass::LayoutWalk`] stage.
     LayoutWalk(&'a WalkShape),
+    /// The parts of a [`KernelClass::FilterLoop`] stage.
+    FilterLoop(&'a FilterShape),
 }
 
 /// Scalar column representation supported by [`KernelClass::MultiFilter`].
@@ -258,6 +262,9 @@ impl JitCompiler {
                 let ctx = match (stage.class, shape) {
                     (KernelClass::LayoutWalk, StageShape::LayoutWalk(walk)) => {
                         layout_walk::build_layout_walk(self, walk)?
+                    }
+                    (KernelClass::FilterLoop, StageShape::FilterLoop(parts)) => {
+                        filter_loop::build_filter_loop(self, parts)?
                     }
                     _ => {
                         return Err(SagaxError::JitRejected(

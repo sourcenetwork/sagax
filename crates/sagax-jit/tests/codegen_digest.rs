@@ -13,7 +13,10 @@
 
 use sagax_core::{CODEGEN_EPOCH, Result};
 use sagax_jit::compiler::{NativeFilterTerm, NativeKeyKind, NativeTermKind, TaggedDecodeSpec};
-use sagax_data::native::{KernelClass, NativePlan, NativeStage, WalkFraming, WalkShape, WalkSlotKey};
+use sagax_data::native::{
+    FilterPart, FilterShape, KernelClass, NativePlan, NativeStage, PartKind, PartOp, WalkFraming,
+    WalkShape, WalkSlotKey,
+};
 use sagax_data::layout::FieldEncoding;
 use sagax_jit::{JitCompiler, StageShape};
 use sagax_plan::BinaryOp;
@@ -180,6 +183,46 @@ fn plan_digests(c: &JitCompiler) -> Vec<(String, [u8; 32])> {
             ));
         }
     }
+    // FilterLoop: every kind with every operator alone, then mixed shapes
+    let filter_plan = NativePlan {
+        entries: Box::new([NativeStage {
+            op_index: 0,
+            class: KernelClass::FilterLoop,
+        }]),
+    };
+    let ops = [PartOp::Eq, PartOp::Ne, PartOp::Lt, PartOp::Le, PartOp::Gt, PartOp::Ge];
+    let kinds = [
+        PartKind::Int64,
+        PartKind::Float64,
+        PartKind::Bool,
+        PartKind::String,
+        PartKind::Bytes,
+    ];
+    for kind in kinds {
+        for op in ops {
+            let shape = FilterShape {
+                parts: vec![FilterPart { col: 0, param: 0, kind, op }],
+            };
+            out.push(digest_of(c, &format!("filterloop/{kind:?}/{op:?}"), |c| {
+                c.compile_plan(&filter_plan, &[StageShape::FilterLoop(&shape)])
+            }));
+        }
+    }
+    let mixed = FilterShape {
+        parts: kinds
+            .iter()
+            .enumerate()
+            .map(|(i, &kind)| FilterPart {
+                col: i as u16,
+                param: i as u16,
+                kind,
+                op: ops[i],
+            })
+            .collect(),
+    };
+    out.push(digest_of(c, "filterloop/mixed", |c| {
+        c.compile_plan(&filter_plan, &[StageShape::FilterLoop(&mixed)])
+    }));
     out
 }
 

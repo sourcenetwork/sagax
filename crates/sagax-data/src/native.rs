@@ -249,3 +249,103 @@ pub struct WalkArgs {
     /// Opaque pointer handed to [`NativeCtx::convert_slot`].
     pub convert: *mut c_void,
 }
+
+/// What kind of column a filter part reads and compares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PartKind {
+    /// `i64` or timestamp column against an `i64` word.
+    Int64 = 0,
+    /// `f64` column against the bits of an `f64`, by the canonical total order.
+    Float64 = 1,
+    /// One-byte boolean column.
+    Bool = 2,
+    /// String column of 16-byte views against a view.
+    String = 3,
+    /// Bytes column of 16-byte views against a view.
+    Bytes = 4,
+}
+
+/// The comparison of a filter part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PartOp {
+    /// Equal.
+    Eq = 0,
+    /// Not equal.
+    Ne = 1,
+    /// Less than.
+    Lt = 2,
+    /// Less than or equal.
+    Le = 3,
+    /// Greater than.
+    Gt = 4,
+    /// Greater than or equal.
+    Ge = 5,
+}
+
+/// One part of a filter stage: `column op parameter`. A null cell fails the part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FilterPart {
+    /// Column index in [`FilterArgs::cols`] and [`FilterArgs::valids`].
+    pub col: u16,
+    /// Parameter index in [`FilterArgs::params`].
+    pub param: u16,
+    /// Column and parameter representation.
+    pub kind: PartKind,
+    /// Comparison.
+    pub op: PartOp,
+}
+
+/// The parts of a filter stage a `FilterLoop` generator reads, in plan order (the position of a
+/// part here is its id; the order parts run in is a run-time argument).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilterShape {
+    /// The parts, none of which can fail: a part is a comparison, so a row either passes or
+    /// leaves at it and no part reports an error.
+    pub parts: Vec<FilterPart>,
+}
+
+/// Selection is every row of the domain (`0..rows`).
+pub const FORM_FLAT: u32 = 0;
+/// Selection is a list of `u16` rows.
+pub const FORM_INDICES: u32 = 1;
+/// Selection is a dense LSB-first bitmap of `u64` words over `0..rows`.
+pub const FORM_BITMAP: u32 = 2;
+
+/// Argument block of a `FilterLoop` stage. Pointers refer to the run's chunk and scratch for the
+/// duration of the call.
+#[repr(C)]
+pub struct FilterArgs {
+    /// Data pointer per column: `i64`/`f64` words, bytes, or 16-byte views.
+    pub cols: *const *const u8,
+    /// Validity per column: `[bytes pointer, bit offset of row 0]`, a null pointer for all valid.
+    pub valids: *const [usize; 2],
+    /// Parameter words: the value, or the address of a view for a string or bytes part.
+    pub params: *const u64,
+    /// Part ids in the order the run wants them evaluated.
+    pub order: *const u32,
+    /// Parts in `order`.
+    pub order_len: usize,
+    /// Rows of the chunk (the selection domain).
+    pub rows: usize,
+    /// Form of the selection read: one of the `FORM_*` constants.
+    pub in_form: u32,
+    /// Form of the selection written: [`FORM_INDICES`] or [`FORM_BITMAP`].
+    pub out_form: u32,
+    /// Rows of the selection read (positions of an index list, rows of a flat selection).
+    pub in_count: usize,
+    /// The selection read: `*const u16` or `*const u64`, unread for a flat one.
+    pub in_ptr: *const u8,
+    /// The selection written: `*mut u16` with room for `rows` entries, or `*mut u64` with
+    /// `rows.div_ceil(64)` words (the stage clears them first).
+    pub out_ptr: *mut u8,
+    /// Receives the number of rows kept.
+    pub out_count: *mut usize,
+    /// Scratch of `order_len + 1` words the stage clears and uses as its leave histogram.
+    pub hist: *mut u64,
+    /// Per part id: rows dropped at the part, added to.
+    pub drops: *mut u64,
+    /// Per part id: rows that reached the part, added to.
+    pub evals: *mut u64,
+}

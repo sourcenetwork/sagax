@@ -12,7 +12,11 @@ use sagax_benches::run_bench;
 use sagax_data::DecodeScratch;
 use sagax_data::DecodeTarget;
 use sagax_data::layout::{DecodeProgram, NativeWalk, SlotTable, Stage};
-use sagax_data::native::{NativePlan, NativeStage, NativeStageFn};
+use sagax_data::StringView;
+use sagax_data::native::{
+    FORM_FLAT, FORM_INDICES, FilterArgs, FilterPart, FilterShape, NativePlan, NativeStage,
+    NativeStageFn, PartKind, PartOp,
+};
 
 fn mix(h: u64, x: u64) -> u64 {
     h.wrapping_mul(31).wrapping_add(x)
@@ -81,6 +85,94 @@ fn run(
     acc
 }
 
+/// The filter loop over one page of `ROWS` string views against a string parameter, native stage
+/// against the part-at-a-time Rust loop over the same views, for equality (the inline lowering)
+/// and ordering (the prefix lowering), with short (inline) and long (pointed) values.
+fn filter_lines(comp: &JitCompiler, helpers: &HelperTable, filter: &str) {
+    const ROWS: usize = 2048;
+    let ctx = helpers.native_ctx();
+    for (label, len) in [("inline", 8usize), ("pointed", 40)] {
+        let texts: Vec<Vec<u8>> = (0..ROWS)
+            .map(|i| {
+                let mut v = vec![b'a' + (i % 7) as u8; len];
+                v[len - 1] = b'a' + (i % 26) as u8;
+                v
+            })
+            .collect();
+        // SAFETY: `texts` outlives every use of the views below.
+        let views: Vec<StringView> = texts.iter().map(|t| unsafe { StringView::from_borrowed(t) }).collect();
+        let want = texts[ROWS / 2].clone();
+        // SAFETY: `want` outlives the views.
+        let param = Box::new(unsafe { StringView::from_borrowed(&want) });
+        for op in [PartOp::Eq, PartOp::Lt] {
+            let name = format!("native_tier/filter_loop/{label}/{op:?}");
+            if !filter.is_empty() && !name.contains(filter) {
+                continue;
+            }
+            let shape = FilterShape { parts: vec![FilterPart { col: 0, param: 0, kind: PartKind::String, op }] };
+            let plan = NativePlan {
+                entries: Box::new([NativeStage { op_index: 0, class: KernelClass::FilterLoop }]),
+            };
+            let compiled = comp
+                .compile_plan(&plan, &[StageShape::FilterLoop(&shape)])
+                .expect("compile the filter loop");
+            let map = ExecutableMapping::from_copied_bytes(&compiled.code).expect("map the filter loop");
+            // SAFETY: the entry is the single FilterLoop function of the blob; the mapping outlives the calls.
+            let entry: NativeStageFn = unsafe {
+                core::mem::transmute::<*const u8, NativeStageFn>(map.as_ptr().add(compiled.entries[0].offset as usize))
+            };
+            let cols = [views.as_ptr().cast::<u8>()];
+            let valids = [[0usize; 2]];
+            let params = [(&raw const *param) as u64];
+            let order = [0u32];
+            let mut out = vec![0u16; ROWS];
+            let mut hist = [0u64; 2];
+            let (mut drops, mut evals) = ([0u64; 1], [0u64; 1]);
+            let mut native = || -> u64 {
+                let mut out_count = 0usize;
+                let args = FilterArgs {
+                    cols: cols.as_ptr(),
+                    valids: valids.as_ptr(),
+                    params: params.as_ptr(),
+                    order: order.as_ptr(),
+                    order_len: 1,
+                    rows: ROWS,
+                    in_form: FORM_FLAT,
+                    out_form: FORM_INDICES,
+                    in_count: ROWS,
+                    in_ptr: core::ptr::null(),
+                    out_ptr: out.as_mut_ptr().cast(),
+                    out_count: &mut out_count,
+                    hist: hist.as_mut_ptr(),
+                    drops: drops.as_mut_ptr(),
+                    evals: evals.as_mut_ptr(),
+                };
+                // SAFETY: every pointer refers to a live buffer sized as the block documents.
+                let rc = unsafe { entry(&ctx, (&raw const args).cast()) };
+                assert_eq!(rc, 0);
+                out_count as u64
+            };
+            let rust = || -> u64 {
+                let mut kept = 0u64;
+                for v in &views {
+                    // SAFETY: the bytes behind `texts` and `want` are alive.
+                    let ord = unsafe { v.as_bytes().cmp(param.as_bytes()) };
+                    kept += u64::from(match op {
+                        PartOp::Eq => ord.is_eq(),
+                        _ => ord.is_lt(),
+                    });
+                }
+                kept
+            };
+            assert_eq!(native(), rust(), "the filter loop disagrees with the Rust loop on {name}");
+            let nat: &'static str = Box::leak(format!("{name}/native").into_boxed_str());
+            let rs: &'static str = Box::leak(format!("{name}/rust").into_boxed_str());
+            run_bench(nat, ROWS as u64, 2, 9, 50, &mut native);
+            run_bench(rs, ROWS as u64, 2, 9, 50, rust);
+        }
+    }
+}
+
 fn main() {
     let filter = std::env::args().skip(1).find(|a| !a.starts_with('-')).unwrap_or_default();
     let Ok(comp) = JitCompiler::new() else {
@@ -88,6 +180,7 @@ fn main() {
         return;
     };
     let helpers = HelperTable::new();
+    filter_lines(&comp, &helpers, &filter);
     let ctx = helpers.native_ctx();
     for kind in [Kind::Dfv1, Kind::Tagged, Kind::Fixed] {
         for (n, k) in [(10usize, 3usize), (20, 10)] {

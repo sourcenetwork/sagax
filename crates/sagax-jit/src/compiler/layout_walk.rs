@@ -763,7 +763,8 @@ impl Gen<'_, '_> {
                     let eq = self.bytes_equal(name_ptr, name_len, name);
                     self.b.ins().brif(eq, hit, &[], skip, &[]);
                     self.b.switch_to_block(hit);
-                    self.put(slot, val_start, val_end, Some(kind_i8(self.b, kind)));
+                    let kind8 = kind_i8(self.b, kind);
+                    self.put(slot, val_start, val_end, Some(kind8));
                     let open = self.b.use_var(unmatched[w]);
                     let clear = self.k(!(1u64 << bit) as i64);
                     let open = self.b.ins().band(open, clear);

@@ -131,7 +131,29 @@ pub(super) struct DriverCore<'p> {
 
 impl core::fmt::Debug for PipeStageWait {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("PipeStageWait")
+        match self {
+            Self::Idle => f.write_str("Idle"),
+            Self::WaitingPage { cursor } => f
+                .debug_struct("WaitingPage")
+                .field("cursor", cursor)
+                .finish(),
+            Self::WaitingIndexDocs { .. } => f.write_str("WaitingIndexDocs"),
+            Self::WaitingKeysLookup { .. } => f.write_str("WaitingKeysLookup"),
+            Self::WaitingHostStep { op_index, .. } => f
+                .debug_struct("WaitingHostStep")
+                .field("op_index", op_index)
+                .finish(),
+            Self::DrainingEmit { offset, .. } => f
+                .debug_struct("DrainingEmit")
+                .field("offset", offset)
+                .finish(),
+            Self::DrainingBufferEmit { buf_id, offset, .. } => f
+                .debug_struct("DrainingBufferEmit")
+                .field("buf_id", buf_id)
+                .field("offset", offset)
+                .finish(),
+            _ => f.write_str("PipeStageWait"),
+        }
     }
 }
 
@@ -334,6 +356,7 @@ impl DriverCore<'_> {
                     mode,
                     is_nested,
                 } => {
+                    let stats = &mut self.scratch.state.stats;
                     while offset < pending_rows.len() {
                         if budget_left == 0 {
                             self.scratch.wait = PipeStageWait::DrainingEmit {
@@ -347,7 +370,7 @@ impl DriverCore<'_> {
                         let status = emit_one_slice(sink, &pending_rows[offset], mode, is_nested)?;
                         offset += 1;
                         budget_left -= 1;
-                        self.scratch.state.stats.total_rows_out += 1;
+                        stats.total_rows_out += 1;
                         if status == SinkStatus::Full {
                             self.scratch.wait = PipeStageWait::DrainingEmit {
                                 pending_rows,
@@ -373,7 +396,9 @@ impl DriverCore<'_> {
                     mode,
                     is_nested,
                 } => {
-                    let buf_len = self.scratch.buffers[buf_id as usize].len();
+                    let buf = &self.scratch.buffers[buf_id as usize];
+                    let stats = &mut self.scratch.state.stats;
+                    let buf_len = buf.len();
                     while offset < buf_len {
                         if budget_left == 0 {
                             self.scratch.wait = PipeStageWait::DrainingBufferEmit {
@@ -384,11 +409,10 @@ impl DriverCore<'_> {
                             };
                             return Ok(Step::Yield);
                         }
-                        let row = &self.scratch.buffers[buf_id as usize][offset];
-                        let status = emit_one_slice(sink, row, mode, is_nested)?;
+                        let status = emit_one_slice(sink, &buf[offset], mode, is_nested)?;
                         offset += 1;
                         budget_left -= 1;
-                        self.scratch.state.stats.total_rows_out += 1;
+                        stats.total_rows_out += 1;
                         if status == SinkStatus::Full {
                             self.scratch.wait = PipeStageWait::DrainingBufferEmit {
                                 buf_id,

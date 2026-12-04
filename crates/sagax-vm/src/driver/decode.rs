@@ -723,30 +723,32 @@ impl DriverCore<'_> {
         self.scratch.native_decode_i64.resize(n_fields, 0);
         self.scratch.native_decode_valid.resize(n_fields, 0);
         let helpers_ptr = self.scratch.state.native.helpers_ptr;
+        let s = &mut *self.scratch;
+        let cols = &mut s.pools.chunk(pipe_idx, Slot::Source).columns[..n_fields];
+        let vals = &mut s.native_decode_i64[..n_fields];
+        let valid = &mut s.native_decode_valid[..n_fields];
         for entry in entries {
-            self.scratch.native_decode_valid.fill(0);
+            valid.fill(0);
             let rc = unsafe {
                 ld_fn(
                     helpers_ptr,
                     entry.value.as_ptr(),
                     entry.value.len(),
-                    self.scratch.native_decode_i64.as_mut_ptr(),
-                    self.scratch.native_decode_valid.as_mut_ptr(),
+                    vals.as_mut_ptr(),
+                    valid.as_mut_ptr(),
                 )
             };
             if rc != 0 {
                 // Reset partially populated columns before falling back to generic LayoutDecoder.
-                for col in &mut self.scratch.pools.chunk(pipe_idx, Slot::Source).columns[..n_fields]
-                {
+                for col in cols.iter_mut() {
                     col.clear();
                 }
                 return false;
             }
-            for f_idx in 0..n_fields {
-                let col = &mut self.scratch.pools.chunk(pipe_idx, Slot::Source).columns[f_idx];
-                if self.scratch.native_decode_valid[f_idx] != 0 {
+            for ((col, &ok), &val) in cols.iter_mut().zip(valid.iter()).zip(vals.iter()) {
+                if ok != 0 {
                     if let ColumnData::Int64(v) = &mut col.data {
-                        v.push(self.scratch.native_decode_i64[f_idx]);
+                        v.push(val);
                     }
                     col.validity.push(true);
                 } else {

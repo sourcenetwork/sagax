@@ -180,17 +180,12 @@ fn prop_three_way_parity_random_multi_predicates() {
             .catalog(Arc::clone(&cat) as Arc<dyn sagax::Catalog>)
             .dialect(Arc::clone(&dialect) as Arc<dyn sagax::Dialect>)
             .layouts(host.registry())
-            .cache(
-                CacheConfig::memory()
-                    .max_memory(2 * 1024 * 1024)
-                    .build()
-                    .unwrap(),
-            )
+            .cache(CacheConfig::memory().max_memory(2 * 1024 * 1024).build().unwrap())
             .compile_threshold_ns(u64::MAX)
             .build()
             .map_err(|e| e.to_string())?;
-        let got_interp = drive_engine_sample(&eng_interp, &plan_bytes, &params, &host)
-            .map_err(|e| e.to_string())?;
+        let got_interp =
+            drive_engine_sample(&eng_interp, &plan_bytes, &params, &host).map_err(|e| e.to_string())?;
         if got_interp != expected {
             return Err("interpreter diverged from reference evaluator".to_owned());
         }
@@ -199,12 +194,7 @@ fn prop_three_way_parity_random_multi_predicates() {
             .catalog(Arc::clone(&cat) as Arc<dyn sagax::Catalog>)
             .dialect(Arc::clone(&dialect) as Arc<dyn sagax::Dialect>)
             .layouts(host.registry())
-            .cache(
-                CacheConfig::memory()
-                    .max_memory(2 * 1024 * 1024)
-                    .build()
-                    .unwrap(),
-            )
+            .cache(CacheConfig::memory().max_memory(2 * 1024 * 1024).build().unwrap())
             .compile_threshold_ns(1)
             .force_jit_multi_filter(true)
             .build()
@@ -212,8 +202,8 @@ fn prop_three_way_parity_random_multi_predicates() {
         let _ = drive_engine_sample(&eng_native, &plan_bytes, &params, &host)
             .map_err(|e| e.to_string())?;
         while eng_native.run_job() {}
-        let got_native = drive_engine_sample(&eng_native, &plan_bytes, &params, &host)
-            .map_err(|e| e.to_string())?;
+        let got_native =
+            drive_engine_sample(&eng_native, &plan_bytes, &params, &host).map_err(|e| e.to_string())?;
         if got_native != expected {
             return Err("native jit diverged from reference evaluator".to_owned());
         }

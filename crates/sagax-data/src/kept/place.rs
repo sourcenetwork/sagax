@@ -150,15 +150,17 @@ impl KeptStore {
                 let Some((value, prefix)) = found else {
                     continue;
                 };
-                // Spilling cannot free what the open page and this row's own values hold when
-                // the page has no rows yet, so a store holding only those never stalls.
+                // Spilling cannot free what the open page holds when it has no rows yet, so a
+                // store holding only that, and this row's own values, never stalls.
                 let floor = if i == 0 && r0 == 0 {
-                    self.mem_page(pi)?.buf.len_bytes() + self.larges_held_since(mark)
+                    self.mem_page(pi)?.buf.len_bytes()
                 } else {
                     0
                 };
+                let row_held = self.larges_held_since(mark);
                 // SAFETY: as above.
-                let Some(idx) = (unsafe { self.place_large(&value, pi, floor, mem, spill)? })
+                let Some(idx) =
+                    (unsafe { self.place_large(&value, pi, (floor, row_held), mem, spill)? })
                 else {
                     self.rollback_larges(mark, pi, mem)?;
                     return Ok((i, true));
@@ -208,9 +210,10 @@ impl KeptStore {
     }
 
     /// Store one value out of line and return its table index, or `None` to stall: the store is at
-    /// its budget, or the ledger refused, and it holds more than `floor` bytes, which is what
-    /// spilling cannot free. With nothing more held the value is taken (a budget overrun of at
-    /// most one value) or, when the ledger refuses it, written straight to spill.
+    /// its budget, or the ledger refused, and it holds more than `floor` plus the `row_held` bytes
+    /// of this row's earlier values, which is what spilling cannot free. With nothing more held,
+    /// the first value of a row is taken even past the budget (an overrun of at most one value)
+    /// and a later one that does not fit, or any the ledger refuses, is written straight to spill.
     ///
     /// # Safety
     /// As for [`LargeSrc::fill`].
@@ -218,7 +221,7 @@ impl KeptStore {
         &mut self,
         value: &LargeSrc<'_>,
         pi: usize,
-        floor: usize,
+        (floor, row_held): (usize, usize),
         mem: &mut RunMemory,
         spill: &dyn SpillStore,
     ) -> Result<Option<u32>> {
@@ -228,11 +231,12 @@ impl KeptStore {
                 "a kept store holds at most 2^31 large values".to_owned(),
             ));
         }
+        let spillable = self.held > floor + row_held;
         let grow = self.larges.len().max(8);
         if !self.larges.has_room()
             && let Err(e) = mem.reserve_vec(&mut self.larges, grow)
         {
-            return if is_refusal(&e) && self.held > floor {
+            return if is_refusal(&e) && spillable {
                 Ok(None)
             } else {
                 Err(e)
@@ -244,10 +248,14 @@ impl KeptStore {
             spilled: None,
         };
         let mut direct = value.len() > self.budget;
-        if !direct {
-            if self.held > floor && self.held + ((value.len() + 7) & !7) > self.budget {
+        if !direct && self.held + ((value.len() + 7) & !7) > self.budget {
+            if spillable {
                 return Ok(None);
             }
+            // Nothing to spill: the row's first value may overrun the budget, a later one does not.
+            direct = row_held > 0;
+        }
+        if !direct {
             match mem.take_exact(value.len()) {
                 Ok(buf) => {
                     // SAFETY: forwarded from the caller's contract.
@@ -260,7 +268,7 @@ impl KeptStore {
                     slot.mem = Some(buf);
                 }
                 Err(e) if is_refusal(&e) => {
-                    if self.held > floor {
+                    if spillable {
                         return Ok(None);
                     }
                     direct = true;

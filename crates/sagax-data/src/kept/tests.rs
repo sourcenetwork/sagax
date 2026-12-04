@@ -1299,3 +1299,25 @@ fn a_selected_position_past_a_column_is_an_error_for_every_copy_loop() {
         assert!(r.is_err(), "{ty:?}");
     }
 }
+
+#[test]
+fn only_the_first_large_value_of_a_row_may_overrun_the_budget() {
+    let schema = [DataType::String, DataType::String, DataType::String];
+    let (budget, n) = (300_000, 298_000);
+    let rows = vec![vec![
+        ScalarValue::String(big(n, 'a')),
+        ScalarValue::String(big(n, 'b')),
+        ScalarValue::String(big(n, 'c')),
+    ]];
+    let c = build(&schema, &rows);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(8, budget)).unwrap();
+    let addrs = append_all(&mut s, &c, &mut mem, &sp);
+    assert!(s.held() < 2 * n, "held {} bytes", s.held());
+    assert!(sp.write_bytes.load(Ordering::Relaxed) >= 2 * n);
+    for col in 0..3 {
+        s.load_large(addrs[0], col, &mut mem, &sp).unwrap();
+    }
+    assert_eq!(gather(&s, &addrs), rows);
+}

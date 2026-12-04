@@ -747,5 +747,60 @@ fn main() {
         black_box(hot_sink.rows)
     });
 
+    // 6. The same plan on every core at once, one Workspace per thread: shared plan record, no
+    // shared write beyond the run-end counts and the claim.
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    const REPS: u64 = 20_000;
+    let (engine, hot_root, cols, p_hot) = (&engine, &hot_root, &cols, &p_hot);
+    run_bench(
+        "e2e_warm_workspace_1row_hot_hit_all_cores",
+        threads as u64 * REPS,
+        2,
+        20,
+        1,
+        || {
+            std::thread::scope(|scope| {
+                let rows: u64 = (0..threads)
+                    .map(|_| {
+                        scope.spawn(move || {
+                            let mut ws = engine.workspace();
+                            let mut sink = CountingSink::default();
+                            for _ in 0..REPS {
+                                let pb = ws.plan_builder(&[DataType::Int64]).expect("pb");
+                                let _ = pb.finish_node(hot_root).expect("finish");
+                                let prep = engine.prepare_workspace(&mut ws).expect("prep");
+                                let mut run =
+                                    prep.start_in_workspace(&mut ws, p_hot).expect("start");
+                                let mut inp = Some(ResumeInput::Batch(ColumnBatch {
+                                    columns: cols,
+                                    len: 1,
+                                }));
+                                loop {
+                                    match run.resume(inp.take(), 64, &mut sink).expect("resume") {
+                                        Step::NeedPage(_) => {
+                                            inp = Some(ResumeInput::DecodedRows {
+                                                rows: Vec::new(),
+                                                eof: true,
+                                            });
+                                        }
+                                        Step::Yield => {}
+                                        Step::Done => break,
+                                        other => panic!("unexpected {other:?}"),
+                                    }
+                                }
+                                run.recycle_into(&mut ws);
+                            }
+                            sink.rows
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|h| h.join().expect("worker"))
+                    .sum();
+                black_box(rows)
+            })
+        },
+    );
+
     run_join_group_lines();
 }

@@ -174,22 +174,6 @@ fn gen_any(g: &mut Source) -> Expr {
     }
 }
 
-/// Split top-level ANDs into separate Filter conjuncts, as lowering does.
-fn conjuncts(e: Expr) -> Vec<Expr> {
-    match e {
-        Expr::Binary {
-            op: BinaryOp::And,
-            left,
-            right,
-        } => {
-            let mut v = conjuncts(*left);
-            v.extend(conjuncts(*right));
-            v
-        }
-        other => vec![other],
-    }
-}
-
 /// Bit-exact row equality, so a NaN result compares equal to itself.
 fn same(a: &[Vec<ScalarValue>], b: &[Vec<ScalarValue>]) -> bool {
     let cell = |x: &ScalarValue, y: &ScalarValue| match (x, y) {
@@ -221,7 +205,7 @@ fn prop_operand_expressions_match_reference_over_many_chunks() {
             node = PlanNode::Filter {
                 input: Box::new(node),
                 predicates: (0..g.int(1usize..=2))
-                    .flat_map(|_| conjuncts(gen_bool(g, 3)))
+                    .map(|_| gen_bool(g, 3))
                     .collect(),
             };
         }
@@ -270,7 +254,7 @@ fn prop_operand_expressions_match_reference_over_many_chunks() {
             .map_err(|e| e.to_string())?;
             let mut sink = MemoryRowSink::new();
             let got = if columnar {
-                drive_column_batches(&mut driver, &cols, 8, cols.len.max(512), &mut sink)
+                drive_column_batches(&mut driver, &cols, 8, 512, &mut sink)
             } else {
                 drive_row_pages(&mut driver, &host, 700, 512, &mut sink)
             };
@@ -421,7 +405,7 @@ fn prop_in_and_like_match_reference_over_many_chunks() {
             node = PlanNode::Filter {
                 input: Box::new(node),
                 predicates: (0..g.int(1usize..=2))
-                    .flat_map(|_| conjuncts(gen_in_like_pred(g, 2)))
+                    .map(|_| gen_in_like_pred(g, 2))
                     .collect(),
             };
         }
@@ -460,7 +444,7 @@ fn prop_in_and_like_match_reference_over_many_chunks() {
             .map_err(|e| e.to_string())?;
             let mut sink = MemoryRowSink::new();
             let got = if columnar {
-                drive_column_batches(&mut driver, &cols, 8, cols.len.max(512), &mut sink)
+                drive_column_batches(&mut driver, &cols, 8, 512, &mut sink)
             } else {
                 drive_row_pages(&mut driver, &host, 700, 512, &mut sink)
             };
@@ -536,7 +520,7 @@ fn prop_single_row_filter_follows_changing_arguments() {
                     include_meta: false,
                 }),
                 predicates: (0..g.int(1usize..=2))
-                    .flat_map(|_| conjuncts(gen_in_like_pred(g, 1)))
+                    .map(|_| gen_in_like_pred(g, 1))
                     .collect(),
             },
         };
@@ -628,7 +612,12 @@ fn single_doc_switching_programs_uses_each_programs_list() {
         .catalog(cat)
         .dialect(Arc::clone(&dialect) as Arc<dyn sagax::Dialect>)
         .layouts(host.registry())
-        .cache(CacheConfig::memory().max_memory(1024 * 1024).build().unwrap())
+        .cache(
+            CacheConfig::memory()
+                .max_memory(1024 * 1024)
+                .build()
+                .unwrap(),
+        )
         .build()
         .unwrap();
     let mut ws = engine.workspace();
@@ -637,8 +626,12 @@ fn single_doc_switching_programs_uses_each_programs_list() {
     sagax::encode_plan(&spec(true), &mut bytes_b).unwrap();
     let mut prep_a = engine.prepare(&mut ws, &bytes_a).unwrap();
     let mut prep_b = engine.prepare(&mut ws, &bytes_b).unwrap();
-    let list_a = vec![ScalarValue::List(vec![ScalarValue::String("d1".to_owned())])];
-    let list_b = vec![ScalarValue::List(vec![ScalarValue::String("zz".to_owned())])];
+    let list_a = vec![ScalarValue::List(vec![ScalarValue::String(
+        "d1".to_owned(),
+    )])];
+    let list_b = vec![ScalarValue::List(vec![ScalarValue::String(
+        "zz".to_owned(),
+    )])];
     let (pa, pb) = (borrow_params(&list_a), borrow_params(&list_b));
     let entry = RowEntry {
         key: &[],

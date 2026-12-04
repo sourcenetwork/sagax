@@ -91,11 +91,7 @@ fn run_staged<S: Default>(case: &Case, dec: DecodeFn<S>, with_filter: bool) -> u
     let fb: &dyn FallbackDecoder = &case.fallback;
     let mut acc = 0u64;
     for page in case.rows.chunks(PAGE) {
-        let entries: Vec<RowEntry<'_>> = page
-            .iter()
-            .enumerate()
-            .map(|(i, b)| RowEntry { key: &[], value: b, doc_id: None, deleted: false, version: i as u64 })
-            .collect();
+        let entries = row_shapes::row_entries(page);
         arena.reset();
         let target = if with_filter {
             dec(&case.spec, &entries, &case.pred, DecodeTarget::All, &mut pred_cols, &mut arena, Some(fb), &mut scratch)

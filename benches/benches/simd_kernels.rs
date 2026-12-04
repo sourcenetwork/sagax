@@ -48,6 +48,27 @@ fn main() {
 
         let n4: &'static str = Box::leak(format!("sum_i64_64k_{label}").into_boxed_str());
         run_bench(n4, len as u64, 50, 200, 20, || (tbl.sum_i64)(&i_a) as u64);
+
+        let n5: &'static str = Box::leak(format!("min_i64_64k_{label}").into_boxed_str());
+        run_bench(n5, len as u64, 50, 200, 20, || {
+            (tbl.min_i64)(&i_a).unwrap_or(0) as u64
+        });
+        let n6: &'static str = Box::leak(format!("max_i64_64k_{label}").into_boxed_str());
+        run_bench(n6, len as u64, 50, 200, 20, || {
+            (tbl.max_i64)(&i_a).unwrap_or(0) as u64
+        });
+        let n7: &'static str = Box::leak(format!("sum_f64_64k_{label}").into_boxed_str());
+        run_bench(n7, len as u64, 50, 200, 20, || {
+            (tbl.sum_f64)(&f_a).to_bits()
+        });
+        let n8: &'static str = Box::leak(format!("min_f64_64k_{label}").into_boxed_str());
+        run_bench(n8, len as u64, 50, 200, 20, || {
+            (tbl.min_f64)(&f_a).unwrap_or(0.0).to_bits()
+        });
+        let n9: &'static str = Box::leak(format!("max_f64_64k_{label}").into_boxed_str());
+        run_bench(n9, len as u64, 50, 200, 20, || {
+            (tbl.max_f64)(&f_a).unwrap_or(0.0).to_bits()
+        });
     }
 
     // 4,096 x 768-dim f32 embedding vector similarity (typical RAG rerank workload).

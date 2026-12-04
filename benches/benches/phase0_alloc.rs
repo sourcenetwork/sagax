@@ -303,11 +303,7 @@ fn dfv_row_page_shape(n: usize, legacy: bool) {
             }
         }
     }
-    let entries: Vec<RowEntry<'_>> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, b)| RowEntry { key: &[], value: b, doc_id: None, deleted: false, version: i as u64 })
-        .collect();
+    let entries = row_shapes::row_entries(&rows);
     let params = [ParamValue::Int64(1)];
     let mut ws = engine.workspace();
     let mut run_once = || {

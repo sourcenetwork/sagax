@@ -195,7 +195,7 @@ impl QueryRun<'_> {
                 && self.record.native_slot.load().is_none()
             {
                 if self.record.disk_loc.load().is_some() {
-                    let _ = self.engine.cache.request_verify_disk(&self.record);
+                    let _ = self.engine.cache.request_verify_disk(self.record);
                 } else if self.engine.cache.load_mode() != LoadMode::InterpreterOnly
                     && !self.record.compile_requested.load(Ordering::Acquire)
                     && let Some(spec) = infer_engine_compile_spec(
@@ -206,7 +206,7 @@ impl QueryRun<'_> {
                 {
                     self.engine
                         .cache
-                        .request_compile(Arc::clone(&self.record), spec);
+                        .request_compile(Arc::clone(self.record), spec);
                 }
             }
         }
@@ -219,7 +219,7 @@ impl QueryRun<'_> {
         };
         let borrowed: Vec<ParamValue<'_>> = rec.params.iter().map(scalar_to_param).collect();
         let Ok(mut shadow_drv) = PipelineDriver::with_env(
-            run_env(self.engine, &self.record),
+            run_env(self.engine, self.record),
             &borrowed,
             self.engine.simd,
             self.engine.knobs,

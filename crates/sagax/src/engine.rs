@@ -709,17 +709,16 @@ pub(crate) fn begin_run<'p>(
     if let Some(shadow) = engine.shadow
         && shadow.sample_every > 0
         && held_kernel.is_some()
+        && take_shadow_sample(shadow_seq, shadow.sample_every)
     {
-        if take_shadow_sample(shadow_seq, shadow.sample_every) {
-            let owned_params: Vec<ScalarValue> = params.iter().map(|p| p.to_owned()).collect();
-            shadow_rec = Some(ShadowRecorder {
-                params: owned_params,
-                inputs: Vec::new(),
-                native_rows: Vec::new(),
-                expect_new: true,
-                last_id: None,
-            });
-        }
+        let owned_params: Vec<ScalarValue> = params.iter().map(|p| p.to_owned()).collect();
+        shadow_rec = Some(ShadowRecorder {
+            params: owned_params,
+            inputs: Vec::new(),
+            native_rows: Vec::new(),
+            expect_new: true,
+            last_id: None,
+        });
     }
 
     let env = run_env(engine, record);

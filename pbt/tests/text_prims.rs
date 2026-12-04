@@ -77,3 +77,30 @@ fn prop_text_primitives_equal_scalar_and_the_byte_definition() {
     })
     .assert_passed();
 }
+
+#[test]
+fn prop_unclamped_span_equals_the_clamped_span_for_every_valid_span() {
+    check_source(&Config::default().tests(200), |g: &mut Source| {
+        let n = g.int(0usize..=200);
+        let data: Vec<u8> = (0..n).map(|_| g.int(0u8..=255)).collect();
+        let start = g.int(0..=n);
+        // Short values, values near the 12-byte boundary, and values ending at the data's end.
+        let end = match g.int(0u8..=2) {
+            0 => (start + g.int(0usize..=40)).min(n),
+            1 => n,
+            _ => g.int(start..=n),
+        };
+        // SAFETY: `data` outlives both views; `start <= end <= data.len()`.
+        let (a, b) = unsafe {
+            (
+                core::mem::transmute::<StringView, [u8; 16]>(StringView::from_span(&data, start, end)),
+                core::mem::transmute::<StringView, [u8; 16]>(StringView::from_span_unclamped(&data, start, end)),
+            )
+        };
+        if a != b {
+            return Err(format!("len {n} span {start}..{end}: {a:?} vs {b:?}"));
+        }
+        Ok(())
+    })
+    .assert_passed();
+}

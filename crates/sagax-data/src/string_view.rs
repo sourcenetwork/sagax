@@ -195,6 +195,25 @@ mod span_tests {
     }
 
     #[test]
+    fn from_span_unclamped_equals_from_span_including_the_end_of_the_data() {
+        for dl in 0..=34usize {
+            let data: Vec<u8> = (0..dl).map(|i| (i as u8).wrapping_mul(53) | 1).collect();
+            for start in 0..=dl {
+                for end in start..=dl {
+                    // SAFETY: `data` outlives both views; `start <= end <= data.len()`.
+                    let (a, b) = unsafe {
+                        (
+                            StringView::from_span(&data, start, end),
+                            StringView::from_span_unclamped(&data, start, end),
+                        )
+                    };
+                    assert_eq!(bytes(a), bytes(b), "len {dl} span {start}..{end}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn from_span_clamps_offsets_into_the_data() {
         let data = [7u8; 20];
         // SAFETY: `data` outlives the views.

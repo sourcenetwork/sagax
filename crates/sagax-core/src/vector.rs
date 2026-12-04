@@ -45,6 +45,28 @@ pub union StringView {
 const _: () = assert!(core::mem::size_of::<StringView>() == 16);
 const _: () = assert!(core::mem::align_of::<StringView>() == 8);
 
+/// Per length 0..=12, the little-endian masks of the low and high 8 bytes of a short value.
+const INLINE_MASKS: [(u64, u64); 13] = {
+    let mut t = [(0u64, 0u64); 13];
+    let mut n = 0;
+    while n <= 12 {
+        t[n] = (
+            if n >= 8 {
+                u64::MAX
+            } else {
+                (1u64 << (8 * n)) - 1
+            },
+            if n > 8 {
+                (1u64 << (8 * (n - 8))) - 1
+            } else {
+                0
+            },
+        );
+        n += 1;
+    }
+    t
+};
+
 impl StringView {
     /// Empty string/bytes view.
     pub const EMPTY: Self = Self {
@@ -125,6 +147,53 @@ impl StringView {
                 bytes.copy_from_slice(&masked.to_le_bytes()[..12]);
             } else {
                 // Near the end of `data`: a loop with a constant bound, no call.
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    // SAFETY: `i < n` gives `start + i < end <= data.len()`.
+                    *b = if i < n {
+                        unsafe { *data.get_unchecked(start + i) }
+                    } else {
+                        0
+                    };
+                }
+            }
+            return Self {
+                inline: InlineView {
+                    len: n as u32,
+                    bytes,
+                },
+            };
+        }
+        // SAFETY: `start <= end <= data.len()`; the lifetime rule is this function's contract.
+        unsafe { Self::from_borrowed(data.get_unchecked(start..end)) }
+    }
+
+    /// The view of `data[start..end]` for offsets already known to satisfy
+    /// `start <= end <= data.len()`: the same 16 bytes as [`Self::from_span`], without its clamps.
+    /// A short value with 16 bytes readable from its start is two unaligned `u64` loads masked
+    /// from a constant table; near the end of `data` a byte loop runs; a long value is its
+    /// length, 4-byte prefix and pointer.
+    ///
+    /// # Safety
+    /// `start <= end <= data.len()`, and as [`Self::from_borrowed`] for `data`.
+    #[inline]
+    pub unsafe fn from_span_unclamped(data: &[u8], start: usize, end: usize) -> Self {
+        debug_assert!(start <= end && end <= data.len());
+        let n = end - start;
+        if n <= 12 {
+            let mut bytes = [0u8; 12];
+            if data.len() - start >= 16 {
+                let p = data.as_ptr();
+                // SAFETY: 16 bytes are readable from `start` (checked above); loads are unaligned.
+                let (lo, hi) = unsafe {
+                    (
+                        core::ptr::read_unaligned(p.add(start).cast::<u64>()),
+                        core::ptr::read_unaligned(p.add(start + 8).cast::<u64>()),
+                    )
+                };
+                let (mlo, mhi) = INLINE_MASKS[n];
+                bytes[..8].copy_from_slice(&(u64::from_le(lo) & mlo).to_le_bytes());
+                bytes[8..].copy_from_slice(&(u64::from_le(hi) & mhi).to_le_bytes()[..4]);
+            } else {
                 for (i, b) in bytes.iter_mut().enumerate() {
                     // SAFETY: `i < n` gives `start + i < end <= data.len()`.
                     *b = if i < n {
@@ -861,6 +930,32 @@ impl ScalarScratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_span_unclamped_equals_from_span_for_every_valid_span() {
+        for dl in (0..=40usize).chain([63, 100, 200]) {
+            let data: Vec<u8> = (0..dl).map(|i| (i as u8).wrapping_mul(37) | 1).collect();
+            for start in 0..=dl {
+                for end in start..=dl {
+                    // SAFETY: `data` outlives both views; `start <= end <= data.len()`.
+                    let (a, b) = unsafe {
+                        (
+                            StringView::from_span(&data, start, end),
+                            StringView::from_span_unclamped(&data, start, end),
+                        )
+                    };
+                    // SAFETY: a view is 16 plain bytes; inline padding is zero.
+                    let (a, b): ([u8; 16], [u8; 16]) = unsafe {
+                        (
+                            core::mem::transmute::<StringView, [u8; 16]>(a),
+                            core::mem::transmute::<StringView, [u8; 16]>(b),
+                        )
+                    };
+                    assert_eq!(a, b, "len {dl} span {start}..{end}");
+                }
+            }
+        }
+    }
 
     fn bit(bytes: &[u8], i: usize) -> bool {
         bytes[i / 8] >> (i % 8) & 1 == 1

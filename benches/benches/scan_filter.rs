@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use sagax::{
-    BinaryOp, CacheConfig, CollectionId, DataType, Engine, ExecutionKnobs, Expr, FieldId,
+    BinaryOp, CacheConfig, CollectionId, ColumnBatch, ColumnBufferRef, DataChunk, DataType, Engine, ExecutionKnobs, Expr, FieldId,
     ParamValue, PlanBuilder, PlanNode, RowEntry, SimdTier, StandardDialect,
 };
 use sagax_benches::{
@@ -260,4 +260,34 @@ fn main() {
             cnt ^ chk
         },
     );
+
+    // Binding a lent Utf8 column of 8,192 rows through the public batch path.
+    let rows = 8_192usize;
+    for (name, lens) in [
+        ("lent_utf8_bind_8192_rows_12_byte_values", &[12usize][..]),
+        ("lent_utf8_bind_8192_rows_40_byte_values", &[40usize][..]),
+        ("lent_utf8_bind_8192_rows_mixed_values", &[3usize, 12, 40, 7][..]),
+    ] {
+        let mut offsets = vec![0i32];
+        (0..rows).for_each(|i| offsets.push(offsets[i] + lens[i % lens.len()] as i32));
+        let data: Vec<u8> = (0..offsets[rows] as usize).map(|i| b'a' + (i % 26) as u8).collect();
+        let cols = [(
+            FieldId(0),
+            ColumnBufferRef::Utf8 {
+                offsets: &offsets,
+                data: &data,
+                validity: &[],
+            },
+        )];
+        let batch = ColumnBatch {
+            columns: &cols,
+            len: rows,
+        };
+        let mut chunk = DataChunk::with_schema(&[DataType::String], rows);
+        run_bench(name, rows as u64, 2, 10, 50, || {
+            // SAFETY: the buffers outlive the chunk and the data is ASCII.
+            unsafe { batch.bind_range(&[FieldId(0)], 0, rows, &mut chunk) }.expect("bind utf8");
+            chunk.row_count as u64
+        });
+    }
 }

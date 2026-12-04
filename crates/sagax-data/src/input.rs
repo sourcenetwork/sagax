@@ -350,6 +350,36 @@ fn short_buffer(what: &str) -> SagaxError {
     SagaxError::ColumnBatch(format!("{what} buffer shorter than batch length"))
 }
 
+/// A selection keeping at least `1 / SEL_VALIDATE_DENOM` of a bind's rows validates the whole
+/// offsets window once and builds its views unclamped; a sparser one clamps per selected row.
+// vertexia: the crossover is not yet measured; measure the window pass against the per-row clamp
+// and set it from the numbers.
+const SEL_VALIDATE_DENOM: usize = 8;
+
+/// `true` when every offset of `offs` is non-negative, the sequence is non-decreasing and the
+/// last is at most `data_len`: every span `offs[i]..offs[i + 1]` then lies inside the data. A
+/// branch-free fold, so it vectorizes.
+fn window_is_clean(offs: &[i32], data_len: usize) -> bool {
+    let (Some(&first), Some(&last)) = (offs.first(), offs.last()) else {
+        return true;
+    };
+    let decreasing = offs
+        .windows(2)
+        .fold(0u32, |bad, w| bad | u32::from(w[1] < w[0]));
+    // A negative last offset sign-extends past any `data_len`, so it is flagged here too.
+    (first >= 0) & (decreasing == 0) & (last as usize <= data_len)
+}
+
+/// The clamping loop: any offsets, views for `spare.len().min(offs.len() - 1)` rows.
+#[cold]
+#[inline(never)]
+fn bind_clamped(offs: &[i32], data: &[u8], spare: &mut [core::mem::MaybeUninit<StringView>]) {
+    for (slot, w) in spare.iter_mut().zip(offs.windows(2)) {
+        // SAFETY: the data buffer outlives the binding.
+        slot.write(unsafe { StringView::from_span(data, w[0] as usize, w[1] as usize) });
+    }
+}
+
 /// Bind one column of a checked batch (see [`ColumnBatch::bind_range`]). `sel` limits the views
 /// of `Utf8` and `Binary` columns to the selected rows.
 unsafe fn bind_column(
@@ -422,17 +452,24 @@ unsafe fn bind_column(
                     .get(start..=end)
                     .ok_or_else(|| short_buffer("offsets"))?
             };
-            // Offsets are data read here, never trusted from an earlier check: `from_span`
-            // clamps them into `data`, so wrong offsets give wrong views and no read outside it.
+            // Offsets are data read here, never trusted from an earlier check: a window that
+            // passes `window_is_clean` in this bind is built unclamped; any other window goes
+            // through `from_span`, which clamps them into `data`, so wrong offsets give wrong
+            // views and no read outside it.
             match sel {
                 None => {
                     dst.reserve(count);
-                    let spare = dst.spare_capacity_mut();
-                    for (slot, w) in spare.iter_mut().zip(offs.windows(2)) {
-                        // SAFETY: the data buffer outlives the binding.
-                        slot.write(unsafe {
-                            StringView::from_span(data, w[0] as usize, w[1] as usize)
-                        });
+                    if window_is_clean(offs, data.len()) {
+                        let spare = dst.spare_capacity_mut();
+                        for (slot, w) in spare.iter_mut().zip(offs.windows(2)) {
+                            // SAFETY: the window is clean (`0 <= w[0] <= w[1] <= data.len()`);
+                            // the data buffer outlives the binding.
+                            slot.write(unsafe {
+                                StringView::from_span_unclamped(data, w[0] as usize, w[1] as usize)
+                            });
+                        }
+                    } else {
+                        bind_clamped(offs, data, dst.spare_capacity_mut());
                     }
                     // SAFETY: `offs` has `count + 1` entries (or `count` is 0), so `count` slots
                     // of the reserved spare capacity were written.
@@ -440,12 +477,21 @@ unsafe fn bind_column(
                 }
                 Some(sel) => {
                     dst.resize(count, StringView::EMPTY);
+                    let clean = sel.len() * SEL_VALIDATE_DENOM >= count
+                        && window_is_clean(offs, data.len());
                     for p in 0..sel.len() {
                         let i = sel.get(p) as usize;
                         let (s, e) = (offs.get(i), offs.get(i + 1));
                         if let (Some(&s), Some(&e)) = (s, e) {
-                            // SAFETY: the data buffer outlives the binding.
-                            dst[i] = unsafe { StringView::from_span(data, s as usize, e as usize) };
+                            dst[i] = if clean {
+                                // SAFETY: the window is clean; the data buffer outlives the binding.
+                                unsafe {
+                                    StringView::from_span_unclamped(data, s as usize, e as usize)
+                                }
+                            } else {
+                                // SAFETY: the data buffer outlives the binding.
+                                unsafe { StringView::from_span(data, s as usize, e as usize) }
+                            };
                         }
                     }
                 }

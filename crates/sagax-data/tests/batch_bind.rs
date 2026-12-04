@@ -372,3 +372,96 @@ fn checked_fails_on_a_bad_column_nobody_projects_and_passes_a_valid_or_empty_bat
         .is_ok()
     );
 }
+
+type Corrupt = fn(&mut Vec<i32>);
+
+fn view_bytes(v: sagax_core::vector::StringView) -> [u8; 16] {
+    // SAFETY: a view is 16 plain bytes; the padding of an inline view is zero.
+    unsafe { core::mem::transmute::<sagax_core::vector::StringView, [u8; 16]>(v) }
+}
+
+/// Binds rows `start..start + count` of `offsets` as a Utf8 column, selecting `selected` rows
+/// (all rows when `None`), and returns the 16 bytes of every view.
+fn bound_views(
+    offsets: &[i32],
+    data: &[u8],
+    start: usize,
+    count: usize,
+    selected: Option<&[u16]>,
+) -> Vec<[u8; 16]> {
+    let cols = utf8_batch(offsets, data);
+    let batch = ColumnBatch {
+        columns: &cols,
+        len: offsets.len() - 1,
+    };
+    let mut chunk = DataChunk::with_schema(&[DataType::String], count);
+    if let Some(sel) = selected {
+        chunk.row_count = count;
+        chunk.selection.set_indices(sel);
+    }
+    // SAFETY: the buffers outlive the chunk; the data is ASCII.
+    unsafe { batch.bind_range(&[FieldId(0)], start, start + count, &mut chunk) }.unwrap();
+    match &chunk.columns[0].data {
+        ColumnData::String(views) => views.iter().map(|v| view_bytes(*v)).collect(),
+        _ => panic!("string column"),
+    }
+}
+
+/// The views the clamping constructor gives for the same window.
+fn clamped_views(
+    offsets: &[i32],
+    data: &[u8],
+    start: usize,
+    count: usize,
+    selected: Option<&[u16]>,
+) -> Vec<[u8; 16]> {
+    (0..count)
+        .map(|i| {
+            if selected.is_some_and(|s| !s.contains(&(i as u16))) {
+                return view_bytes(sagax_core::vector::StringView::EMPTY);
+            }
+            let (s, e) = (offsets[start + i], offsets[start + i + 1]);
+            // SAFETY: `data` outlives the view.
+            view_bytes(unsafe {
+                sagax_core::vector::StringView::from_span(data, s as usize, e as usize)
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn a_bound_utf8_window_equals_the_clamped_views_clean_or_not() {
+    let mut rng = 0x1234_5678_9abc_def1u64;
+    let data: Vec<u8> = (0..300)
+        .map(|_| b'a' + (xorshift(&mut rng) % 26) as u8)
+        .collect();
+    let count = 64usize;
+    let mut clean = vec![0i32];
+    for _ in 0..count + 5 {
+        let step = (xorshift(&mut rng) % 21) as i32;
+        let next = (*clean.last().unwrap() + step).min(data.len() as i32);
+        clean.push(next);
+    }
+    let corrupt: [(&str, Corrupt); 4] = [
+        ("clean", |_| {}),
+        ("negative", |o| o[9] = -4),
+        ("decreasing", |o| o.swap(20, 21)),
+        ("past the data", |o| o[40] = 5_000),
+    ];
+    let dense: Vec<u16> = (0..count as u16).step_by(2).collect();
+    let sparse = [3u16];
+    for (name, corrupt) in &corrupt {
+        let mut offsets = clean.clone();
+        corrupt(&mut offsets);
+        for start in [0, 2] {
+            for sel in [None, Some(&dense[..]), Some(&sparse[..])] {
+                assert_eq!(
+                    bound_views(&offsets, &data, start, count, sel),
+                    clamped_views(&offsets, &data, start, count, sel),
+                    "{name} start {start} sel {:?}",
+                    sel.map(<[u16]>::len)
+                );
+            }
+        }
+    }
+}

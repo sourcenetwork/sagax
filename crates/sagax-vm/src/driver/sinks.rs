@@ -526,6 +526,8 @@ pub(super) struct JoinScratch {
     pair_passed: Vec<bool>,
     comb_schema: Vec<DataType>,
     all_comb: Vec<Vec<ScalarValue>>,
+    /// Candidate rows of a probe with an ON filter, refilled per probe chunk.
+    on_chunk: DataChunk,
     /// The rows the last probe produced; the caller takes them and puts the vector back.
     pub(super) out_rows: Vec<Vec<ScalarValue>>,
 }
@@ -553,6 +555,7 @@ pub(super) fn eval_hash_join_over_table(
         pair_passed,
         comb_schema,
         all_comb,
+        on_chunk,
         out_rows,
     } = js;
     cand_pairs.clear();
@@ -579,9 +582,9 @@ pub(super) fn eval_hash_join_over_table(
         comb_schema.extend(right_schema.iter().cloned());
         all_comb.clear();
         all_comb.extend(cand_pairs.iter().map(|(_, _, c)| c.clone()));
-        let tmp_chunk = rows_to_chunk(all_comb, comb_schema)?;
+        fill_chunk_from_rows_in(on_chunk, all_comb, comb_schema, arena)?;
         let fv = eval_expr_chunk_with_tables(
-            on, &tmp_chunk, params, dialect, simd, arena, false, tables,
+            on, on_chunk, params, dialect, simd, arena, false, tables,
         )?;
         for (i, slot) in pair_passed.iter_mut().enumerate() {
             *slot = matches!(unsafe { fv.get_scalar(i) }, ScalarValue::Bool(true));
@@ -754,10 +757,24 @@ pub(super) fn fill_chunk_from_rows(
     Ok(())
 }
 
-pub(super) fn rows_to_chunk(rows: &[Vec<ScalarValue>], schema: &[DataType]) -> Result<DataChunk> {
-    let mut chunk = DataChunk::empty();
-    fill_chunk_from_rows(&mut chunk, rows, schema)?;
-    Ok(chunk)
+/// Refill the scratch `chunk` with `rows`, keeping its columns when `schema` is unchanged. String
+/// bytes go to `arena`, the run's lent arena, so they are pooled and charged; the chunk's own
+/// arena stays untouched and `arena` must outlive every read of the chunk.
+fn fill_chunk_from_rows_in(
+    chunk: &mut DataChunk,
+    rows: &[Vec<ScalarValue>],
+    schema: &[DataType],
+    arena: &mut ChunkArena,
+) -> Result<()> {
+    chunk.reset_for_schema(schema, rows.len().max(1));
+    for row in rows {
+        for (col, val) in chunk.columns.iter_mut().zip(row.iter()) {
+            col.push_scalar(val, arena)?;
+        }
+    }
+    chunk.row_count = rows.len();
+    chunk.selection.reset_flat(rows.len());
+    Ok(())
 }
 
 /// The selected rows of `chunk` as owned values: the holder that outlives a page (pending rows,

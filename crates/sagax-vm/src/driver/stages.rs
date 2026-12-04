@@ -309,6 +309,7 @@ impl DriverCore<'_> {
                         &mut self.scratch.param_tables,
                         &mut self.scratch.join,
                         &mut join_arena,
+                        &mut self.scratch.join_on_chunk,
                     );
                     self.scratch.mem.reclaim_arena(join_arena)?;
                     let (hits, misses) = joined?;

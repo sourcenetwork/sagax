@@ -42,6 +42,8 @@ pub struct DriverScratch<'p> {
     /// Lent-batch binding targets: the row path decodes straight into the source chunk and no
     /// longer uses them.
     pub(super) batch_pred_chunk: DataChunk,
+    /// Candidate rows of a hash join probe with an ON filter, refilled per probe chunk.
+    pub(super) join_on_chunk: DataChunk,
     pub(super) batch_out_chunk: DataChunk,
     pub(super) state: PipelineState,
     pub(super) decode_scratch: DecodeScratch,
@@ -108,6 +110,7 @@ impl Default for DriverScratch<'_> {
             pack_active: false,
             pack_input_views: false,
             batch_pred_chunk: DataChunk::empty(),
+            join_on_chunk: DataChunk::empty(),
             batch_out_chunk: DataChunk::empty(),
             state: PipelineState::new(0, ExecutionKnobs::default(), NativeHooks::default()),
             decode_scratch: DecodeScratch::default(),

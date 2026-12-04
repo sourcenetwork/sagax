@@ -1,25 +1,37 @@
 //! Borrowed cell and row access: values, selections, backing memory and allocation.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use sagax_core::{DataType, JsonValue, ScalarValue};
 use sagax_data::{CellRef, ChunkArena, ColumnData, DataChunk, StringView};
 
 struct Counting;
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+// Set only around the measured loop; every test holds SERIAL so no other thread allocates then.
+static COUNTING: AtomicBool = AtomicBool::new(false);
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 // SAFETY: forwards every call to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
+        if COUNTING.load(Ordering::SeqCst) {
+            ALLOCS.fetch_add(1, Ordering::SeqCst);
+        }
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
+        if COUNTING.load(Ordering::SeqCst) {
+            ALLOCS.fetch_add(1, Ordering::SeqCst);
+        }
         unsafe { System.realloc(p, l, n) }
     }
 }
@@ -58,7 +70,7 @@ fn row(i: i64) -> Vec<ScalarValue> {
             format!("{LONG} {i}")
         }),
         ScalarValue::Bytes(vec![i as u8; (i as usize) * 7 % 20]),
-        ScalarValue::Json(JsonValue::Bool(true)),
+        ScalarValue::Json(JsonValue::Int(i)),
         ScalarValue::List((0..i).map(ScalarValue::Int64).collect()),
         ScalarValue::FixedVector(vec![i as f32, -1.5]),
         ScalarValue::List(vec![ScalarValue::Int64(i), ScalarValue::String("t".into())]),
@@ -122,6 +134,7 @@ fn borrowed_rows(c: &DataChunk) -> Vec<Vec<ScalarValue>> {
 
 #[test]
 fn every_type_and_null_match_owned_rows() {
+    let _serial = serial();
     let mut c = chunk(6);
     for col in c.columns.iter_mut().skip(1) {
         col.validity.set(3, false);
@@ -137,9 +150,21 @@ fn every_type_and_null_match_owned_rows() {
 
 #[test]
 fn selection_flat_indexed_and_empty() {
+    let _serial = serial();
     let mut c = chunk(8);
     assert_eq!(unsafe { c.rows() }.len(), 8);
+    let mut it = unsafe { c.rows() };
+    it.next();
+    assert_eq!(it.len(), 7);
+    it.nth(3);
+    assert_eq!(it.len(), 3);
     c.selection.set_indices(&[6, 1, 4]);
+    let mut it = unsafe { c.rows() };
+    assert_eq!(it.len(), 3);
+    it.next();
+    assert_eq!(it.len(), 2);
+    it.nth(1);
+    assert_eq!(it.len(), 0);
     let got = borrowed_rows(&c);
     assert_eq!(got, owned_rows(&c));
     assert_eq!(got[0][2], ScalarValue::Int64(6));
@@ -150,6 +175,7 @@ fn selection_flat_indexed_and_empty() {
 
 #[test]
 fn inline_long_page_and_arena_strings() {
+    let _serial = serial();
     let page = format!("{LONG}-in-a-page").into_bytes();
     let mut c = DataChunk::with_schema(&[DataType::String, DataType::Bytes], 4);
     let mut arena = ChunkArena::default();
@@ -178,6 +204,7 @@ fn inline_long_page_and_arena_strings() {
 
 #[test]
 fn bad_input_is_an_error() {
+    let _serial = serial();
     let mut c = chunk(2);
     let r = unsafe { c.rows() }.next().unwrap();
     assert!(r.cell(99).is_err());
@@ -193,8 +220,10 @@ fn bad_input_is_an_error() {
 
 #[test]
 fn iterating_rows_and_reading_cells_allocates_nothing() {
+    let _serial = serial();
     let c = chunk(32);
     let before = ALLOCS.load(Ordering::SeqCst);
+    COUNTING.store(true, Ordering::SeqCst);
     let mut sum = 0i64;
     for r in unsafe { c.rows() } {
         for i in 0..r.width() {
@@ -213,6 +242,7 @@ fn iterating_rows_and_reading_cells_allocates_nothing() {
             }
         }
     }
+    COUNTING.store(false, Ordering::SeqCst);
     let after = ALLOCS.load(Ordering::SeqCst);
     assert!(sum > 0);
     assert_eq!(after, before);

@@ -88,6 +88,7 @@ lean:
 # Run it after a change to the kept store, the page pool or the string view arena.
 miri:
     cargo +nightly miri test -p sagax-data --lib -- kept:: string_view lent_tests
+    cargo +nightly miri test -p sagax-data --test batch_bind
 
 pbt:
     cargo test --manifest-path pbt/Cargo.toml --release --no-fail-fast

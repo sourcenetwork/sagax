@@ -593,7 +593,9 @@ impl SelectionVector {
         self.is_flat = false;
     }
 
-    /// Replace surviving rows using a dense 64-bit LSB-first bitmap over `0..domain_len`.
+    /// Replace surviving rows using a dense 64-bit LSB-first bitmap over `0..domain_len`. The
+    /// selection keeps the words and their popcount only (the bits form): no index list is built,
+    /// so [`Self::indices`] is `None` until [`Self::ensure_indices`] runs.
     pub fn set_from_bitmap(&mut self, words: &[u64], domain_len: usize) {
         self.mode = SelectionMode::Bitmap;
         self.domain_len = domain_len;
@@ -608,21 +610,28 @@ impl SelectionVector {
             self.bitmap[wc - 1] &= (1u64 << rem) - 1;
         }
         self.indices.clear();
-        let mut count = 0usize;
+        self.len = self.bitmap.iter().map(|w| w.count_ones() as usize).sum();
+        self.is_flat = false;
+    }
+
+    /// Turn the bits form into the index form in place (a no-op for the flat and index forms).
+    /// The index list reuses its capacity, so a warm call allocates nothing. Call it before a
+    /// consumer that reads rows by position: the sink, packing and any host-visible chunk.
+    pub fn ensure_indices(&mut self) {
+        if self.is_flat || self.mode != SelectionMode::Bitmap {
+            return;
+        }
+        self.indices.clear();
+        self.indices.reserve(self.len);
         for (wi, &word) in self.bitmap.iter().enumerate() {
             let mut w = word;
             while w != 0 {
-                let tz = w.trailing_zeros() as usize;
-                let row = wi * 64 + tz;
-                if row < domain_len {
-                    self.indices.push(row as u16);
-                    count += 1;
-                }
+                self.indices.push((wi * 64 + w.trailing_zeros() as usize) as u16);
                 w &= w - 1;
             }
         }
-        self.len = count;
-        self.is_flat = false;
+        self.bitmap.clear();
+        self.mode = SelectionMode::Indices;
     }
 
     /// Materialize bitmap words over `domain_len` rows.
@@ -640,7 +649,7 @@ impl SelectionVector {
             if rem > 0 && full < wc {
                 out[full] = (1u64 << rem) - 1;
             }
-        } else if self.mode == SelectionMode::Bitmap && self.domain_len >= domain_len {
+        } else if self.mode == SelectionMode::Bitmap {
             for (d, &s) in out.iter_mut().zip(self.bitmap.iter()) {
                 *d = s;
             }
@@ -691,15 +700,38 @@ impl SelectionVector {
     pub fn get(&self, pos: usize) -> u16 {
         if self.is_flat {
             pos as u16
+        } else if self.mode == SelectionMode::Bitmap {
+            self.nth_set_row(pos)
         } else {
             self.indices[pos]
         }
     }
 
-    /// Borrow underlying index slice if non-flat.
+    /// Row of the `pos`-th set bit of the bits form (`u16::MAX` past the end). It scans words, so
+    /// a loop over positions should call [`Self::ensure_indices`] first.
+    // vertexia: O(words) per call; every position-order consumer in the driver converts to
+    // indices first, so only a direct caller of `get` on a bits form pays this scan.
+    fn nth_set_row(&self, pos: usize) -> u16 {
+        let mut left = pos;
+        for (wi, &word) in self.bitmap.iter().enumerate() {
+            let c = word.count_ones() as usize;
+            if left < c {
+                let mut w = word;
+                for _ in 0..left {
+                    w &= w - 1;
+                }
+                return (wi * 64 + w.trailing_zeros() as usize) as u16;
+            }
+            left -= c;
+        }
+        u16::MAX
+    }
+
+    /// Borrow the index slice of the index form; `None` for the flat and bits forms (use
+    /// [`Self::materialize_into`] or [`Self::ensure_indices`] for those).
     #[inline]
     pub fn indices(&self) -> Option<&[u16]> {
-        if self.is_flat {
+        if self.is_flat || self.mode == SelectionMode::Bitmap {
             None
         } else {
             Some(&self.indices)
@@ -713,6 +745,15 @@ impl SelectionVector {
             out.reserve(self.len);
             for i in 0..self.len {
                 out.push(i as u16);
+            }
+        } else if self.mode == SelectionMode::Bitmap {
+            out.reserve(self.len);
+            for (wi, &word) in self.bitmap.iter().enumerate() {
+                let mut w = word;
+                while w != 0 {
+                    out.push((wi * 64 + w.trailing_zeros() as usize) as u16);
+                    w &= w - 1;
+                }
             }
         } else {
             out.extend_from_slice(&self.indices);
@@ -735,6 +776,23 @@ impl SelectionVector {
             }
             self.len = self.indices.len();
             self.is_flat = false;
+        } else if self.mode == SelectionMode::Bitmap {
+            // Clear the failing bits in place; the form stays bits.
+            let mut len = 0usize;
+            for (wi, word) in self.bitmap.iter_mut().enumerate() {
+                let mut rest = *word;
+                let mut keep = *word;
+                while rest != 0 {
+                    let b = rest.trailing_zeros() as usize;
+                    if !pred(wi * 64 + b) {
+                        keep &= !(1u64 << b);
+                    }
+                    rest &= rest - 1;
+                }
+                *word = keep;
+                len += keep.count_ones() as usize;
+            }
+            self.len = len;
         } else {
             let mut write = 0usize;
             for read in 0..self.indices.len() {
@@ -746,17 +804,6 @@ impl SelectionVector {
             }
             self.indices.truncate(write);
             self.len = write;
-            if self.mode == SelectionMode::Bitmap {
-                let wc = self.domain_len.div_ceil(64);
-                self.bitmap.fill(0);
-                self.bitmap.resize(wc, 0);
-                for &r in &self.indices {
-                    let row = r as usize;
-                    if row < self.domain_len {
-                        self.bitmap[row / 64] |= 1u64 << (row % 64);
-                    }
-                }
-            }
         }
     }
 }

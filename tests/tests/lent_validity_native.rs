@@ -165,12 +165,9 @@ fn run(chunk_cols: &[(Vec<i64>, &[u8], usize)], n: usize, hooks: NativeHooks) ->
         &mut state,
     )
     .unwrap();
-    (0..n as u16)
-        .filter(|&r| match chunk.selection.indices() {
-            Some(ix) => ix.contains(&r),
-            None => true,
-        })
-        .collect()
+    let mut kept = Vec::new();
+    chunk.selection.materialize_into(&mut kept);
+    (0..n as u16).filter(|r| kept.contains(r)).collect()
 }
 
 #[test]

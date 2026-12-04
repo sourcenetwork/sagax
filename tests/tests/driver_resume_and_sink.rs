@@ -5,10 +5,10 @@ mod common;
 use std::sync::Arc;
 
 use sagax::{
-    BinaryOp, CacheConfig, CollectionId, CollectionSchema, DataType, Engine, Expr, FieldId,
-    FieldSchema, MemoryCatalog, MemoryRowSink, NullOrder, ParamValue, PlanNode, PlanSpec,
-    ReferenceEvaluator, ResumeInput, RowSink, ScalarValue, SortDir, SortKeySpec, StandardDialect,
-    Step,
+    BinaryOp, CacheConfig, CollectionId, CollectionSchema, ColumnData, DataChunk, DataType, Engine,
+    ExecutionKnobs, Expr, FieldId, FieldSchema, MemoryCatalog, MemoryRowSink, NullOrder,
+    ParamValue, PlanNode, PlanSpec, ReferenceEvaluator, ResumeInput, RowSink, ScalarValue,
+    SelectionMode, SinkStatus, SortDir, SortKeySpec, StandardDialect, Step,
 };
 use sagax_data::{ColumnBatch, ColumnBufferRef};
 
@@ -33,7 +33,12 @@ fn catalog() -> Arc<MemoryCatalog> {
 }
 
 fn engine() -> Engine {
+    engine_with(ExecutionKnobs::default())
+}
+
+fn engine_with(knobs: ExecutionKnobs) -> Engine {
     Engine::builder()
+        .knobs(knobs)
         .catalog(catalog() as Arc<dyn sagax::Catalog>)
         .dialect(Arc::new(StandardDialect::new()))
         .cache(
@@ -92,6 +97,16 @@ fn filtered() -> PlanNode {
 
 /// One lent batch of `N` rows, then end of input; every other resume continues without input.
 fn run_batch(spec: &PlanSpec, params: &[ParamValue<'_>], budget: usize, sink: &mut dyn RowSink) {
+    run_batch_with(spec, params, budget, sink, ExecutionKnobs::default());
+}
+
+fn run_batch_with(
+    spec: &PlanSpec,
+    params: &[ParamValue<'_>],
+    budget: usize,
+    sink: &mut dyn RowSink,
+    knobs: ExecutionKnobs,
+) {
     let (ids, vs) = data();
     let cols = [
         (
@@ -109,7 +124,7 @@ fn run_batch(spec: &PlanSpec, params: &[ParamValue<'_>], budget: usize, sink: &m
             },
         ),
     ];
-    let eng = engine();
+    let eng = engine_with(knobs);
     let mut ws = eng.workspace();
     let bytes = common::encode_spec(spec);
     let prep = eng.prepare(&mut ws, &bytes).unwrap();
@@ -215,4 +230,67 @@ fn lent_batch_resumes_remainder_with_blocking_sink() {
         prefix_sorted_len: 0,
     };
     check_batch(spec(root), &[ParamValue::Int64(50)]);
+}
+
+/// Takes at most `take` rows of each chunk and checks that every chunk it is handed carries a
+/// flat or index selection, never bits.
+struct IndexOnlySink {
+    firsts: Vec<i64>,
+    take: usize,
+    chunks: usize,
+}
+
+impl RowSink for IndexOnlySink {
+    fn emit_chunk(&mut self, chunk: &DataChunk) -> sagax::Result<Option<usize>> {
+        assert!(
+            chunk.selection.is_flat() || chunk.selection.indices().is_some(),
+            "a sink was handed a bits selection"
+        );
+        self.chunks += 1;
+        let n = chunk.selection.len().min(self.take);
+        let ColumnData::Int64(values) = &chunk.columns[0].data else {
+            panic!("column 0 is Int64");
+        };
+        for pos in 0..n {
+            self.firsts.push(values[chunk.selection.get(pos) as usize]);
+        }
+        Ok(Some(n))
+    }
+
+    fn emit_row(&mut self, row: &[ScalarValue]) -> sagax::Result<SinkStatus> {
+        let ScalarValue::Int64(v) = row[0] else {
+            panic!("column 0 is Int64");
+        };
+        self.firsts.push(v);
+        Ok(SinkStatus::Ok)
+    }
+}
+
+#[test]
+fn a_bits_selection_reaches_the_sink_and_a_held_chunk_as_indices() {
+    let spec = spec(filtered());
+    let params = [ParamValue::Int64(50)];
+    let want: Vec<i64> = expected(&spec, &params)
+        .into_iter()
+        .map(|r| match r[0] {
+            ScalarValue::Int64(v) => v,
+            _ => panic!("column 0 is Int64"),
+        })
+        .collect();
+    let knobs = ExecutionKnobs {
+        bitmap_threshold: 0.0,
+        selection_mode: SelectionMode::Bitmap,
+        ..ExecutionKnobs::default()
+    };
+    // `take` 3 stops inside every chunk, so the rest is delivered from a held chunk on later resumes.
+    for take in [usize::MAX, 3] {
+        let mut sink = IndexOnlySink {
+            firsts: Vec::new(),
+            take,
+            chunks: 0,
+        };
+        run_batch_with(&spec, &params, 4096, &mut sink, knobs);
+        assert!(sink.chunks > 0, "take {take}: the chunk path was not used");
+        assert_eq!(sink.firsts, want, "take {take}");
+    }
 }

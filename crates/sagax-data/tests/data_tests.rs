@@ -1222,3 +1222,60 @@ fn decode_at_selected_rows_remaining_flat_types() {
         compare_placed_dense(&spec, &entries, &wanted, &sel, None);
     }
 }
+
+/// The same rows in the flat, index and bits forms answer every read alike.
+#[test]
+fn selection_forms_over_the_same_rows_agree() {
+    let domain = 200usize;
+    let patterns: [&dyn Fn(usize) -> bool; 5] = [
+        &|r| r % 3 == 0,
+        &|r| r == 0 || r == 63 || r == 64 || r == 199,
+        &|_| true,
+        &|_| false,
+        &|r| (60..130).contains(&r),
+    ];
+    for keep in patterns {
+        let rows: Vec<u16> = (0..domain as u16).filter(|&r| keep(r as usize)).collect();
+        let mut words = vec![0u64; domain.div_ceil(64)];
+        for &r in &rows {
+            words[r as usize / 64] |= 1 << (r % 64);
+        }
+        let mut idx = SelectionVector::new_flat(domain);
+        idx.set_indices(&rows);
+        let mut bits = SelectionVector::new_flat(domain);
+        bits.set_from_bitmap(&words, domain);
+
+        assert_eq!(bits.len(), idx.len());
+        assert!(bits.indices().is_none(), "the bits form builds no index list");
+        assert_eq!(bits.bitmap_words().map(<[u64]>::to_vec), Some(words.clone()));
+        assert_eq!(
+            (0..bits.len()).map(|p| bits.get(p)).collect::<Vec<_>>(),
+            rows
+        );
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        idx.materialize_into(&mut a);
+        bits.materialize_into(&mut b);
+        assert_eq!(a, b);
+        assert_eq!(a, rows);
+        let (mut wa, mut wb) = (Vec::new(), Vec::new());
+        idx.to_bitmap(domain, &mut wa);
+        bits.to_bitmap(domain, &mut wb);
+        assert_eq!(wa, wb);
+
+        // A narrowing filter keeps the same rows in both forms.
+        let pred = |r: usize| r % 2 == 0;
+        idx.filter_in_place(pred);
+        bits.filter_in_place(pred);
+        assert!(bits.is_bitmap(), "filtering keeps the bits form");
+        bits.materialize_into(&mut b);
+        assert_eq!(idx.indices().map(<[u16]>::to_vec), Some(b.clone()));
+        assert_eq!(bits.len(), idx.len());
+
+        // Converting changes the form, not the rows.
+        bits.ensure_indices();
+        assert_eq!(bits.indices(), Some(b.as_slice()));
+    }
+    let mut flat = SelectionVector::new_flat(5);
+    flat.ensure_indices();
+    assert!(flat.is_flat(), "the flat form is left alone");
+}

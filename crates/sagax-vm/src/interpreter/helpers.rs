@@ -338,6 +338,11 @@ pub(super) fn try_eval_fused_filter_in_place(
         return true;
     }
 
+    // A bits selection that stays below the bitmap threshold runs the indexed kernels.
+    if selection.is_bitmap() && !should_use_bitmap(knobs, selection.len(), domain_len) {
+        selection.ensure_indices();
+    }
+
     match (&col.data, param) {
         (
             ColumnData::Int64(vals) | ColumnData::Timestamp(vals),

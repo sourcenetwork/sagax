@@ -495,6 +495,8 @@ impl DriverCore<'_> {
     ) -> Result<Option<Step>> {
         let pipe_idx = self.scratch.state.pipeline_idx;
         let pipe_sink = &prog.pipelines[pipe_idx].sink;
+        // A host, the packer and a blocking sink read rows by position: they see indices, never bits.
+        self.scratch.pools.chunk(pipe_idx, cur).selection.ensure_indices();
         if let Some(shape) = emit_shape(&prog.pipelines[pipe_idx]) {
             let chunk = self.scratch.pools.chunk(pipe_idx, cur);
             let active_len = chunk.selection.len();
@@ -573,6 +575,8 @@ impl DriverCore<'_> {
         let pipe_idx = self.scratch.state.pipeline_idx;
         let scratch = &mut *self.scratch;
         let chunk = scratch.pools.chunk(pipe_idx, cur);
+        // A resumed hold reaches here too: positions below are positions of the index form.
+        chunk.selection.ensure_indices();
         let row_buf = &mut scratch.emit_row_buf;
         let stats = &mut scratch.state.stats;
         let mut stopped_at = None;

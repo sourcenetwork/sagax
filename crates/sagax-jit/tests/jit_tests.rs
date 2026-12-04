@@ -334,3 +334,84 @@ fn encode_dfv_i64_row(parts: &[(u32, i64)]) -> Vec<u8> {
     }
     out
 }
+
+/// Both row loops of a multi-term Int64 filter (no validity, and with validity) agree with a
+/// plain evaluation, at term counts either side of the register budget.
+#[test]
+fn int64_filter_loops_agree_with_plain_evaluation_with_and_without_nulls() {
+    let Ok(compiler) = JitCompiler::new() else {
+        return;
+    };
+    let helpers = HelperTable::new();
+    const ROWS: usize = 70;
+    for nterms in [1usize, 3, 4, 6, 9] {
+        let terms: Vec<_> = (0..nterms)
+            .map(|i| NativeFilterTerm {
+                col_idx: i as u16,
+                op: BinaryOp::Lt,
+                param_idx: i as u16,
+                kind: NativeTermKind::Int64,
+            })
+            .collect();
+        let kernel = compiler.compile_multi_filter(&terms).unwrap();
+        let map = ExecutableMapping::from_copied_bytes(&kernel.code).unwrap();
+        let f: unsafe extern "C" fn(
+            *const c_void,
+            *const *const u8,
+            *const [usize; 2],
+            usize,
+            *const u64,
+            *mut u8,
+        ) -> i32 = unsafe { core::mem::transmute(map.as_ptr()) };
+        let cols: Vec<Vec<i64>> = (0..nterms)
+            .map(|c| {
+                (0..ROWS as i64)
+                    .map(|r| (r * 7 + c as i64 * 3) % 50)
+                    .collect()
+            })
+            .collect();
+        let col_ptrs: Vec<*const u8> = cols.iter().map(|c| c.as_ptr().cast()).collect();
+        let params: Vec<u64> = (0..nterms).map(|i| 40 - i as u64).collect();
+        for null_col in std::iter::once(None).chain((0..nterms).map(Some)) {
+            let mut valid = ValidityBitmap::new_all_valid(ROWS);
+            if null_col.is_some() {
+                for r in (0..ROWS).step_by(5) {
+                    valid.set(r, false);
+                }
+            }
+            let (vptr, vbit) = valid.abi();
+            let valids: Vec<[usize; 2]> = (0..nterms)
+                .map(|c| {
+                    if Some(c) == null_col {
+                        [vptr as usize, vbit as usize]
+                    } else {
+                        [0, 0]
+                    }
+                })
+                .collect();
+            let mut out = [0xffu8; ROWS];
+            let rc = unsafe {
+                f(
+                    (&helpers as *const HelperTable).cast(),
+                    col_ptrs.as_ptr(),
+                    valids.as_ptr(),
+                    ROWS,
+                    params.as_ptr(),
+                    out.as_mut_ptr(),
+                )
+            };
+            assert_eq!(rc, 0);
+            for r in 0..ROWS {
+                let pass = (0..nterms).all(|c| {
+                    let valid_here = Some(c) != null_col || r % 5 != 0;
+                    valid_here && cols[c][r] < params[c] as i64
+                });
+                assert_eq!(
+                    out[r],
+                    u8::from(pass),
+                    "terms {nterms} null col {null_col:?} row {r}"
+                );
+            }
+        }
+    }
+}

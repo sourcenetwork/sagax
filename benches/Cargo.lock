@@ -429,6 +429,7 @@ dependencies = [
  "cranelift-frontend",
  "libc",
  "sagax",
+ "sagax-data",
 ]
 
 [[package]]

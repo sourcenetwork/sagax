@@ -11,6 +11,7 @@ authors = ["Theo Mahmut Bulut <theo@source.network>"]
 
 [dependencies]
 sagax = { path = "../crates/sagax" }
+sagax-data = { path = "../crates/sagax-data", features = ["reference-decoder"] }
 cranelift-codegen = { version = "0.138.0", features = ["arm64"] }
 cranelift-frontend = "0.138.0"
 
@@ -23,6 +24,10 @@ harness = false
 
 [[bench]]
 name = "phase0_alloc"
+harness = false
+
+[[bench]]
+name = "row_decode"
 harness = false
 
 [[bench]]

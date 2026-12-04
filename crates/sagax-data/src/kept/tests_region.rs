@@ -82,7 +82,8 @@ fn region_calls_refuse_a_value_column_a_missing_page_and_a_released_page() {
     assert!(s.region_slot_mut(RowAddr::new(0, 40), 3).is_err());
     assert!(s.cell(addrs[0], 3).is_err());
     let mut out = crate::vector::DataChunk::empty();
-    assert!(s.gather(&addrs, &[3], &mut out).is_err());
+    // SAFETY: the gather fails on the region column and `out` is not read afterwards.
+    assert!(unsafe { s.gather(&addrs, &[3], &mut out) }.is_err());
     s.release_page(0, &mut mem).unwrap();
     s.fence(&mut mem, &sp).unwrap();
     assert!(s.region_mut(0, 3).is_err());

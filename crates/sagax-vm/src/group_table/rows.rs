@@ -146,9 +146,12 @@ impl RowStream {
 
     /// Bring page `page` into memory and gather its rows (at most 1,024) into `out`, shaped as
     /// the chunk the table reads, with each row's arrival and mask in `arrival` and `mask` by
-    /// position. Returns the rows, or 0 for a released page. `out` is valid until the page is
-    /// finished.
-    pub(super) fn load(
+    /// position. Returns the rows, or 0 for a released page.
+    ///
+    /// # Safety
+    /// `out` holds views into the page: it must not be read after the page is finished (spilled
+    /// or released), the stream is released, or the run's memory ends.
+    pub(super) unsafe fn load(
         &mut self,
         page: usize,
         out: &mut DataChunk,
@@ -168,7 +171,8 @@ impl RowStream {
         let addrs: Vec<RowAddr> = (0..n).map(|s| RowAddr::new(page, s as u16)).collect();
         out.reset_for_schema(&self.types, CAP);
         for (k, &c) in self.used.iter().enumerate() {
-            self.store.gather_cols(&addrs, &[k], out, c)?;
+            // SAFETY: the caller of `load` upholds the hold rule.
+            unsafe { self.store.gather_cols(&addrs, &[k], out, c)? };
         }
         out.row_count = n;
         out.selection.reset_flat(n);

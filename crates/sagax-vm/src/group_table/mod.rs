@@ -870,7 +870,10 @@ impl GroupTable {
     /// the keys as first seen, then each aggregate's value.
     fn finalize_addrs(&self, addrs: &[RowAddr], out: &mut DataChunk) -> Result<()> {
         out.reset_for_schema(&self.out_types, CAP);
-        self.store.gather_cols(addrs, &self.key_kept, out, 0)?;
+        // SAFETY: every caller reads `out` before it next touches the table's pages: the driver
+        // copies it into rows, and the merge copies it into its output arena, both before any
+        // spill, append or release of these pages.
+        unsafe { self.store.gather_cols(addrs, &self.key_kept, out, 0)? };
         let keys = self.key_kept.len();
         let DataChunk { columns, arena, .. } = &mut *out;
         for (plan, col) in self.aggs.iter().zip(columns.iter_mut().skip(keys)) {

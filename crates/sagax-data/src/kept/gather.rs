@@ -55,7 +55,8 @@ impl KeptStore {
             out.row_count = 0;
             out.arena.reset();
         }
-        self.gather_cols(addrs, cols, out, 0)?;
+        // SAFETY: the caller of this function upholds the hold rule `gather_cols` states.
+        unsafe { self.gather_cols(addrs, cols, out, 0)? };
         out.row_count = addrs.len();
         out.selection.reset_flat(addrs.len());
         Ok(())
@@ -65,7 +66,12 @@ impl KeptStore {
     /// columns `first..first + cols.len()` of `out`, which the caller has shaped (types equal to
     /// the kept columns') and sized: this sets neither the row count nor the selection, and
     /// leaves every other column of `out` alone. The rest of the contract is [`KeptStore::gather`]'s.
-    pub fn gather_cols(
+    ///
+    /// # Safety
+    /// The hold rule of [`KeptStore::gather`]: a string longer than 12 bytes in `out` is a view
+    /// into page memory, so `out` is not read after a page it was gathered from is spilled, the
+    /// store is dropped, or the run's memory ends.
+    pub unsafe fn gather_cols(
         &self,
         addrs: &[RowAddr],
         cols: &[usize],

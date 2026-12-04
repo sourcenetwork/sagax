@@ -135,14 +135,18 @@ fn pass(
     let mut latched = false;
     let mut applied = 0usize;
     for page in 0..stream.pages() {
-        let n = stream.load(
-            page,
-            &mut ss.chunk,
-            ss.arrival.as_mut_slice(),
-            ss.mask.as_mut_slice(),
-            cx.mem,
-            cx.spill,
-        )?;
+        // SAFETY: `ss.chunk` is read only until `finish_page` below spills or releases the page;
+        // it is reloaded before the next page's rows are read.
+        let n = unsafe {
+            stream.load(
+                page,
+                &mut ss.chunk,
+                ss.arrival.as_mut_slice(),
+                ss.mask.as_mut_slice(),
+                cx.mem,
+                cx.spill,
+            )?
+        };
         if n == 0 {
             continue;
         }

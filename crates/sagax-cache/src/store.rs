@@ -4,7 +4,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashSet;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kovan_queue::array_queue::ArrayQueue;
@@ -74,18 +74,77 @@ pub struct SegmentStore {
     evicted_segments: u64,
     carried_over_records: u64,
     page_size: u64,
+    /// Ids of the sealed segments whose records recovery has not read yet; the newest is last.
+    to_recover: Vec<u64>,
+    /// The records of the segment recovery read last, newest last: at most one segment's worth.
+    recovering: Vec<RecoveredRecord>,
+}
+
+/// Read the intact records of one sealed segment, walking backward from its end until the first
+/// corrupt or zeroed record: newest first.
+fn read_segment_records(
+    file_ops: &dyn FileOps,
+    config: &CacheConfig,
+    seg_id: u64,
+    path: &Path,
+    len: u64,
+    page_size: u64,
+) -> Vec<RecoveredRecord> {
+    let mut recovered = Vec::new();
+    let mut cursor = len;
+    while cursor > page_size + RECORD_TRAILER_BYTES as u64 {
+        let trailer_off = cursor - RECORD_TRAILER_BYTES as u64;
+        let Ok(trailer) = file_ops.read_at(path, trailer_off, RECORD_TRAILER_BYTES) else {
+            break;
+        };
+        let body_len = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]) as u64;
+        if body_len == 0 || body_len > cursor - page_size {
+            break;
+        }
+        let rec_start = trailer_off - body_len;
+        let total_rec_len = (body_len + RECORD_TRAILER_BYTES as u64) as usize;
+        let Ok(rec_slice) = file_ops.read_at(path, rec_start, total_rec_len) else {
+            break;
+        };
+        match SegmentRecord::decode_at(
+            &rec_slice,
+            seg_id,
+            rec_start,
+            config.integrity_key.as_ref(),
+            config.plan_encryption_key.as_ref(),
+        ) {
+            Ok(rec) => {
+                let disk_loc = rec.native.as_ref().map(|n| DiskCodeLoc {
+                    segment_id: seg_id,
+                    code_offset: n.code_offset,
+                    code_len: n.code_len as usize,
+                    code_digest: n.code_digest,
+                    code_tag: n.tag.clone(),
+                    kernel_class: n.class,
+                    verified: false,
+                });
+                recovered.push(RecoveredRecord {
+                    record: rec,
+                    disk_loc,
+                });
+                cursor = rec_start;
+            }
+            Err(_) => break,
+        }
+    }
+    recovered
 }
 
 impl SegmentStore {
-    /// Open and lock `config.dir`, probe existing `.sgax` segments, and return recovered records
-    /// ordered newest-first.
+    /// Open and lock `config.dir` and list its `.sgax` segments, checking each header. The records
+    /// of a segment are read later, one segment at a time, by [`SegmentStore::next_recovered`].
     pub fn open(
         config: CacheConfig,
         file_ops: Arc<dyn FileOps>,
         load_mode: LoadMode,
         release_queue: Arc<ArrayQueue<MappingRelease>>,
         allocated_bytes: Arc<AtomicU64>,
-    ) -> Result<(Self, Vec<RecoveredRecord>)> {
+    ) -> Result<Self> {
         let dir = config
             .dir
             .clone()
@@ -117,7 +176,6 @@ impl SegmentStore {
         seg_files.sort_by_key(|a| std::cmp::Reverse(a.0));
         let max_id = seg_files.first().map_or(0, |(id, _)| *id);
 
-        let mut recovered = Vec::new();
         let mut sealed = Vec::new();
         let mut total_disk = 0u64;
 
@@ -143,50 +201,6 @@ impl SegmentStore {
             }
             total_disk += len;
 
-            // Walk records backward from `len` until first corrupt/zeroed/invalid record.
-            let mut cursor = len;
-            while cursor > page_size + RECORD_TRAILER_BYTES as u64 {
-                let trailer_off = cursor - RECORD_TRAILER_BYTES as u64;
-                let Ok(trailer) = file_ops.read_at(&path, trailer_off, RECORD_TRAILER_BYTES) else {
-                    break;
-                };
-                let body_len =
-                    u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]) as u64;
-                if body_len == 0 || body_len > cursor - page_size {
-                    break;
-                }
-                let rec_start = trailer_off - body_len;
-                let total_rec_len = (body_len + RECORD_TRAILER_BYTES as u64) as usize;
-                let Ok(rec_slice) = file_ops.read_at(&path, rec_start, total_rec_len) else {
-                    break;
-                };
-                match SegmentRecord::decode_at(
-                    &rec_slice,
-                    seg_id,
-                    rec_start,
-                    config.integrity_key.as_ref(),
-                    config.plan_encryption_key.as_ref(),
-                ) {
-                    Ok(rec) => {
-                        let disk_loc = rec.native.as_ref().map(|n| DiskCodeLoc {
-                            segment_id: seg_id,
-                            code_offset: n.code_offset,
-                            code_len: n.code_len as usize,
-                            code_digest: n.code_digest,
-                            code_tag: n.tag.clone(),
-                            kernel_class: n.class,
-                            verified: false,
-                        });
-                        recovered.push(RecoveredRecord {
-                            record: rec,
-                            disk_loc,
-                        });
-                        cursor = rec_start;
-                    }
-                    Err(_) => break,
-                }
-            }
-
             let reservation = if load_mode == LoadMode::FromFile && len > page_size {
                 SegmentReservation::reserve((len - page_size) as usize).ok()
             } else {
@@ -202,30 +216,62 @@ impl SegmentStore {
             });
         }
 
+        // `sealed` is newest-first here; recovery pops the newest from the end of its list.
+        let to_recover: Vec<u64> = sealed.iter().rev().map(|s| s.id).collect();
         // Order `sealed` oldest-first for FIFO eviction.
         sealed.reverse();
         allocated_bytes.store(total_disk, Ordering::Release);
 
-        Ok((
-            Self {
-                dir,
-                _lock: lock,
-                config,
-                file_ops,
-                load_mode,
-                release_queue,
-                allocated_bytes,
-                active: None,
-                sealed,
-                retiring_reservations: Vec::new(),
-                next_seg_id: max_id + 1,
-                stray_files,
-                evicted_segments: 0,
-                carried_over_records: 0,
-                page_size,
-            },
-            recovered,
-        ))
+        Ok(Self {
+            dir,
+            _lock: lock,
+            config,
+            file_ops,
+            load_mode,
+            release_queue,
+            allocated_bytes,
+            active: None,
+            sealed,
+            retiring_reservations: Vec::new(),
+            next_seg_id: max_id + 1,
+            stray_files,
+            evicted_segments: 0,
+            carried_over_records: 0,
+            page_size,
+            to_recover,
+            recovering: Vec::new(),
+        })
+    }
+
+    /// The next recovered record, newest segment first and newest record first within a segment.
+    /// When the segment last read is used up, this reads the next one (one segment's records, never
+    /// the whole store); a segment eviction removed before its turn is skipped.
+    pub fn next_recovered(&mut self) -> Option<RecoveredRecord> {
+        loop {
+            if let Some(rec) = self.recovering.pop() {
+                return Some(rec);
+            }
+            let id = self.to_recover.pop()?;
+            let Some(seg) = self.sealed.iter().find(|s| s.id == id) else {
+                continue;
+            };
+            let mut records = read_segment_records(
+                &*self.file_ops,
+                &self.config,
+                id,
+                &seg.path,
+                seg.size,
+                self.page_size,
+            );
+            // Read newest-first; `pop` takes from the end.
+            records.reverse();
+            self.recovering = records;
+        }
+    }
+
+    /// Records read from the segment recovery is in, not yet handed out.
+    pub fn recovering_len(&self) -> usize {
+        self.recovering.len()
     }
 
     /// Register a recovered `PlanRecord` onto its owning sealed segment for clean eviction tracking.
@@ -677,7 +723,7 @@ impl SegmentStore {
             if let Some(loc_g) = rec.disk_loc.load()
                 && loc_g.segment_id == oldest.id
             {
-                let uses = rec.use_count.load(Ordering::Relaxed);
+                let uses = rec.counts.use_count.load(Ordering::Relaxed);
                 if uses > 0 {
                     hot_candidates.push((uses, Arc::clone(rec), (*loc_g).clone()));
                 }
@@ -719,7 +765,7 @@ impl SegmentStore {
                 .is_some_and(|k| oldest.mappings.iter().any(|m| Arc::ptr_eq(m, &k.mapping)));
             if should_clear {
                 rec.native_slot.store_none();
-                rec.disk_loc.store_none();
+                rec.clear_disk_loc();
                 rec.release_compile_claim();
             }
         }

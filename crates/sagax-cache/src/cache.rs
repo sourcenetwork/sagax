@@ -121,7 +121,6 @@ pub struct QueryCache {
     carried_over_snap: AtomicU64,
     stray_files: u64,
     epoch: AtomicU64,
-    pending_recovery: ArrayQueue<RecoveredRecord>,
     dissemination: Option<Arc<dyn PlanDisseminationCallback>>,
 }
 
@@ -159,9 +158,9 @@ impl QueryCache {
         let disk_allocated = Arc::new(AtomicU64::new(0));
         let jobs = ArrayQueue::new(config.job_queue_cap);
 
-        let (store, recovered, stray_files) = if config.dir.is_some() {
+        let (store, stray_files) = if config.dir.is_some() {
             let fops = file_ops.unwrap_or_else(|| Arc::new(OsFileOps));
-            let (st, recs) = SegmentStore::open(
+            let st = SegmentStore::open(
                 config.clone(),
                 fops,
                 resolved_mode,
@@ -169,15 +168,10 @@ impl QueryCache {
                 Arc::clone(&disk_allocated),
             )?;
             let stray = st.stray_files();
-            (Some(st), recs, stray)
+            (Some(st), stray)
         } else {
-            (None, Vec::new(), 0)
+            (None, 0)
         };
-
-        let pending_recovery = ArrayQueue::new(recovered.len().max(16));
-        for r in recovered {
-            let _ = pending_recovery.push(r);
-        }
 
         Ok(Self {
             config,
@@ -209,7 +203,6 @@ impl QueryCache {
             carried_over_snap: AtomicU64::new(0),
             stray_files,
             epoch: AtomicU64::new(1),
-            pending_recovery,
             dissemination,
         })
     }
@@ -224,7 +217,7 @@ impl QueryCache {
         let mut out = Vec::new();
         for entry in self.index.iter() {
             let rec = entry.1;
-            if rec.use_count.load(Ordering::Relaxed) >= min_exec_count {
+            if rec.counts.use_count.load(Ordering::Relaxed) >= min_exec_count {
                 out.push(artifact_from_record(
                     &rec,
                     include_bytecode,
@@ -349,9 +342,9 @@ impl QueryCache {
             return false;
         }
         let priority = record
-            .use_count
+            .counts.use_count
             .load(Ordering::Relaxed)
-            .saturating_add(record.rows_processed.load(Ordering::Relaxed));
+            .saturating_add(record.counts.rows_processed.load(Ordering::Relaxed));
         let queued = self.push_job(CacheJob::CompilePlan {
             record,
             spec,
@@ -441,7 +434,7 @@ impl QueryCache {
         }
 
         // 2. Recover one startup `.sgax` record if any remain (newest-first).
-        if let Some(recov) = self.pending_recovery.pop() {
+        if let Some(recov) = self.next_recovered() {
             self.handle_recovered_record(recov, compiler, expected_catalog_ver, dialect, layouts);
             return true;
         }
@@ -590,7 +583,7 @@ impl QueryCache {
                 if already_in_index && entry.0.as_bytes() == rec.key.as_bytes() {
                     continue;
                 }
-                let tick = entry.1.last_used_tick.load(Ordering::Relaxed);
+                let tick = entry.1.counts.last_used_tick.load(Ordering::Relaxed);
                 if coldest.as_ref().is_none_or(|(_, ct)| tick < *ct) {
                     coldest = Some((entry.0.clone(), tick));
                 }
@@ -622,6 +615,23 @@ impl QueryCache {
         } else {
             self.ledger.release(rec.memory_bytes);
         }
+    }
+
+    /// The next record recovery has to hand over, reading one segment when the last is used up.
+    /// None when nothing remains or another job holds the store, which a later job retries.
+    fn next_recovered(&self) -> Option<RecoveredRecord> {
+        if self
+            .store_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        let next = unsafe { &mut *self.store.get() }
+            .as_mut()
+            .and_then(SegmentStore::next_recovered);
+        self.store_busy.store(false, Ordering::Release);
+        next
     }
 
     fn handle_recovered_record(
@@ -675,6 +685,7 @@ impl QueryCache {
             let tag_matches = compiler.is_some_and(|c| loc.code_tag.matches(c.tag()));
             if tag_matches {
                 rec.disk_loc.store_some(loc);
+                rec.disk_unchecked.store(true, Ordering::Release);
                 if self.config.warm_on_open && rec.try_claim_verify() {
                     self.push_job(CacheJob::VerifyDiskCode(rec));
                 }
@@ -720,7 +731,7 @@ impl QueryCache {
         if let Some(comp) = compiler
             && !loc.code_tag.matches(comp.tag())
         {
-            record.disk_loc.store_none();
+            record.clear_disk_loc();
             self.stale_tag_recompiles.fetch_add(1, Ordering::Relaxed);
             record.earned.store(true, Ordering::Release);
             if record.try_claim_compile() {
@@ -751,7 +762,7 @@ impl QueryCache {
             }
             Some(Err(_)) => {
                 // Disk code corrupted or missing: clear stale disk_loc cleanly.
-                record.disk_loc.store_none();
+                record.clear_disk_loc();
             }
             None => {}
         }
@@ -776,7 +787,7 @@ impl QueryCache {
                     return;
                 }
             } else {
-                record.disk_loc.store_none();
+                record.clear_disk_loc();
                 self.stale_tag_recompiles.fetch_add(1, Ordering::Relaxed);
             }
         }

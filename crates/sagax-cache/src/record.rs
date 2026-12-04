@@ -204,6 +204,22 @@ impl core::fmt::Debug for RecordPins {
     }
 }
 
+/// The counters a run adds to its record at its end, kept on one 64-byte line so a run end writes
+/// one cache line, and nothing else on the record shares it.
+#[derive(Debug, Default)]
+#[repr(align(64))]
+pub struct RunCounts {
+    /// Cumulative number of query executions (calls).
+    pub use_count: AtomicU64,
+    /// Cumulative number of rows processed in the interpreter.
+    pub rows_processed: AtomicU64,
+    /// Estimated cumulative interpreter time in nanoseconds.
+    pub interp_cost_ns: AtomicU64,
+    /// The cache epoch a worker read when a query of this record finished, for coldest-record
+    /// eviction.
+    pub last_used_tick: AtomicU64,
+}
+
 /// Shared record representing one compiled/interpreted query plan in the query cache.
 #[derive(Debug)]
 pub struct PlanRecord {
@@ -223,19 +239,16 @@ pub struct PlanRecord {
     /// record had earned its compile, so it asks for one without the estimate test until its code
     /// is published, which clears it.
     pub earned: AtomicBool,
+    /// Set when recovery found code for this record on disk that no job has checked in this
+    /// process; the record's first run end asks for the check without the estimate test. Cleared
+    /// when the code is published or dropped.
+    pub disk_unchecked: AtomicBool,
     /// Flag set by the first worker requesting verification of this record's on-disk kernel.
     pub verify_requested: AtomicBool,
     /// Single-flight gate set before invoking the native JIT compiler so a plan compiles at most once.
     pub compile_started: AtomicBool,
-    /// Cumulative number of query executions.
-    pub use_count: AtomicU64,
-    /// Cumulative number of rows processed in the interpreter.
-    pub rows_processed: AtomicU64,
-    /// Estimated cumulative interpreter time in nanoseconds.
-    pub interp_cost_ns: AtomicU64,
-    /// The cache epoch a worker read when a query of this record finished, for coldest-record
-    /// eviction.
-    pub last_used_tick: AtomicU64,
+    /// What a run adds to the record when it ends, on one cache line of its own.
+    pub counts: RunCounts,
     /// Snapshots the key names, given when the record is made and never written afterwards.
     pins: RecordPins,
     /// Optional disk location of persisted native code awaiting verification/loading.
@@ -264,12 +277,10 @@ impl PlanRecord {
             in_index: AtomicBool::new(false),
             compile_requested: AtomicBool::new(false),
             earned: AtomicBool::new(false),
+            disk_unchecked: AtomicBool::new(false),
             verify_requested: AtomicBool::new(false),
             compile_started: AtomicBool::new(false),
-            use_count: AtomicU64::new(0),
-            rows_processed: AtomicU64::new(0),
-            interp_cost_ns: AtomicU64::new(0),
-            last_used_tick: AtomicU64::new(0),
+            counts: RunCounts::default(),
             pins,
             disk_loc: AtomOption::none(),
             native_slot: AtomOption::none(),
@@ -285,10 +296,15 @@ impl PlanRecord {
     /// Record local run statistics once at query completion; `tick` is the cache epoch the worker
     /// read.
     pub fn record_run(&self, rows: u64, est_ns: u64, tick: u64) {
-        self.use_count.fetch_add(1, Ordering::Relaxed);
-        self.rows_processed.fetch_add(rows, Ordering::Relaxed);
-        self.interp_cost_ns.fetch_add(est_ns, Ordering::Relaxed);
-        self.last_used_tick.store(tick, Ordering::Relaxed);
+        let c = &self.counts;
+        c.use_count.fetch_add(1, Ordering::Relaxed);
+        for (counter, add) in [(&c.rows_processed, rows), (&c.interp_cost_ns, est_ns)] {
+            // A zero add is no write: it would still take the line from the other cores.
+            if add != 0 {
+                counter.fetch_add(add, Ordering::Relaxed);
+            }
+        }
+        c.last_used_tick.store(tick, Ordering::Relaxed);
     }
 
     /// Publish `kernel` into [`PlanRecord::native_slot`] with a fresh generation and the
@@ -304,6 +320,13 @@ impl PlanRecord {
         };
         self.native_slot.store_some(kernel);
         self.earned.store(false, Ordering::Release);
+        self.disk_unchecked.store(false, Ordering::Release);
+    }
+
+    /// Drop the on-disk code location: the code is gone, stale or failed its check.
+    pub fn clear_disk_loc(&self) {
+        self.disk_loc.store_none();
+        self.disk_unchecked.store(false, Ordering::Release);
     }
 
     /// Try to claim the single in-flight compile request for this record.

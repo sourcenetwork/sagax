@@ -8,6 +8,7 @@ use sagax_data::{DataChunk, FallbackDecoder, RowEntry, RowPage};
 use sagax_vm::{ResumeInput, RowSink, SinkStatus, Step, eval_single_row_filter};
 
 use crate::engine::{EngineInner, Workspace, begin_run, run_record};
+use crate::run::finish_run;
 use crate::settled::SetOnce;
 
 /// The body of `eval_single_doc` for the plan's engine and record.
@@ -40,6 +41,8 @@ pub(crate) fn eval_single_doc<'a>(
     };
 
     if let Some(matched) = fast_res {
+        // One call over one row, ended as a `QueryRun` ends: the same counts and the same request.
+        finish_run(engine, &record, 1);
         return Ok(matched);
     }
 

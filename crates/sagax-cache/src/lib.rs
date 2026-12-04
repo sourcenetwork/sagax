@@ -21,7 +21,7 @@ pub use dissemination::{
 };
 pub use heuristic::{CompileSpec, infer_compile_spec_for_program, infer_multi_filter_terms};
 pub use record::{
-    DiskCodeLoc, LoadedKernel, MappingRelease, PlanRecord, RecordPins, SegmentMapping,
+    DiskCodeLoc, LoadedKernel, MappingRelease, PlanRecord, RecordPins, RunCounts, SegmentMapping,
 };
 pub use sgax_file::{
     FileOps, OsFileOps, SegmentHeader, SegmentRecord, parse_segment_filename, segment_filename,

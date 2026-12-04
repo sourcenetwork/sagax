@@ -74,11 +74,45 @@ impl RunRecord<'_> {
         }
     }
 
-    fn arc(&self) -> &Arc<PlanRecord> {
+    pub(crate) fn arc(&self) -> &Arc<PlanRecord> {
         match self {
             Self::Held(r) => r,
             Self::Owned(r) => r,
         }
+    }
+}
+
+/// What the end of a run writes to its record and asks of the cache: the run's call and rows are
+/// added to the record, and a record that has earned code, has code on disk no job has checked,
+/// or has spent more interpreter time than the compile threshold asks for it. A [`QueryRun`] and
+/// the single-document fast path both end here, so they cannot disagree.
+pub(crate) fn finish_run(engine: &EngineInner, record: &RunRecord<'_>, rows: u64) {
+    let rows = rows.max(1);
+    let est_ns = rows.saturating_mul(25).saturating_add(200);
+    let rec = record.get();
+    rec.record_run(rows, est_ns, engine.cache.epoch());
+
+    // vertexia: the estimate is a constant per row and per call, compared with a constant
+    // threshold; it becomes the plan's sampled interpreter time against its measured compile time.
+    let earned = rec.earned.load(Ordering::Relaxed);
+    let disk_unchecked = rec.disk_unchecked.load(Ordering::Relaxed)
+        && !rec.verify_requested.load(Ordering::Relaxed);
+    let hot = rec.counts.interp_cost_ns.load(Ordering::Relaxed) >= engine.compile_threshold_ns;
+    if !(earned || disk_unchecked || hot)
+        || !rec.in_index.load(Ordering::Acquire)
+        || rec.native_slot.load().is_some()
+    {
+        return;
+    }
+    if rec.disk_loc.load().is_some() {
+        let _ = engine.cache.request_verify_disk(record.arc());
+    } else if engine.cache.load_mode() != LoadMode::InterpreterOnly
+        && !rec.compile_requested.load(Ordering::Acquire)
+        && let Some(spec) = infer_engine_compile_spec(engine, &rec.program, &rec.pins().layouts)
+    {
+        engine
+            .cache
+            .request_compile(Arc::clone(record.arc()), spec);
     }
 }
 
@@ -200,30 +234,8 @@ impl QueryRun<'_> {
             if self.shadow.is_some() {
                 self.verify_shadow_result(false);
             }
-            let stats = self.driver.stats();
-            let rows = stats.total_rows_in.max(1);
-            let est_ns = rows.saturating_mul(25).saturating_add(200);
-            let tick = self.engine.cache.epoch();
-            let rec = self.record.get();
-            rec.record_run(rows, est_ns, tick);
-
-            let total_ns = rec.interp_cost_ns.load(Ordering::Relaxed);
-            if total_ns >= self.engine.compile_threshold_ns
-                && rec.in_index.load(Ordering::Acquire)
-                && rec.native_slot.load().is_none()
-            {
-                if rec.disk_loc.load().is_some() {
-                    let _ = self.engine.cache.request_verify_disk(self.record.arc());
-                } else if self.engine.cache.load_mode() != LoadMode::InterpreterOnly
-                    && !rec.compile_requested.load(Ordering::Acquire)
-                    && let Some(spec) =
-                        infer_engine_compile_spec(self.engine, &rec.program, &rec.pins().layouts)
-                {
-                    self.engine
-                        .cache
-                        .request_compile(Arc::clone(self.record.arc()), spec);
-                }
-            }
+            let rows = self.driver.stats().total_rows_in;
+            finish_run(self.engine, &self.record, rows);
         }
         Ok(step)
     }

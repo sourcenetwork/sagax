@@ -38,6 +38,8 @@ mod run;
 mod settled;
 mod single_doc;
 #[cfg(test)]
+mod run_count_tests;
+#[cfg(test)]
 mod tier_switch_tests;
 
 pub use engine::{

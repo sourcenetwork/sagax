@@ -71,6 +71,9 @@ impl DriverCore {
                     let (chunk, next) = self.scratch.pools.pair(pipe_idx, cur, Slot::Stage(idx))?;
                     let rows_in = chunk.active_len();
                     let re_intern = chunk.arena.capacity_bytes() > 0;
+                    // The declared schema is each expression's `result_type`, which the verifier
+                    // ties to its result register, and a forwarded `LoadCol` register to the input
+                    // column's type (`verify_expr`, `def_reg`), once per program.
                     next.reset_for_schema(
                         &self.scratch.stage_schema[pipe_idx][idx + 1],
                         chunk.row_count,

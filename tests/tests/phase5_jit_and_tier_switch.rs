@@ -333,6 +333,95 @@ fn tier_switch_between_calls_with_a_chunk_held() {
     run.recycle_into(&mut ws);
 }
 
+#[test]
+fn host_protocol_error_is_not_a_shadow_mismatch() {
+    let params = [
+        ParamValue::Int64(0),
+        ParamValue::Float64(1e9),
+        ParamValue::Bool(true),
+        ParamValue::String("US"),
+    ];
+    let (fx, eng, bytes, _) = tier_switch_setup(&params);
+    let mut ws = eng.workspace();
+    let _ = eng.prepare(&mut ws, &bytes).unwrap();
+    while eng.run_job() {}
+    let mut entries: Vec<RowEntry<'_>> = fx
+        .dfv_user_blobs
+        .iter()
+        .map(|b| RowEntry {
+            key: b"k",
+            value: b,
+            doc_id: Some(b"d"),
+            deleted: false,
+            version: 1,
+        })
+        .collect();
+    let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
+    let mut warm = prep.start_in_workspace(&mut ws, &params).unwrap();
+    let mut warm_sink = MemoryRowSink::default();
+    assert!(matches!(
+        warm.resume(None, 64, &mut warm_sink).unwrap(),
+        Step::NeedPage(_)
+    ));
+    let page = RowPage {
+        page_id: 1,
+        entries: &entries,
+    };
+    assert!(matches!(
+        warm.resume(Some(ResumeInput::Page(page)), 64, &mut warm_sink)
+            .unwrap(),
+        Step::NeedPage(_)
+    ));
+    assert!(matches!(
+        warm.resume(
+            Some(ResumeInput::DecodedRows {
+                rows: Vec::new(),
+                eof: true
+            }),
+            64,
+            &mut warm_sink
+        )
+        .unwrap(),
+        Step::Done
+    ));
+    warm.recycle_into(&mut ws);
+    while eng.run_job() {}
+    assert!(prep.has_native_code());
+    let before = eng.metrics().shadow_mismatches;
+
+    let mut run = prep.start_in_workspace(&mut ws, &params).unwrap();
+    let mut sink = FullEveryRow::default();
+    assert!(matches!(
+        run.resume(None, 64, &mut sink).unwrap(),
+        Step::NeedPage(_)
+    ));
+    assert!(matches!(
+        run.resume(
+            Some(ResumeInput::Page(RowPage {
+                page_id: 1,
+                entries: &entries
+            })),
+            64,
+            &mut sink
+        )
+        .unwrap(),
+        Step::Yield
+    ));
+    // Another page at the same address with the same id: the host broke the contract.
+    entries.rotate_left(1);
+    let r = run.resume(
+        Some(ResumeInput::Page(RowPage {
+            page_id: 1,
+            entries: &entries,
+        })),
+        64,
+        &mut sink,
+    );
+    assert!(matches!(r, Err(sagax::SagaxError::Protocol(_))), "{r:?}");
+    assert_eq!(eng.metrics().shadow_mismatches, before);
+    assert!(prep.has_native_code(), "native stays enabled");
+}
+
 struct NullFallback;
 
 impl sagax::FallbackDecoder for NullFallback {

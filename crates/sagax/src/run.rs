@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use sagax_cache::{LoadedKernel, PlanRecord};
-use sagax_core::{DataType, ParamValue, Result, RunStats, ScalarValue};
+use sagax_core::{DataType, ParamValue, Result, RunStats, SagaxError, ScalarValue};
 use sagax_data::{RowEntry, RowPage};
 use sagax_jit::LoadMode;
 use sagax_vm::state::NativeHooks;
@@ -163,7 +163,8 @@ impl QueryRun<'_> {
         let step = match res {
             Ok(s) => s,
             Err(e) => {
-                if self.shadow.is_some() {
+                // A host contract error is not a native divergence: the replay would not see it.
+                if self.shadow.is_some() && !matches!(e, SagaxError::Protocol(_)) {
                     self.verify_shadow_result(true);
                 }
                 return Err(e);

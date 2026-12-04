@@ -165,7 +165,7 @@ pub(super) fn decode_cbor_scalar_into(
                 dst,
                 &mut col.validity,
                 at,
-                StringView::from_arena(slice, arena),
+                StringView::from_arena(slice, arena)?,
             )?;
         }
         3 => {
@@ -192,7 +192,7 @@ pub(super) fn decode_cbor_scalar_into(
                 dst,
                 &mut col.validity,
                 at,
-                StringView::from_arena(slice, arena),
+                StringView::from_arena(slice, arena)?,
             )?;
         }
         7 => match info {

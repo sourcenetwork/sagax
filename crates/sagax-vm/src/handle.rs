@@ -31,6 +31,11 @@ impl<'e, T: ?Sized> Shared<'e, T> {
         }
     }
 
+    /// The `Arc` this value owns, if it owns one.
+    pub fn kept(&self) -> Option<&Arc<T>> {
+        self.keep.as_ref()
+    }
+
     /// A value read from the holder's `Arc`, with no reference count written.
     pub fn borrowed(arc: &'e Arc<T>) -> Self {
         Self {

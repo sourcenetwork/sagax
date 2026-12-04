@@ -11,7 +11,9 @@ use core::fmt;
 use core::slice;
 use std::sync::Arc;
 
-use sagax_core::{Ledger, MemoryGrant, Result};
+use sagax_core::{Ledger, Result, SagaxError};
+
+use crate::kept::{PAGE_MIN, PageBuf, PagePool};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -140,16 +142,20 @@ impl StringView {
     }
 
     /// Construct a view whose bytes (> 12) are copied into `arena`, or stored inline if `<= 12`.
+    /// A value longer than 4 GiB, or a ledger refusal for the arena's block, is an error.
     #[inline]
-    pub fn from_arena(bytes: &[u8], arena: &mut ChunkArena) -> Self {
+    pub fn from_arena(bytes: &[u8], arena: &mut ChunkArena) -> Result<Self> {
         if bytes.len() <= 12 {
             // SAFETY: bytes <= 12 are copied inline and do not retain the input pointer.
-            unsafe { Self::from_borrowed(bytes) }
+            Ok(unsafe { Self::from_borrowed(bytes) })
+        } else if bytes.len() > u32::MAX as usize {
+            Err(SagaxError::Execution(
+                "a value longer than 4 GiB cannot be kept by this query".to_owned(),
+            ))
         } else {
-            let capped = &bytes[..bytes.len().min(u32::MAX as usize)];
-            let stable_slice = arena.alloc_bytes(capped);
-            // SAFETY: ChunkArena blocks never reallocate once allocated and live until `reset`/`drop`.
-            unsafe { Self::from_borrowed(stable_slice) }
+            let stable_slice = arena.try_alloc_bytes(bytes)?;
+            // SAFETY: arena blocks never move once allocated and live until `reset`/`drop`.
+            Ok(unsafe { Self::from_borrowed(stable_slice) })
         }
     }
 
@@ -254,12 +260,20 @@ impl fmt::Debug for StringView {
 unsafe impl Send for StringView {}
 unsafe impl Sync for StringView {}
 
-/// Chunk-scoped non-moving byte arena with optional host [`Ledger`] accounting.
+/// One block of an arena and how much of it is used.
+struct Block {
+    buf: PageBuf,
+    used: usize,
+}
+
+/// Chunk-scoped non-moving byte arena. Its blocks come from a [`PagePool`], so with a ledger on
+/// the pool every block is charged before it exists and a refusal is an error.
 pub struct ChunkArena {
-    blocks: Vec<Vec<u8>>,
+    blocks: Vec<Block>,
     block_size: usize,
-    ledger: Option<Arc<dyn Ledger>>,
-    grants: Vec<MemoryGrant<Arc<dyn Ledger>>>,
+    pool: PagePool,
+    /// Idle bytes the pool keeps across `reset`; the owner of a lent pool decides retention.
+    retain: usize,
 }
 
 impl fmt::Debug for ChunkArena {
@@ -281,97 +295,75 @@ impl Default for ChunkArena {
 impl ChunkArena {
     /// Create a new arena with minimum block capacity `block_size`.
     pub fn new(block_size: usize) -> Self {
-        Self {
-            blocks: Vec::new(),
-            block_size: block_size.max(4096),
-            ledger: None,
-            grants: Vec::new(),
-        }
+        Self::with_pool(block_size, PagePool::default(), 0)
     }
 
     /// Create an arena charging every backing block reservation to `ledger`.
     pub fn with_ledger(block_size: usize, ledger: Arc<dyn Ledger>) -> Self {
+        Self::with_pool(block_size, PagePool::new(Some(ledger)), 0)
+    }
+
+    /// An arena over a pool lent by a run; see `RunMemory::lend_arena`.
+    pub(crate) fn from_pool(pool: PagePool) -> Self {
+        Self::with_pool(64 * 1024, pool, usize::MAX)
+    }
+
+    fn with_pool(block_size: usize, pool: PagePool, retain: usize) -> Self {
         Self {
             blocks: Vec::new(),
-            block_size: block_size.max(4096),
-            ledger: Some(ledger),
-            grants: Vec::new(),
+            block_size: block_size.max(PAGE_MIN),
+            pool,
+            retain,
         }
+    }
+
+    /// Return every block to the pool and hand the pool back.
+    pub(crate) fn into_pool(mut self) -> PagePool {
+        for b in self.blocks.drain(..) {
+            self.pool.give_page(b.buf);
+        }
+        self.pool
     }
 
     /// Attach or replace the memory accounting [`Ledger`] on this arena.
     pub fn set_ledger(&mut self, ledger: Arc<dyn Ledger>) -> Result<()> {
-        let cur_cap = self.capacity_bytes();
-        self.grants.clear();
-        if cur_cap > 0 {
-            self.grants
-                .push(MemoryGrant::try_new(Arc::clone(&ledger), cur_cap)?);
-        }
-        self.ledger = Some(ledger);
-        Ok(())
+        self.pool.rebind(ledger)
     }
 
     /// Clear all existing blocks while keeping the first block's capacity for reuse.
     pub fn reset(&mut self) {
-        if let Some(mut first) = { self.blocks.drain(..).next() } {
-            first.clear();
-            let cap = first.capacity();
-            self.blocks.push(first);
-            if self.grants.len() > 1 {
-                self.grants.truncate(1);
-                if let Some(g) = self.grants.first_mut()
-                    && g.bytes() > cap
-                {
-                    let excess = g.bytes() - cap;
-                    g.shrink(excess);
-                }
-            }
-        } else {
-            self.grants.clear();
+        if self.blocks.is_empty() {
+            return;
         }
+        for b in self.blocks.drain(1..) {
+            self.pool.give_page(b.buf);
+        }
+        self.blocks[0].used = 0;
+        self.pool.release_excess(self.retain);
     }
 
-    /// Try to allocate a stable copy of `bytes` while charging the attached [`Ledger`].
+    /// Allocate a stable copy of `bytes` whose address remains valid until [`ChunkArena::reset`],
+    /// or the ledger's refusal.
     pub fn try_alloc_bytes(&mut self, bytes: &[u8]) -> Result<&[u8]> {
         let need = bytes.len();
-        let can_fit_current = self
+        let fits = self
             .blocks
             .last()
-            .is_some_and(|b| b.capacity() - b.len() >= need);
-        if !can_fit_current {
-            let cap = self.block_size.max(need);
-            if let Some(ledger) = &self.ledger {
-                self.grants
-                    .push(MemoryGrant::try_new(Arc::clone(ledger), cap)?);
-            }
-            self.blocks.push(Vec::with_capacity(cap));
+            .is_some_and(|b| b.buf.len_bytes() - b.used >= need);
+        if !fits {
+            let buf = self.pool.take_page(self.block_size.max(need))?;
+            self.blocks.push(Block { buf, used: 0 });
         }
-        let block = self.blocks.last_mut().unwrap_or_else(|| unreachable!());
-        let start = block.len();
-        block.extend_from_slice(bytes);
-        Ok(&block[start..start + need])
-    }
-
-    /// Allocate a stable copy of `bytes` whose address remains valid until [`ChunkArena::reset`].
-    pub fn alloc_bytes(&mut self, bytes: &[u8]) -> &[u8] {
-        let need = bytes.len();
-        let can_fit_current = self
-            .blocks
-            .last()
-            .is_some_and(|b| b.capacity() - b.len() >= need);
-        if !can_fit_current {
-            let cap = self.block_size.max(need);
-            if let Some(ledger) = &self.ledger
-                && let Ok(g) = MemoryGrant::try_new(Arc::clone(ledger), cap)
-            {
-                self.grants.push(g);
-            }
-            self.blocks.push(Vec::with_capacity(cap));
-        }
-        let block = self.blocks.last_mut().unwrap_or_else(|| unreachable!());
-        let start = block.len();
-        block.extend_from_slice(bytes);
-        &block[start..start + need]
+        let Some(block) = self.blocks.last_mut() else {
+            return Err(SagaxError::Execution(
+                "the arena has no block to write into".to_owned(),
+            ));
+        };
+        let start = block.used;
+        let dst = &mut block.buf.as_bytes_mut()[start..start + need];
+        dst.copy_from_slice(bytes);
+        block.used += need;
+        Ok(&*dst)
     }
 
     /// Whether any byte was allocated since the last [`ChunkArena::reset`], so a view of this
@@ -382,7 +374,7 @@ impl ChunkArena {
 
     /// Total heap capacity currently owned by this arena in bytes.
     pub fn capacity_bytes(&self) -> usize {
-        self.blocks.iter().map(Vec::capacity).sum()
+        self.blocks.iter().map(|b| b.buf.len_bytes()).sum()
     }
 }
 

@@ -52,18 +52,31 @@ fn borrow_or_eval_col<'a>(
 }
 
 impl DriverCore<'_> {
+    /// Feed `chunk` to the blocking sink, evaluating its expressions into an arena lent from the
+    /// run's page pool and handed back afterwards, so a chunk allocates and charges nothing warm.
     pub(super) fn feed_blocking_sink_inner(
         &mut self,
         chunk: &DataChunk,
         pipe_sink: &PipelineSink,
+    ) -> Result<()> {
+        let mut arena = self.scratch.mem.lend_arena();
+        let res = self.feed_blocking_sink_in(chunk, pipe_sink, &mut arena);
+        self.scratch.mem.reclaim_arena(arena);
+        res
+    }
+
+    fn feed_blocking_sink_in(
+        &mut self,
+        chunk: &DataChunk,
+        pipe_sink: &PipelineSink,
+        eval_arena: &mut ChunkArena,
     ) -> Result<()> {
         // Resolved once: a `Shared` deref branches on its variant, which the row loops must not pay.
         let dialect: &dyn Dialect = &*self.dialect;
         match pipe_sink {
             PipelineSink::Emit { .. } => Ok(()),
             PipelineSink::Sort { buf_id, keys, .. } => {
-                let mut eval_arena = ChunkArena::default();
-                let mut key_cols = Vec::with_capacity(keys.len());
+                                let mut key_cols = Vec::with_capacity(keys.len());
                 for k in keys {
                     key_cols.push(borrow_or_eval_col(
                         &k.expr,
@@ -71,7 +84,7 @@ impl DriverCore<'_> {
                         self.scratch.param_cache.args(self.params),
                         dialect,
                         &self.scratch.simd,
-                        &mut eval_arena,
+                        eval_arena,
                         &mut self.scratch.param_tables,
                     )?);
                 }
@@ -107,8 +120,7 @@ impl DriverCore<'_> {
                 Ok(())
             }
             PipelineSink::TopK { keys, .. } => {
-                let mut eval_arena = ChunkArena::default();
-                // A lone key is held on its own so the ranked path builds no per-chunk list.
+                                // A lone key is held on its own so the ranked path builds no per-chunk list.
                 let single = match keys.as_slice() {
                     [k] => Some(borrow_or_eval_col(
                         &k.expr,
@@ -116,7 +128,7 @@ impl DriverCore<'_> {
                         self.scratch.param_cache.args(self.params),
                         dialect,
                         &self.scratch.simd,
-                        &mut eval_arena,
+                        eval_arena,
                         &mut self.scratch.param_tables,
                     )?),
                     _ => None,
@@ -155,7 +167,7 @@ impl DriverCore<'_> {
                             self.scratch.param_cache.args(self.params),
                             &*self.dialect,
                             &self.scratch.simd,
-                            &mut eval_arena,
+                            eval_arena,
                             &mut self.scratch.param_tables,
                         )?);
                     }
@@ -232,8 +244,7 @@ impl DriverCore<'_> {
                 keep_group_members,
                 ..
             } => {
-                let mut eval_arena = ChunkArena::default();
-                let mut gcols = Vec::with_capacity(group_by.len());
+                                let mut gcols = Vec::with_capacity(group_by.len());
                 for g in group_by {
                     gcols.push(borrow_or_eval_col(
                         g,
@@ -241,7 +252,7 @@ impl DriverCore<'_> {
                         self.scratch.param_cache.args(self.params),
                         dialect,
                         &self.scratch.simd,
-                        &mut eval_arena,
+                        eval_arena,
                         &mut self.scratch.param_tables,
                     )?);
                 }
@@ -257,7 +268,7 @@ impl DriverCore<'_> {
                                 self.scratch.param_cache.args(self.params),
                                 dialect,
                                 &self.scratch.simd,
-                                &mut eval_arena,
+                                eval_arena,
                                 &mut self.scratch.param_tables,
                             )
                         })
@@ -272,7 +283,7 @@ impl DriverCore<'_> {
                                 self.scratch.param_cache.args(self.params),
                                 dialect,
                                 &self.scratch.simd,
-                                &mut eval_arena,
+                                eval_arena,
                                 &mut self.scratch.param_tables,
                             )
                         })
@@ -347,8 +358,7 @@ impl DriverCore<'_> {
                 Ok(())
             }
             PipelineSink::HashJoinBuild { right_keys, .. } => {
-                let mut eval_arena = ChunkArena::default();
-                let mut kcols = Vec::with_capacity(right_keys.len());
+                                let mut kcols = Vec::with_capacity(right_keys.len());
                 for rk in right_keys {
                     kcols.push(eval_expr_chunk_with_tables(
                         rk,
@@ -356,7 +366,7 @@ impl DriverCore<'_> {
                         self.scratch.param_cache.args(self.params),
                         dialect,
                         &self.scratch.simd,
-                        &mut eval_arena,
+                        eval_arena,
                         false,
                         &mut self.scratch.param_tables,
                     )?);
@@ -380,14 +390,13 @@ impl DriverCore<'_> {
                 child_sort,
                 ..
             } => {
-                let mut eval_arena = ChunkArena::default();
-                let kcol = eval_expr_chunk_with_tables(
+                                let kcol = eval_expr_chunk_with_tables(
                     child_key,
                     chunk,
                     self.scratch.param_cache.args(self.params),
                     dialect,
                     &self.scratch.simd,
-                    &mut eval_arena,
+                    eval_arena,
                     false,
                     &mut self.scratch.param_tables,
                 )?;
@@ -400,7 +409,7 @@ impl DriverCore<'_> {
                             self.scratch.param_cache.args(self.params),
                             dialect,
                             &self.scratch.simd,
-                            &mut eval_arena,
+                            eval_arena,
                             false,
                             &mut self.scratch.param_tables,
                         )?,
@@ -434,14 +443,13 @@ impl DriverCore<'_> {
                 buf_id,
                 parent_key,
             } => {
-                let mut eval_arena = ChunkArena::default();
-                let pcol = eval_expr_chunk_with_tables(
+                                let pcol = eval_expr_chunk_with_tables(
                     parent_key,
                     chunk,
                     self.scratch.param_cache.args(self.params),
                     dialect,
                     &self.scratch.simd,
-                    &mut eval_arena,
+                    eval_arena,
                     false,
                     &mut self.scratch.param_tables,
                 )?;
@@ -508,11 +516,8 @@ impl DriverCore<'_> {
 
 /// Buffers a hash join probe reuses from one chunk to the next, so a probe allocates only the
 /// rows it produces.
-// vertexia: the worker keeps the largest candidate pair count one chunk produced, and the arena
-// keeps its first block (the larger of 64 KiB and the first string a chunk wrote), both uncharged
-// to the ledger; a filter that writes more than one block still reallocates the rest on every
-// chunk. Charge the pair scratch and the arena to the ledger, and keep every block up to that
-// charge, when the join moves onto the partitioned table.
+// vertexia: the worker keeps the largest candidate pair count one chunk produced, uncharged to the
+// ledger. Charge the pair scratch to the ledger when the join moves onto the partitioned table.
 #[derive(Debug, Default)]
 pub(super) struct JoinScratch {
     cand_pairs: Vec<(usize, usize, Vec<ScalarValue>)>,
@@ -520,7 +525,6 @@ pub(super) struct JoinScratch {
     pair_passed: Vec<bool>,
     comb_schema: Vec<DataType>,
     all_comb: Vec<Vec<ScalarValue>>,
-    arena: ChunkArena,
     /// The rows the last probe produced; the caller takes them and puts the vector back.
     pub(super) out_rows: Vec<Vec<ScalarValue>>,
 }
@@ -540,6 +544,7 @@ pub(super) fn eval_hash_join_over_table(
     simd: &SimdTable,
     tables: &mut PreparedParamTables,
     js: &mut JoinScratch,
+    arena: &mut ChunkArena,
 ) -> Result<(usize, usize)> {
     let JoinScratch {
         cand_pairs,
@@ -547,7 +552,6 @@ pub(super) fn eval_hash_join_over_table(
         pair_passed,
         comb_schema,
         all_comb,
-        arena,
         out_rows,
     } = js;
     cand_pairs.clear();
@@ -919,6 +923,7 @@ mod tests {
         let mut cache = ParamCache::default();
         cache.reset(0);
         let mut js = JoinScratch::default();
+        let mut arena = ChunkArena::default();
         let mut caps = Vec::new();
         for _ in 0..40 {
             eval_hash_join_over_table(
@@ -933,8 +938,9 @@ mod tests {
                 &simd,
                 &mut tables,
                 &mut js,
+                &mut arena,
             )?;
-            caps.push(js.arena.capacity_bytes());
+            caps.push(arena.capacity_bytes());
         }
         assert!(caps[0] > 0, "the ON filter must allocate in the arena");
         assert!(

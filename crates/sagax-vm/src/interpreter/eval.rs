@@ -402,7 +402,7 @@ pub(super) fn eval_core(
             &view.columns[c as usize],
             out,
             intern_views.then_some(&mut **arena),
-        ),
+        )?,
         RegKind::Param(p) => broadcast_into(
             &params.scalar(p as usize),
             &expr.reg_types[res],

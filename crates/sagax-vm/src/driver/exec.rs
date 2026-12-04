@@ -361,7 +361,8 @@ impl DriverCore<'_> {
                 }
                 // One chunk of probe rows read back and charged once.
                 let n = cap.min(open.probe.len() - open.probed);
-                let (hits, misses) = eval_hash_join_over_table(
+                let mut join_arena = self.scratch.mem.lend_arena();
+                let joined = eval_hash_join_over_table(
                     &mut open.table,
                     &open.probe[open.probed..open.probed + n],
                     on_filter.as_ref(),
@@ -373,7 +374,10 @@ impl DriverCore<'_> {
                     &self.scratch.simd,
                     &mut self.scratch.param_tables,
                     &mut self.scratch.join,
-                )?;
+                    &mut join_arena,
+                );
+                self.scratch.mem.reclaim_arena(join_arena);
+                let (hits, misses) = joined?;
                 let mut out_rows = core::mem::take(&mut self.scratch.join.out_rows);
                 open.probed += n;
                 *budget_left = budget_left.saturating_sub(n);

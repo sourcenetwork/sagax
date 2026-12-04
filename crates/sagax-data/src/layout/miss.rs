@@ -15,6 +15,13 @@ use crate::vector::{ColumnVector, FlatMiss, OUTSIDE_CHUNK, try_put_at};
 pub enum DecodeMiss {
     /// A fixed reason (truncated frame, trailing bytes, bad count, invalid UTF-8, out of range).
     Msg(&'static str),
+    /// The memory ledger refused a block for a long value.
+    Budget {
+        /// Bytes asked of the ledger.
+        requested: usize,
+        /// Bytes the ledger still had.
+        available: usize,
+    },
     /// A `SelfDescribingScalar` field framed with a tag that is not defined.
     UnknownScalarTag(u8),
     /// A `SelfDescribingScalar` payload with a tag the decoder does not read.
@@ -95,6 +102,15 @@ impl DecodeMiss {
             }
             Self::CborMajor(m) => format!("unsupported CBOR major type {m} for fast path"),
             Self::DfvKind(k) => format!("DFV01 part kind {k} requires host fallback"),
+            Self::Budget {
+                requested,
+                available,
+            } => {
+                return SagaxError::MemoryBudgetExceeded {
+                    requested,
+                    available,
+                };
+            }
             Self::Column { col, child } => {
                 return SagaxError::Execution(format!(
                     "type mismatch pushing a value into {}",
@@ -139,6 +155,13 @@ pub(super) fn push_value(
                 FlatMiss::Mismatch => mismatch,
                 FlatMiss::OutsideChunk => DecodeMiss::Msg(OUTSIDE_CHUNK),
                 FlatMiss::TooLong => DecodeMiss::Msg("value is longer than 4 GiB"),
+                FlatMiss::Budget {
+                    requested,
+                    available,
+                } => DecodeMiss::Budget {
+                    requested,
+                    available,
+                },
             });
     }
     match val {

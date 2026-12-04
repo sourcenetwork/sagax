@@ -1,7 +1,6 @@
 //! Streaming stage execution, vectorized hash join probe, sparse packing, and zero-alloc sink feeding.
 
 use sagax_core::{DataType, Dialect, ParamValue, Result, SagaxError, ScalarValue};
-use sagax_data::ChunkArena;
 use sagax_plan::{JoinKind, SinkMode, UnnestMode, tokenize_text};
 
 use super::cursor::PendingHold;
@@ -246,7 +245,7 @@ impl DriverCore<'_> {
                 } => {
                     let chunk = self.scratch.pools.chunk(pipe_idx, cur);
                     let rows_in = chunk.active_len();
-                    let mut eval_arena = ChunkArena::default();
+                    let mut eval_arena = self.scratch.mem.lend_arena();
                     let mut eval_keys = Vec::with_capacity(left_keys.len());
                     for lk in left_keys {
                         eval_keys.push(eval_expr_chunk_with_tables(
@@ -270,6 +269,8 @@ impl DriverCore<'_> {
                             .collect();
                         probe_pairs.push((key, lrow));
                     }
+                    drop(eval_keys);
+                    self.scratch.mem.reclaim_arena(eval_arena);
 
                     let left_schema: Vec<DataType> =
                         chunk.columns.iter().map(|c| c.data_type.clone()).collect();
@@ -294,7 +295,8 @@ impl DriverCore<'_> {
                         return Ok(None);
                     }
 
-                    let (hits, misses) = eval_hash_join_over_table(
+                    let mut join_arena = self.scratch.mem.lend_arena();
+                    let joined = eval_hash_join_over_table(
                         table,
                         &probe_pairs,
                         on_filter.as_ref(),
@@ -306,7 +308,10 @@ impl DriverCore<'_> {
                         &self.scratch.simd,
                         &mut self.scratch.param_tables,
                         &mut self.scratch.join,
-                    )?;
+                        &mut join_arena,
+                    );
+                    self.scratch.mem.reclaim_arena(join_arena);
+                    let (hits, misses) = joined?;
                     let out_rows = core::mem::take(&mut self.scratch.join.out_rows);
                     self.scratch.state.record_probe(*op_index, hits, misses);
                     self.scratch

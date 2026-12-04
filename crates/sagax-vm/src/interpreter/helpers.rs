@@ -93,17 +93,20 @@ pub(super) fn is_row_active(bitmap: Option<&[u64]>, row_count: usize, row: usize
 }
 
 /// Clone `col`, copying any non-inline [`StringView`]s into `arena` so `col` outlives its source.
-pub(super) fn clone_reintern_views(col: &ColumnVector, arena: &mut ChunkArena) -> ColumnVector {
-    match &col.data {
+pub(super) fn clone_reintern_views(
+    col: &ColumnVector,
+    arena: &mut ChunkArena,
+) -> Result<ColumnVector> {
+    Ok(match &col.data {
         ColumnData::String(views) => ColumnVector {
             data_type: col.data_type.clone(),
             validity: col.validity.clone(),
-            data: ColumnData::String(copy_views(views, arena)),
+            data: ColumnData::String(copy_views(views, arena)?),
         },
         ColumnData::Bytes(views) => ColumnVector {
             data_type: col.data_type.clone(),
             validity: col.validity.clone(),
-            data: ColumnData::Bytes(copy_views(views, arena)),
+            data: ColumnData::Bytes(copy_views(views, arena)?),
         },
         ColumnData::List {
             offsets,
@@ -114,20 +117,20 @@ pub(super) fn clone_reintern_views(col: &ColumnVector, arena: &mut ChunkArena) -
             validity: col.validity.clone(),
             data: ColumnData::List {
                 offsets: offsets.clone(),
-                child: Box::new(clone_reintern_views(child, arena)),
+                child: Box::new(clone_reintern_views(child, arena)?),
                 elem_type: elem_type.clone(),
             },
         },
         _ => col.clone(),
-    }
+    })
 }
 
-fn copy_views(views: &[StringView], arena: &mut ChunkArena) -> Vec<StringView> {
+fn copy_views(views: &[StringView], arena: &mut ChunkArena) -> Result<Vec<StringView>> {
     views
         .iter()
         .map(|v| {
             if v.is_inline() {
-                *v
+                Ok(*v)
             } else {
                 StringView::from_arena(unsafe { v.as_bytes() }, arena)
             }
@@ -790,7 +793,7 @@ pub(super) fn copy_column_into(
     src: &ColumnVector,
     out: &mut ColumnVector,
     arena: Option<&mut ChunkArena>,
-) {
+) -> Result<()> {
     begin(out, &src.data_type);
     match (&src.data, &mut out.data) {
         (ColumnData::Bool(s), ColumnData::Bool(d)) => d.extend_from_slice(s),
@@ -801,25 +804,29 @@ pub(super) fn copy_column_into(
         (ColumnData::Float64(s), ColumnData::Float64(d)) => d.owned_mut().extend_from_slice(s),
         (ColumnData::String(s), ColumnData::String(d))
         | (ColumnData::Bytes(s), ColumnData::Bytes(d)) => match arena {
-            Some(arena) => d.extend(s.iter().map(|v| {
-                if v.is_inline() {
-                    *v
-                } else {
-                    // SAFETY: the source chunk's backing memory is live during the copy.
-                    StringView::from_arena(unsafe { v.as_bytes() }, arena)
+            Some(arena) => {
+                d.reserve(s.len());
+                for v in s {
+                    d.push(if v.is_inline() {
+                        *v
+                    } else {
+                        // SAFETY: the source chunk's backing memory is live during the copy.
+                        StringView::from_arena(unsafe { v.as_bytes() }, arena)?
+                    });
                 }
-            })),
+            }
             None => d.extend_from_slice(s),
         },
         _ => {
             *out = match arena {
-                Some(arena) => clone_reintern_views(src, arena),
+                Some(arena) => clone_reintern_views(src, arena)?,
                 None => src.clone(),
             };
-            return;
+            return Ok(());
         }
     }
     out.validity.copy_from(&src.validity);
+    Ok(())
 }
 
 /// Fill `out` with `row_count` copies of `val`.

@@ -154,7 +154,7 @@ impl<'a, 'p> FallbackRow<'a, 'p> {
                 dst,
                 &mut col.validity,
                 at,
-                StringView::from_arena(v.as_bytes(), arena),
+                StringView::from_arena(v.as_bytes(), arena)?,
             )
         })
     }
@@ -166,7 +166,12 @@ impl<'a, 'p> FallbackRow<'a, 'p> {
                 return Err(mismatch());
             };
             check_len(v.len())?;
-            put_at(dst, &mut col.validity, at, StringView::from_arena(v, arena))
+            put_at(
+                dst,
+                &mut col.validity,
+                at,
+                StringView::from_arena(v, arena)?,
+            )
         })
     }
 

@@ -28,11 +28,12 @@ impl FallbackDecoder for CountingFallback {
 fn string_view_inline_and_arena_semantics() {
     assert_eq!(core::mem::size_of::<StringView>(), 16);
     let mut arena = ChunkArena::default();
-    let short = StringView::from_arena(b"hello_12b", &mut arena);
+    let short = StringView::from_arena(b"hello_12b", &mut arena).unwrap();
     assert!(short.is_inline());
     assert_eq!(unsafe { short.as_bytes() }, b"hello_12b");
 
-    let long = StringView::from_arena(b"this_is_longer_than_twelve_bytes_string", &mut arena);
+    let long =
+        StringView::from_arena(b"this_is_longer_than_twelve_bytes_string", &mut arena).unwrap();
     assert!(!long.is_inline());
     assert_eq!(
         unsafe { long.as_bytes() },

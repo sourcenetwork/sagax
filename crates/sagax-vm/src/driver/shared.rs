@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use sagax_core::{Dialect, KeyBounds, Ledger, ParamValue, Result, SpillStore};
+use sagax_core::{Dialect, KeyBounds, Ledger, ParamValue, Result, SagaxError, SpillStore};
 use sagax_data::{FallbackDecoder, LayoutRegistry};
 use sagax_simd::SimdTable;
 
@@ -25,6 +25,8 @@ pub struct DriverEnv<'e> {
     pub(super) fallback: Option<Shared<'e, dyn FallbackDecoder>>,
     pub(super) key_bounds: Option<Shared<'e, dyn KeyBounds>>,
     pub(super) ledger: Shared<'e, dyn Ledger>,
+    /// The holder's ledger handle for a borrowed environment; an owned one keeps its own in `ledger`.
+    ledger_arc: Option<&'e Arc<dyn Ledger>>,
     pub(super) spill: Shared<'e, dyn SpillStore>,
 }
 
@@ -46,6 +48,7 @@ impl DriverEnv<'static> {
             fallback: fallback.map(Shared::owned),
             key_bounds: key_bounds.map(Shared::owned),
             ledger: Shared::owned(ledger),
+            ledger_arc: None,
             spill: Shared::owned(spill),
         }
     }
@@ -69,6 +72,7 @@ impl<'e> DriverEnv<'e> {
             fallback: fallback.map(Shared::borrowed),
             key_bounds: key_bounds.map(Shared::borrowed),
             ledger: Shared::borrowed(ledger),
+            ledger_arc: Some(ledger),
             spill: Shared::borrowed(spill),
         }
     }
@@ -93,10 +97,15 @@ impl<'p> PipelineDriver<'p> {
             fallback,
             key_bounds,
             ledger,
+            ledger_arc,
             spill,
         } = env;
         let mut scratch = scratch.for_run();
         scratch.prepare_for_run(&program, params, knobs, native, simd)?;
+        let ledger_arc = ledger_arc.or_else(|| ledger.kept()).ok_or_else(|| {
+            SagaxError::Execution("the driver environment has no ledger handle".to_owned())
+        })?;
+        scratch.mem.bind(ledger_arc)?;
 
         let join_tables = (0..program.num_join_tables).map(|_| None).collect();
         let nest_states = (0..program.num_nest_states).map(|_| None).collect();

@@ -64,6 +64,30 @@ pub(crate) enum FlatMiss {
     OutsideChunk,
     /// A string or bytes value is longer than a view can hold (`u32::MAX` bytes).
     TooLong,
+    /// The arena's block was refused by the memory ledger.
+    Budget {
+        /// Bytes asked of the ledger.
+        requested: usize,
+        /// Bytes the ledger still had.
+        available: usize,
+    },
+}
+
+impl FlatMiss {
+    /// The miss for an error from [`StringView::from_arena`]: a ledger refusal, else a value
+    /// longer than a view holds.
+    fn arena(e: SagaxError) -> Self {
+        match e {
+            SagaxError::MemoryBudgetExceeded {
+                requested,
+                available,
+            } => Self::Budget {
+                requested,
+                available,
+            },
+            _ => Self::TooLong,
+        }
+    }
 }
 
 /// [`put_at`] without an error message: the one way it fails is a row outside its chunk.
@@ -349,7 +373,7 @@ impl ColumnVector {
                     v,
                     validity,
                     at,
-                    StringView::from_arena(s.as_bytes(), arena),
+                    StringView::from_arena(s.as_bytes(), arena).map_err(FlatMiss::arena)?,
                 ))
             }
             (ColumnData::Bytes(v), ScalarValue::Bytes(b)) => {
@@ -360,7 +384,7 @@ impl ColumnVector {
                     v,
                     validity,
                     at,
-                    StringView::from_arena(b, arena),
+                    StringView::from_arena(b, arena).map_err(FlatMiss::arena)?,
                 ))
             }
             _ => Err(FlatMiss::Mismatch),
@@ -382,6 +406,13 @@ impl ColumnVector {
             Err(FlatMiss::TooLong) => {
                 Err(SagaxError::Layout("value is longer than 4 GiB".to_owned()))
             }
+            Err(FlatMiss::Budget {
+                requested,
+                available,
+            }) => Err(SagaxError::MemoryBudgetExceeded {
+                requested,
+                available,
+            }),
             Err(FlatMiss::Mismatch) => self.append_nested_scalar(val, arena),
         }
     }
@@ -497,7 +528,7 @@ impl ColumnVector {
                     if let Some(arena) = arena_opt {
                         // SAFETY: `src` backing page/arena is live during compaction.
                         let bytes = unsafe { view.as_bytes() };
-                        StringView::from_arena(bytes, arena)
+                        StringView::from_arena(bytes, arena)?
                     } else {
                         view
                     }

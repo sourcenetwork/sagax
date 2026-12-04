@@ -57,9 +57,9 @@ fn cranelift_emits_zero_relocs_and_zero_traps_and_executes_correctly() {
     ) -> i32 = unsafe { core::mem::transmute(map_f.as_ptr()) };
 
     let mut arena = ChunkArena::default();
-    let sv_ok = StringView::from_arena(b"ok", &mut arena);
-    let sv_long_ok = StringView::from_arena(b"ok_exceeds_inline", &mut arena);
-    let sv_param = StringView::from_arena(b"ok", &mut arena);
+    let sv_ok = StringView::from_arena(b"ok", &mut arena).unwrap();
+    let sv_long_ok = StringView::from_arena(b"ok_exceeds_inline", &mut arena).unwrap();
+    let sv_param = StringView::from_arena(b"ok", &mut arena).unwrap();
 
     let col0 = [5i64, 15, 25, 11, 20];
     let col1 = [1.0f64, 2.5, 3.0, -0.0, 2.0];

@@ -9,6 +9,7 @@ pub mod bitmap;
 pub mod buf;
 pub mod cell;
 pub mod input;
+pub mod kept;
 pub mod layout;
 pub mod native;
 pub mod sort_key;

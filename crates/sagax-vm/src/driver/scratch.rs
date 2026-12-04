@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use sagax_core::{DataType, FieldId, ParamValue, Result, SagaxError, ScalarValue, ScanRange};
+use sagax_data::kept::RunMemory;
 use sagax_data::layout::SlotTable;
 use sagax_data::{DataChunk, DecodeScratch};
 use sagax_simd::SimdTable;
@@ -16,6 +17,10 @@ use crate::bytecode::{BytecodeProgram, PipelineCode, PipelineSource};
 use crate::interpreter::{FilterScratch, ParamCache, PreparedParamTables};
 use crate::state::{ExecutionKnobs, NativeHooks, PipelineState};
 
+/// Idle pooled bytes a worker keeps charged to the ledger between runs.
+// vertexia: a fixed 8 MiB per worker; an engine knob if hosts need to tune it.
+pub(super) const WORKSPACE_RETAINED_BYTES: usize = 8 * 1024 * 1024;
+
 /// Reusable scratch state carried across queries via `Workspace` to avoid per-hit heap allocations.
 ///
 /// Fields typed by `'p` are run state: `active_sink`, `wait` and `spilled_join_open`; the input
@@ -24,6 +29,8 @@ use crate::state::{ExecutionKnobs, NativeHooks, PipelineState};
 /// every one and is the only way a scratch becomes idle.
 #[derive(Debug)]
 pub struct DriverScratch<'p> {
+    /// Run-owned pages, charged to the engine ledger and kept across runs.
+    pub(super) mem: RunMemory,
     pub(super) chunk: DataChunk,
     pub(super) pools: ChunkPools,
     pub(super) stage_schema: Vec<Vec<Arc<[DataType]>>>,
@@ -92,6 +99,7 @@ pub struct DriverScratch<'p> {
 impl Default for DriverScratch<'_> {
     fn default() -> Self {
         Self {
+            mem: RunMemory::default(),
             chunk: DataChunk::empty(),
             pools: ChunkPools::default(),
             stage_schema: Vec::new(),
@@ -169,6 +177,7 @@ impl<'p> DriverScratch<'p> {
     pub(super) fn clear_run(&mut self) {
         self.release_lent();
         let Self {
+            mem: _,
             chunk: _,
             pools: _,
             stage_schema: _,
@@ -226,6 +235,7 @@ impl<'p> DriverScratch<'p> {
     /// End a run: clear its state and retype the box as idle.
     pub(super) fn into_idle(mut self: Box<Self>) -> Box<DriverScratch<'static>> {
         self.clear_run();
+        self.mem.end_run(WORKSPACE_RETAINED_BYTES);
         // SAFETY: only the lifetime parameter changes, so the layout is identical; every field typed
         // by `'p` was just cleared, so nothing in the box refers to data of `'p`. The exhaustive destructure
         // in `clear_run` is what keeps the list of run fields complete.

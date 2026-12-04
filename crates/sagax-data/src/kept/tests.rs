@@ -38,6 +38,11 @@ impl Ledger for Live {
 struct Plain(std::sync::Mutex<Vec<Option<Vec<u8>>>>);
 
 impl Plain {
+    /// Spill slots created and not yet dropped.
+    fn live(&self) -> usize {
+        self.slots().map_or(0, |v| v.iter().flatten().count())
+    }
+
     fn slots(&self) -> Result<std::sync::MutexGuard<'_, Vec<Option<Vec<u8>>>>> {
         self.0
             .lock()
@@ -411,6 +416,7 @@ fn the_fence_frees_a_released_page_and_refuses_reads_of_it() {
     assert!(s.release_page(0, &mut mem).is_err());
     assert_eq!(gather(&s, &addrs[2..]), rows[2..]);
     s.release(&mut mem, &sp).unwrap();
+    assert_eq!(mem.held(), 0, "release returns every charged byte");
     mem.end_run(0);
     assert_eq!(l.used_bytes(), 0);
 }
@@ -494,6 +500,8 @@ fn a_large_value_is_stored_out_of_line_and_written_to_spill_once() {
     // Page writes: one per eviction. Large value writes: two, once each, whatever the rounds.
     assert_eq!(sp.writes.load(Ordering::Relaxed), 3 + 2);
     s.release(&mut mem, &sp).unwrap();
+    assert_eq!(mem.held(), 0, "release returns every charged byte");
+    assert_eq!(sp.inner.live(), 0, "release drops every spill slot");
     mem.end_run(0);
     assert_eq!(l.used_bytes(), 0);
 }
@@ -889,4 +897,79 @@ fn a_chunk_is_measured_once_however_many_pages_it_fills() {
     assert!(s.page_count() > 20);
     assert_eq!(super::append::MEASURED.with(|m| m.get()), 200);
     assert_eq!(gather(&s, &addrs[..8]), rows[..8]);
+}
+
+#[test]
+fn two_release_and_fence_cycles_free_each_batch() {
+    let schema = [DataType::Int64];
+    let rows: Vec<_> = (0..6).map(|i| vec![ScalarValue::Int64(i)]).collect();
+    let c = build(&schema, &rows);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(2, 1 << 30)).unwrap();
+    let addrs = append_all(&mut s, &c, &mut mem, &sp);
+    for page in 0..2 {
+        s.release_page(page, &mut mem).unwrap();
+        s.fence(&mut mem, &sp).unwrap();
+        assert!(s.is_released(page));
+    }
+    assert_eq!(gather(&s, &addrs[4..]), rows[4..]);
+    s.release(&mut mem, &sp).unwrap();
+    assert_eq!(mem.held(), 0);
+}
+
+#[test]
+fn releasing_a_store_with_an_in_memory_large_value_returns_its_buffer() {
+    let schema = [DataType::String];
+    let rows = vec![vec![ScalarValue::String(big(LARGE_MIN + 100, 'k'))]];
+    let c = build(&schema, &rows);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(4, 1 << 30)).unwrap();
+    let addrs = append_all(&mut s, &c, &mut mem, &sp);
+    assert!(s.cell(addrs[0], 0).is_ok());
+    s.release_page(0, &mut mem).unwrap();
+    s.fence(&mut mem, &sp).unwrap();
+    assert_eq!(s.held(), 0, "the fence frees the large value");
+    s.release(&mut mem, &sp).unwrap();
+    assert_eq!(mem.held(), 0);
+}
+
+#[test]
+fn read_page_and_release_drop_their_spill_slots() {
+    let schema = [DataType::String];
+    let rows = vec![vec![ScalarValue::String(big(LARGE_MIN + 100, 'k'))]; 3];
+    let c = build(&schema, &rows);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(4, 1 << 30)).unwrap();
+    append_all(&mut s, &c, &mut mem, &sp);
+    s.spill_page(0, &mut mem, &sp).unwrap();
+    // The page slot and the one large value slot.
+    assert_eq!(sp.inner.live(), 2);
+    s.read_page(0, &mut mem, &sp).unwrap();
+    assert_eq!(
+        sp.inner.live(),
+        1,
+        "the page copy is dropped when it is read back"
+    );
+    s.release(&mut mem, &sp).unwrap();
+    assert_eq!(sp.inner.live(), 0, "release drops the large value slot");
+}
+
+#[test]
+fn a_large_string_that_is_not_utf8_is_refused_when_it_is_read_back() {
+    let schema = [DataType::String];
+    let rows = vec![vec![ScalarValue::String(big(2 * LARGE_MIN, 'q'))]];
+    let c = build(&schema, &rows);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    // Over the budget, so the value goes straight to spill.
+    let mut s = KeptStore::new(&schema, cfg(4, LARGE_MIN)).unwrap();
+    let addrs = append_all(&mut s, &c, &mut mem, &sp);
+    sp.corrupt.store(1, Ordering::Relaxed);
+    assert!(s.load_large(addrs[0], 0, &mut mem, &sp).is_err());
+    sp.corrupt.store(0, Ordering::Relaxed);
+    s.load_large(addrs[0], 0, &mut mem, &sp).unwrap();
+    assert_eq!(gather(&s, &addrs), rows);
 }

@@ -8,6 +8,7 @@ mod pools;
 use cursor::{InputCursor, PendingHold};
 use pools::Slot;
 mod scratch;
+mod shared;
 mod single_row;
 mod sinks;
 mod stages;
@@ -27,6 +28,8 @@ use sagax_plan::{JoinKind, SinkMode};
 use sagax_simd::SimdTable;
 
 pub use scratch::DriverScratch;
+pub use shared::DriverEnv;
+use shared::Shared;
 pub use single_row::eval_single_row_filter;
 use types::emit_one_slice;
 pub use types::{
@@ -109,7 +112,7 @@ pub(super) enum BlockingSinkState {
 /// The program `Arc` stays here and the execution state lives in `DriverCore`, whose methods
 /// take the program by reference: no worker writes the shared reference count per chunk.
 pub struct PipelineDriver<'p> {
-    program: Arc<BytecodeProgram>,
+    program: Shared<'p, BytecodeProgram>,
     core: DriverCore<'p>,
 }
 
@@ -117,12 +120,12 @@ pub struct PipelineDriver<'p> {
 /// borrow both at once.
 pub(super) struct DriverCore<'p> {
     pub(super) params: &'p [ParamValue<'p>],
-    pub(super) dialect: Arc<dyn Dialect>,
-    pub(super) layouts: Arc<LayoutRegistry>,
-    pub(super) fallback: Option<Arc<dyn FallbackDecoder>>,
-    pub(super) key_bounds: Option<Arc<dyn KeyBounds>>,
-    pub(super) ledger: Arc<dyn Ledger>,
-    pub(super) spill: Arc<dyn SpillStore>,
+    pub(super) dialect: Shared<'p, dyn Dialect>,
+    pub(super) layouts: Shared<'p, LayoutRegistry>,
+    pub(super) fallback: Option<Shared<'p, dyn FallbackDecoder>>,
+    pub(super) key_bounds: Option<Shared<'p, dyn KeyBounds>>,
+    pub(super) ledger: Shared<'p, dyn Ledger>,
+    pub(super) spill: Shared<'p, dyn SpillStore>,
     pub(super) scratch: Box<DriverScratch>,
     pub(super) join_tables: Vec<Option<HashJoinTable>>,
     pub(super) nest_states: Vec<Option<NestJoinState>>,
@@ -225,17 +228,43 @@ impl<'p> PipelineDriver<'p> {
         knobs: ExecutionKnobs,
         native: NativeHooks,
         soft_spill_budget: usize,
+        scratch: Box<DriverScratch>,
+    ) -> Result<Self> {
+        let env = DriverEnv::owned(
+            program, dialect, layouts, fallback, key_bounds, ledger, spill,
+        );
+        Self::with_env(env, params, simd, knobs, native, soft_spill_budget, scratch)
+    }
+
+    /// Construct a driver reading `env` (see [`DriverEnv::borrowed`] for a run that writes no
+    /// reference count) and reusing worker-owned [`DriverScratch`].
+    pub fn with_env(
+        env: DriverEnv<'p>,
+        params: &'p [ParamValue<'p>],
+        simd: SimdTable,
+        knobs: ExecutionKnobs,
+        native: NativeHooks,
+        soft_spill_budget: usize,
         mut scratch: Box<DriverScratch>,
     ) -> Result<Self> {
+        let DriverEnv {
+            program,
+            dialect,
+            layouts,
+            fallback,
+            key_bounds,
+            ledger,
+            spill,
+        } = env;
         scratch.prepare_for_run(&program, params, knobs, native, simd)?;
 
         let join_tables = (0..program.num_join_tables).map(|_| None).collect();
         let nest_states = (0..program.num_nest_states).map(|_| None).collect();
         let set_states = (0..program.num_set_states)
-            .map(|_| Some(SetOpState::new_with_ledger(Arc::clone(&ledger))))
+            .map(|_| Some(SetOpState::new_with_ledger(Arc::clone(ledger.arc()))))
             .collect();
         let rf_states = (0..program.num_rf_states)
-            .map(|_| Some(RankFusionState::new_with_ledger(Arc::clone(&ledger))))
+            .map(|_| Some(RankFusionState::new_with_ledger(Arc::clone(ledger.arc()))))
             .collect();
 
         let core = DriverCore {

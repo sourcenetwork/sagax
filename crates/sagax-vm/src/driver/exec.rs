@@ -48,8 +48,8 @@ impl DriverCore<'_> {
                 let specs: Vec<(SortDir, NullOrder)> =
                     keys.iter().map(|k| (k.dir, k.nulls)).collect();
                 let sorter = ExternalSort::new(
-                    Arc::clone(&self.ledger),
-                    Arc::clone(&self.spill),
+                    Arc::clone(self.ledger.arc()),
+                    Arc::clone(self.spill.arc()),
                     self.soft_spill_budget,
                 )
                 .with_prefix_sorted_len(prefix_sorted_len);
@@ -77,14 +77,14 @@ impl DriverCore<'_> {
                     keys.iter().map(|k| (k.dir, k.nulls)).collect();
                 match limit {
                     Some(limit) => Some(BlockingSinkState::TopK(
-                        BoundedTopK::new_with_ledger(limit, offset, Arc::clone(&self.ledger)),
+                        BoundedTopK::new_with_ledger(limit, offset, Arc::clone(self.ledger.arc())),
                         specs,
                     )),
                     // A negative limit means no limit: sort with spill, as the reference does.
                     None => Some(BlockingSinkState::TopKUnlimited(
                         ExternalSort::new(
-                            Arc::clone(&self.ledger),
-                            Arc::clone(&self.spill),
+                            Arc::clone(self.ledger.arc()),
+                            Arc::clone(self.spill.arc()),
                             self.soft_spill_budget,
                         ),
                         specs,
@@ -104,8 +104,8 @@ impl DriverCore<'_> {
                     kinds,
                     keep_group_members,
                     group_by.is_empty(),
-                    Arc::clone(&self.ledger),
-                    Arc::clone(&self.spill),
+                    Arc::clone(self.ledger.arc()),
+                    Arc::clone(self.spill.arc()),
                     self.soft_spill_budget,
                 )))
             }
@@ -114,8 +114,8 @@ impl DriverCore<'_> {
                     .output_schema
                     .len();
                 Some(BlockingSinkState::HashBuild(HashJoinTable::new_with_spill(
-                    Arc::clone(&self.ledger),
-                    Arc::clone(&self.spill),
+                    Arc::clone(self.ledger.arc()),
+                    Arc::clone(self.spill.arc()),
                     self.soft_spill_budget,
                     width,
                 )))
@@ -144,14 +144,14 @@ impl DriverCore<'_> {
                     .transpose()?
                     .unwrap_or(0);
                 Some(BlockingSinkState::NestChild(
-                    NestJoinState::new_with_ledger(Arc::clone(&self.ledger)),
+                    NestJoinState::new_with_ledger(Arc::clone(self.ledger.arc())),
                     !child_sort.is_empty(),
                     limit,
                     offset,
                 ))
             }
             PipelineSink::Distinct { key_cols, .. } => Some(BlockingSinkState::Distinct(
-                DistinctState::new_with_ledger(key_cols, Arc::clone(&self.ledger)),
+                DistinctState::new_with_ledger(key_cols, Arc::clone(self.ledger.arc())),
             )),
             PipelineSink::Emit { .. }
             | PipelineSink::NestJoinParent { .. }

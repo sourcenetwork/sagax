@@ -104,7 +104,7 @@ every byte of every name even when no wanted name could match); memcmp per wante
 
 Item 3, values stay in the page. DFV1 text and bytes use `StringView::from_borrowed`, as codec.rs
 already does. Contract P, one for row pages and lent batches (input.rs:130-132): a view built from
-a `RowEntry` points into bytes the host lent for the current `resume`; no view into a lent page is read after sagax returns `NeedPage` or `Done` for it (D:29). Holders that outlive the call copy first: pending rows after a
+a `RowEntry` points into bytes the host lent for the current `resume`; no view into a lent page is read after the call that received it returns, unless the next call is passed the same input and the driver verified it (held chunk). The pack takes views without copying and is handed on before the call returns. Every other holder that outlives the call copies first: pending rows after a
 step (today `chunk_to_rows`, phase 2 the kept-row store), blocking sinks (kept-row store), `IndexScan` keys
 (owned). `scratch.chunk` is reset before each decode. A copy is still needed only for fallback
 values the host built (`FallbackRow::set_*_copied`). The fast path takes definite-length CBOR only
@@ -201,7 +201,8 @@ Each step is one coding session; gate, `just pbt`, `just lean` and `just tla` gr
    arm decode straight into `scratch.chunk`; remove `batch_pred_chunk`, `batch_out_chunk` and the
    row-path use of `scatter_dense_col_into`; one fallback per row. Lean: two-stage theorem, same step.
 5. Meta columns and contract P. `fill_meta_cols` without copies; contract P written on `RowPage`,
-   `StringView::from_borrowed` and every holder; TLA+ `RowViewLifetime` in the same step.
+   `StringView::from_borrowed` and every holder (the pack takes views and is handed on before the call
+   returns); TLA+ `RowViewLifetime` in the same step.
 6. Numbers. Run the benches, record after-numbers and allocation counts in the status table.
 
 ## Tests
@@ -277,8 +278,9 @@ tie the production walk to it.
 TLA+: `proofs/tla/RowViewLifetime.tla` with `.cfg` and `_red.cfg` (step 5). State: the lent page
 epoch, views per holder (scratch chunk, pack chunk, pending rows, kept store, sink call), actions
 `Lend`, `Decode`, `Step` (mid-page yield or need), `Pack`, `Keep`, `Return`, `Resume`.
-Invariant `NoStaleView`: no holder read after `Return` holds a view of a returned epoch. The red
-config keeps a pack view into a page across `NeedPage` and must fail. Worth it because the hazard is an
+Invariant `NoStaleView`: no holder read after `Return` holds a view of a returned epoch. The pack
+takes views without copying and the call returns only with none in it. The red config returns
+from a call while the pack holds views and must fail. Worth it because the hazard is an
 interleaving across calls that no single-call test reaches. The walk and the fallback need no
 model: they run inside one call with no interleaving.
 

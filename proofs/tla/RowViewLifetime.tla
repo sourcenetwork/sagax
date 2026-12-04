@@ -5,17 +5,21 @@
 (* the page and passes it again on every call while the driver stays in   *)
 (* it (a yield, a budget stop or a sink stop), and takes it back, free to *)
 (* rewrite it, once the driver has asked for the next page. Contract P:    *)
-(* no view of a returned page is read, so every holder that outlives the   *)
-(* page copies what it keeps.                                              *)
+(* no view of a returned page is read. The cross-chunk pack takes the      *)
+(* views without copying and is handed on before a call returns, so no    *)
+(* call returns with a view in it; every other holder that outlives the   *)
+(* call copies what it keeps.                                              *)
 (*                                                                         *)
 (* Pages are numbered by epoch. The chunk the decode fills (scratch) holds *)
 (* views of the page it was decoded from and is read only while it is      *)
 (* live: a chunk is live from its decode until it is packed, deferred or   *)
 (* kept, and the driver asks for the next page only with no live chunk.    *)
 (* The other holders are the cross-chunk pack, the pending rows left by a  *)
-(* step and the kept-row store of a blocking sink. Each takes the chunk by *)
-(* copying it; a Bug makes one of them keep the views instead. Reads of    *)
-(* the holders happen inside a call and must meet no returned epoch.       *)
+(* step and the kept-row store of a blocking sink. The pack takes the     *)
+(* chunk's views without copying and is handed on before the call returns; *)
+(* the others copy, and a Bug makes one of them keep the views instead.    *)
+(* Reads of the holders happen inside a call and must meet no returned     *)
+(* epoch.                                                                  *)
 (*                                                                         *)
 (* The walk and the fallback need no model: they run inside one call with  *)
 (* no interleaving. The hazard here is an interleaving across calls that   *)
@@ -26,7 +30,7 @@ EXTENDS Naturals
 CONSTANTS MaxEpoch, Bug
 
 ASSUME MaxEpoch \in Nat /\ MaxEpoch > 0
-ASSUME Bug \in {"None", "PackNoCopy", "PendNoCopy", "KeepNoCopy"}
+ASSUME Bug \in {"None", "PackAcrossCall", "PendNoCopy", "KeepNoCopy"}
 
 VARIABLES
     epoch,       \* epoch of the page the host lent last, 0 before the first
@@ -106,12 +110,12 @@ Decode ==
     /\ scratchLive' = TRUE
     /\ UNCHANGED <<epoch, released, ask, inCall, packV, pendV, keptV, staleRead>>
 
-\* The live chunk moves into the cross-chunk pack, which copies what it keeps.
+\* The live chunk moves into the cross-chunk pack, which takes its views without copying.
 Pack ==
     /\ inCall
     /\ scratchLive
     /\ scratchLive' = FALSE
-    /\ packV' = IF Bug = "PackNoCopy" THEN packV \cup {scratch} ELSE packV
+    /\ packV' = packV \cup {scratch}
     /\ UNCHANGED <<epoch, released, ask, inCall, scratch, pendV, keptV, staleRead>>
 
 \* The live chunk becomes pending rows for a later call, which own what they hold.
@@ -140,16 +144,23 @@ Read ==
                      \/ (keptV \cap released) # {})
     /\ UNCHANGED <<epoch, released, ask, inCall, scratch, scratchLive, packV, pendV, keptV>>
 
-\* The pack and the pending rows are emitted and emptied.
+\* The pending rows are emitted and emptied.
 Drain ==
     /\ inCall
-    /\ packV' = {}
     /\ pendV' = {}
-    /\ UNCHANGED <<epoch, released, ask, inCall, scratch, scratchLive, keptV, staleRead>>
+    /\ UNCHANGED <<epoch, released, ask, inCall, scratch, scratchLive, packV, keptV, staleRead>>
 
-\* A yield or a stop inside the page: the same page is passed again.
+\* The pack goes to its operator, which copies what it keeps, and empties.
+HandOn ==
+    /\ inCall
+    /\ packV' = {}
+    /\ UNCHANGED <<epoch, released, ask, inCall, scratch, scratchLive, pendV, keptV, staleRead>>
+
+\* A yield or a stop inside the page: the same page is passed again. The call returns only with
+\* the pack handed on, because the host may replace its input once the call returns.
 StepSame ==
     /\ inCall
+    /\ (packV = {} \/ Bug = "PackAcrossCall")
     /\ ask' = "Same"
     /\ inCall' = FALSE
     /\ UNCHANGED <<epoch, released, scratch, scratchLive, packV, pendV, keptV, staleRead>>
@@ -158,6 +169,7 @@ StepSame ==
 StepNext ==
     /\ inCall
     /\ ~scratchLive
+    /\ (packV = {} \/ Bug = "PackAcrossCall")
     /\ ask' = "Next"
     /\ inCall' = FALSE
     /\ UNCHANGED <<epoch, released, scratch, scratchLive, packV, pendV, keptV, staleRead>>
@@ -179,6 +191,7 @@ Next ==
     \/ Keep
     \/ Read
     \/ Drain
+    \/ HandOn
     \/ StepSame
     \/ StepNext
     \/ Terminated

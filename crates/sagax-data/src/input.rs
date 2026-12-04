@@ -29,9 +29,11 @@ pub struct RowEntry<'a> {
 /// Contract P: a view the decoder builds from an entry points into bytes the host lent. The host
 /// keeps the page unchanged for the `resume` that received it and for every later `resume` that
 /// is passed the same page (the driver checks by identity that it is); once the driver asks for
-/// the next page the host may rewrite it. No view of a page is read after that, and every holder
-/// that outlives the page (pending rows, the cross-chunk pack, blocking sinks, index keys, the
-/// kept-row store) copies first. The same rule holds for the buffers of a [`ColumnBatch`].
+/// the next page the host may rewrite it. No view of a page is read after the call that received
+/// it returns, unless the next call is passed the same page and the driver verified it (a held
+/// chunk). The cross-chunk pack takes views without copying and is handed on before the call
+/// returns; every other holder that outlives the call (pending rows, blocking sinks, index keys,
+/// the kept-row store) copies first. The same rule holds for the buffers of a [`ColumnBatch`].
 #[derive(Clone, Copy, Debug)]
 pub struct RowPage<'a> {
     /// Host-assigned page identifier for diagnostics and pinning. Unique per page within a run:

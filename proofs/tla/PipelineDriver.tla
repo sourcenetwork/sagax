@@ -26,8 +26,10 @@
 (* The pack gathers whole chunks of consecutive rows before a blocking     *)
 (* operator without copying a value byte. A long view in it points into    *)
 (* the page the host holds (packPage), so the pack is handed on, its rows  *)
-(* going to the operator in order, before the driver asks for the next     *)
-(* page; a pack of fixed values and inline views carries across pages.     *)
+(* going to the operator in order, before the call returns, whatever the  *)
+(* step (a yield, a host step, a need or done), since the host may release *)
+(* or replace its input once the call returns; a pack of fixed values and  *)
+(* inline views carries across calls and pages.                            *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -123,6 +125,9 @@ BatchReadOnlyBound == (kind = "Batch" /\ deref # 0) => bound
 \* No view in the pack points into a page the host released: while the pack holds a long view,
 \* the page it points into is the page the host holds.
 NoViewPastInput == packPage # 0 => packPage = hostPage
+
+\* The pack holds a view into the input only inside a call: every return hands it on first.
+PackViewsOnlyInCall == packPage # 0 => inCall
 
 \* The page is read only inside a call, and only the page that call carries.
 DerefOnlyInCall == deref # 0 => (inCall /\ stage = "Run" /\ deref = hostPage)
@@ -285,6 +290,7 @@ HandOn ==
 StageStep ==
     /\ Live /\ inCall /\ stage = "Run" /\ ~ansCall
     /\ held # <<>> /\ answer = <<>>
+    /\ (packPage = 0 \/ Bug = "PackAcrossInput")
     /\ \E s \in {"NeedKeys", "Host"} : stage' = s
     /\ inCall' = FALSE
     /\ answer' = held /\ held' = <<>>
@@ -295,10 +301,10 @@ StageStep ==
 \* Leave the call with Yield or NeedPage. A chunk still held keeps its slot and its position.
 Return ==
     /\ Live /\ inCall /\ stage = "Run"
+    /\ (packPage = 0 \/ Bug = "PackAcrossInput")
     /\ \/ /\ (full \/ (budgetLeft = 0 /\ held = <<>>) \/ (ansCall /\ held = <<>>))
           /\ stage' = "Yield"
        \/ /\ (~RowsLeft \/ Bug = "KeepLent") /\ page < NPages
-          /\ (packPage = 0 \/ Bug = "PackAcrossInput")
           /\ stage' = "NeedPage"
     /\ held' = IF Bug = "DropRest" THEN <<>>
                ELSE IF Bug = "RepeatRest" /\ held # <<>> THEN <<held[1], held[2], held[1]>>
@@ -312,6 +318,7 @@ Return ==
 Finish ==
     /\ Live /\ inCall /\ stage = "Run"
     /\ page = NPages /\ held = <<>> /\ nextRow = PageEnd(page) /\ packed = <<>>
+    /\ (packPage = 0 \/ Bug = "PackAcrossInput")
     /\ done' = TRUE
     /\ inCall' = FALSE /\ deref' = 0 /\ bound' = FALSE
     /\ UNCHANGED <<page, hostPage, nextRow, held, stage, lent, answer, ansCall, emitted,

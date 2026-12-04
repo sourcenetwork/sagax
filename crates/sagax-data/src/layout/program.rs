@@ -9,8 +9,10 @@
 //!
 //! Contract P (views into a lent page): a view built from a `RowEntry` points into bytes the host
 //! lent for the current `resume` and for every later `resume` that is passed the same page; no
-//! view into a lent page is read once the host may have rewritten it, and every holder that
-//! outlives it copies first (`RowPage`, `proofs/tla/RowViewLifetime.tla`).
+//! view into a lent page is read after the call that received it returns, unless the next call
+//! is passed the same page and the driver verified it. The cross-chunk pack takes views without
+//! copying and is handed on before the call returns; every other holder that outlives the call
+//! copies first (`RowPage`, `proofs/tla/RowViewLifetime.tla`).
 
 use sagax_core::{FieldId, Result, SagaxError};
 

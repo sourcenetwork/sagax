@@ -337,11 +337,13 @@ impl ScalarValue {
     }
 
     /// Deterministic total ordering across all [`ScalarValue`] variants (Null sorts first).
+    #[inline]
     pub fn total_cmp(&self, other: &Self) -> Ordering {
         self.as_param().total_cmp(&other.as_param())
     }
 
     /// Borrow this value as a [`ParamValue`] without copying.
+    #[inline]
     pub fn as_param(&self) -> ParamValue<'_> {
         match self {
             Self::Null => ParamValue::Null,
@@ -512,57 +514,20 @@ impl ParamValue<'_> {
     }
 
     /// Deterministic total ordering, identical to [`ScalarValue::total_cmp`] on the same values.
+    ///
+    /// Same-variant pairs, the common case, are decided first; mixed variants and the
+    /// nested containers go through out-of-line helpers so the inlined body stays small.
+    #[inline]
     pub fn total_cmp(&self, other: &ParamValue<'_>) -> Ordering {
-        fn rank(v: &ParamValue<'_>) -> u8 {
-            match v {
-                ParamValue::Null => 0,
-                ParamValue::Bool(_) => 1,
-                ParamValue::Int64(_) => 2,
-                ParamValue::Float64(_) => 3,
-                ParamValue::Timestamp(_) => 4,
-                ParamValue::String(_) => 5,
-                ParamValue::Bytes(_) => 6,
-                ParamValue::Json(_) => 7,
-                ParamValue::List(_) => 8,
-                ParamValue::FixedVector(_) => 9,
-            }
-        }
         match (self, other) {
-            (ParamValue::Int64(a), ParamValue::Float64(b)) => return cmp_i64_f64(*a, *b),
-            (ParamValue::Float64(a), ParamValue::Int64(b)) => return cmp_i64_f64(*b, *a).reverse(),
-            _ => {}
-        }
-        let (ra, rb) = (rank(self), rank(other));
-        if ra != rb {
-            return ra.cmp(&rb);
-        }
-        match (self, other) {
-            (ParamValue::Bool(a), ParamValue::Bool(b)) => a.cmp(b),
             (ParamValue::Int64(a), ParamValue::Int64(b)) => a.cmp(b),
             (ParamValue::Float64(a), ParamValue::Float64(b)) => canon_f64_cmp(*a, *b),
             (ParamValue::Timestamp(a), ParamValue::Timestamp(b)) => a.cmp(b),
             (ParamValue::String(a), ParamValue::String(b)) => a.cmp(b),
             (ParamValue::Bytes(a), ParamValue::Bytes(b)) => a.cmp(b),
-            (ParamValue::Json(a), ParamValue::Json(b)) => a.total_cmp(b),
-            (ParamValue::List(a), ParamValue::List(b)) => {
-                for (x, y) in a.iter().zip(b.iter()) {
-                    let ord = x.total_cmp(y);
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-                a.len().cmp(&b.len())
-            }
-            (ParamValue::FixedVector(a), ParamValue::FixedVector(b)) => {
-                for (x, y) in a.iter().zip(b.iter()) {
-                    let ord = canon_f32_cmp(*x, *y);
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-                a.len().cmp(&b.len())
-            }
-            _ => Ordering::Equal,
+            (ParamValue::Bool(a), ParamValue::Bool(b)) => a.cmp(b),
+            (ParamValue::Null, ParamValue::Null) => Ordering::Equal,
+            _ => param_total_cmp_slow(self, other),
         }
     }
 
@@ -596,6 +561,49 @@ impl ParamValue<'_> {
             (Self::FixedVector(v), DataType::FixedVector(dim)) => v.len() == *dim as usize,
             _ => false,
         }
+    }
+}
+
+/// Mixed-variant and nested-container arm of [`ParamValue::total_cmp`].
+#[inline(never)]
+fn param_total_cmp_slow(a: &ParamValue<'_>, b: &ParamValue<'_>) -> Ordering {
+    fn rank(v: &ParamValue<'_>) -> u8 {
+        match v {
+            ParamValue::Null => 0,
+            ParamValue::Bool(_) => 1,
+            ParamValue::Int64(_) => 2,
+            ParamValue::Float64(_) => 3,
+            ParamValue::Timestamp(_) => 4,
+            ParamValue::String(_) => 5,
+            ParamValue::Bytes(_) => 6,
+            ParamValue::Json(_) => 7,
+            ParamValue::List(_) => 8,
+            ParamValue::FixedVector(_) => 9,
+        }
+    }
+    match (a, b) {
+        (ParamValue::Int64(x), ParamValue::Float64(y)) => cmp_i64_f64(*x, *y),
+        (ParamValue::Float64(x), ParamValue::Int64(y)) => cmp_i64_f64(*y, *x).reverse(),
+        (ParamValue::Json(x), ParamValue::Json(y)) => x.total_cmp(y),
+        (ParamValue::List(x), ParamValue::List(y)) => {
+            for (p, q) in x.iter().zip(y.iter()) {
+                let ord = p.total_cmp(q);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        (ParamValue::FixedVector(x), ParamValue::FixedVector(y)) => {
+            for (p, q) in x.iter().zip(y.iter()) {
+                let ord = canon_f32_cmp(*p, *q);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        _ => rank(a).cmp(&rank(b)),
     }
 }
 

@@ -42,7 +42,7 @@ pub struct CompiledKernel {
 pub struct CompiledPlan {
     /// Full [`CodeTag`] describing the exact target, Cranelift settings, and page size.
     pub tag: CodeTag,
-    /// Reloc-free, trap-free machine code of every entry, each starting at a 16-byte boundary.
+    /// Reloc-free, trap-free machine code of every entry, each starting at a 32-byte boundary.
     pub code: Vec<u8>,
     /// The entry of each stage, in plan order.
     pub entries: Box<[CompiledEntry]>,
@@ -294,7 +294,7 @@ impl JitCompiler {
         }
     }
 
-    /// Compile each function of `stages` and lay the results end to end at 16-byte boundaries.
+    /// Compile each function of `stages` and lay the results end to end at 32-byte boundaries.
     #[cfg(all(feature = "jit", test))]
     fn assemble(
         &self,
@@ -307,13 +307,13 @@ impl JitCompiler {
         self.lay_out(compiled)
     }
 
-    /// Lay the checked machine code of each stage end to end at 16-byte boundaries.
+    /// Lay the checked machine code of each stage end to end at 32-byte boundaries.
     #[cfg(feature = "jit")]
     fn lay_out(&self, stages: Vec<(u16, KernelClass, Vec<u8>)>) -> Result<CompiledPlan> {
         let mut code = Vec::new();
         let mut entries = Vec::with_capacity(stages.len());
         for (op_index, class, bytes) in stages {
-            code.resize(code.len().next_multiple_of(16), 0);
+            code.resize(code.len().next_multiple_of(place::BOUNDARY), 0);
             let offset = u32::try_from(code.len())
                 .map_err(|_| SagaxError::JitRejected("the native code is too large".to_owned()))?;
             code.extend_from_slice(&bytes);

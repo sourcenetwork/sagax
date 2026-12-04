@@ -7,8 +7,9 @@
 //! (a page-aligned mapping). Every branch is relative, so a prefix leaves the code position
 //! independent.
 
-/// Window the jump-conditional-code erratum cares about, in bytes.
-const BOUNDARY: usize = 32;
+/// Window the jump-conditional-code erratum cares about, in bytes, and the boundary every entry of
+/// a plan starts on so the placement chosen for it holds where it is laid out.
+pub(super) const BOUNDARY: usize = 32;
 /// Longest compare-and-test instruction that macro-fuses with the jump after it.
 const FUSED_HEAD: usize = 4;
 /// Longest single no-op the prefix uses.

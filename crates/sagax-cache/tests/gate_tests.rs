@@ -3,7 +3,10 @@
 
 use std::sync::Arc;
 
-use sagax_cache::{CacheConfig, Gate, NativeEntry, PlanRecord, QueryCache, RecordPins, select_native};
+use sagax_cache::{
+    CacheConfig, Gate, NativeEntry, PlanRecord, QueryCache, RecordPins, measured_entries,
+    select_native,
+};
 use sagax_core::{
     BYTECODE_VERSION, CappedLedger, CollectionId, CollectionSchema, DataType, Dialect, FieldId,
     FieldSchema, MemoryCatalog, NoopNotifier, SimdTier, StandardDialect,
@@ -163,6 +166,67 @@ fn a_tagged_all_int64_scan_selects_the_tagged_decode() {
     }
     // Without the layout the plan decodes through the host: nothing to compile.
     assert!(classes(&program, &LayoutRegistry::new(), SimdTier::Avx2, false).is_empty());
+}
+
+#[test]
+fn measure_native_selects_a_walk_stage_with_the_gate_empty() {
+    let mut cat = MemoryCatalog::new(1);
+    cat.insert_collection(CollectionSchema {
+        id: CollectionId(7),
+        name: "t".to_owned(),
+        fields: vec![FieldSchema {
+            id: FieldId(1),
+            name: "a".to_owned(),
+            data_type: DataType::Int64,
+            nullable: true,
+        }],
+    });
+    let mut layouts = LayoutRegistry::new();
+    layouts.register(LayoutSpec {
+        id: LayoutId::CollectionValue(CollectionId(7)),
+        encoding: LayoutEncoding::TaggedPartList(TaggedPartHeader {
+            magic: vec![],
+            has_priority: false,
+            has_name: false,
+        }),
+        fields: vec![LayoutField {
+            field_id: FieldId(1),
+            wire_tag: 9,
+            data_type: DataType::Int64,
+            encoding: FieldEncoding::FixedI64Le,
+        }],
+    });
+    let plan = PlanSpec {
+        param_types: vec![DataType::Int64],
+        root: PlanNode::Filter {
+            input: Box::new(PlanNode::Scan {
+                collection: CollectionId(7),
+                projection: vec![FieldId(1)],
+                reverse: false,
+                include_meta: false,
+            }),
+            predicates: vec![Expr::Binary {
+                op: BinaryOp::Gt,
+                left: Box::new(Expr::Column(0)),
+                right: Box::new(Expr::Param(0)),
+            }],
+        },
+    };
+    let program = PlanLowerer::lower(&plan, &cat, &*dialect()).unwrap();
+    let empty = select_native(&program, &layouts, SimdTier::Avx2, &Gate::for_tier(SimdTier::Avx2, false));
+    assert!(empty.entries.iter().all(|s| s.class != KernelClass::LayoutWalk));
+
+    let table = measured_entries(&[KernelClass::LayoutWalk]);
+    let gate = Gate { entries: table, force_multi_filter: false };
+    let plan = select_native(&program, &layouts, SimdTier::Avx2, &gate);
+    let walk: Vec<_> = plan
+        .entries
+        .iter()
+        .filter(|s| s.class == KernelClass::LayoutWalk)
+        .collect();
+    assert_eq!(walk.len(), 1, "{plan:?}");
+    assert_eq!(walk[0].form, InputForm::RowPage(FramingKind::Tagged));
+    assert_eq!(walk[0].min_rows, 1);
 }
 
 #[test]

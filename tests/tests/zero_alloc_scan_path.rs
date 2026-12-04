@@ -147,10 +147,10 @@ fn warm_scan_allocation_counts_do_not_grow_with_pages() {
         .cache(
             CacheConfig::memory()
                 .max_memory(4 * 1024 * 1024)
+                .load_mode(sagax::LoadMode::InterpreterOnly)
                 .build()
                 .unwrap(),
         )
-        .compile_threshold_ns(u64::MAX)
         .build()
         .unwrap();
 
@@ -558,10 +558,10 @@ fn warm_lent_batch_with_nulls_allocates_nothing() {
         .cache(
             CacheConfig::memory()
                 .max_memory(4 * 1024 * 1024)
+                .load_mode(sagax::LoadMode::InterpreterOnly)
                 .build()
                 .unwrap(),
         )
-        .compile_threshold_ns(u64::MAX)
         .build()
         .unwrap();
     let param_types = [DataType::Int64, DataType::String];

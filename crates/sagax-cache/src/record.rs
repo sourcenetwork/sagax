@@ -280,8 +280,6 @@ pub struct RunCounts {
     pub use_count: AtomicU64,
     /// Cumulative number of rows processed in the interpreter.
     pub rows_processed: AtomicU64,
-    /// Estimated cumulative interpreter time in nanoseconds.
-    pub interp_cost_ns: AtomicU64,
     /// Interpreted kernel calls across all runs.
     pub kernel_calls: AtomicU64,
     /// Kernel calls the runs timed.
@@ -399,12 +397,11 @@ impl PlanRecord {
 
     /// Record local run statistics once at query completion; `tick` is the cache epoch the worker
     /// read.
-    pub fn record_run(&self, rows: u64, est_ns: u64, sample: SampleCounts, tick: u64) {
+    pub fn record_run(&self, rows: u64, sample: SampleCounts, tick: u64) {
         let c = &self.counts;
         c.use_count.fetch_add(1, Ordering::Relaxed);
         for (counter, add) in [
             (&c.rows_processed, rows),
-            (&c.interp_cost_ns, est_ns),
             (&c.kernel_calls, sample.kernel_calls),
             (&c.sampled_calls, sample.sampled_calls),
             (&c.sampled_cycles, sample.sampled_cycles),

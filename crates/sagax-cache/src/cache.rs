@@ -24,7 +24,8 @@ use crate::dissemination::{
     PlanArtifact, PlanDisseminationCallback, PlanEventKind, artifact_from_record,
     emit_imported_event, emit_record_event,
 };
-use crate::gate::{Gate, NativeEntry, StageInput, select_native, stage_inputs};
+use crate::gate::{COMPILE_NS_SEED, Gate, NativeEntry, StageInput, select_native, stage_inputs};
+use sagax_data::native::NativePlan;
 use crate::record::{
     LoadedKernel, MappingRelease, PlanCode, PlanRecord, RecordPins, SegmentMapping,
     entries_match_plan,
@@ -549,6 +550,36 @@ impl QueryCache {
         self.cycles_to_ns(record.estimated_cycles()?)
     }
 
+    /// The nanoseconds one compile of `plan` is expected to take: the sum over its entries of the
+    /// average compile time of the entry's class, taken from the compiles this process has timed
+    /// and, until a class has one, from its seed in [`COMPILE_NS_SEED`]. `None` when a class has
+    /// neither: the plan's expected time is not known.
+    pub fn expected_compile_ns(&self, plan: &NativePlan) -> Option<u64> {
+        plan.entries.iter().try_fold(0u64, |total, stage| {
+            let i = stage.class.index();
+            let class_ns = self.compile_ns_sum[i]
+                .load(Ordering::Relaxed)
+                .checked_div(self.compile_ns_cnt[i].load(Ordering::Relaxed))
+                .or(COMPILE_NS_SEED[i])?;
+            Some(total.saturating_add(class_ns))
+        })
+    }
+
+    /// Whether the interpreter time spent on `record` so far pays for compiling its plan: the
+    /// plan has an entry, and its estimate is at least the expected compile time. A plan whose
+    /// expected time is not known (its first compile in this process, no seed) asks without the
+    /// test, which starts the class's average; a plan whose expected time is known but whose
+    /// estimate is not (no call sampled yet, or no clock) does not ask.
+    pub fn earns_compile(&self, record: &PlanRecord) -> bool {
+        let Some(plan) = record.native_plan().filter(|p| !p.entries.is_empty()) else {
+            return false;
+        };
+        match self.expected_compile_ns(plan) {
+            None => true,
+            Some(expected) => self.estimated_ns(record).is_some_and(|est| est >= expected),
+        }
+    }
+
     fn run_one_job(
         &self,
         compiler: Option<&JitCompiler>,
@@ -642,9 +673,9 @@ impl QueryCache {
             let Some(record) = self.compile_requests.pop() else {
                 break;
             };
-            // vertexia: ordered by the interpreter-time counter until the sampled estimate of a
-            // plan replaces it; a plan with no sample orders as the counter says.
-            let estimate = record.counts.interp_cost_ns.load(Ordering::Relaxed);
+            // Cycles order as nanoseconds do (one clock), so no conversion is needed; a plan with no
+            // sampled call orders last.
+            let estimate = record.estimated_cycles().unwrap_or(0);
             match best.take() {
                 Some((held, other)) if held >= estimate => {
                     self.push_compile_request(record);
@@ -1358,7 +1389,6 @@ mod tests {
         let tick = cache.epoch();
         rec.record_run(
             10,
-            0,
             SampleCounts {
                 kernel_calls: 10,
                 sampled_calls: 2,
@@ -1368,7 +1398,6 @@ mod tests {
         );
         rec.record_run(
             6,
-            0,
             SampleCounts {
                 kernel_calls: 6,
                 sampled_calls: 1,
@@ -1382,7 +1411,6 @@ mod tests {
         let big = record(b"big");
         big.record_run(
             1,
-            0,
             SampleCounts {
                 kernel_calls: u64::MAX,
                 sampled_calls: u64::MAX,
@@ -1431,11 +1459,80 @@ mod tests {
     fn requested(cache: &QueryCache, key: &[u8], cost: u64, use_count: u64) -> Arc<PlanRecord> {
         let rec = record(key);
         rec.set_native_plan(one_stage_plan());
-        rec.counts.interp_cost_ns.store(cost, Ordering::Relaxed);
+        // One call, timed: its cycles are the plan's whole interpreter time.
+        rec.counts.kernel_calls.store(1, Ordering::Relaxed);
+        rec.counts.sampled_calls.store(1, Ordering::Relaxed);
+        rec.counts.sampled_cycles.store(cost, Ordering::Relaxed);
         rec.counts.use_count.store(use_count, Ordering::Relaxed);
         assert!(rec.try_claim_compile());
         assert!(cache.push_compile_request(Arc::clone(&rec)));
         rec
+    }
+
+    /// One compile of `class` that took `ns`, as `handle_compile_job` records it.
+    fn timed_compile(cache: &QueryCache, class: KernelClass, ns: u64) {
+        cache.compile_ns_sum[class.index()].fetch_add(ns, Ordering::Relaxed);
+        cache.compile_ns_cnt[class.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Make `rec` look like a plan the interpreter has spent `ns` nanoseconds on, whatever the
+    /// target's counter: one timed call, with the clock set to one nanosecond per cycle.
+    fn spent(cache: &QueryCache, rec: &PlanRecord, ns: u64) {
+        let ratio = counter_hz() == 0;
+        if ratio {
+            cache.job_ns.store(1_000, Ordering::Relaxed);
+            cache.job_cycles.store(1_000, Ordering::Relaxed);
+        }
+        let hz = counter_hz();
+        let cycles = if ratio { ns } else { ns * hz / 1_000_000_000 };
+        rec.counts.kernel_calls.store(1, Ordering::Relaxed);
+        rec.counts.sampled_calls.store(1, Ordering::Relaxed);
+        rec.counts.sampled_cycles.store(cycles, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn the_expected_compile_time_is_the_sum_of_the_class_averages() {
+        let cache = small_cache();
+        let plan = NativePlan {
+            entries: Box::new([
+                NativeStage::new(0, KernelClass::MultiFilter),
+                NativeStage::new(1, KernelClass::LayoutDecode),
+            ]),
+        };
+        assert_eq!(cache.expected_compile_ns(&plan), None, "no seed, no compile yet");
+        timed_compile(&cache, KernelClass::MultiFilter, 300);
+        timed_compile(&cache, KernelClass::MultiFilter, 100);
+        assert_eq!(cache.expected_compile_ns(&plan), None, "one class still unknown");
+        timed_compile(&cache, KernelClass::LayoutDecode, 50);
+        assert_eq!(cache.expected_compile_ns(&plan), Some(200 + 50));
+        assert_eq!(cache.expected_compile_ns(&NativePlan::default()), Some(0));
+    }
+
+    #[test]
+    fn a_plan_asks_at_the_first_run_end_where_the_estimate_passes_and_not_before() {
+        let cache = small_cache();
+        let rec = record(b"earns");
+        assert!(!cache.earns_compile(&rec), "no plan selected yet");
+        rec.set_native_plan(one_stage_plan());
+        assert!(
+            cache.earns_compile(&rec),
+            "first compile of the class in this process: asked without the test"
+        );
+        timed_compile(&cache, KernelClass::MultiFilter, 1_000);
+        assert!(!cache.earns_compile(&rec), "known compile time, no sampled call");
+        spent(&cache, &rec, 999);
+        assert!(!cache.earns_compile(&rec), "999 ns spent against a 1000 ns compile");
+        spent(&cache, &rec, 1_000);
+        assert!(cache.earns_compile(&rec), "the estimate passes the expected time");
+    }
+
+    #[test]
+    fn a_plan_with_no_entry_never_asks() {
+        let cache = small_cache();
+        let rec = record(b"empty");
+        rec.set_native_plan(NativePlan::default());
+        spent(&cache, &rec, u64::MAX / 4);
+        assert!(!cache.earns_compile(&rec));
     }
 
     #[test]

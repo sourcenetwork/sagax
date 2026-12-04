@@ -93,7 +93,7 @@ fn no_native_code_is_compiled_for_a_join_build() {
                 .build()
                 .unwrap(),
         )
-        .compile_threshold_ns(1)
+        .compile_policy(sagax::CompilePolicy::FirstRun)
         .build()
         .unwrap();
     let spec = PlanSpec {

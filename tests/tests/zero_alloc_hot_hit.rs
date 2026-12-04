@@ -79,10 +79,10 @@ fn warm_1row_hot_hit_allocates_zero_heap_bytes() {
         .cache(
             CacheConfig::memory()
                 .max_memory(4 * 1024 * 1024)
+                .load_mode(sagax::LoadMode::InterpreterOnly)
                 .build()
                 .unwrap(),
         )
-        .compile_threshold_ns(u64::MAX)
         .build()
         .unwrap();
 
@@ -234,7 +234,7 @@ fn warm_1row_hit_with_native_code_loaded_allocates_zero_heap_bytes() {
                 .build()
                 .unwrap(),
         )
-        .compile_threshold_ns(1)
+        .compile_policy(sagax::CompilePolicy::FirstRun)
         .force_jit_multi_filter(true)
         .build()
         .unwrap();

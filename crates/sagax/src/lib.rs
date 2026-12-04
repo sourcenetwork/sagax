@@ -43,7 +43,8 @@ mod single_doc;
 mod tier_switch_tests;
 
 pub use engine::{
-    Engine, Engine as SagaxEngine, EngineBuilder, EngineMetricsSnapshot, KeptPlan, PreparedPlan,
+    CompilePolicy, Engine, Engine as SagaxEngine, EngineBuilder, EngineMetricsSnapshot, KeptPlan,
+    PreparedPlan,
     ShadowConfig, Workspace, WorkspaceMetrics,
 };
 pub use run::QueryRun;

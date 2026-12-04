@@ -322,10 +322,10 @@ impl CoverageHarness {
             .cache(
                 CacheConfig::memory()
                     .max_memory(2 * 1024 * 1024)
+                    .load_mode(sagax::LoadMode::InterpreterOnly)
                     .build()
                     .unwrap(),
             )
-            .compile_threshold_ns(u64::MAX)
             .build()
             .unwrap();
         let mut ws = eng.workspace();
@@ -1297,7 +1297,7 @@ fn pinned_worker_latency_isolation_under_background_compile_and_disk_churn() {
                     .build()
                     .unwrap(),
             )
-            .compile_threshold_ns(1)
+            .compile_policy(sagax::CompilePolicy::FirstRun)
             .force_jit_multi_filter(true)
             .build()
             .unwrap(),
@@ -1438,7 +1438,7 @@ fn multi_worker_scaling_1_4_16_64_threads_exact_parity() {
                         .build()
                         .unwrap(),
                 )
-                .compile_threshold_ns(1)
+                .compile_policy(sagax::CompilePolicy::FirstRun)
                 .force_jit_multi_filter(true)
                 .build()
                 .unwrap(),

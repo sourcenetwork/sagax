@@ -592,6 +592,11 @@ impl DriverCore<'_> {
             prog.pipelines[pipe_idx].stages.first(),
             Some(StageOp::Filter { .. })
         );
+        // A decode has no operator of its own: its entry carries the first stage's (0 with none).
+        let decode_op = prog.pipelines[pipe_idx].stages.first().map_or(0, StageOp::op_index);
+        for class in [KernelClass::LayoutWalk, KernelClass::LayoutDecode] {
+            self.scratch.state.native.note_interpreted(decode_op, class, entries.len());
+        }
         let digest = self.layouts.digest();
         match source {
             PipelineSource::Scan {

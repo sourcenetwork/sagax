@@ -53,7 +53,7 @@ fn same_query_compiles_at_most_once_across_concurrent_worker_threads() {
             .dialect(Arc::clone(&fx.dialect) as Arc<dyn sagax::Dialect>)
             .layouts(Arc::clone(&fx.layouts))
             .cache(cfg)
-            .compile_threshold_ns(1)
+            .compile_policy(sagax::CompilePolicy::FirstRun)
             .force_jit_multi_filter(true)
             .build()
             .unwrap(),
@@ -190,7 +190,7 @@ fn multiple_distinct_queries_concurrent_never_exceed_one_compile_per_plan() {
                     .build()
                     .unwrap(),
             )
-            .compile_threshold_ns(1)
+            .compile_policy(sagax::CompilePolicy::FirstRun)
             .force_jit_multi_filter(true)
             .build()
             .unwrap(),
@@ -274,7 +274,7 @@ fn pinc_peer_import_enqueues_single_compile_once() {
                 .build()
                 .unwrap(),
         )
-        .compile_threshold_ns(1)
+        .compile_policy(sagax::CompilePolicy::FirstRun)
         .force_jit_multi_filter(true)
         .build()
         .unwrap();

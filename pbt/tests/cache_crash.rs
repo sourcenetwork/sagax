@@ -79,7 +79,7 @@ fn prop_cache_crash_never_loads_corrupt_record() {
                 .dialect(Arc::clone(&dia) as Arc<dyn sagax::Dialect>)
                 .cache(cfg.clone())
                 .file_ops(fops)
-                .compile_threshold_ns(1)
+                .compile_policy(sagax::CompilePolicy::FirstRun)
                 .build()
                 .map_err(|e| e.to_string())?;
             let mut ws = engine.workspace();

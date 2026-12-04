@@ -356,7 +356,7 @@ fn run_e3() {
             .dialect(Arc::clone(&dialect) as Arc<dyn sagax::Dialect>)
             .layouts(Arc::clone(&ds.layouts))
             .cache(cfg.clone())
-            .compile_threshold_ns(1)
+            .compile_policy(sagax::CompilePolicy::FirstRun)
             .build()
             .expect("eng");
         let mut ws = eng.workspace();
@@ -891,10 +891,9 @@ fn run_e5_and_e0_proxy() {
         .catalog(Arc::clone(&ds.catalog) as Arc<dyn sagax::Catalog>)
         .dialect(Arc::clone(&dialect) as Arc<dyn sagax::Dialect>)
         .layouts(Arc::clone(&ds.layouts))
-        .cache(CacheConfig::memory().max_memory(8 * 1024 * 1024).build().expect("mc"))
+        .cache(CacheConfig::memory().max_memory(8 * 1024 * 1024).load_mode(sagax::LoadMode::InterpreterOnly).build().expect("mc"))
         .max_simd(SimdTier::Avx512)
         .knobs(ExecutionKnobs { chunk_cap: 1024, ..ExecutionKnobs::default() })
-        .compile_threshold_ns(u64::MAX)
         .build()
         .expect("eng");
     let mut ws = engine.workspace();

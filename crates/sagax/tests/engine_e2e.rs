@@ -81,7 +81,7 @@ fn setup_engine(dir: &std::path::Path) -> (Engine, LayoutSpec) {
             nudges: AtomicUsize::new(0),
         }))
         .cache(cfg)
-        .compile_threshold_ns(100)
+        .compile_policy(sagax::CompilePolicy::FirstRun)
         .build()
         .unwrap();
 

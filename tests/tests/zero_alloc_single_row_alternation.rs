@@ -155,10 +155,10 @@ fn alternating_scan_and_single_doc_allocates_nothing_after_first_pair() {
         .cache(
             CacheConfig::memory()
                 .max_memory(4 * 1024 * 1024)
+                .load_mode(sagax::LoadMode::InterpreterOnly)
                 .build()
                 .unwrap(),
         )
-        .compile_threshold_ns(u64::MAX)
         .build()
         .unwrap();
 

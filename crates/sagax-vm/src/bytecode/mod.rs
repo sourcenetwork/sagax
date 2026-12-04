@@ -453,6 +453,21 @@ pub enum StageOp {
     },
 }
 
+impl StageOp {
+    /// The operator counter of the stage: the index its counters and its native entry go by.
+    pub fn op_index(&self) -> u16 {
+        match self {
+            Self::Filter { op_index, .. }
+            | Self::Project { op_index, .. }
+            | Self::Limit { op_index, .. }
+            | Self::LookupJoin { op_index, .. }
+            | Self::HashJoinProbe { op_index, .. }
+            | Self::Unnest { op_index, .. }
+            | Self::HostStep { op_index, .. } => *op_index,
+        }
+    }
+}
+
 /// Terminal action of a pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PipelineSink {

@@ -39,7 +39,7 @@ fn a_kept_plan_decodes_with_its_pinned_layouts_after_they_change() {
                 .unwrap(),
         )
         .max_simd(SimdTier::Avx512)
-        .compile_threshold_ns(1)
+        .compile_policy(sagax::CompilePolicy::FirstRun)
         .build()
         .unwrap();
     let mut ws = eng.workspace();

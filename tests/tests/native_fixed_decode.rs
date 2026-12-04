@@ -40,17 +40,16 @@ fn run(
     mode: u8,
     native: bool,
 ) -> Vec<Vec<ScalarValue>> {
+    let mut cache = sagax::CacheConfig::memory().max_memory(2 * 1024 * 1024);
+    if !native {
+        cache = cache.load_mode(sagax::LoadMode::InterpreterOnly);
+    }
     let eng = Engine::builder()
         .catalog(std::sync::Arc::clone(&fx.catalog) as std::sync::Arc<dyn sagax::Catalog>)
         .dialect(std::sync::Arc::clone(&fx.dialect) as std::sync::Arc<dyn sagax::Dialect>)
         .layouts(std::sync::Arc::clone(&fx.layouts))
-        .cache(
-            sagax::CacheConfig::memory()
-                .max_memory(2 * 1024 * 1024)
-                .build()
-                .unwrap(),
-        )
-        .compile_threshold_ns(if native { 1 } else { u64::MAX })
+        .cache(cache.build().unwrap())
+        .compile_policy(sagax::CompilePolicy::FirstRun)
         .build()
         .unwrap();
     let spec = PlanSpec {

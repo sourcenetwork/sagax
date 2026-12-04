@@ -507,18 +507,17 @@ impl TestFixture {
         params: &[ParamValue<'_>],
         force_native: bool,
     ) -> Vec<Vec<ScalarValue>> {
+        let mut cache = CacheConfig::memory().max_memory(8 * 1024 * 1024);
+        if !force_native {
+            cache = cache.load_mode(sagax::LoadMode::InterpreterOnly);
+        }
         let eng = Engine::builder()
             .catalog(Arc::clone(&self.catalog) as Arc<dyn sagax::Catalog>)
             .dialect(Arc::clone(&self.dialect) as Arc<dyn sagax::Dialect>)
             .layouts(Arc::clone(&self.layouts))
-            .cache(
-                CacheConfig::memory()
-                    .max_memory(8 * 1024 * 1024)
-                    .build()
-                    .unwrap(),
-            )
+            .cache(cache.build().unwrap())
             .max_simd(SimdTier::Avx512)
-            .compile_threshold_ns(if force_native { 1 } else { u64::MAX })
+            .compile_policy(sagax::CompilePolicy::FirstRun)
             .force_jit_multi_filter(force_native)
             .build()
             .unwrap();

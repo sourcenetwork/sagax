@@ -20,8 +20,8 @@ pub use dissemination::{
     PlanDisseminationCallback, PlanEvent, PlanEventKind,
 };
 pub use gate::{
-    Gate, NativeEntry, StageInput, infer_multi_filter_terms, infer_tagged_decode, select_native,
-    stage_inputs, table_for,
+    COMPILE_NS_SEED, Gate, NativeEntry, StageInput, infer_multi_filter_terms, infer_tagged_decode,
+    measured_entries, select_native, stage_inputs, table_for,
 };
 pub use record::{
     DiskCodeLoc, EntryRef, LoadedKernel, MappingRelease, PlanCode, PlanRecord, RecordPins,

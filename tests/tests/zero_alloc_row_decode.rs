@@ -155,8 +155,7 @@ fn shape(n: usize, legacy: bool) {
         .dialect(Arc::new(StandardDialect::new()))
         .layouts(Arc::new(reg))
         .fallback_decoder(Arc::new(LegacyFallback))
-        .cache(CacheConfig::memory().max_memory(8 << 20).build().unwrap())
-        .compile_threshold_ns(u64::MAX)
+        .cache(CacheConfig::memory().max_memory(8 << 20).load_mode(sagax::LoadMode::InterpreterOnly).build().unwrap())
         .build()
         .unwrap();
     let projection: Vec<FieldId> = if n >= 10 {

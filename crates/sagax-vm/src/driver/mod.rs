@@ -274,6 +274,12 @@ impl<'p> PipelineDriver<'p> {
         self.core.scratch.state.native.load(ledger, ctx, entries)
     }
 
+    /// Whether the run met an interpreted chunk at least as wide as the chunk size an entry of its
+    /// plan needs: the run-local part of the request test.
+    pub fn wide_chunk_seen(&self) -> bool {
+        self.core.scratch.state.native.wide_seen()
+    }
+
     /// Switch the run back to the interpreter at a step boundary.
     pub fn unload_native(&mut self) {
         self.core.scratch.state.native.unload();

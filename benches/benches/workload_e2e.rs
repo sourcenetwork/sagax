@@ -248,11 +248,11 @@ fn engine_with_grant(
         .cache(
             CacheConfig::memory()
                 .max_memory(16 * 1024 * 1024)
+                .load_mode(sagax::LoadMode::InterpreterOnly)
                 .build()
                 .expect("mem cache"),
         )
         .max_simd(SimdTier::Avx512)
-        .compile_threshold_ns(u64::MAX)
         .spill_store(Arc::clone(&spill) as Arc<dyn SpillStore>);
     if let Some(g) = grant {
         b = b.soft_spill_budget(g);
@@ -573,7 +573,7 @@ fn main() {
                 .expect("mem cache"),
         )
         .max_simd(SimdTier::Avx512)
-        .compile_threshold_ns(1)
+        .compile_policy(sagax::CompilePolicy::FirstRun)
         .force_jit_multi_filter(true)
         .build()
         .expect("engine");

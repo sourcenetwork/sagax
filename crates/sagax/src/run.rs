@@ -8,12 +8,13 @@ use sagax_cache::PlanRecord;
 use sagax_core::{
     DataType, ParamValue, Result, RunStats, SagaxError, SampleCounts, ScalarValue,
 };
+use sagax_data::native::NativePlan;
 use sagax_data::{RowEntry, RowPage};
 use sagax_jit::LoadMode;
 use sagax_vm::state::NativeHooks;
 use sagax_vm::{MemoryRowSink, PipelineDriver, ResumeInput, RowSink, SinkStatus, Step};
 
-use crate::engine::{EngineInner, Workspace, load_kernel, run_env_of};
+use crate::engine::{CompilePolicy, EngineInner, Workspace, load_kernel, run_env_of};
 
 #[derive(Clone)]
 pub(crate) enum OwnedShadowInput {
@@ -86,25 +87,27 @@ impl RunRecord<'_> {
 
 /// What the end of a run writes to its record and asks of the cache: the run's call and rows are
 /// added to the record, and a record that has earned code, has code on disk no job has checked,
-/// or has spent more interpreter time than the compile threshold asks for it. A [`QueryRun`] and
-/// the single-document fast path both end here, so they cannot disagree.
+/// or whose interpreter time so far pays for a compile asks for it. `wide` says the run met a
+/// chunk wide enough for one of the plan's native entries. A [`QueryRun`] and the single-document
+/// fast path both end here, so they cannot disagree.
 pub(crate) fn finish_run(
     engine: &EngineInner,
     record: &RunRecord<'_>,
     rows: u64,
     sample: SampleCounts,
+    wide: bool,
 ) {
-    let rows = rows.max(1);
-    let est_ns = rows.saturating_mul(25).saturating_add(200);
     let rec = record.get();
-    rec.record_run(rows, est_ns, sample, engine.cache.epoch());
+    rec.record_run(rows.max(1), sample, engine.cache.epoch());
 
-    // vertexia: the estimate is a constant per row and per call, compared with a constant
-    // threshold; it becomes the plan's sampled interpreter time against its measured compile time.
     let earned = rec.earned.load(Ordering::Relaxed);
     let disk_unchecked =
         rec.disk_unchecked.load(Ordering::Relaxed) && !rec.verify_requested.load(Ordering::Relaxed);
-    let hot = rec.counts.interp_cost_ns.load(Ordering::Relaxed) >= engine.compile_threshold_ns;
+    let hot = wide
+        && match engine.compile_policy {
+            CompilePolicy::FirstRun => rec.has_native_plan(),
+            CompilePolicy::Averages => engine.cache.earns_compile(rec),
+        };
     if !(earned || disk_unchecked || hot)
         || !rec.in_index.load(Ordering::Acquire)
         || rec.native_slot.load().is_some()
@@ -119,6 +122,12 @@ pub(crate) fn finish_run(
     {
         engine.cache.request_compile(Arc::clone(record.arc()));
     }
+}
+
+/// Whether a one-row call meets a chunk wide enough for one of the plan's entries: the
+/// single-document path has no chunk of its own, so it counts as a chunk of one row.
+pub(crate) fn one_row_is_wide(plan: Option<&NativePlan>) -> bool {
+    plan.is_some_and(|p| p.entries.iter().any(|s| s.min_rows <= 1))
 }
 
 struct ShadowSinkProxy<'a> {
@@ -246,7 +255,8 @@ impl QueryRun<'_> {
             }
             let stats = self.driver.stats();
             let (rows, sample) = (stats.total_rows_in, stats.sample());
-            finish_run(self.engine, &self.record, rows, sample);
+            let wide = self.driver.wide_chunk_seen();
+            finish_run(self.engine, &self.record, rows, sample, wide);
         }
         Ok(step)
     }

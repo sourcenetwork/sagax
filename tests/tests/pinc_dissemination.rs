@@ -43,7 +43,7 @@ fn pinc_callback_fires_only_in_run_job_and_supports_remote_and_trusted_import() 
                 .build()
                 .unwrap(),
         )
-        .compile_threshold_ns(1)
+        .compile_policy(sagax::CompilePolicy::FirstRun)
         .force_jit_multi_filter(true)
         .on_plan_compiled(move |ev| {
             events_cb
@@ -136,7 +136,7 @@ fn pinc_callback_fires_only_in_run_job_and_supports_remote_and_trusted_import() 
                 .build()
                 .unwrap(),
         )
-        .compile_threshold_ns(1)
+        .compile_policy(sagax::CompilePolicy::FirstRun)
         .force_jit_multi_filter(true)
         .build()
         .unwrap();

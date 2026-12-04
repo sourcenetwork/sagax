@@ -7,6 +7,7 @@ EXTENDS Naturals, Sequences
 \*   "forget"    a request the full queue drops clears the record's earned mark;
 \*   "scankeep"  a push-back the full queue drops keeps its claim;
 \*   "gate"      a request ignores the selection carrier (a plan with nothing selected compiles);
+\*   "early"     a request ignores the estimate test (a plan that has not earned code compiles);
 \*   "noloadcheck" a load from disk publishes stored code without comparing its entry table with the
 \*               selection (code stored under another gate runs).
 \* NoPlan is the set of keys whose selected native plan is empty: they never ask for a compile.
@@ -30,9 +31,10 @@ VARIABLES
     held,            \* [Jobs -> {0} \cup Keys] the request a compile job's scan keeps (hottest so far)
     taken,           \* [Jobs -> {0} \cup Keys] the request a scan has popped and not yet placed
     diskCode,        \* [Keys -> 0..2] entry table stored with the record (0 none, else the selection it was built for)
-    loaded           \* [Keys -> 0..2] stored code published to the native slot (0 none)
+    loaded,          \* [Keys -> 0..2] stored code published to the native slot (0 none)
+    passed           \* subset of Keys: a run end found the plan's estimate at or past its expected compile time
 
-disk == <<diskCode, loaded>>
+disk == <<diskCode, loaded, passed>>
 
 \* The selection select_native gives each plan under the running gate.
 Selected == 1
@@ -66,6 +68,7 @@ TypeOK ==
     /\ taken \in [Jobs -> ({0} \cup Keys)]
     /\ diskCode \in [Keys -> 0..2]
     /\ loaded \in [Keys -> 0..2]
+    /\ passed \subseteq Keys
 
 NoDuplicateEntries ==
     \A k \in Keys : indexCount[k] <= 1
@@ -95,6 +98,11 @@ ClaimMatchesRequest ==
         compileClaimed[k] <=>
             (k \in QueuedKeys \/ k \in HeldKeys \/ activeCompiles[k] > 0 \/ k \in compiledKeys \/ k \in rejected)
 
+\* A plan compiles only when it earned the compile: recovery dropped its code, or a run end found the
+\* interpreter time spent on it at or past the expected compile time of its plan.
+CompiledOnlyWhenEarned ==
+    \A k \in Keys : totalCompiles[k] > 0 => (k \in Earned \/ k \in passed)
+
 \* Stored code is never run under a selection it was not built for.
 LoadedCodeMatchesSelection ==
     \A k \in Keys : loaded[k] # 0 => loaded[k] = Selected
@@ -110,7 +118,7 @@ LoadFromDisk(k) ==
             /\ UNCHANGED earned
        ELSE /\ earned' = earned \cup {k}
             /\ UNCHANGED loaded
-    /\ UNCHANGED <<diskCode, held, taken, indexCount, addQueue, queue, compileClaimed, compileStarted,
+    /\ UNCHANGED <<diskCode, passed, held, taken, indexCount, addQueue, queue, compileClaimed, compileStarted,
                    activeCompiles, totalCompiles, lostCompiles, compiledKeys, rejected, drops, work, seenKey>>
 
 \* A worker's run-end write to the record only adds to its run counts.
@@ -135,6 +143,7 @@ Init ==
     /\ taken = [j \in Jobs |-> 0]
     /\ diskCode \in [Keys -> 0..2]
     /\ loaded = [k \in Keys |-> 0]
+    /\ passed = {}
 
 \* Worker prepares key: lookup hit, or prepare_miss calling synchronous register_or_get.
 WorkerLookupOrPrepare(w, k) ==
@@ -167,8 +176,10 @@ RecordRun(w, k) ==
     /\ indexCount[k] >= 1
     /\ work[k] < MaxWork
     /\ work' = [work EXCEPT ![k] = @ + 1]
-    /\ UNCHANGED <<disk, held, taken, indexCount, addQueue, queue, compileClaimed, compileStarted, activeCompiles,
-                   totalCompiles, lostCompiles, compiledKeys, rejected, earned, drops, seenKey>>
+    \* The run's sampled time may take the estimate to the expected compile time of the plan.
+    /\ \E b \in BOOLEAN : passed' = IF b THEN passed \cup {k} ELSE passed
+    /\ UNCHANGED <<diskCode, loaded, held, taken, indexCount, addQueue, queue, compileClaimed, compileStarted,
+                   activeCompiles, totalCompiles, lostCompiles, compiledKeys, rejected, earned, drops, seenKey>>
 
 \* The request is queued and the claim stays with it.
 EnqueueRequest(k) ==
@@ -191,6 +202,7 @@ DropRequest(k) ==
 RequestCompile(w, k) ==
     /\ \/ seenKey[w] = k
        \/ k \in earned
+    /\ (k \in earned \/ k \in passed \/ Bug = "early")
     /\ indexCount[k] >= 1
     /\ k \notin compiledKeys
     /\ (k \notin NoPlan \/ Bug = "gate")
@@ -327,5 +339,10 @@ FairSpec ==
 \* A record whose code recovery dropped gets code again, however often its request is dropped.
 EarnedRecordGetsCode ==
     \A k \in Earned : (k \in Earned) ~> (k \in compiledKeys)
+
+\* A plan whose estimate passed the expected compile time and that has a selection ends with code,
+\* or with its compile rejected: only while the jobs run (FairSpec).
+EarnedPlanGetsCode ==
+    \A k \in Keys \ NoPlan : (k \in passed) ~> (k \in compiledKeys \/ k \in rejected)
 
 =============================================================================

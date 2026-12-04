@@ -90,8 +90,7 @@ fn engine_run(spec: &PlanSpec) -> sagax::Result<Vec<Vec<ScalarValue>>> {
     let eng = Engine::builder()
         .catalog(catalog() as Arc<dyn sagax::Catalog>)
         .dialect(Arc::new(StandardDialect::new()))
-        .cache(CacheConfig::memory().max_memory(4 * 1024 * 1024).build()?)
-        .compile_threshold_ns(u64::MAX)
+        .cache(CacheConfig::memory().max_memory(4 * 1024 * 1024).load_mode(sagax::LoadMode::InterpreterOnly).build()?)
         .build()?;
     let mut ws = eng.workspace();
     let prep = eng.prepare(&mut ws, &common::encode_spec(spec))?;

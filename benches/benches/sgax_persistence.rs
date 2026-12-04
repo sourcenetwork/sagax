@@ -103,7 +103,7 @@ fn main() {
             .dialect(Arc::clone(&dialect) as Arc<dyn sagax::Dialect>)
             .layouts(Arc::clone(&ds.layouts))
             .cache(cfg.clone())
-            .compile_threshold_ns(1)
+            .compile_policy(sagax::CompilePolicy::FirstRun)
             .build()
             .expect("write engine");
         let mut ws = eng.workspace();

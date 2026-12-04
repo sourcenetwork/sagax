@@ -38,7 +38,7 @@ fn prop_cache_model_bounds_and_reopen() {
                 .catalog(Arc::clone(&cat) as Arc<dyn sagax::Catalog>)
                 .dialect(Arc::clone(&dia) as Arc<dyn sagax::Dialect>)
                 .cache(cfg.clone())
-                .compile_threshold_ns(10)
+                .compile_policy(sagax::CompilePolicy::FirstRun)
                 .build()
                 .map_err(|e| e.to_string())?;
             let mut ws = engine.workspace();

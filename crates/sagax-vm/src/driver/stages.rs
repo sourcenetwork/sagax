@@ -1,6 +1,8 @@
 //! Streaming stage execution, vectorized hash join probe, sparse packing, and zero-alloc sink feeding.
 
 use sagax_core::{DataType, Dialect, ParamValue, Result, SagaxError, ScalarValue};
+use sagax_data::ChunkArena;
+use sagax_data::native::KernelClass;
 use sagax_plan::{JoinKind, SinkMode, UnnestMode, tokenize_text};
 
 use super::cursor::PendingHold;
@@ -62,6 +64,12 @@ impl DriverCore<'_> {
                     predicates,
                 } => {
                     let chunk = self.scratch.pools.chunk(pipe_idx, cur);
+                    // A chunk wide enough for a native filter entry is what a compile would
+                    // speed up: the run may ask for one (a compare per stage call).
+                    let wide = chunk.row_count;
+                    for class in [KernelClass::FilterLoop, KernelClass::MultiFilter] {
+                        self.scratch.state.native.note_interpreted(*op_index, class, wide);
+                    }
                     eval_filter_stage_with_scratch(
                         *op_index,
                         predicates,
@@ -645,14 +653,6 @@ impl DriverCore<'_> {
     }
 
     pub(super) fn stage_op_index(&self, prog: &BytecodeProgram, stage_idx: usize) -> u16 {
-        match &prog.pipelines[self.scratch.state.pipeline_idx].stages[stage_idx] {
-            StageOp::Filter { op_index, .. }
-            | StageOp::Project { op_index, .. }
-            | StageOp::Limit { op_index, .. }
-            | StageOp::LookupJoin { op_index, .. }
-            | StageOp::HashJoinProbe { op_index, .. }
-            | StageOp::Unnest { op_index, .. }
-            | StageOp::HostStep { op_index, .. } => *op_index,
-        }
+        prog.pipelines[self.scratch.state.pipeline_idx].stages[stage_idx].op_index()
     }
 }

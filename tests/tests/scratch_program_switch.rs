@@ -32,8 +32,7 @@ fn engine() -> Engine {
     Engine::builder()
         .catalog(Arc::new(catalog))
         .dialect(Arc::new(StandardDialect::new()))
-        .cache(CacheConfig::memory().max_memory(1 << 20).build().unwrap())
-        .compile_threshold_ns(u64::MAX)
+        .cache(CacheConfig::memory().max_memory(1 << 20).load_mode(sagax::LoadMode::InterpreterOnly).build().unwrap())
         .build()
         .unwrap()
 }

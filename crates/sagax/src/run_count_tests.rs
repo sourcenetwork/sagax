@@ -1,5 +1,5 @@
 //! A single-document request ends like a run: it adds its call and its row to the record and,
-//! once the record has spent enough interpreter time, asks for native code.
+//! once the record has earned it, asks for native code.
 
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -30,7 +30,16 @@ fn field(id: u32, tag: u32, name: &str) -> (FieldSchema, LayoutField) {
 
 /// An engine over one two-column collection, the canonical bytes of `age >= $0` over it, and one
 /// encoded row.
-fn setup(threshold_ns: u64) -> (Engine, Vec<u8>, Vec<u8>) {
+fn setup(interpreter_only: bool) -> (Engine, Vec<u8>, Vec<u8>) {
+    setup_with(interpreter_only, crate::CompilePolicy::Averages, &[])
+}
+
+/// As [`setup`], with a compile policy and the classes `measure_native` turns on.
+fn setup_with(
+    interpreter_only: bool,
+    policy: crate::CompilePolicy,
+    measured: &[crate::KernelClass],
+) -> (Engine, Vec<u8>, Vec<u8>) {
     let (age_schema, age_layout) = field(1, 1, "age");
     let (score_schema, score_layout) = field(2, 2, "score");
     let mut catalog = MemoryCatalog::new(1);
@@ -51,13 +60,19 @@ fn setup(threshold_ns: u64) -> (Engine, Vec<u8>, Vec<u8>) {
         .dialect(Arc::new(StandardDialect::new()))
         .layouts(Arc::new(layouts))
         .cache(
-            CacheConfig::memory()
-                .max_memory(4 * 1024 * 1024)
-                .build()
-                .unwrap(),
+            if interpreter_only {
+                CacheConfig::memory()
+                    .max_memory(4 * 1024 * 1024)
+                    .load_mode(crate::LoadMode::InterpreterOnly)
+            } else {
+                CacheConfig::memory().max_memory(4 * 1024 * 1024)
+            }
+            .build()
+            .unwrap(),
         )
-        .compile_threshold_ns(threshold_ns)
         .force_jit_multi_filter(true)
+        .compile_policy(policy)
+        .measure_native(measured)
         .build()
         .unwrap();
     let spec = PlanSpec {
@@ -107,7 +122,7 @@ fn indexed<'e>(engine: &'e Engine, ws: &mut Workspace, bytes: &[u8]) -> crate::P
 
 #[test]
 fn a_single_document_request_adds_one_run_and_its_row_to_the_record() {
-    let (engine, bytes, raw) = setup(u64::MAX);
+    let (engine, bytes, raw) = setup(true);
     let mut ws = engine.workspace();
     let prep = indexed(&engine, &mut ws, &bytes);
     let params = [ParamValue::Int64(2)];
@@ -123,31 +138,30 @@ fn a_single_document_request_adds_one_run_and_its_row_to_the_record() {
 }
 
 #[test]
-fn a_plan_run_often_over_one_row_asks_for_a_compile() {
-    // One call over one row is estimated at 225 ns, so the fifth call passes 1,000 ns.
-    let (engine, bytes, raw) = setup(1_000);
+fn a_one_row_run_earns_a_request_at_its_first_run_end() {
+    // No class has been compiled in this process and none has a seed, so the plan's expected
+    // compile time is not known and its first run end asks without the estimate test.
+    let (engine, bytes, raw) = setup(false);
     let mut ws = engine.workspace();
     let prep = indexed(&engine, &mut ws, &bytes);
     let params = [ParamValue::Int64(2)];
-    for call in 1..=5 {
-        assert!(
-            !prep.record.compile_requested.load(Ordering::Acquire),
-            "no request before call {call}"
-        );
-        assert!(
-            prep.eval_single_doc(&mut ws, &params, &entry(&raw))
-                .unwrap()
-        );
-    }
+    assert!(
+        !prep.record.compile_requested.load(Ordering::Acquire),
+        "no request before a run"
+    );
+    assert!(
+        prep.eval_single_doc(&mut ws, &params, &entry(&raw))
+            .unwrap()
+    );
     assert!(
         prep.record.compile_requested.load(Ordering::Acquire),
-        "five calls over one row must have asked for native code"
+        "one call over one row must have asked for native code"
     );
 }
 
 #[test]
 fn a_single_document_request_adds_one_kernel_call() {
-    let (engine, bytes, raw) = setup(u64::MAX);
+    let (engine, bytes, raw) = setup(true);
     let mut ws = engine.workspace();
     let prep = indexed(&engine, &mut ws, &bytes);
     let params = [ParamValue::Int64(2)];
@@ -173,7 +187,7 @@ fn a_single_document_request_adds_one_kernel_call() {
 
 #[test]
 fn a_run_of_n_interpreted_resumes_adds_n_kernel_calls() {
-    let (engine, bytes, raw) = setup(u64::MAX);
+    let (engine, bytes, raw) = setup(true);
     let mut ws = engine.workspace();
     let prep = indexed(&engine, &mut ws, &bytes);
     let params = [ParamValue::Int64(2)];
@@ -207,4 +221,77 @@ fn a_run_of_n_interpreted_resumes_adds_n_kernel_calls() {
         calls,
         "every resume of a run without native code is a kernel call"
     );
+}
+
+#[test]
+fn a_chunk_of_one_row_is_wide_only_for_a_plan_with_an_entry_that_needs_no_more() {
+    use sagax_data::native::{KernelClass, NativePlan, NativeStage};
+    let entry = |min_rows| NativeStage {
+        min_rows,
+        ..NativeStage::new(0, KernelClass::FilterLoop)
+    };
+    let plan = |min_rows| NativePlan {
+        entries: Box::new([entry(min_rows)]),
+    };
+    assert!(!crate::run::one_row_is_wide(None), "no plan selected");
+    assert!(!crate::run::one_row_is_wide(Some(&NativePlan::default())));
+    assert!(crate::run::one_row_is_wide(Some(&plan(1))));
+    assert!(!crate::run::one_row_is_wide(Some(&plan(256))), "a floor above one row");
+}
+
+#[test]
+fn measure_native_selects_a_walk_stage_with_the_gate_empty() {
+    let (engine, bytes, _) = setup_with(false, crate::CompilePolicy::Averages, &[crate::KernelClass::LayoutWalk]);
+    let mut ws = engine.workspace();
+    let prep = indexed(&engine, &mut ws, &bytes);
+    let plan = prep.record.native_plan().expect("the add job selected a plan");
+    assert!(
+        plan.entries.iter().any(|s| s.class == crate::KernelClass::LayoutWalk),
+        "{plan:?}"
+    );
+    let (plain, bytes, _) = setup(false);
+    let mut ws = plain.workspace();
+    let prep = indexed(&plain, &mut ws, &bytes);
+    let plan = prep.record.native_plan().expect("the add job selected a plan");
+    assert!(
+        plan.entries.iter().all(|s| s.class != crate::KernelClass::LayoutWalk),
+        "the tables are empty, so no walk stage without measure_native: {plan:?}"
+    );
+}
+
+#[test]
+fn first_run_asks_at_the_end_of_the_first_run_and_not_before() {
+    let (engine, bytes, raw) = setup_with(false, crate::CompilePolicy::FirstRun, &[]);
+    let mut ws = engine.workspace();
+    let prep = indexed(&engine, &mut ws, &bytes);
+    let params = [ParamValue::Int64(2)];
+    let mut sink = sagax_vm::MemoryRowSink::default();
+    let first = [entry(&raw)];
+    let mut run = prep.start_in_workspace(&mut ws, &params).unwrap();
+    let mut pages = 0u64;
+    let mut current: Option<crate::RowPage<'_>> = None;
+    loop {
+        assert!(
+            !prep.record.compile_requested.load(Ordering::Acquire),
+            "no request before the run ends"
+        );
+        match run
+            .resume(current.map(crate::ResumeInput::Page), 1_000, &mut sink)
+            .unwrap()
+        {
+            crate::Step::Done => break,
+            crate::Step::NeedPage(_) => {
+                let entries: &[RowEntry<'_>] = if pages == 0 { &first } else { &[] };
+                pages += 1;
+                current = Some(crate::RowPage {
+                    page_id: pages,
+                    entries,
+                });
+            }
+            crate::Step::Yield => {}
+            other => panic!("unexpected step {other:?}"),
+        }
+    }
+    drop(run);
+    assert!(prep.record.compile_requested.load(Ordering::Acquire));
 }

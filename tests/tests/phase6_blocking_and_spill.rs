@@ -22,11 +22,11 @@ fn external_sort_and_aggregate_spill_under_tight_ledger() {
         .cache(
             CacheConfig::memory()
                 .max_memory(2 * 1024 * 1024)
+                .load_mode(sagax::LoadMode::InterpreterOnly)
                 .build()
                 .unwrap(),
         )
         .soft_spill_budget(4096) // Force k-way sort & 16-partition agg spills!
-        .compile_threshold_ns(u64::MAX)
         .build()
         .unwrap();
 
@@ -414,10 +414,10 @@ fn prefixed_sort_preserves_order_past_24b_shared_prefix_and_boundary() {
         .cache(
             CacheConfig::memory()
                 .max_memory(1024 * 1024)
+                .load_mode(sagax::LoadMode::InterpreterOnly)
                 .build()
                 .unwrap(),
         )
-        .compile_threshold_ns(u64::MAX)
         .build()
         .unwrap();
 

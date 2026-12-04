@@ -8,7 +8,7 @@ use std::sync::Arc;
 use kovan::Atom;
 use sagax_cache::{
     CacheConfig, CacheMetrics, EntryRef, JobStatus, FileOps, FnPlanCallback, LoadedKernel, PlanDisseminationCallback,
-    PlanEvent, PlanRecord, QueryCache, RecordPins,
+    PlanEvent, PlanRecord, QueryCache, RecordPins, measured_entries,
 };
 use sagax_core::{
     Catalog, DataType, Dialect, JobNotifier, KeyBounds, Ledger, MemorySpillStore, NoopNotifier,
@@ -137,7 +137,7 @@ pub(crate) struct EngineInner {
     pub(super) knobs: ExecutionKnobs,
     pub(crate) soft_spill_budget: usize,
     workspace_retained_bytes: usize,
-    pub(crate) compile_threshold_ns: u64,
+    pub(crate) compile_policy: CompilePolicy,
     shadow: Option<ShadowConfig>,
     pub(crate) shadow_mismatches: AtomicU64,
 }
@@ -146,6 +146,21 @@ pub(crate) struct EngineInner {
 #[derive(Clone)]
 pub struct Engine {
     pub(super) inner: Arc<EngineInner>,
+}
+
+/// When a plan asks for native code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompilePolicy {
+    /// A plan asks at the end of the first run in which the interpreter has spent at least the
+    /// expected compile time of the plan (the running average of the compiles of its classes) on
+    /// it, estimated from the calls the interpreter timed, and that met a chunk wide enough for
+    /// one of its entries. A plan whose expected time is not known yet asks at its first such
+    /// run end.
+    #[default]
+    Averages,
+    /// A plan with a native entry asks at the end of its first run, whatever the estimate. For
+    /// tests and benches that need native code at once; a host does not use it.
+    FirstRun,
 }
 
 /// Builder configuring [`Engine`] plugs, cache bounds, SIMD cap, and compilation thresholds.
@@ -164,7 +179,8 @@ pub struct EngineBuilder {
     knobs: ExecutionKnobs,
     soft_spill_budget: usize,
     workspace_retained_bytes: usize,
-    compile_threshold_ns: u64,
+    compile_policy: CompilePolicy,
+    measured: Vec<KernelClass>,
     force_jit_multi_filter: bool,
     shadow: Option<ShadowConfig>,
     dissemination: Option<Arc<dyn PlanDisseminationCallback>>,
@@ -194,7 +210,8 @@ impl EngineBuilder {
             knobs: ExecutionKnobs::default(),
             soft_spill_budget: 64 * 1024 * 1024,
             workspace_retained_bytes: DEFAULT_WORKSPACE_RETAINED_BYTES,
-            compile_threshold_ns: 50_000,
+            compile_policy: CompilePolicy::default(),
+            measured: Vec::new(),
             force_jit_multi_filter: false,
             shadow: None,
             dissemination: None,
@@ -286,9 +303,18 @@ impl EngineBuilder {
         self
     }
 
-    /// Cumulative estimated interpreter nanoseconds threshold triggering background native compile.
-    pub fn compile_threshold_ns(mut self, ns: u64) -> Self {
-        self.compile_threshold_ns = ns;
+    /// Choose when a plan asks for native code (see [`CompilePolicy`]). The default is
+    /// [`CompilePolicy::Averages`]; the other is for tests and benches.
+    pub fn compile_policy(mut self, policy: CompilePolicy) -> Self {
+        self.compile_policy = policy;
+        self
+    }
+
+    /// Treat `classes` as measured faster than the interpreter on every input form, with no chunk
+    /// floor, and select them for the plans they fit with the gate tables empty. For measurement
+    /// and tests only: no measurement stands behind these entries, so a host never calls it.
+    pub fn measure_native(mut self, classes: &[KernelClass]) -> Self {
+        self.measured = classes.to_vec();
         self
     }
 
@@ -354,6 +380,11 @@ impl EngineBuilder {
             self.dissemination,
         )?
         .with_native_tier(simd.tier, self.force_jit_multi_filter);
+        let cache = if self.measured.is_empty() {
+            cache
+        } else {
+            cache.with_gate_entries(measured_entries(&self.measured))
+        };
         let compiler = if cache.load_mode() != LoadMode::InterpreterOnly {
             JitCompiler::new().ok()
         } else {
@@ -375,7 +406,7 @@ impl EngineBuilder {
                 knobs: self.knobs,
                 soft_spill_budget: self.soft_spill_budget,
                 workspace_retained_bytes: self.workspace_retained_bytes,
-                compile_threshold_ns: self.compile_threshold_ns,
+                compile_policy: self.compile_policy,
                 shadow: self.shadow,
                 shadow_mismatches: AtomicU64::new(0),
             }),

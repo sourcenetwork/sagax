@@ -180,8 +180,7 @@ fn prop_three_way_parity_random_multi_predicates() {
             .catalog(Arc::clone(&cat) as Arc<dyn sagax::Catalog>)
             .dialect(Arc::clone(&dialect) as Arc<dyn sagax::Dialect>)
             .layouts(host.registry())
-            .cache(CacheConfig::memory().max_memory(2 * 1024 * 1024).build().unwrap())
-            .compile_threshold_ns(u64::MAX)
+            .cache(CacheConfig::memory().max_memory(2 * 1024 * 1024).load_mode(sagax::LoadMode::InterpreterOnly).build().unwrap())
             .build()
             .map_err(|e| e.to_string())?;
         let got_interp =
@@ -195,7 +194,7 @@ fn prop_three_way_parity_random_multi_predicates() {
             .dialect(Arc::clone(&dialect) as Arc<dyn sagax::Dialect>)
             .layouts(host.registry())
             .cache(CacheConfig::memory().max_memory(2 * 1024 * 1024).build().unwrap())
-            .compile_threshold_ns(1)
+            .compile_policy(sagax::CompilePolicy::FirstRun)
             .force_jit_multi_filter(true)
             .build()
             .map_err(|e| e.to_string())?;
@@ -416,10 +415,10 @@ fn prop_three_way_parity_lent_validity_bit_offsets() {
             .cache(
                 CacheConfig::memory()
                     .max_memory(2 * 1024 * 1024)
+                    .load_mode(sagax::LoadMode::InterpreterOnly)
                     .build()
                     .unwrap(),
             )
-            .compile_threshold_ns(u64::MAX)
             .build()
             .map_err(|e| e.to_string())?;
         let interp =

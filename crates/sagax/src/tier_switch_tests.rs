@@ -84,7 +84,7 @@ fn engine() -> Engine {
                 .build()
                 .unwrap(),
         )
-        .compile_threshold_ns(1)
+        .compile_policy(crate::CompilePolicy::FirstRun)
         .force_jit_multi_filter(true)
         .build()
         .unwrap()

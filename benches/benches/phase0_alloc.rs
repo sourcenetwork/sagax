@@ -59,10 +59,10 @@ fn main() {
         .cache(
             CacheConfig::memory()
                 .max_memory(8 * 1024 * 1024)
+                .load_mode(sagax::LoadMode::InterpreterOnly)
                 .build()
                 .expect("mem cache"),
         )
-        .compile_threshold_ns(u64::MAX)
         .build()
         .expect("build engine");
 
@@ -272,8 +272,7 @@ fn dfv_row_page_shape(n: usize, legacy: bool) {
         .dialect(Arc::new(StandardDialect::new()) as Arc<dyn sagax::Dialect>)
         .layouts(Arc::new(reg))
         .fallback_decoder(Arc::new(PlaceholderFallback(n)))
-        .cache(CacheConfig::memory().max_memory(8 * 1024 * 1024).build().expect("mem cache"))
-        .compile_threshold_ns(u64::MAX)
+        .cache(CacheConfig::memory().max_memory(8 * 1024 * 1024).load_mode(sagax::LoadMode::InterpreterOnly).build().expect("mem cache"))
         .build()
         .expect("build engine");
     let projection: Vec<FieldId> =

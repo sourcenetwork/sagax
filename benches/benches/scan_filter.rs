@@ -114,7 +114,7 @@ fn main() {
             chunk_cap: 1024,
             ..ExecutionKnobs::default()
         })
-        .compile_threshold_ns(1)
+        .compile_policy(sagax::CompilePolicy::FirstRun)
         .force_jit_multi_filter(true)
         .build()
         .expect("build engine");
@@ -169,10 +169,10 @@ fn main() {
         .cache(
             CacheConfig::memory()
                 .max_memory(32 * 1024 * 1024)
+                .load_mode(sagax::LoadMode::InterpreterOnly)
                 .build()
                 .expect("interp cache"),
         )
-        .compile_threshold_ns(u64::MAX)
         .build()
         .expect("interp engine");
     let mut iws = interp_engine.workspace();
@@ -197,7 +197,7 @@ fn main() {
         },
     );
 
-    // Trigger Cranelift compilation via run_job on `engine` (compile_threshold_ns = 1).
+    // Trigger Cranelift compilation via run_job on `engine` (compile_policy = FirstRun).
     let _ = engine.prepare(&mut ws, &i64_plan).expect("jit prep");
     while engine.run_job() {}
     let mut jit_prep = engine.prepare(&mut ws, &i64_plan).expect("jit prep2");

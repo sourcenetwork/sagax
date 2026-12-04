@@ -38,7 +38,7 @@ fn tier_switch_setup_sampled(
                 .build()
                 .unwrap(),
         )
-        .compile_threshold_ns(1)
+        .compile_policy(sagax::CompilePolicy::FirstRun)
         .force_jit_multi_filter(true)
         .shadow(ShadowConfig { sample_every })
         .knobs(knobs)
@@ -588,7 +588,7 @@ fn native_layout_decode_fallback_increments_fallback_decodes() {
                 .build()
                 .unwrap(),
         )
-        .compile_threshold_ns(1)
+        .compile_policy(sagax::CompilePolicy::FirstRun)
         .build()
         .unwrap();
     let spec = PlanSpec {

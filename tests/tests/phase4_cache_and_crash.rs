@@ -121,7 +121,7 @@ fn disk_persistence_lazy_verify_eviction_and_crash_recovery() {
             .dialect(Arc::clone(&fx.dialect) as Arc<dyn sagax::Dialect>)
             .layouts(Arc::clone(&fx.layouts))
             .cache(cfg_write.clone())
-            .compile_threshold_ns(1)
+            .compile_policy(sagax::CompilePolicy::FirstRun)
             .force_jit_multi_filter(true)
             .build()
             .unwrap();
@@ -144,7 +144,7 @@ fn disk_persistence_lazy_verify_eviction_and_crash_recovery() {
             .dialect(Arc::clone(&fx.dialect) as Arc<dyn sagax::Dialect>)
             .layouts(Arc::clone(&fx.layouts))
             .cache(cfg_write)
-            .compile_threshold_ns(1)
+            .compile_policy(sagax::CompilePolicy::FirstRun)
             .force_jit_multi_filter(true)
             .build()
             .unwrap();

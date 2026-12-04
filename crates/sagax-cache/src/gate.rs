@@ -57,6 +57,43 @@ pub const SCALAR: &[NativeEntry] = UNMEASURED;
 /// Entries for aarch64 with NEON.
 pub const AARCH64_NEON: &[NativeEntry] = UNMEASURED;
 
+/// The seed of each class's expected compile time in nanoseconds, indexed by
+/// [`KernelClass::index`], used until the class's first compile in this process. The E4 compile
+/// times are not measured yet, so no class has a seed: the first request of a class is answered
+/// without the estimate test (Q4(b) of the native tier plan) and its compile starts the average. A
+/// seed is added with the E4 line that measured it.
+pub const COMPILE_NS_SEED: [Option<u64>; KernelClass::COUNT] = [None; KernelClass::COUNT];
+
+/// A table that turns `classes` on for every input form with no row floor, for a test or a bench
+/// that measures a class by hand (`EngineBuilder::measure_native`); it is no measurement and cites
+/// none. The table lives as long as the process.
+///
+/// vertexia: leaks one small table per call, so a process that builds engines in a loop with
+/// different class lists grows by a few hundred bytes each; the upgrade path is a table the
+/// cache owns.
+pub fn measured_entries(classes: &[KernelClass]) -> &'static [NativeEntry] {
+    const FORMS: [InputForm; 5] = [
+        InputForm::LentBatch,
+        InputForm::RowPage(FramingKind::Dfv1),
+        InputForm::RowPage(FramingKind::Tagged),
+        InputForm::RowPage(FramingKind::Fixed),
+        InputForm::RowPage(FramingKind::Key),
+    ];
+    let entries: Vec<NativeEntry> = classes
+        .iter()
+        .flat_map(|&class| {
+            FORMS.iter().map(move |&form| NativeEntry {
+                class,
+                form,
+                on: true,
+                min_rows: 1,
+                cite: "forced by measure_native, not a measurement",
+            })
+        })
+        .collect();
+    Box::leak(entries.into_boxed_slice())
+}
+
 /// The table of `tier`. `Simd128` (wasm32) has no native tier, so its table is empty for good.
 pub const fn table_for(tier: SimdTier) -> &'static [NativeEntry] {
     match tier {
@@ -118,23 +155,10 @@ fn input_form(source: &PipelineSource, layouts: &LayoutRegistry) -> InputForm {
     })
 }
 
-/// The operator counter of a stage.
-fn stage_op(stage: &StageOp) -> u16 {
-    match stage {
-        StageOp::Filter { op_index, .. }
-        | StageOp::Project { op_index, .. }
-        | StageOp::Limit { op_index, .. }
-        | StageOp::LookupJoin { op_index, .. }
-        | StageOp::HashJoinProbe { op_index, .. }
-        | StageOp::Unnest { op_index, .. }
-        | StageOp::HostStep { op_index, .. } => *op_index,
-    }
-}
-
 /// The operator a decode entry carries: a decode has none of its own, so it is the first stage of
 /// its pipeline, which the decoded chunk feeds (0 for a pipeline with no stage).
 fn decode_op(pipe: &PipelineCode) -> u16 {
-    pipe.stages.first().map_or(0, stage_op)
+    pipe.stages.first().map_or(0, StageOp::op_index)
 }
 
 fn is_comparison(op: BinaryOp) -> bool {

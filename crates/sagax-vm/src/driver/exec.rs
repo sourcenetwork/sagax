@@ -25,7 +25,7 @@ impl DriverCore<'_> {
         self.limit_seen = 0;
         self.limit_emitted = 0;
         self.spilled_join_part = 0;
-        self.spilled_join_open = None;
+        self.scratch.spilled_join_open = None;
         self.spilled_join_nulls_done = false;
         self.right_outer_drained = false;
         self.scratch.pack_active = false;
@@ -330,7 +330,7 @@ impl DriverCore<'_> {
         if is_spilled {
             let cap = self.scratch.state.knobs.chunk_cap.max(1);
             loop {
-                let Some(open) = self.spilled_join_open.as_mut() else {
+                let Some(open) = self.scratch.spilled_join_open.as_mut() else {
                     if self.spilled_join_part >= 16 {
                         break;
                     }
@@ -345,7 +345,7 @@ impl DriverCore<'_> {
                         .ok_or_else(|| {
                             SagaxError::Execution("missing HashJoin build table".to_owned())
                         })?;
-                    self.spilled_join_open =
+                    self.scratch.spilled_join_open =
                         tbl.take_spilled_partition(p)?
                             .map(|(table, probe)| SpilledPartition {
                                 table,
@@ -377,7 +377,7 @@ impl DriverCore<'_> {
                 open.probed += n;
                 *budget_left = budget_left.saturating_sub(n);
                 let unmatched = if open.probed >= open.probe.len() {
-                    let done = self.spilled_join_open.take();
+                    let done = self.scratch.spilled_join_open.take();
                     match done {
                         Some(d) if matches!(kind, JoinKind::Right | JoinKind::Full) => {
                             d.table.unmatched_right_rows(left_width)

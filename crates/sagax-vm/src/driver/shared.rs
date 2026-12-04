@@ -124,13 +124,10 @@ impl<'p> PipelineDriver<'p> {
             page_cursor: 0,
             scan_rows_seen: 0,
             pending_chunks: VecDeque::new(),
-            cursor: None,
-            pending_hold: None,
             limit_seen: 0,
             limit_emitted: 0,
             soft_spill_budget,
             spilled_join_part: 0,
-            spilled_join_open: None,
             spilled_join_nulls_done: false,
             right_outer_drained: false,
         };

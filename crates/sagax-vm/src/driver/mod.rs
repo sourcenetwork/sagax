@@ -5,7 +5,6 @@ mod decode;
 mod exec;
 mod place;
 mod pools;
-use cursor::{InputCursor, PendingHold};
 use pools::Slot;
 mod scratch;
 mod shared;
@@ -137,14 +136,10 @@ pub(super) struct DriverCore<'p> {
     /// Owned rows not yet admitted, each with the stage to resume at. Chunks are cut off the front
     /// as the budget allows, so no row is copied.
     pub(super) pending_chunks: VecDeque<(std::vec::IntoIter<Vec<ScalarValue>>, usize)>,
-    pub(in crate::driver) cursor: Option<InputCursor>,
-    pub(in crate::driver) pending_hold: Option<PendingHold>,
     pub(super) limit_seen: usize,
     pub(super) limit_emitted: usize,
     pub(super) soft_spill_budget: usize,
     pub(super) spilled_join_part: usize,
-    /// The spilled join partition being probed, with the probe rows done so far.
-    pub(super) spilled_join_open: Option<SpilledPartition<'p>>,
     pub(super) spilled_join_nulls_done: bool,
     pub(super) right_outer_drained: bool,
 }
@@ -171,6 +166,12 @@ impl core::fmt::Debug for PipeStageWait<'_> {
                 .finish(),
             _ => f.write_str("PipeStageWait"),
         }
+    }
+}
+
+impl core::fmt::Debug for SpilledPartition<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SpilledPartition")
     }
 }
 

@@ -138,7 +138,7 @@ impl DriverCore<'_> {
             .map_or(len, |s| s.saturating_sub(self.scan_rows_seen))
             .min(len);
         self.scratch.state.stats.total_rows_in += end as u64;
-        self.cursor = Some(InputCursor {
+        self.scratch.cursor = Some(InputCursor {
             id,
             end,
             next_row: 0,
@@ -153,7 +153,7 @@ impl DriverCore<'_> {
         prog: &BytecodeProgram,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
-        let Some(held) = self.cursor.as_mut().and_then(|c| c.held.take()) else {
+        let Some(held) = self.scratch.cursor.as_mut().and_then(|c| c.held.take()) else {
             return Ok(None);
         };
         let pipe_idx = self.scratch.state.pipeline_idx;
@@ -167,8 +167,8 @@ impl DriverCore<'_> {
         };
         let step = self.emit_rows_from(held.slot, held.emit_pos, shape, true, sink)?;
         if step.is_some()
-            && let Some(p) = self.pending_hold.take()
-            && let Some(c) = self.cursor.as_mut()
+            && let Some(p) = self.scratch.pending_hold.take()
+            && let Some(c) = self.scratch.cursor.as_mut()
         {
             c.held = Some(HeldChunk {
                 emit_pos: p.emit_pos,
@@ -194,7 +194,7 @@ impl DriverCore<'_> {
         if fresh {
             self.open_cursor(InputId::page(&page), page.entries.len(), stop_after);
         }
-        self.pending_hold = None;
+        self.scratch.pending_hold = None;
         if let Some(step) = self.emit_held(prog, sink)? {
             return Ok(Some(step));
         }
@@ -260,7 +260,7 @@ impl DriverCore<'_> {
         if fresh {
             self.open_cursor(InputId::batch(&batch), batch.len, stop_after);
         }
-        self.pending_hold = None;
+        self.scratch.pending_hold = None;
         if let Some(step) = self.emit_held(prog, sink)? {
             return Ok(Some(step));
         }

@@ -568,7 +568,7 @@ impl DriverCore<'_> {
         let chunk = self.scratch.pools.chunk(pipe_idx, cur);
         if hold {
             if pos < chunk.selection.len() {
-                self.pending_hold = Some(PendingHold {
+                self.scratch.pending_hold = Some(PendingHold {
                     slot: cur,
                     emit_pos: pos,
                 });

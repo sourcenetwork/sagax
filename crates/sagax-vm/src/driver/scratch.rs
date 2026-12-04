@@ -6,16 +6,18 @@ use sagax_core::{DataType, FieldId, ParamValue, Result, SagaxError, ScalarValue,
 use sagax_data::{DataChunk, DecodeScratch};
 use sagax_simd::SimdTable;
 
+use super::cursor::{InputCursor, PendingHold};
 use super::pools::{ChunkPools, schemas_match};
 use super::sinks::JoinScratch;
-use super::{BlockingSinkState, PipeStageWait};
+use super::{BlockingSinkState, PipeStageWait, SpilledPartition};
 use crate::bytecode::{BytecodeProgram, PipelineCode, PipelineSource};
 use crate::interpreter::{FilterScratch, ParamCache, PreparedParamTables};
 use crate::state::{ExecutionKnobs, NativeHooks, PipelineState};
 
 /// Reusable scratch state carried across queries via `Workspace` to avoid per-hit heap allocations.
 ///
-/// Fields typed by `'p` are run state: `active_sink` and `wait`. An idle scratch (typed
+/// Fields typed by `'p` are run state: `active_sink`, `wait` and `spilled_join_open`; the input
+/// cursor and the held chunk are run state too, kept here so the run's own size stays small. An idle scratch (typed
 /// `'static`, as the workspace keeps it) holds none of them; [`DriverScratch::clear_run`] resets
 /// every one and is the only way a scratch becomes idle.
 #[derive(Debug)]
@@ -64,6 +66,12 @@ pub struct DriverScratch<'p> {
     pub(super) active_sink: Option<BlockingSinkState<'p>>,
     /// What the driver waits on next; `Idle` between runs.
     pub(super) wait: PipeStageWait<'p>,
+    /// The page or batch being admitted and the chunk a sink stop left in it.
+    pub(super) cursor: Option<InputCursor>,
+    /// The emit position a sink stop asks the held chunk to resume at.
+    pub(super) pending_hold: Option<PendingHold>,
+    /// The spilled join partition being probed, with the probe rows done so far.
+    pub(super) spilled_join_open: Option<SpilledPartition<'p>>,
 }
 
 impl Default for DriverScratch<'_> {
@@ -108,6 +116,9 @@ impl Default for DriverScratch<'_> {
             simd: SimdTable::scalar(),
             active_sink: None,
             wait: PipeStageWait::Idle,
+            cursor: None,
+            pending_hold: None,
+            spilled_join_open: None,
         }
     }
 }
@@ -115,7 +126,13 @@ impl Default for DriverScratch<'_> {
 impl DriverScratch<'static> {
     /// Retype an idle scratch for a run over data of `'p`.
     pub(super) fn for_run<'p>(self: Box<Self>) -> Box<DriverScratch<'p>> {
-        debug_assert!(self.active_sink.is_none() && matches!(self.wait, PipeStageWait::Idle));
+        debug_assert!(
+            self.active_sink.is_none()
+                && matches!(self.wait, PipeStageWait::Idle)
+                && self.cursor.is_none()
+                && self.pending_hold.is_none()
+                && self.spilled_join_open.is_none()
+        );
         self
     }
 }
@@ -125,6 +142,9 @@ impl<'p> DriverScratch<'p> {
     pub(super) fn clear_run(&mut self) {
         self.active_sink = None;
         self.wait = PipeStageWait::Idle;
+        self.cursor = None;
+        self.pending_hold = None;
+        self.spilled_join_open = None;
     }
 
     /// End a run: clear its state and retype the box as idle.

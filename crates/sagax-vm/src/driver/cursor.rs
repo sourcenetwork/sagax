@@ -210,14 +210,14 @@ impl DriverCore<'_> {
             | PipeStageWait::WaitingHostStep { .. } => return Ok(false),
             PipeStageWait::WaitingPage => {
                 if input.is_some() {
-                    self.cursor = None;
+                    self.scratch.cursor = None;
                 }
                 return Ok(input.as_ref().is_some_and(|i| InputId::of(i).is_some()));
             }
             _ => {}
         }
         match input.as_ref().map(InputId::of) {
-            Some(Some(id)) => match &self.cursor {
+            Some(Some(id)) => match &self.scratch.cursor {
                 None if self.at_run_start() => return Ok(true),
                 Some(c) if c.id == id => {
                     if !c.rows_left() {
@@ -264,12 +264,12 @@ impl DriverCore<'_> {
     /// Whether no page was requested or delivered yet in this run, so the first input opens the
     /// cursor as if a page request were outstanding.
     fn at_run_start(&self) -> bool {
-        self.scratch.state.pipeline_idx == 0 && self.page_cursor == 0 && self.cursor.is_none()
+        self.scratch.state.pipeline_idx == 0 && self.page_cursor == 0 && self.scratch.cursor.is_none()
     }
 
     /// Whether the current input still has rows to admit or emit.
     pub(super) fn input_open(&self) -> bool {
-        self.cursor.as_ref().is_some_and(InputCursor::rows_left)
+        self.scratch.cursor.as_ref().is_some_and(InputCursor::rows_left)
     }
 
     /// Whether the current pipeline's source is exhausted and all of its rows were taken.
@@ -284,7 +284,7 @@ impl DriverCore<'_> {
         cap: usize,
         stop_after: Option<usize>,
     ) -> Option<(usize, usize)> {
-        let cursor = self.cursor.as_mut()?;
+        let cursor = self.scratch.cursor.as_mut()?;
         if cursor.next_row >= cursor.end {
             return None;
         }
@@ -335,8 +335,8 @@ impl DriverCore<'_> {
         stages: usize,
         source: HeldSource<'_, '_>,
     ) {
-        if let Some(p) = self.pending_hold.take()
-            && let Some(c) = self.cursor.as_mut()
+        if let Some(p) = self.scratch.pending_hold.take()
+            && let Some(c) = self.scratch.cursor.as_mut()
         {
             // vertexia: the pooled words are not charged to the ledger (4 words per held page row,
             // a few per batch column); charge them with the other pooled scratch if that matters.

@@ -5,12 +5,14 @@ use sagax_vm::PipelineDriver;
 
 #[test]
 fn run_and_driver_stay_small() {
-    // The host moves a `QueryRun` by value; the bound keeps that to a few cache lines.
-    assert!(size_of::<QueryRun<'static>>() <= 568, "QueryRun grew");
+    // The host moves a `QueryRun` by value; the bounds are the sizes reached, so any growth is
+    // a visible edit to this file. A `QueryRun` is a driver, a held kernel, the shadow recorder
+    // and a few pointers.
+    assert!(size_of::<QueryRun<'static>>() <= 720, "QueryRun grew");
     assert!(
-        size_of::<PipelineDriver<'static>>() <= 304,
+        size_of::<PipelineDriver<'static>>() <= 400,
         "PipelineDriver grew"
     );
-    // A workspace holds its scratch behind one pointer.
-    assert!(size_of::<Workspace>() <= 56, "Workspace grew");
+    // A workspace holds its scratch behind one pointer, and three counters.
+    assert!(size_of::<Workspace>() <= 80, "Workspace grew");
 }

@@ -248,7 +248,7 @@ impl DriverCore<'_> {
                     let mut eval_arena = self.scratch.mem.lend_arena()?;
                     let mut eval_keys = Vec::with_capacity(left_keys.len());
                     for lk in left_keys {
-                        eval_keys.push(eval_expr_chunk_with_tables(
+                        let key = eval_expr_chunk_with_tables(
                             lk,
                             chunk,
                             self.scratch.param_cache.args(self.params),
@@ -257,7 +257,15 @@ impl DriverCore<'_> {
                             &mut eval_arena,
                             false,
                             &mut self.scratch.param_tables,
-                        )?);
+                        );
+                        match key {
+                            Ok(k) => eval_keys.push(k),
+                            Err(e) => {
+                                drop(eval_keys);
+                                self.scratch.mem.reclaim_arena(eval_arena)?;
+                                return Err(e);
+                            }
+                        }
                     }
                     let lrows = chunk_to_rows(chunk);
                     let mut probe_pairs = Vec::with_capacity(lrows.len());

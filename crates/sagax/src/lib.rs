@@ -6,18 +6,25 @@
 //! - Create one [`Workspace`] per worker thread via [`Engine::workspace`].
 //! - Workers call [`Engine::prepare`], [`PreparedPlan::start`], and [`QueryRun::resume`]
 //!   touching memory only and never blocking, locking, or mutating the shared index.
+//! - A [`PreparedPlan`] and the [`QueryRun`] started from it borrow the [`Engine`] and the plan, so a
+//!   run writes no shared reference count; [`PreparedPlan::keep`] makes an owned [`KeptPlan`] for a
+//!   plan a host holds beyond that borrow (a subscription), which may move between threads.
+//! - Each [`Workspace`] counts its own plan lookups ([`Workspace::metrics`]); [`Engine::metrics`]
+//!   reports what background jobs see.
 //! - Background threads call [`Engine::run_job`] to insert records, compile native
 //!   kernels, persist `.sgax` segments, verify disk code, and unmap retired segments.
 //! - Hosts can `use sagax::prelude::*;` to import the whole public surface at once, see [`prelude`].
 
 mod dissemination;
 pub mod engine;
+#[cfg(test)]
+mod epoch_tests;
 mod run;
 mod single_doc;
 
 pub use engine::{
-    Engine, Engine as SagaxEngine, EngineBuilder, EngineMetricsSnapshot, PreparedPlan,
-    ShadowConfig, Workspace,
+    Engine, Engine as SagaxEngine, EngineBuilder, EngineMetricsSnapshot, KeptPlan, PreparedPlan,
+    ShadowConfig, Workspace, WorkspaceMetrics,
 };
 pub use run::QueryRun;
 
@@ -59,9 +66,9 @@ pub use sagax_plan::{
 };
 pub use sagax_simd::{CmpKind, SimdTable};
 pub use sagax_vm::{
-    BytecodeProgram, BytecodeVerifier, DocIdSink, DriverScratch, HostStepRequest, KeySink,
-    KeysRequest, MemoryRowSink, PageRequest, PipelineDriver, PlanLowerer, ResumeInput, RowSink,
-    SinkStatus, Step, state::ExecutionKnobs, state::NativeHooks,
+    BytecodeProgram, BytecodeVerifier, DocIdSink, DriverEnv, DriverScratch, HostStepRequest,
+    KeySink, KeysRequest, MemoryRowSink, PageRequest, PipelineDriver, PlanLowerer, ResumeInput,
+    RowSink, SinkStatus, Step, state::ExecutionKnobs, state::NativeHooks,
 };
 
 /// Re-exports the crate's entire public surface for a single glob import.

@@ -18,6 +18,7 @@ jit = ["sagax-jit/jit"]
 
 [dependencies]
 sagax-core.workspace = true
+sagax-data.workspace = true
 sagax-plan.workspace = true
 sagax-vm.workspace = true
 sagax-jit.workspace = true

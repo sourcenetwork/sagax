@@ -1,109 +1,95 @@
-//! Fast zero-allocation single-document evaluation on [`PreparedPlan`].
+//! Fast zero-allocation single-document evaluation on a prepared or kept plan.
 
-use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use sagax_cache::PlanRecord;
 use sagax_core::{ParamValue, Result, ScalarValue};
 use sagax_data::{DataChunk, FallbackDecoder, RowEntry, RowPage};
 use sagax_vm::{ResumeInput, RowSink, SinkStatus, Step, eval_single_row_filter};
 
-use crate::engine::{PreparedPlan, Workspace};
+use crate::engine::{EngineInner, Workspace, pins_of, settle_record, start_run};
 
-impl PreparedPlan {
-    /// Evaluate this prepared plan against a single [`RowEntry`] and return `true` if at least
-    /// one output row is produced.
-    ///
-    /// Uses a zero-allocation worker-scratch fast path for `Scan -> Filter* -> Project* -> Emit`
-    /// plans (reusing [`Workspace`] buffers without constructing a [`crate::QueryRun`] or cloning
-    /// shared `Arc` handles) and falls back cleanly to [`PreparedPlan::start_in_workspace`] for
-    /// complex or multi-pipeline plans.
-    pub fn eval_single_doc(
-        &mut self,
-        workspace: &mut Workspace,
-        params: &[ParamValue<'_>],
-        entry: &RowEntry<'_>,
-    ) -> Result<bool> {
-        if !self.record.in_index.load(Ordering::Acquire) {
-            if let Some(shared) = self.engine.cache.lookup(self.record.key.as_bytes()) {
-                self.record = shared;
-            } else {
-                self.engine.cache.submit_add(Arc::clone(&self.record));
-            }
-        }
+/// The body of `eval_single_doc` for the plan's engine and record.
+pub(crate) fn eval_single_doc<'a>(
+    engine: &'a EngineInner,
+    record: &'a mut Arc<PlanRecord>,
+    workspace: &mut Workspace,
+    params: &'a [ParamValue<'a>],
+    entry: &RowEntry<'_>,
+) -> Result<bool> {
+    settle_record(engine, record);
 
-        let fast_res = {
-            let scratch = workspace.scratch.get_or_insert_with(Box::default);
-            let dia_guard = self.engine.dialect.load();
-            let lay_guard = self.engine.layouts.load();
-            let fb_guard = self.engine.fallback.load();
-            let fallback: Option<&dyn FallbackDecoder> = fb_guard.as_deref().map(|arc| &**arc);
-            eval_single_row_filter(
-                &self.record.program,
-                params,
-                entry,
-                &**dia_guard,
-                &lay_guard,
-                fallback,
-                &self.engine.simd,
-                self.engine.knobs,
-                scratch,
-            )?
-        };
+    let fast_res = {
+        let scratch = workspace.scratch.get_or_insert_with(Box::default);
+        let pins = pins_of(record)?;
+        let fallback: Option<&dyn FallbackDecoder> = engine.fallback.as_deref();
+        eval_single_row_filter(
+            &record.program,
+            params,
+            entry,
+            &*pins.dialect,
+            &pins.layouts,
+            fallback,
+            &engine.simd,
+            engine.knobs,
+            scratch,
+        )?
+    };
 
-        if let Some(matched) = fast_res {
-            return Ok(matched);
-        }
-
-        struct AnyMatchSink {
-            matched: bool,
-        }
-        impl RowSink for AnyMatchSink {
-            fn emit_chunk(&mut self, chunk: &DataChunk) -> Result<Option<usize>> {
-                if !chunk.selection.is_empty() {
-                    self.matched = true;
-                }
-                Ok(Some(chunk.selection.len()))
-            }
-
-            fn emit_row(&mut self, _row: &[ScalarValue]) -> Result<SinkStatus> {
-                self.matched = true;
-                Ok(SinkStatus::Ok)
-            }
-        }
-
-        let mut sink = AnyMatchSink { matched: false };
-        let mut run = self.start_in_workspace(workspace, params)?;
-        let mut pages = 0u64;
-        let exec_res = (|| -> Result<()> {
-            // The page stays with the host until the next request, and is passed on every call.
-            let mut current: Option<RowPage<'_>> = None;
-            loop {
-                match run.resume(current.map(ResumeInput::Page), 1_000_000, &mut sink)? {
-                    Step::NeedPage(_) => {
-                        let entries: &[RowEntry<'_>] = if pages == 0 {
-                            core::slice::from_ref(entry)
-                        } else {
-                            &[]
-                        };
-                        pages += 1;
-                        current = Some(RowPage {
-                            page_id: pages,
-                            entries,
-                        });
-                    }
-                    Step::Yield => {}
-                    Step::Done => break,
-                    Step::NeedKeys(_) | Step::Host(_) => {
-                        return Err(sagax_core::SagaxError::Protocol(
-                            "unexpected NeedKeys/Host step in single-doc evaluation".to_owned(),
-                        ));
-                    }
-                }
-            }
-            Ok(())
-        })();
-        run.recycle_into(workspace);
-        exec_res?;
-        Ok(sink.matched)
+    if let Some(matched) = fast_res {
+        return Ok(matched);
     }
+
+    struct AnyMatchSink {
+        matched: bool,
+    }
+    impl RowSink for AnyMatchSink {
+        fn emit_chunk(&mut self, chunk: &DataChunk) -> Result<Option<usize>> {
+            if !chunk.selection.is_empty() {
+                self.matched = true;
+            }
+            Ok(Some(chunk.selection.len()))
+        }
+
+        fn emit_row(&mut self, _row: &[ScalarValue]) -> Result<SinkStatus> {
+            self.matched = true;
+            Ok(SinkStatus::Ok)
+        }
+    }
+
+    let mut sink = AnyMatchSink { matched: false };
+    let scratch = workspace.scratch.take().unwrap_or_default();
+    let mut run = start_run(engine, record, params, scratch)?;
+    let mut pages = 0u64;
+    let exec_res = (|| -> Result<()> {
+        // The page stays with the host until the next request, and is passed on every call.
+        let mut current: Option<RowPage<'_>> = None;
+        loop {
+            match run.resume(current.map(ResumeInput::Page), 1_000_000, &mut sink)? {
+                Step::NeedPage(_) => {
+                    let entries: &[RowEntry<'_>] = if pages == 0 {
+                        core::slice::from_ref(entry)
+                    } else {
+                        &[]
+                    };
+                    pages += 1;
+                    current = Some(RowPage {
+                        page_id: pages,
+                        entries,
+                    });
+                }
+                Step::Yield => {}
+                Step::Done => break,
+                Step::NeedKeys(_) | Step::Host(_) => {
+                    return Err(sagax_core::SagaxError::Protocol(
+                        "unexpected NeedKeys/Host step in single-doc evaluation".to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })();
+    run.recycle_into(workspace);
+    exec_res?;
+    Ok(sink.matched)
 }

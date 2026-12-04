@@ -58,10 +58,6 @@ pub enum CacheJob {
 /// Live atomic metrics snapshot of [`QueryCache`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheMetrics {
-    /// Cache hits on `lookup`.
-    pub hits: u64,
-    /// Cache misses on `lookup`.
-    pub misses: u64,
     /// Records currently in the shared index.
     pub index_len: usize,
     /// Approximate memory bytes occupied by indexed records.
@@ -110,8 +106,6 @@ pub struct QueryCache {
     load_mode_reason: &'static str,
     memory_used: AtomicU64,
     disk_allocated: Arc<AtomicU64>,
-    hits: AtomicU64,
-    misses: AtomicU64,
     compiles: AtomicU64,
     compile_rejections: AtomicU64,
     dropped_jobs: AtomicU64,
@@ -123,7 +117,7 @@ pub struct QueryCache {
     evicted_segments_snap: AtomicU64,
     carried_over_snap: AtomicU64,
     stray_files: u64,
-    tick: AtomicU64,
+    epoch: AtomicU64,
     pending_recovery: ArrayQueue<RecoveredRecord>,
     dissemination: Option<Arc<dyn PlanDisseminationCallback>>,
 }
@@ -200,8 +194,6 @@ impl QueryCache {
             load_mode_reason,
             memory_used: AtomicU64::new(0),
             disk_allocated,
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
             compiles: AtomicU64::new(0),
             compile_rejections: AtomicU64::new(0),
             dropped_jobs: AtomicU64::new(0),
@@ -213,7 +205,7 @@ impl QueryCache {
             evicted_segments_snap: AtomicU64::new(0),
             carried_over_snap: AtomicU64::new(0),
             stray_files,
-            tick: AtomicU64::new(1),
+            epoch: AtomicU64::new(1),
             pending_recovery,
             dissemination,
         })
@@ -285,25 +277,18 @@ impl QueryCache {
         self.load_mode_reason
     }
 
-    /// Monotonic logical tick for coldest-record eviction.
+    /// The logical epoch for coldest-record eviction. Each job that does work advances it, and a
+    /// worker only reads it: it stores the value into its record when a query finishes.
     #[inline]
-    pub fn next_tick(&self) -> u64 {
-        self.tick.fetch_add(1, Ordering::Relaxed)
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
     }
 
-    /// Wait-free, zero-allocation lookup by canonical key byte slice. Workers ONLY call this.
+    /// Wait-free, zero-allocation lookup by canonical key byte slice. Workers ONLY call this, and
+    /// it writes nothing: a host counts its own hits and misses.
     #[inline]
     pub fn lookup(&self, key_bytes: &[u8]) -> Option<Arc<PlanRecord>> {
-        match self.index.get(key_bytes) {
-            Some(rec) => {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                Some(rec)
-            }
-            None => {
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-        }
+        self.index.get(key_bytes)
     }
 
     /// Synchronously coalesce concurrent misses onto one canonical [`PlanRecord`] in `index`
@@ -397,8 +382,27 @@ impl QueryCache {
     }
 
     /// Execute one bounded background unit of work (recovery, unmap release, index add, compile,
-    /// or disk write). Returns `true` if work was performed.
+    /// or disk write). Returns `true` if work was performed, and then advances the epoch.
     pub fn run_job(
+        &self,
+        compiler: Option<&JitCompiler>,
+        expected_catalog_ver: u64,
+        expected_layout_digest: sagax_core::Digest32,
+        expected_dialect_digest: sagax_core::Digest32,
+    ) -> bool {
+        let ran = self.run_one_job(
+            compiler,
+            expected_catalog_ver,
+            expected_layout_digest,
+            expected_dialect_digest,
+        );
+        if ran {
+            self.epoch.fetch_add(1, Ordering::Relaxed);
+        }
+        ran
+    }
+
+    fn run_one_job(
         &self,
         compiler: Option<&JitCompiler>,
         expected_catalog_ver: u64,
@@ -861,8 +865,6 @@ impl QueryCache {
             }
         }
         CacheMetrics {
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
             index_len: self.index.len(),
             memory_bytes: self.memory_used.load(Ordering::Relaxed),
             disk_bytes: self.disk_allocated.load(Ordering::Relaxed),

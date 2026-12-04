@@ -182,7 +182,8 @@ fn mid_query_bidirectional_tier_switch_and_shadow_mismatch_disable() {
         .unwrap();
     // Simulate mid-query native disablement -> next resume downgrades seamlessly to Interpreter.
     run2.report_shadow_mismatch();
-    assert!(!prep2.has_native_code());
+    // The run borrows its plan, so a second handle to the same record is asked.
+    assert!(!eng.prepare(&mut ws, &bytes).unwrap().has_native_code());
     assert_eq!(eng.metrics().shadow_mismatches, 1);
 
     let _ = run2
@@ -301,7 +302,8 @@ fn tier_switch_between_calls_with_a_chunk_held() {
     assert_eq!(sink.rows.len(), 1);
     // The native tier is disabled between calls, with the chunk still held.
     run.report_shadow_mismatch();
-    assert!(!prep.has_native_code());
+    // The run borrows its plan, so a second handle to the same record is asked.
+    assert!(!eng.prepare(&mut ws, &bytes).unwrap().has_native_code());
     let mut yields = 1;
     loop {
         match run

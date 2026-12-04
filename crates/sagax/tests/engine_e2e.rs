@@ -118,7 +118,7 @@ fn plan_reuse_across_values_and_row_vs_column_parity() {
 
     // Second prepare hits the exact same shared record!
     let mut p2 = engine.prepare(&mut ws, &plan_bytes).unwrap();
-    assert_eq!(engine.metrics().cache.hits, 1);
+    assert_eq!(ws.metrics().hits, 1);
 
     let mut r0 = Vec::new();
     let mut r1 = Vec::new();

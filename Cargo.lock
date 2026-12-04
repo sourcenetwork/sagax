@@ -662,6 +662,7 @@ dependencies = [
  "libc",
  "rapidhash",
  "sagax-core",
+ "sagax-data",
  "sagax-jit",
  "sagax-plan",
  "sagax-vm",

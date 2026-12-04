@@ -12,7 +12,7 @@ use sagax_vm::state::NativeHooks;
 use sagax_vm::{MemoryRowSink, PipelineDriver, ResumeInput, RowSink, SinkStatus, Step};
 
 use crate::dissemination::infer_engine_compile_spec;
-use crate::engine::{EngineInner, Workspace, hooks_for_kernel};
+use crate::engine::{EngineInner, Workspace, hooks_for_kernel, pins_of, run_env};
 
 #[derive(Clone)]
 pub(crate) enum OwnedShadowInput {
@@ -77,10 +77,11 @@ impl RowSink for ShadowSinkProxy<'_> {
     }
 }
 
-/// Active query execution state machine driven by `resume`.
+/// Active query execution state machine driven by `resume`. It borrows the engine and the plan it
+/// runs, and `'p` also bounds the arguments, so starting a run writes no shared reference count.
 pub struct QueryRun<'p> {
-    pub(crate) engine: Arc<EngineInner>,
-    pub(crate) record: Arc<PlanRecord>,
+    pub(crate) engine: &'p EngineInner,
+    pub(crate) record: &'p Arc<PlanRecord>,
     pub(crate) driver: PipelineDriver<'p>,
     pub(crate) _held_kernel: Option<LoadedKernel>,
     pub(crate) shadow: Option<ShadowRecorder>,
@@ -114,7 +115,7 @@ impl QueryRun<'_> {
                     let kernel = (*guard).clone();
                     drop(guard);
                     if let Some(hooks) =
-                        hooks_for_kernel(&self.engine, &self.record.program, &kernel)
+                        hooks_for_kernel(self.engine, &self.record.program, &kernel)
                     {
                         self.driver.set_native_hooks(hooks);
                         self._held_kernel = Some(kernel);
@@ -180,7 +181,7 @@ impl QueryRun<'_> {
             let stats = self.driver.stats();
             let rows = stats.total_rows_in.max(1);
             let est_ns = rows.saturating_mul(25).saturating_add(200);
-            let tick = self.engine.cache.next_tick();
+            let tick = self.engine.cache.epoch();
             self.record.record_run(rows, est_ns, tick);
 
             let total_ns = self.record.interp_cost_ns.load(Ordering::Relaxed);
@@ -192,15 +193,14 @@ impl QueryRun<'_> {
                     let _ = self
                         .engine
                         .cache
-                        .request_verify_disk(Arc::clone(&self.record));
+                        .request_verify_disk(Arc::clone(self.record));
                 } else if self.engine.cache.load_mode() != LoadMode::InterpreterOnly
                     && !self.record.compile_requested.load(Ordering::Acquire)
-                    && let Some(spec) =
-                        infer_engine_compile_spec(&self.engine, &self.record.program)
+                    && let Some(spec) = infer_engine_compile_spec(self.engine, &self.record.program)
                 {
                     self.engine
                         .cache
-                        .request_compile(Arc::clone(&self.record), spec);
+                        .request_compile(Arc::clone(self.record), spec);
                 }
             }
         }
@@ -212,19 +212,12 @@ impl QueryRun<'_> {
             return;
         };
         let borrowed: Vec<ParamValue<'_>> = rec.params.iter().map(scalar_to_param).collect();
-        let dia = Arc::clone(&*self.engine.dialect.load());
-        let lay = Arc::clone(&*self.engine.layouts.load());
-        let fb = self.engine.fallback.load().map(|g| Arc::clone(&*g));
-        let kb = self.engine.key_bounds.load().map(|g| Arc::clone(&*g));
-        let Ok(mut shadow_drv) = PipelineDriver::new_with_scratch(
-            Arc::clone(&self.record.program),
+        let Ok(pins) = pins_of(self.record) else {
+            return;
+        };
+        let Ok(mut shadow_drv) = PipelineDriver::with_env(
+            run_env(self.engine, self.record, pins),
             &borrowed,
-            dia,
-            lay,
-            fb,
-            kb,
-            Arc::clone(&self.engine.ledger),
-            Arc::clone(&self.engine.spill),
             self.engine.simd,
             self.engine.knobs,
             NativeHooks::default(),

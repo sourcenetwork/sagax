@@ -409,3 +409,30 @@ fn code_stored_under_the_old_epoch_is_refused_not_loaded() {
     // is dropped and nothing replaces it: the old kernel is never what runs.
     assert!(!native);
 }
+
+#[test]
+fn epoch_advances_once_per_job_that_works() {
+    let cache = QueryCache::open(
+        CacheConfig::memory()
+            .max_memory(1024 * 1024)
+            .build()
+            .unwrap(),
+        Arc::new(CappedLedger::new(1024 * 1024)),
+        Arc::new(NoopNotifier),
+        None,
+    )
+    .unwrap();
+    let start = cache.epoch();
+    assert!(!cache.run_job(None, 1, Digest32::ZERO, Digest32::ZERO));
+    assert_eq!(cache.epoch(), start, "an idle call leaves the epoch alone");
+
+    for (i, col) in [0u16, 1].into_iter().enumerate() {
+        assert!(cache.submit_add(make_test_record(1, Digest32::ZERO, Digest32::ZERO, col)));
+        assert!(cache.run_job(None, 1, Digest32::ZERO, Digest32::ZERO));
+        assert_eq!(cache.epoch(), start + 1 + i as u64);
+    }
+    // A lookup is a read: it never moves the epoch.
+    let key = make_test_record(1, Digest32::ZERO, Digest32::ZERO, 0);
+    assert!(cache.lookup(key.key.as_bytes()).is_some());
+    assert_eq!(cache.epoch(), start + 2);
+}

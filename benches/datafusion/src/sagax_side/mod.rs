@@ -38,11 +38,11 @@ pub enum Tier {
 }
 
 /// A plan prepared for one query and thread count.
-pub struct Prepared {
+pub struct Prepared<'e> {
     q: Query,
     threads: usize,
-    main: PreparedPlan,
-    fin: Option<PreparedPlan>,
+    main: PreparedPlan<'e>,
+    fin: Option<PreparedPlan<'e>>,
     /// Whether a native kernel was compiled for the per-thread plan (always false for the
     /// interpreter tier). The public API cannot say whether it executes on this input path.
     pub jit_loaded: bool,
@@ -83,7 +83,7 @@ impl<'a> SagaxSide<'a> {
 
     /// Prepare the plans of `q` for `threads`. The default tier also runs the native warm-up:
     /// prepare, drain jobs, one untimed full run, drain jobs, then read `has_native_code`.
-    pub fn prepare(&self, q: Query, threads: usize) -> Result<Prepared, Error> {
+    pub fn prepare(&self, q: Query, threads: usize) -> Result<Prepared<'_>, Error> {
         let mut ws = self.engine.workspace();
         let main = self
             .engine
@@ -112,7 +112,7 @@ impl<'a> SagaxSide<'a> {
 
     /// Run `f` with a [`Session`] of `p`: sinks, collectors, merge heap and, for more than one
     /// thread, a pool of persistent workers, all created here and torn down when `f` returns.
-    pub fn session<R>(&self, p: &Prepared, f: impl FnOnce(&mut Session<'_, 'a>) -> R) -> R {
+    pub fn session<R>(&self, p: &Prepared<'_>, f: impl FnOnce(&mut Session<'_, 'a>) -> R) -> R {
         let st = self.state(p);
         let mode = Mode::of(p);
         std::thread::scope(|s| {
@@ -144,7 +144,7 @@ impl<'a> SagaxSide<'a> {
     /// long as the pool; the worker's sinks arrive by message and go back with the result.
     fn worker_loop(
         &self,
-        p: &Prepared,
+        p: &Prepared<'_>,
         r: &Range<usize>,
         mode: Mode,
         rx: &Receiver<Worker>,
@@ -159,7 +159,7 @@ impl<'a> SagaxSide<'a> {
         }
     }
 
-    fn state(&self, p: &Prepared) -> State {
+    fn state(&self, p: &Prepared<'_>) -> State {
         let t = p.threads;
         let ranges: Vec<_> = (0..t)
             .map(|i| page_range(self.orders.len(), i, t))
@@ -204,7 +204,7 @@ impl<'a> SagaxSide<'a> {
     fn run_range(
         &self,
         ws: &mut Workspace,
-        p: &Prepared,
+        p: &Prepared<'_>,
         r: &Range<usize>,
         sink: &mut dyn RowSink,
     ) -> Result<(), Error> {
@@ -219,7 +219,7 @@ impl<'a> SagaxSide<'a> {
     fn run_plan(
         &self,
         ws: &mut Workspace,
-        plan: &PreparedPlan,
+        plan: &PreparedPlan<'_>,
         params: &[ParamValue<'_>],
         feed: &[(CollectionId, &[PageView<'_>])],
         sink: &mut dyn RowSink,
@@ -244,7 +244,7 @@ enum Mode {
 }
 
 impl Mode {
-    fn of(p: &Prepared) -> Self {
+    fn of(p: &Prepared<'_>) -> Self {
         if p.threads > 1 && matches!(p.q, Query::Groupby | Query::Sort | Query::Topk) {
             Mode::Collect
         } else if p.threads == 1 && p.q.ordered() {
@@ -268,7 +268,7 @@ impl Worker {
     fn run(
         &mut self,
         side: &SagaxSide<'_>,
-        p: &Prepared,
+        p: &Prepared<'_>,
         r: &Range<usize>,
         ws: &mut Workspace,
         mode: Mode,
@@ -306,7 +306,7 @@ struct State {
 /// Repeated runs of one prepared plan over the shared pages.
 pub struct Session<'s, 'a> {
     side: &'s SagaxSide<'a>,
-    p: &'s Prepared,
+    p: &'s Prepared<'s>,
     st: State,
     pool: Option<Pool>,
 }

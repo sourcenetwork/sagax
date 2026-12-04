@@ -169,7 +169,7 @@ fn pinc_callback_fires_only_in_run_job_and_supports_remote_and_trusted_import() 
         8,
     );
     assert_eq!(got, expected);
-    assert!(receiver_eng.metrics().cache.hits >= 1);
+    assert!(rws.metrics().hits >= 1);
 }
 
 #[test]

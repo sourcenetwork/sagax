@@ -8,8 +8,8 @@ use sagax::{
     CacheConfig, CollectionId, CollectionSchema, DataType, Digest32, Engine, FieldEncoding,
     FieldId, FieldSchema, HostStepId, IndexId, IndexSchema, LayoutEncoder, LayoutEncoding,
     LayoutField, LayoutId, LayoutRegistry, LayoutSpec, MemoryCatalog, MemoryRowSink, ParamValue,
-    PlanSpec, ReferenceEvaluator, ReferenceHost, ResumeInput, RowEntry, RowPage, ScalarValue,
-    SimdTier, SourceId, StandardDialect, Step, TaggedPartHeader,
+    PlanSpec, QueryRun, ReferenceEvaluator, ReferenceHost, ResumeInput, RowEntry, RowPage,
+    ScalarValue, SimdTier, SourceId, StandardDialect, Step, TaggedPartHeader,
 };
 use sagax_data::{ColumnBatch, ColumnBufferRef};
 
@@ -551,7 +551,17 @@ pub fn drive_engine(
     page_size: usize,
 ) -> Vec<Vec<ScalarValue>> {
     let mut prep = eng.prepare(ws, plan_bytes).unwrap();
-    let mut run = prep.start_in_workspace(ws, params).unwrap();
+    let run = prep.start_in_workspace(ws, params).unwrap();
+    drive_run(run, ws, fx, page_size)
+}
+
+/// Drive a started `QueryRun` to its end with `TestFixture` data and return its rows.
+pub fn drive_run(
+    mut run: QueryRun<'_>,
+    ws: &mut sagax::Workspace,
+    fx: &TestFixture,
+    page_size: usize,
+) -> Vec<Vec<ScalarValue>> {
     let mut sink = MemoryRowSink::default();
     let host = fx.host();
     let mut pending = PendingStep::None;

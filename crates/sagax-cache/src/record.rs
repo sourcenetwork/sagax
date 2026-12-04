@@ -6,11 +6,12 @@
 //! `ArrayQueue`, and a background job unmaps it and returns the disk cap bytes.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use kovan::AtomOption;
 use kovan_queue::array_queue::ArrayQueue;
-use sagax_core::Digest32;
+use sagax_core::{Dialect, Digest32};
+use sagax_data::LayoutRegistry;
 use sagax_jit::{CodeTag, KernelClass};
 use sagax_plan::PlanKey;
 use sagax_vm::BytecodeProgram;
@@ -157,6 +158,21 @@ impl LoadedKernel {
     }
 }
 
+/// The dialect and layout snapshots whose digests a record's key names. A run reads them through
+/// the record, so it clones neither.
+pub struct RecordPins {
+    /// Dialect snapshot the key's dialect digest names.
+    pub dialect: Arc<dyn Dialect>,
+    /// Layout snapshot the key's layout digest names.
+    pub layouts: Arc<LayoutRegistry>,
+}
+
+impl core::fmt::Debug for RecordPins {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RecordPins").finish_non_exhaustive()
+    }
+}
+
 /// Shared record representing one compiled/interpreted query plan in the query cache.
 #[derive(Debug)]
 pub struct PlanRecord {
@@ -180,8 +196,11 @@ pub struct PlanRecord {
     pub rows_processed: AtomicU64,
     /// Estimated cumulative interpreter time in nanoseconds.
     pub interp_cost_ns: AtomicU64,
-    /// Monotonic logical tick updated at query finish for coldest-record eviction.
+    /// The cache epoch a worker read when a query of this record finished, for coldest-record
+    /// eviction.
     pub last_used_tick: AtomicU64,
+    /// Snapshots the key names, set once by whoever makes the record (see [`PlanRecord::pin`]).
+    pins: OnceLock<RecordPins>,
     /// Optional disk location of persisted native code awaiting verification/loading.
     pub disk_loc: AtomOption<DiskCodeLoc>,
     /// Optional live executable native kernel slot.
@@ -210,12 +229,31 @@ impl PlanRecord {
             rows_processed: AtomicU64::new(0),
             interp_cost_ns: AtomicU64::new(0),
             last_used_tick: AtomicU64::new(0),
+            pins: OnceLock::new(),
             disk_loc: AtomOption::none(),
             native_slot: AtomOption::none(),
         }
     }
 
-    /// Record local run statistics once at query completion.
+    /// Pin the snapshots this record's key names. The first call wins: a later one (another worker
+    /// preparing the same plan) is ignored, and both name the same digests.
+    pub fn pin(&self, dialect: &Arc<dyn Dialect>, layouts: &Arc<LayoutRegistry>) {
+        if self.pins.get().is_none() {
+            let _ = self.pins.set(RecordPins {
+                dialect: Arc::clone(dialect),
+                layouts: Arc::clone(layouts),
+            });
+        }
+    }
+
+    /// The pinned snapshots, or `None` for a record recovered from disk that no `prepare` has pinned.
+    #[inline]
+    pub fn pins(&self) -> Option<&RecordPins> {
+        self.pins.get()
+    }
+
+    /// Record local run statistics once at query completion; `tick` is the cache epoch the worker
+    /// read.
     pub fn record_run(&self, rows: u64, est_ns: u64, tick: u64) {
         self.use_count.fetch_add(1, Ordering::Relaxed);
         self.rows_processed.fetch_add(rows, Ordering::Relaxed);

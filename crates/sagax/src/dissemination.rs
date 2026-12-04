@@ -109,17 +109,15 @@ impl Engine {
         let spec = decode_plan(&artifact.plan_bytes)?;
         TypeChecker::check(&spec, &**catalog, &**dialect)?;
 
+        let layouts = self.inner.layouts.load();
         let mut key_buf = Vec::new();
-        {
-            let layouts = self.inner.layouts.load();
-            PlanKey::write_into(
-                &mut key_buf,
-                catalog.version(),
-                layouts.digest(),
-                dialect.digest(),
-                &artifact.plan_bytes,
-            );
-        }
+        PlanKey::write_into(
+            &mut key_buf,
+            catalog.version(),
+            layouts.digest(),
+            dialect.digest(),
+            &artifact.plan_bytes,
+        );
         let key = PlanKey::from_bytes(&key_buf);
         if key.bytecode_version() != Some(BYTECODE_VERSION) {
             return Err(SagaxError::InvalidPlan(
@@ -152,6 +150,7 @@ impl Engine {
             enc_bc.len(),
         ));
 
+        rec.pin(&dialect, &layouts);
         let rec = self.inner.cache.register_or_get(rec);
         if enqueue_compile && let Some(cspec) = infer_engine_compile_spec(&self.inner, &program) {
             let _ = self.inner.cache.request_compile(rec, cspec);

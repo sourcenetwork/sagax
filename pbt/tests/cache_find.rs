@@ -58,7 +58,7 @@ fn prop_cache_find_converges_to_one_record() {
         let _ = engine
             .prepare(&mut ws, &plan_bytes)
             .map_err(|e| e.to_string())?;
-        if engine.metrics().cache.hits == 0 {
+        if ws.metrics().hits == 0 {
             return Err("expected hit after AddRecord job completed".to_owned());
         }
         Ok(())

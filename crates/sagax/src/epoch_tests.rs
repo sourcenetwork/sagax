@@ -1,0 +1,131 @@
+//! Coldest-first trimming under the cache epoch: a worker stores the epoch it reads into its
+//! record at the end of a query, and each job that works advances it.
+
+use std::sync::Arc;
+
+use sagax_cache::CacheConfig;
+use sagax_core::{CollectionId, CollectionSchema, DataType, FieldId, FieldSchema, MemoryCatalog};
+
+use crate::{Engine, MemoryRowSink, PlanNode, ResumeInput, StandardDialect, Step, Workspace};
+
+fn engine(max_memory: u64) -> Engine {
+    let mut cat = MemoryCatalog::new(1);
+    cat.insert_collection(CollectionSchema {
+        id: CollectionId(1),
+        name: "t".to_owned(),
+        fields: (0..3)
+            .map(|i| FieldSchema {
+                id: FieldId(i),
+                name: format!("f{i}"),
+                data_type: DataType::Int64,
+                nullable: false,
+            })
+            .collect(),
+    });
+    Engine::builder()
+        .catalog(Arc::new(cat))
+        .dialect(Arc::new(StandardDialect::new()))
+        .cache(
+            CacheConfig::memory()
+                .max_memory(max_memory)
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .unwrap()
+}
+
+/// The canonical bytes of a scan of field `field`: one distinct plan per field.
+fn plan(ws: &mut Workspace, field: u32) -> Vec<u8> {
+    let node = PlanNode::Scan {
+        collection: CollectionId(1),
+        projection: vec![FieldId(field)],
+        reverse: false,
+        include_meta: false,
+    };
+    ws.plan_builder(&[]).unwrap().finish_node(&node).unwrap();
+    ws.plan_bytes().to_vec()
+}
+
+/// Prepare `bytes` and run it over an empty input to its end.
+fn run_once(engine: &Engine, ws: &mut Workspace, bytes: &[u8]) {
+    let mut prep = engine.prepare(ws, bytes).unwrap();
+    let mut run = prep.start_in_workspace(ws, &[]).unwrap();
+    let mut sink = MemoryRowSink::default();
+    assert!(matches!(
+        run.resume(None, 64, &mut sink).unwrap(),
+        Step::NeedPage(_)
+    ));
+    let done = run
+        .resume(
+            Some(ResumeInput::DecodedRows {
+                rows: Vec::new(),
+                eof: true,
+            }),
+            64,
+            &mut sink,
+        )
+        .unwrap();
+    assert!(matches!(done, Step::Done));
+    run.recycle_into(ws);
+}
+
+#[test]
+fn run_end_stores_the_epoch_it_read_in_its_record() {
+    let engine = engine(1 << 20);
+    let mut ws = engine.workspace();
+    let bytes = plan(&mut ws, 0);
+    let _ = engine.prepare(&mut ws, &bytes).unwrap();
+    while engine.run_job() {}
+    let epoch = engine.inner.cache.epoch();
+    assert!(epoch > 1, "the add job advanced the epoch");
+
+    run_once(&engine, &mut ws, &bytes);
+    let prep = engine.prepare(&mut ws, &bytes).unwrap();
+    assert_eq!(
+        prep.record
+            .last_used_tick
+            .load(core::sync::atomic::Ordering::Relaxed),
+        epoch
+    );
+}
+
+#[test]
+fn trimming_evicts_the_record_used_longest_ago() {
+    // Two records fit and three do not: the third add trims one, the coldest.
+    let probe = engine(1 << 20);
+    let mut pws = probe.workspace();
+    for f in 0..2 {
+        let bytes = plan(&mut pws, f);
+        let _ = probe.prepare(&mut pws, &bytes).unwrap();
+    }
+    let cap = probe.metrics().cache.memory_bytes + 8;
+
+    // Both orders, so a tie broken by the index's iteration order cannot pass by luck.
+    for (old, new) in [(0u32, 1u32), (1, 0)] {
+        let engine = engine(cap);
+        let mut ws = engine.workspace();
+        for field in [old, new] {
+            let bytes = plan(&mut ws, field);
+            let _ = engine.prepare(&mut ws, &bytes).unwrap();
+            while engine.run_job() {}
+            run_once(&engine, &mut ws, &bytes);
+        }
+        let third = plan(&mut ws, 2);
+        let _ = engine.prepare(&mut ws, &third).unwrap();
+        while engine.run_job() {}
+        assert_eq!(engine.metrics().cache.index_len, 2);
+
+        let before = ws.metrics();
+        let new_bytes = plan(&mut ws, new);
+        let _ = engine.prepare(&mut ws, &new_bytes).unwrap();
+        assert_eq!(ws.metrics().hits, before.hits + 1, "the newer record stays");
+        let old_bytes = plan(&mut ws, old);
+        let _ = engine.prepare(&mut ws, &old_bytes).unwrap();
+        assert_eq!(
+            ws.metrics().misses,
+            before.misses + 1,
+            "the older record was trimmed"
+        );
+    }
+}

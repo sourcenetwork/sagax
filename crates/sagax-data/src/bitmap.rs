@@ -79,6 +79,14 @@ impl ValidityBitmap {
         self.recompute_all_valid();
     }
 
+    /// Reset to `len` null rows in one step, keeping word capacity; no rescan.
+    pub fn reset_all_null(&mut self, len: usize) {
+        self.words.clear();
+        self.words.resize(len.div_ceil(64), 0);
+        self.len = len;
+        self.all_valid = len == 0;
+    }
+
     /// Clear to zero rows while retaining buffer capacity.
     pub fn clear(&mut self) {
         self.words.clear();

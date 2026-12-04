@@ -8,7 +8,7 @@ use super::{
 };
 use crate::bitmap::SelectionVector;
 use crate::string_view::StringView;
-use crate::vector::{ColumnData, ColumnVector, DataChunk};
+use crate::vector::{ColumnData, ColumnVector, DataChunk, put_at};
 
 const MAX_JSON_DEPTH: usize = 64;
 const MAX_LIST_ELEMENTS: usize = 65_536;
@@ -170,15 +170,16 @@ pub(super) fn decode_field_payload(
     enc: FieldEncoding,
     payload: &[u8],
     col: &mut ColumnVector,
+    at: Option<usize>,
     arena: &mut crate::ChunkArena,
 ) -> Result<()> {
     match enc {
-        FieldEncoding::LengthPrefixedString => decode_string_slice(payload, col, arena),
+        FieldEncoding::LengthPrefixedString => decode_string_slice(payload, col, at, arena),
         FieldEncoding::LengthPrefixedBytes | FieldEncoding::OpaqueHostStep(_) => {
-            decode_bytes_slice(payload, col, arena)
+            decode_bytes_slice(payload, col, at, arena)
         }
         FieldEncoding::JsonBytes => decode_json_slice(payload, col),
-        _ => decode_field_value_raw(enc, payload, col, arena),
+        _ => decode_field_value_raw(enc, payload, col, at, arena),
     }
 }
 
@@ -186,6 +187,7 @@ pub(super) fn decode_field_value_raw(
     enc: FieldEncoding,
     payload: &[u8],
     col: &mut ColumnVector,
+    at: Option<usize>,
     arena: &mut crate::ChunkArena,
 ) -> Result<()> {
     match (enc, &mut col.data) {
@@ -193,44 +195,67 @@ pub(super) fn decode_field_value_raw(
             if payload.len() != 1 {
                 return Err(SagaxError::Layout("invalid BoolByte len".to_owned()));
             }
-            dst.push(u8::from(payload[0] != 0));
-            col.validity.push(true);
+            put_at(dst, &mut col.validity, at, u8::from(payload[0] != 0))?;
         }
         (FieldEncoding::FixedI64Le, ColumnData::Int64(dst) | ColumnData::Timestamp(dst)) => {
             if payload.len() != 8 {
                 return Err(SagaxError::Layout("invalid FixedI64Le len".to_owned()));
             }
-            dst.push(i64::from_le_bytes(payload.try_into().map_err(|_| {
-                SagaxError::Layout("slice conversion failed".to_owned())
-            })?));
-            col.validity.push(true);
+            put_at(
+                dst,
+                &mut col.validity,
+                at,
+                i64::from_le_bytes(
+                    payload
+                        .try_into()
+                        .map_err(|_| SagaxError::Layout("slice conversion failed".to_owned()))?,
+                ),
+            )?;
         }
         (FieldEncoding::FixedI64Be, ColumnData::Int64(dst) | ColumnData::Timestamp(dst)) => {
             if payload.len() != 8 {
                 return Err(SagaxError::Layout("invalid FixedI64Be len".to_owned()));
             }
-            dst.push(i64::from_be_bytes(payload.try_into().map_err(|_| {
-                SagaxError::Layout("slice conversion failed".to_owned())
-            })?));
-            col.validity.push(true);
+            put_at(
+                dst,
+                &mut col.validity,
+                at,
+                i64::from_be_bytes(
+                    payload
+                        .try_into()
+                        .map_err(|_| SagaxError::Layout("slice conversion failed".to_owned()))?,
+                ),
+            )?;
         }
         (FieldEncoding::FixedF64Le, ColumnData::Float64(dst)) => {
             if payload.len() != 8 {
                 return Err(SagaxError::Layout("invalid FixedF64Le len".to_owned()));
             }
-            dst.push(f64::from_le_bytes(payload.try_into().map_err(|_| {
-                SagaxError::Layout("slice conversion failed".to_owned())
-            })?));
-            col.validity.push(true);
+            put_at(
+                dst,
+                &mut col.validity,
+                at,
+                f64::from_le_bytes(
+                    payload
+                        .try_into()
+                        .map_err(|_| SagaxError::Layout("slice conversion failed".to_owned()))?,
+                ),
+            )?;
         }
         (FieldEncoding::FixedF64Be, ColumnData::Float64(dst)) => {
             if payload.len() != 8 {
                 return Err(SagaxError::Layout("invalid FixedF64Be len".to_owned()));
             }
-            dst.push(f64::from_be_bytes(payload.try_into().map_err(|_| {
-                SagaxError::Layout("slice conversion failed".to_owned())
-            })?));
-            col.validity.push(true);
+            put_at(
+                dst,
+                &mut col.validity,
+                at,
+                f64::from_be_bytes(
+                    payload
+                        .try_into()
+                        .map_err(|_| SagaxError::Layout("slice conversion failed".to_owned()))?,
+                ),
+            )?;
         }
         (FieldEncoding::VarIntUnsigned, ColumnData::Int64(dst) | ColumnData::Timestamp(dst)) => {
             let mut pos = 0usize;
@@ -242,8 +267,7 @@ pub(super) fn decode_field_value_raw(
             }
             let i = i64::try_from(v)
                 .map_err(|_| SagaxError::Layout("unsigned varint exceeds i64::MAX".to_owned()))?;
-            dst.push(i);
-            col.validity.push(true);
+            put_at(dst, &mut col.validity, at, i)?;
         }
         (FieldEncoding::VarIntSigned, ColumnData::Int64(dst) | ColumnData::Timestamp(dst)) => {
             let mut pos = 0usize;
@@ -253,12 +277,11 @@ pub(super) fn decode_field_value_raw(
                     "trailing bytes in VarIntSigned payload".to_owned(),
                 ));
             }
-            dst.push(zigzag_decode(v));
-            col.validity.push(true);
+            put_at(dst, &mut col.validity, at, zigzag_decode(v))?;
         }
-        (FieldEncoding::LengthPrefixedString, _) => decode_string_slice(payload, col, arena)?,
+        (FieldEncoding::LengthPrefixedString, _) => decode_string_slice(payload, col, at, arena)?,
         (FieldEncoding::LengthPrefixedBytes | FieldEncoding::OpaqueHostStep(_), _) => {
-            decode_bytes_slice(payload, col, arena)?;
+            decode_bytes_slice(payload, col, at, arena)?;
         }
         (FieldEncoding::JsonBytes, _) => decode_json_slice(payload, col)?,
         (FieldEncoding::FixedFloat32Vec(dim), ColumnData::FixedVector { dim: vdim, data })
@@ -292,7 +315,7 @@ pub(super) fn decode_field_value_raw(
                     payload,
                     &mut pos,
                 )?;
-                decode_self_describing_scalar(&payload[s..e], child, arena)?;
+                decode_self_describing_scalar(&payload[s..e], child, None, arena)?;
             }
             if pos != payload.len() {
                 return Err(SagaxError::Layout(
@@ -303,10 +326,10 @@ pub(super) fn decode_field_value_raw(
             col.validity.push(true);
         }
         (FieldEncoding::SelfDescribingScalar, _) => {
-            decode_self_describing_scalar(payload, col, arena)?;
+            decode_self_describing_scalar(payload, col, at, arena)?;
         }
         (FieldEncoding::DefraCborScalar, _) => {
-            decode_cbor_scalar_into(payload, col, arena)?;
+            decode_cbor_scalar_into(payload, col, at, arena)?;
         }
         _ => {
             return Err(SagaxError::Layout(format!(
@@ -321,15 +344,16 @@ pub(super) fn decode_field_value_raw(
 fn decode_self_describing_scalar(
     payload: &[u8],
     col: &mut ColumnVector,
+    at: Option<usize>,
     arena: &mut crate::ChunkArena,
 ) -> Result<()> {
     let mut pos = 0usize;
     let tag = read_byte(payload, &mut pos)?;
     match tag {
-        0 => col.push_null(),
+        0 => col.push_null_at(at),
         1 => {
             let b = read_byte(payload, &mut pos)? != 0;
-            col.push_scalar(&ScalarValue::Bool(b), arena)?;
+            col.push_scalar_at(at, &ScalarValue::Bool(b), arena)?;
         }
         2 => {
             let b = read_byte(payload, &mut pos)? as i8;
@@ -344,7 +368,7 @@ fn decode_self_describing_scalar(
                 .ok_or_else(|| SagaxError::Layout("truncated i64".to_owned()))?;
             pos = end;
             let v = i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-            col.push_scalar(&ScalarValue::Int64(v), arena)?;
+            col.push_scalar_at(at, &ScalarValue::Int64(v), arena)?;
         }
         4 => {
             let end = pos
@@ -355,7 +379,7 @@ fn decode_self_describing_scalar(
                 .ok_or_else(|| SagaxError::Layout("truncated f64".to_owned()))?;
             pos = end;
             let v = f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-            col.push_scalar(&ScalarValue::Float64(v), arena)?;
+            col.push_scalar_at(at, &ScalarValue::Float64(v), arena)?;
         }
         5 => {
             let end = pos
@@ -366,7 +390,7 @@ fn decode_self_describing_scalar(
                 .ok_or_else(|| SagaxError::Layout("truncated timestamp".to_owned()))?;
             pos = end;
             let v = i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-            col.push_scalar(&ScalarValue::Timestamp(v), arena)?;
+            col.push_scalar_at(at, &ScalarValue::Timestamp(v), arena)?;
         }
         6 => {
             let end = pos
@@ -377,7 +401,7 @@ fn decode_self_describing_scalar(
                 .ok_or_else(|| SagaxError::Layout("truncated i64be".to_owned()))?;
             pos = end;
             let v = i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-            col.push_scalar(&ScalarValue::Int64(v), arena)?;
+            col.push_scalar_at(at, &ScalarValue::Int64(v), arena)?;
         }
         7 => {
             let len = read_uvarint(payload, &mut pos)? as usize;
@@ -388,7 +412,7 @@ fn decode_self_describing_scalar(
                 .get(pos..end)
                 .ok_or_else(|| SagaxError::Layout("truncated string".to_owned()))?;
             pos = end;
-            decode_string_slice(s_bytes, col, arena)?;
+            decode_string_slice(s_bytes, col, at, arena)?;
         }
         8 => {
             let len = read_uvarint(payload, &mut pos)? as usize;
@@ -399,7 +423,7 @@ fn decode_self_describing_scalar(
                 .get(pos..end)
                 .ok_or_else(|| SagaxError::Layout("truncated bytes".to_owned()))?;
             pos = end;
-            decode_bytes_slice(b_bytes, col, arena)?;
+            decode_bytes_slice(b_bytes, col, at, arena)?;
         }
         other => {
             return Err(SagaxError::Layout(format!(
@@ -418,6 +442,7 @@ fn decode_self_describing_scalar(
 fn decode_string_slice(
     payload: &[u8],
     col: &mut ColumnVector,
+    at: Option<usize>,
     _arena: &mut crate::ChunkArena,
 ) -> Result<()> {
     if core::str::from_utf8(payload).is_err() {
@@ -427,8 +452,9 @@ fn decode_string_slice(
         ColumnData::String(dst) => {
             // SAFETY: payload borrows from the host RowPage which outlives the chunk step;
             // long views are interned into dst.arena on compaction or pipeline handoff.
-            dst.push(unsafe { StringView::from_borrowed(payload) });
-            col.validity.push(true);
+            put_at(dst, &mut col.validity, at, unsafe {
+                StringView::from_borrowed(payload)
+            })?;
             Ok(())
         }
         _ => Err(SagaxError::Layout(
@@ -440,12 +466,14 @@ fn decode_string_slice(
 fn decode_bytes_slice(
     payload: &[u8],
     col: &mut ColumnVector,
+    at: Option<usize>,
     _arena: &mut crate::ChunkArena,
 ) -> Result<()> {
     match &mut col.data {
         ColumnData::Bytes(dst) => {
-            dst.push(unsafe { StringView::from_borrowed(payload) });
-            col.validity.push(true);
+            put_at(dst, &mut col.validity, at, unsafe {
+                StringView::from_borrowed(payload)
+            })?;
             Ok(())
         }
         _ => Err(SagaxError::Layout(

@@ -3,7 +3,7 @@
 use sagax_core::{DataType, Result, SagaxError, ScalarValue};
 
 use super::{DecodeScratch, LayoutSpec};
-use crate::vector::{ColumnData, ColumnVector};
+use crate::vector::{ColumnData, ColumnVector, put_at};
 use crate::{ChunkArena, StringView};
 
 const MAGIC: &[u8; 4] = b"DFV\x01";
@@ -75,10 +75,11 @@ fn read_cbor_uint(head_info: u8, payload: &[u8], pos: &mut usize) -> Result<u64>
 pub(super) fn decode_cbor_scalar_into(
     payload: &[u8],
     col: &mut ColumnVector,
+    at: Option<usize>,
     arena: &mut ChunkArena,
 ) -> Result<()> {
     if payload.is_empty() {
-        col.push_null();
+        col.push_null_at(at);
         return Ok(());
     }
     let initial = payload[0];
@@ -96,12 +97,10 @@ pub(super) fn decode_cbor_scalar_into(
                 ColumnData::Int64(dst) => {
                     let iv = i64::try_from(v)
                         .map_err(|_| SagaxError::Layout("CBOR uint exceeds i64::MAX".to_owned()))?;
-                    dst.push(iv);
-                    col.validity.push(true);
+                    put_at(dst, &mut col.validity, at, iv)?;
                 }
                 ColumnData::Float64(dst) => {
-                    dst.push(v as f64);
-                    col.validity.push(true);
+                    put_at(dst, &mut col.validity, at, v as f64)?;
                 }
                 _ => {
                     return Err(SagaxError::Layout(format!(
@@ -125,12 +124,10 @@ pub(super) fn decode_cbor_scalar_into(
                 })?;
             match &mut col.data {
                 ColumnData::Int64(dst) => {
-                    dst.push(iv);
-                    col.validity.push(true);
+                    put_at(dst, &mut col.validity, at, iv)?;
                 }
                 ColumnData::Float64(dst) => {
-                    dst.push(iv as f64);
-                    col.validity.push(true);
+                    put_at(dst, &mut col.validity, at, iv as f64)?;
                 }
                 _ => {
                     return Err(SagaxError::Layout(format!(
@@ -158,8 +155,12 @@ pub(super) fn decode_cbor_scalar_into(
                     col.data_type
                 )));
             };
-            dst.push(StringView::from_arena(slice, arena));
-            col.validity.push(true);
+            put_at(
+                dst,
+                &mut col.validity,
+                at,
+                StringView::from_arena(slice, arena),
+            )?;
         }
         3 => {
             let len = usize::try_from(read_cbor_uint(info, payload, &mut pos)?)
@@ -181,8 +182,12 @@ pub(super) fn decode_cbor_scalar_into(
             };
             let _ = core::str::from_utf8(slice)
                 .map_err(|_| SagaxError::Layout("invalid UTF-8 in CBOR text".to_owned()))?;
-            dst.push(StringView::from_arena(slice, arena));
-            col.validity.push(true);
+            put_at(
+                dst,
+                &mut col.validity,
+                at,
+                StringView::from_arena(slice, arena),
+            )?;
         }
         7 => match info {
             20 | 21 => {
@@ -195,14 +200,13 @@ pub(super) fn decode_cbor_scalar_into(
                         col.data_type
                     )));
                 };
-                dst.push(u8::from(info == 21));
-                col.validity.push(true);
+                put_at(dst, &mut col.validity, at, u8::from(info == 21))?;
             }
             22 | 23 => {
                 if pos != payload.len() {
                     return Err(SagaxError::Layout("trailing bytes in CBOR null".to_owned()));
                 }
-                col.push_null();
+                col.push_null_at(at);
             }
             26 => {
                 let end = pos + 4;
@@ -218,8 +222,12 @@ pub(super) fn decode_cbor_scalar_into(
                         col.data_type
                     )));
                 };
-                dst.push(f64::from(f32::from_be_bytes([b[0], b[1], b[2], b[3]])));
-                col.validity.push(true);
+                put_at(
+                    dst,
+                    &mut col.validity,
+                    at,
+                    f64::from(f32::from_be_bytes([b[0], b[1], b[2], b[3]])),
+                )?;
             }
             27 => {
                 let end = pos + 8;
@@ -235,10 +243,12 @@ pub(super) fn decode_cbor_scalar_into(
                         col.data_type
                     )));
                 };
-                dst.push(f64::from_be_bytes([
-                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-                ]));
-                col.validity.push(true);
+                put_at(
+                    dst,
+                    &mut col.validity,
+                    at,
+                    f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+                )?;
             }
             _ => {
                 return Err(SagaxError::Layout(
@@ -261,6 +271,7 @@ pub(super) fn decode_defra_dfv1(
     field_names: &[String],
     raw: &[u8],
     dst: &mut [ColumnVector],
+    at: Option<usize>,
     arena: &mut ChunkArena,
     scratch: &mut DecodeScratch,
 ) -> Result<()> {
@@ -358,12 +369,12 @@ pub(super) fn decode_defra_dfv1(
     for (i, slot) in scratch.dfv1_matched.iter().enumerate() {
         let Some((kind, s, e)) = *slot else {
             let _ = spec;
-            dst[i].push_null();
+            dst[i].push_null_at(at);
             continue;
         };
         let payload = &raw[s..e];
         match kind {
-            KIND_LWW => decode_cbor_scalar_into(payload, &mut dst[i], arena)?,
+            KIND_LWW => decode_cbor_scalar_into(payload, &mut dst[i], at, arena)?,
             KIND_INT64 => {
                 let v = if payload.is_empty() {
                     0i64
@@ -379,12 +390,10 @@ pub(super) fn decode_defra_dfv1(
                 };
                 match &mut dst[i].data {
                     ColumnData::Int64(vec) => {
-                        vec.push(v);
-                        dst[i].validity.push(true);
+                        put_at(vec, &mut dst[i].validity, at, v)?;
                     }
                     ColumnData::Float64(vec) => {
-                        vec.push(v as f64);
-                        dst[i].validity.push(true);
+                        put_at(vec, &mut dst[i].validity, at, v as f64)?;
                     }
                     _ => return Err(SagaxError::Layout("DFV01 Int64 type mismatch".to_owned())),
                 }
@@ -404,8 +413,7 @@ pub(super) fn decode_defra_dfv1(
                 let ColumnData::Float64(vec) = &mut dst[i].data else {
                     return Err(SagaxError::Layout("DFV01 Float32 type mismatch".to_owned()));
                 };
-                vec.push(v);
-                dst[i].validity.push(true);
+                put_at(vec, &mut dst[i].validity, at, v)?;
             }
             KIND_FLOAT64 => {
                 let v = if payload.is_empty() {
@@ -423,8 +431,7 @@ pub(super) fn decode_defra_dfv1(
                 let ColumnData::Float64(vec) = &mut dst[i].data else {
                     return Err(SagaxError::Layout("DFV01 Float64 type mismatch".to_owned()));
                 };
-                vec.push(v);
-                dst[i].validity.push(true);
+                put_at(vec, &mut dst[i].validity, at, v)?;
             }
             _ => {
                 return Err(SagaxError::Layout(format!(

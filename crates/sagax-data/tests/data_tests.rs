@@ -469,6 +469,177 @@ fn decode_at_selected_rows_matches_dense_placement_for_every_encoding() {
     }
 }
 
+/// Decode `rows` of `entries` both densely and at their own rows of a `row_count` chunk (into
+/// `placed`, which the caller reuses), and require the placed columns to equal the dense ones.
+#[allow(clippy::too_many_arguments)]
+fn check_placed_against_dense(
+    spec: &LayoutSpec,
+    entries: &[RowEntry<'_>],
+    wanted: &[FieldId],
+    selection: &SelectionVector,
+    rows: &[u16],
+    row_count: usize,
+    placed: &mut DataChunk,
+    scratch: &mut sagax_data::DecodeScratch,
+) {
+    let mut dense = sagax_data::layout::empty_chunk_for_fields(spec, wanted, row_count).unwrap();
+    LayoutDecoder::decode_stage_with_scratch(
+        spec,
+        entries,
+        wanted,
+        DecodeTarget::Dense(selection),
+        &mut dense.columns,
+        &mut dense.arena,
+        Some(&BothFallback),
+        scratch,
+    )
+    .unwrap();
+    LayoutDecoder::decode_stage_with_scratch(
+        spec,
+        entries,
+        wanted,
+        DecodeTarget::AtSelectedRows {
+            selection,
+            row_count,
+        },
+        &mut placed.columns,
+        &mut placed.arena,
+        Some(&BothFallback),
+        scratch,
+    )
+    .unwrap();
+    for ci in 0..wanted.len() {
+        assert_eq!(placed.columns[ci].len(), row_count, "{:?}", spec.encoding);
+        for r in 0..row_count {
+            let want = rows
+                .iter()
+                .position(|&s| s as usize == r)
+                .map_or(ScalarValue::Null, |k| unsafe {
+                    dense.columns[ci].get_scalar(k)
+                });
+            assert_eq!(
+                unsafe { placed.columns[ci].get_scalar(r) },
+                want,
+                "{:?} col {ci} row {r} selection {rows:?}",
+                spec.encoding
+            );
+        }
+    }
+}
+
+/// Edge selections and chunk reuse: flat and indexed selections whose first survivor is not row 0
+/// and whose last is not the last row, NULL values, long strings and a fallback row in the
+/// middle; then a second, smaller chunk decoded into the same columns shows nothing of the first.
+#[test]
+fn decode_at_selected_rows_edges_and_chunk_reuse() {
+    const ROWS: usize = 70;
+    let value_id = LayoutId::CollectionValue(CollectionId(1));
+    let specs = [
+        two_field_spec(
+            value_id,
+            LayoutEncoding::FixedTuple,
+            FieldEncoding::FixedI64Le,
+        ),
+        two_field_spec(
+            value_id,
+            LayoutEncoding::DefraDfv1(vec!["age".to_owned(), "name".to_owned()]),
+            FieldEncoding::DefraCborScalar,
+        ),
+    ];
+    for spec in &specs {
+        let mut blobs: Vec<Vec<u8>> = (0..ROWS as i64)
+            .map(|i| {
+                let int = if i % 4 == 1 {
+                    ScalarValue::Null
+                } else {
+                    ScalarValue::Int64(i * 7)
+                };
+                let text = if i % 6 == 5 {
+                    ScalarValue::Null
+                } else {
+                    ScalarValue::String(format!("row_{i}_a_string_longer_than_twelve"))
+                };
+                let mut raw = Vec::new();
+                LayoutEncoder::encode_row(spec, &[int, text], &mut raw).unwrap();
+                raw
+            })
+            .collect();
+        blobs[33] = vec![0xff, 0xfe, 0xfd];
+        let entries: Vec<RowEntry<'_>> = blobs
+            .iter()
+            .enumerate()
+            .map(|(i, raw)| RowEntry {
+                key: &[],
+                value: raw,
+                doc_id: None,
+                deleted: false,
+                version: i as u64 + 1,
+            })
+            .collect();
+        let wanted = [FieldId(1), FieldId(2)];
+        let mut scratch = sagax_data::DecodeScratch::default();
+        let select = |rows: &[u16], flat: Option<usize>| {
+            let mut selection = SelectionVector::default();
+            match flat {
+                Some(n) => selection.reset_flat(n),
+                None => {
+                    selection.reset_flat(ROWS);
+                    selection.set_indices(rows);
+                }
+            }
+            selection
+        };
+
+        let mut placed = sagax_data::layout::empty_chunk_for_fields(spec, &wanted, ROWS).unwrap();
+        let all: Vec<u16> = (0..ROWS as u16).collect();
+        let cases: [(Vec<u16>, Option<usize>); 5] = [
+            (Vec::new(), None),
+            (all, Some(ROWS)),
+            (vec![3, 4, 33, 64, 65, 66], None),
+            (vec![63, 64], None),
+            (vec![9], None),
+        ];
+        for (rows, flat) in &cases {
+            let selection = select(rows, *flat);
+            let rows: Vec<u16> = (0..selection.len()).map(|k| selection.get(k)).collect();
+            check_placed_against_dense(
+                spec,
+                &entries,
+                &wanted,
+                &selection,
+                &rows,
+                ROWS,
+                &mut placed,
+                &mut scratch,
+            );
+        }
+
+        // First chunk, then a narrower one into the same columns.
+        let first = select(&[2, 20, 33, 68], None);
+        check_placed_against_dense(
+            spec,
+            &entries,
+            &wanted,
+            &first,
+            &[2, 20, 33, 68],
+            ROWS,
+            &mut placed,
+            &mut scratch,
+        );
+        let second = select(&[7, 12], None);
+        check_placed_against_dense(
+            spec,
+            &entries,
+            &wanted,
+            &second,
+            &[7, 12],
+            20,
+            &mut placed,
+            &mut scratch,
+        );
+    }
+}
+
 struct LegacyFallback;
 impl FallbackDecoder for LegacyFallback {
     fn decode_fallback(

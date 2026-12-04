@@ -420,31 +420,54 @@ impl LayoutDecoder {
         match target {
             DecodeTarget::All => {
                 for entry in entries {
-                    Self::decode_single_entry(spec, entry, wanted, dst, arena, fallback, scratch)?;
+                    Self::decode_single_entry(
+                        spec, entry, wanted, None, dst, arena, fallback, scratch,
+                    )?;
                 }
             }
             DecodeTarget::Dense(sel) => {
                 for pos in 0..sel.len() {
                     let entry = Self::selected_entry(entries, sel.get(pos) as usize)?;
-                    Self::decode_single_entry(spec, entry, wanted, dst, arena, fallback, scratch)?;
+                    Self::decode_single_entry(
+                        spec, entry, wanted, None, dst, arena, fallback, scratch,
+                    )?;
                 }
             }
             DecodeTarget::AtSelectedRows {
                 selection,
                 row_count,
             } => {
+                // Flat columns are sized once and written at each row's own index; the rest
+                // append, padded with nulls up to the row.
+                for col in dst.iter_mut().filter(|c| c.is_flat()) {
+                    col.reset_all_null(row_count);
+                }
+                let mut next = 0usize;
                 for pos in 0..selection.len() {
                     let row_idx = selection.get(pos) as usize;
-                    if row_idx < dst.first().map_or(0, ColumnVector::len) || row_idx >= row_count {
+                    if row_idx < next || row_idx >= row_count {
                         return Err(SagaxError::Layout(format!(
                             "selection row {row_idx} is not ascending within {row_count} rows"
                         )));
                     }
                     let entry = Self::selected_entry(entries, row_idx)?;
-                    Self::pad_nulls(dst, row_idx);
-                    Self::decode_single_entry(spec, entry, wanted, dst, arena, fallback, scratch)?;
+                    Self::pad_owned(dst, row_idx);
+                    Self::decode_single_entry(
+                        spec,
+                        entry,
+                        wanted,
+                        Some(row_idx),
+                        dst,
+                        arena,
+                        fallback,
+                        scratch,
+                    )?;
+                    next = row_idx + 1;
                 }
-                Self::pad_nulls(dst, row_count);
+                Self::pad_owned(dst, row_count);
+                for col in dst.iter_mut().filter(|c| c.is_flat()) {
+                    col.validity.recompute_all_valid();
+                }
             }
         }
         Ok(())
@@ -462,17 +485,21 @@ impl LayoutDecoder {
         })
     }
 
-    /// Append nulls until every column holds `len` rows.
-    fn pad_nulls(dst: &mut [ColumnVector], len: usize) {
-        for col in dst {
-            col.pad_nulls_to(len);
+    /// Append nulls until every non-flat column holds `len` rows.
+    fn pad_owned(dst: &mut [ColumnVector], len: usize) {
+        for col in dst.iter_mut().filter(|c| !c.is_flat()) {
+            while col.len() < len {
+                col.push_null();
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decode_single_entry(
         spec: &LayoutSpec,
         entry: &RowEntry<'_>,
         wanted: &[FieldId],
+        at: Option<usize>,
         dst: &mut [ColumnVector],
         arena: &mut crate::ChunkArena,
         fallback: Option<&dyn FallbackDecoder>,
@@ -482,7 +509,7 @@ impl LayoutDecoder {
             LayoutId::CollectionValue(_) => entry.value,
             LayoutId::IndexKey(_) => entry.key,
         };
-        match Self::try_decode_row_slices(spec, raw, dst, arena, scratch) {
+        match Self::try_decode_row_slices(spec, raw, at, dst, arena, scratch) {
             Ok(()) => Ok(()),
             Err(layout_err) => {
                 let Some(fb) = fallback else {
@@ -495,7 +522,7 @@ impl LayoutDecoder {
                     ));
                 }
                 for (col, val) in dst.iter_mut().zip(vals.iter()) {
-                    col.push_scalar(val, arena)?;
+                    col.push_scalar_at(at, val, arena)?;
                 }
                 Ok(())
             }
@@ -506,24 +533,30 @@ impl LayoutDecoder {
     fn try_decode_row_slices(
         spec: &LayoutSpec,
         raw: &[u8],
+        at: Option<usize>,
         dst: &mut [ColumnVector],
         arena: &mut crate::ChunkArena,
         scratch: &mut DecodeScratch,
     ) -> Result<()> {
-        let start_len = dst.first().map_or(0, ColumnVector::len);
+        let start_len = at.unwrap_or_else(|| dst.first().map_or(0, ColumnVector::len));
         let res = match &spec.encoding {
             LayoutEncoding::TaggedPartList(hdr) => {
-                Self::decode_tagged_parts(spec, hdr, raw, dst, arena, scratch)
+                Self::decode_tagged_parts(spec, hdr, raw, at, dst, arena, scratch)
             }
-            LayoutEncoding::FixedTuple => Self::decode_fixed_tuple(spec, raw, dst, arena, scratch),
-            LayoutEncoding::KeyTuple => Self::decode_key_tuple(spec, raw, dst, arena, scratch),
+            LayoutEncoding::FixedTuple => {
+                Self::decode_fixed_tuple(spec, raw, at, dst, arena, scratch)
+            }
+            LayoutEncoding::KeyTuple => Self::decode_key_tuple(spec, raw, at, dst, arena, scratch),
             LayoutEncoding::DefraDfv1(names) => {
-                decode_defra_dfv1(spec, names, raw, dst, arena, scratch)
+                decode_defra_dfv1(spec, names, raw, dst, at, arena, scratch)
             }
         };
         if res.is_err() {
             for col in dst.iter_mut() {
-                truncate_vector(col, start_len);
+                match at {
+                    Some(row) if col.is_flat() => col.clear_at(row),
+                    _ => truncate_vector(col, start_len),
+                }
             }
         }
         res
@@ -533,6 +566,7 @@ impl LayoutDecoder {
         spec: &LayoutSpec,
         hdr: &TaggedPartHeader,
         raw: &[u8],
+        at: Option<usize>,
         dst: &mut [ColumnVector],
         arena: &mut crate::ChunkArena,
         scratch: &mut DecodeScratch,
@@ -600,9 +634,9 @@ impl LayoutDecoder {
 
         for (i, slot) in scratch.wanted_matched.iter().enumerate() {
             match *slot {
-                None => dst[i].push_null(),
+                None => dst[i].push_null_at(at),
                 Some((enc, start, end)) => {
-                    decode_field_payload(enc, &raw[start..end], &mut dst[i], arena)?;
+                    decode_field_payload(enc, &raw[start..end], &mut dst[i], at, arena)?;
                 }
             }
         }
@@ -612,6 +646,7 @@ impl LayoutDecoder {
     fn decode_fixed_tuple(
         spec: &LayoutSpec,
         raw: &[u8],
+        at: Option<usize>,
         dst: &mut [ColumnVector],
         arena: &mut crate::ChunkArena,
         scratch: &mut DecodeScratch,
@@ -647,9 +682,9 @@ impl LayoutDecoder {
         }
         for (i, &field_idx) in scratch.wanted_indices.iter().enumerate() {
             match scratch.slices[field_idx] {
-                None => dst[i].push_null(),
+                None => dst[i].push_null_at(at),
                 Some((enc, s, e)) => {
-                    decode_field_value_raw(enc, &raw[s..e], &mut dst[i], arena)?;
+                    decode_field_value_raw(enc, &raw[s..e], &mut dst[i], at, arena)?;
                 }
             }
         }
@@ -659,6 +694,7 @@ impl LayoutDecoder {
     fn decode_key_tuple(
         spec: &LayoutSpec,
         raw: &[u8],
+        at: Option<usize>,
         dst: &mut [ColumnVector],
         arena: &mut crate::ChunkArena,
         scratch: &mut DecodeScratch,
@@ -683,7 +719,7 @@ impl LayoutDecoder {
         for (i, &field_idx) in scratch.wanted_indices.iter().enumerate() {
             let (enc, s, e) = scratch.slices[field_idx]
                 .ok_or_else(|| SagaxError::Layout("wanted key field missing".to_owned()))?;
-            decode_field_value_raw(enc, &raw[s..e], &mut dst[i], arena)?;
+            decode_field_value_raw(enc, &raw[s..e], &mut dst[i], at, arena)?;
         }
         Ok(())
     }

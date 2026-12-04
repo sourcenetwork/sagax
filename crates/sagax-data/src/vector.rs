@@ -49,6 +49,31 @@ pub enum ColumnData {
     },
 }
 
+/// Store a valid row: appended when `at` is `None`, else written at row `at` of a column already
+/// sized to its chunk width.
+#[inline]
+pub(crate) fn put_at<T>(
+    vals: &mut Vec<T>,
+    validity: &mut ValidityBitmap,
+    at: Option<usize>,
+    x: T,
+) -> Result<()> {
+    match at {
+        None => {
+            vals.push(x);
+            validity.push(true);
+        }
+        Some(i) => {
+            let slot = vals
+                .get_mut(i)
+                .ok_or_else(|| SagaxError::Layout("decode row is outside its chunk".to_owned()))?;
+            *slot = x;
+            validity.set(i, true);
+        }
+    }
+    Ok(())
+}
+
 /// Typed column vector paired with a [`ValidityBitmap`].
 #[derive(Clone, Debug)]
 pub struct ColumnVector {
@@ -230,25 +255,85 @@ impl ColumnVector {
         }
     }
 
-    /// Append null slots until the vector holds `len` rows. Flat types fill in one bulk resize.
-    pub fn pad_nulls_to(&mut self, len: usize) {
-        let cur = self.len();
-        if cur >= len {
-            return;
-        }
+    /// Whether every row is one fixed-width slot, so a row can be written at its own index.
+    pub(crate) fn is_flat(&self) -> bool {
+        matches!(
+            self.data,
+            ColumnData::Null
+                | ColumnData::Bool(_)
+                | ColumnData::Int64(_)
+                | ColumnData::Float64(_)
+                | ColumnData::Timestamp(_)
+                | ColumnData::String(_)
+                | ColumnData::Bytes(_)
+        )
+    }
+
+    /// Size a flat, empty column to `len` null rows in one step, keeping buffer capacity.
+    pub(crate) fn reset_all_null(&mut self, len: usize) {
         match &mut self.data {
             ColumnData::Bool(v) => v.resize(len, 0),
             ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.resize(len, 0),
             ColumnData::Float64(v) => v.resize(len, 0.0),
             ColumnData::String(v) | ColumnData::Bytes(v) => v.resize(len, StringView::EMPTY),
-            _ => {
-                for _ in cur..len {
-                    self.push_null();
-                }
-                return;
-            }
+            _ => {}
         }
-        self.validity.resize(len, false);
+        self.validity.reset_all_null(len);
+    }
+
+    /// Return row `idx` of a flat column to the null placeholder.
+    pub(crate) fn clear_at(&mut self, idx: usize) {
+        self.validity.set(idx, false);
+        match &mut self.data {
+            ColumnData::Bool(v) => v.get_mut(idx).map(|x| *x = 0),
+            ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.get_mut(idx).map(|x| *x = 0),
+            ColumnData::Float64(v) => v.get_mut(idx).map(|x| *x = 0.0),
+            ColumnData::String(v) | ColumnData::Bytes(v) => {
+                v.get_mut(idx).map(|x| *x = StringView::EMPTY)
+            }
+            _ => None,
+        };
+    }
+
+    /// Null row for a decode: a no-op when `at` names a flat row already null, else an append.
+    pub(crate) fn push_null_at(&mut self, at: Option<usize>) {
+        if at.is_none() || !self.is_flat() {
+            self.push_null();
+        }
+    }
+
+    /// [`Self::push_scalar`], or an in-place write at row `at` when the column is flat.
+    pub(crate) fn push_scalar_at(
+        &mut self,
+        at: Option<usize>,
+        val: &ScalarValue,
+        arena: &mut ChunkArena,
+    ) -> Result<()> {
+        if at.is_none() || !self.is_flat() {
+            return self.push_scalar(val, arena);
+        }
+        if val.is_null() {
+            return Ok(());
+        }
+        let validity = &mut self.validity;
+        match (&mut self.data, val) {
+            (ColumnData::Null, _) => Ok(()),
+            (ColumnData::Bool(v), ScalarValue::Bool(b)) => put_at(v, validity, at, u8::from(*b)),
+            (ColumnData::Int64(v), ScalarValue::Int64(i)) => put_at(v, validity, at, *i),
+            (ColumnData::Float64(v), ScalarValue::Float64(f)) => put_at(v, validity, at, *f),
+            (ColumnData::Float64(v), ScalarValue::Int64(i)) => put_at(v, validity, at, *i as f64),
+            (ColumnData::Timestamp(v), ScalarValue::Timestamp(t)) => put_at(v, validity, at, *t),
+            (ColumnData::String(v), ScalarValue::String(s)) => {
+                put_at(v, validity, at, StringView::from_arena(s.as_bytes(), arena))
+            }
+            (ColumnData::Bytes(v), ScalarValue::Bytes(b)) => {
+                put_at(v, validity, at, StringView::from_arena(b, arena))
+            }
+            _ => Err(SagaxError::Execution(format!(
+                "type mismatch pushing {:?} into {:?}",
+                val, self.data_type
+            ))),
+        }
     }
 
     /// Read row `idx` out as an owned [`ScalarValue`].

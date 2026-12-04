@@ -6,3 +6,4 @@ import SagaxProofs.Dfv1Codec
 import SagaxProofs.TopKFastGroup
 import SagaxProofs.PincDissemination
 import SagaxProofs.SingleCompileAndCrash
+import SagaxProofs.Dfv1Record

@@ -21,7 +21,21 @@ pub(super) fn read_byte(raw: &[u8], pos: &mut usize) -> Result<u8> {
     Ok(b)
 }
 
+/// Read one LEB128 varint. The one-byte case is inlined into the per-part decode loops so a
+/// row's tags and lengths cost no call; longer varints take the out-of-line loop.
+#[inline]
 pub(super) fn read_uvarint(raw: &[u8], pos: &mut usize) -> Result<u64> {
+    if let Some(&b) = raw.get(*pos)
+        && b < 0x80
+    {
+        *pos += 1;
+        return Ok(u64::from(b));
+    }
+    read_uvarint_multi(raw, pos)
+}
+
+#[inline(never)]
+fn read_uvarint_multi(raw: &[u8], pos: &mut usize) -> Result<u64> {
     let mut out = 0u64;
     let mut shift = 0u32;
     for _ in 0..10 {
@@ -803,4 +817,43 @@ pub fn empty_chunk_for_fields(
         row_count: 0,
         arena: crate::ChunkArena::default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_uvarint, write_uvarint};
+
+    #[test]
+    fn uvarint_round_trips_one_and_multi_byte_values() {
+        for v in [
+            0u64,
+            1,
+            127,
+            128,
+            300,
+            16_383,
+            16_384,
+            u64::from(u32::MAX),
+            u64::MAX,
+        ] {
+            let mut buf = vec![0xAA];
+            write_uvarint(&mut buf, v);
+            buf.push(0x55);
+            let mut pos = 1;
+            assert_eq!(read_uvarint(&buf, &mut pos).ok(), Some(v), "value {v}");
+            assert_eq!(buf[pos], 0x55, "value {v} left pos at the next byte");
+        }
+    }
+
+    #[test]
+    fn uvarint_rejects_eof_truncation_and_overlong_input() {
+        let mut pos = 0;
+        assert!(read_uvarint(&[], &mut pos).is_err());
+        let mut pos = 1;
+        assert!(read_uvarint(&[0x01], &mut pos).is_err());
+        let mut pos = 0;
+        assert!(read_uvarint(&[0x80, 0x80], &mut pos).is_err());
+        let mut pos = 0;
+        assert!(read_uvarint(&[0xFF; 11], &mut pos).is_err());
+    }
 }

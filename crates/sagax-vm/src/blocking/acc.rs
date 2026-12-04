@@ -99,15 +99,16 @@ impl Accumulator {
             Self::Min(best) => {
                 if best
                     .as_ref()
-                    .is_none_or(|b| dialect.compare(val.as_param(), b.as_param()) == Ordering::Less)
+                    .is_none_or(|b| dialect.compare_scalar(val, b) == Ordering::Less)
                 {
                     *best = Some(val.clone());
                 }
             }
             Self::Max(best) => {
-                if best.as_ref().is_none_or(|b| {
-                    dialect.compare(val.as_param(), b.as_param()) == Ordering::Greater
-                }) {
+                if best
+                    .as_ref()
+                    .is_none_or(|b| dialect.compare_scalar(val, b) == Ordering::Greater)
+                {
                     *best = Some(val.clone());
                 }
             }
@@ -162,16 +163,17 @@ impl Accumulator {
                 *count += bc;
             }
             (Self::Min(best), Self::Min(Some(cand))) => {
-                if best.as_ref().is_none_or(|b| {
-                    dialect.compare(cand.as_param(), b.as_param()) == Ordering::Less
-                }) {
+                if best
+                    .as_ref()
+                    .is_none_or(|b| dialect.compare_scalar(&cand, b) == Ordering::Less)
+                {
                     *best = Some(cand);
                 }
             }
             (Self::Max(best), Self::Max(Some(cand)))
-                if best.as_ref().is_none_or(|b| {
-                    dialect.compare(cand.as_param(), b.as_param()) == Ordering::Greater
-                }) =>
+                if best
+                    .as_ref()
+                    .is_none_or(|b| dialect.compare_scalar(&cand, b) == Ordering::Greater) =>
             {
                 *best = Some(cand);
             }

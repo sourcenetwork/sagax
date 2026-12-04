@@ -10,7 +10,7 @@
 use core::cmp::Ordering;
 
 use super::dialect::Dialect;
-use crate::types::{JsonValue, NullOrder, ParamValue, SortDir};
+use crate::types::{JsonValue, NullOrder, ParamValue, ScalarValue, SortDir};
 
 /// Writer into a fixed slice that bounds the encoded bytes of one key column.
 ///
@@ -119,6 +119,7 @@ impl<'a> KeyWriter<'a> {
 /// Per-column order of a sort: NULL placement by `nulls` (independent of `dir`), then the
 /// dialect's `compare`, reversed for `Desc`. The reference evaluator and the engine's tie
 /// settling both call this, so the two share one order.
+#[inline]
 pub fn sort_cmp_column(
     d: &dyn Dialect,
     dir: SortDir,
@@ -126,7 +127,34 @@ pub fn sort_cmp_column(
     a: ParamValue<'_>,
     b: ParamValue<'_>,
 ) -> Ordering {
-    match (a.is_null(), b.is_null()) {
+    column_order(a.is_null(), b.is_null(), dir, nulls, || d.compare(a, b))
+}
+
+/// [`sort_cmp_column`] over borrowed [`ScalarValue`]s, through [`Dialect::compare_scalar`].
+/// Callers that hold scalars use it so the pair is never converted to [`ParamValue`]s.
+#[inline]
+pub fn sort_cmp_column_scalar(
+    d: &dyn Dialect,
+    dir: SortDir,
+    nulls: NullOrder,
+    a: &ScalarValue,
+    b: &ScalarValue,
+) -> Ordering {
+    column_order(a.is_null(), b.is_null(), dir, nulls, || {
+        d.compare_scalar(a, b)
+    })
+}
+
+/// The one NULL placement and direction rule behind both per-column compares.
+#[inline(always)]
+fn column_order(
+    a_null: bool,
+    b_null: bool,
+    dir: SortDir,
+    nulls: NullOrder,
+    cmp: impl FnOnce() -> Ordering,
+) -> Ordering {
+    match (a_null, b_null) {
         (true, true) => Ordering::Equal,
         (true, false) => match nulls {
             NullOrder::NullsFirst => Ordering::Less,
@@ -137,7 +165,7 @@ pub fn sort_cmp_column(
             NullOrder::NullsLast => Ordering::Less,
         },
         (false, false) => {
-            let c = d.compare(a, b);
+            let c = cmp();
             match dir {
                 SortDir::Asc => c,
                 SortDir::Desc => c.reverse(),
@@ -562,6 +590,29 @@ mod tests {
             S::FixedVector([vec![0.5; 29], vec![0.75]].concat()),
         ]);
         v
+    }
+
+    #[test]
+    fn scalar_column_order_equals_the_param_column_order() {
+        let d = StandardDialect::new();
+        let vals = samples();
+        for dir in [SortDir::Asc, SortDir::Desc] {
+            for nulls in [NullOrder::NullsFirst, NullOrder::NullsLast] {
+                for a in &vals {
+                    for b in &vals {
+                        assert_eq!(
+                            sort_cmp_column_scalar(&d, dir, nulls, a, b),
+                            sort_cmp_column(&d, dir, nulls, a.as_param(), b.as_param()),
+                            "{a:?} {b:?} {dir:?} {nulls:?}"
+                        );
+                        assert_eq!(
+                            d.compare_scalar(a, b),
+                            d.compare(a.as_param(), b.as_param())
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@ use core::cmp::Ordering;
 
 use sagax_core::{
     AggregateKind, Dialect, JsonValue, NullOrder, Result, SagaxError, ScalarValue, SortDir,
-    sort_cmp_column,
+    sort_cmp_column_scalar,
 };
 
 use super::ReferenceEvaluator;
@@ -270,8 +270,7 @@ impl<'a> ReferenceEvaluator<'a> {
                         .get(i)
                         .copied()
                         .unwrap_or((SortDir::Asc, NullOrder::NullsFirst));
-                    let ord =
-                        sort_cmp_column(self.dialect, dir, nulls, lv.as_param(), rv.as_param());
+                    let ord = sort_cmp_column_scalar(self.dialect, dir, nulls, &lv, &rv);
                     if ord != Ordering::Equal {
                         let res = match op {
                             BinaryOp::Eq => false,
@@ -399,16 +398,16 @@ pub fn eval_binary_non_null(
             dialect.equals(lv, rv, false) == Some(false),
         )),
         BinaryOp::Lt => Ok(ScalarValue::Bool(
-            dialect.compare(lv.as_param(), rv.as_param()) == Ordering::Less,
+            dialect.compare_scalar(lv, rv) == Ordering::Less,
         )),
         BinaryOp::Le => Ok(ScalarValue::Bool(
-            dialect.compare(lv.as_param(), rv.as_param()) != Ordering::Greater,
+            dialect.compare_scalar(lv, rv) != Ordering::Greater,
         )),
         BinaryOp::Gt => Ok(ScalarValue::Bool(
-            dialect.compare(lv.as_param(), rv.as_param()) == Ordering::Greater,
+            dialect.compare_scalar(lv, rv) == Ordering::Greater,
         )),
         BinaryOp::Ge => Ok(ScalarValue::Bool(
-            dialect.compare(lv.as_param(), rv.as_param()) != Ordering::Less,
+            dialect.compare_scalar(lv, rv) != Ordering::Less,
         )),
         BinaryOp::Add => match (lv, rv) {
             (ScalarValue::Int64(a), ScalarValue::Int64(b)) => a
@@ -636,7 +635,7 @@ pub fn eval_agg_values(
             for v in vals {
                 if best
                     .as_ref()
-                    .is_none_or(|b| dialect.compare(v.as_param(), b.as_param()) == Ordering::Less)
+                    .is_none_or(|b| dialect.compare_scalar(&v, b) == Ordering::Less)
                 {
                     best = Some(v);
                 }
@@ -646,9 +645,10 @@ pub fn eval_agg_values(
         AggregateKind::Max => {
             let mut best: Option<ScalarValue> = None;
             for v in vals {
-                if best.as_ref().is_none_or(|b| {
-                    dialect.compare(v.as_param(), b.as_param()) == Ordering::Greater
-                }) {
+                if best
+                    .as_ref()
+                    .is_none_or(|b| dialect.compare_scalar(&v, b) == Ordering::Greater)
+                {
                     best = Some(v);
                 }
             }

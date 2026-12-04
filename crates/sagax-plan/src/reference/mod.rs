@@ -14,7 +14,7 @@ use core::cmp::Ordering;
 use rapidhash::RapidHashMap;
 use sagax_core::{
     CollectionId, Dialect, FieldId, HostStepId, IndexId, ParamValue, Result, SagaxError,
-    ScalarValue, SourceId, sort_cmp_column,
+    ScalarValue, SourceId, sort_cmp_column_scalar,
 };
 
 use crate::ir::{Expr, JoinKind, PlanNode, PlanSpec, SetOpKind, SinkMode, SortKeySpec, UnnestMode};
@@ -703,13 +703,7 @@ impl<'a> ReferenceEvaluator<'a> {
             for (i, spec) in keys.iter().enumerate() {
                 let a = &ka[i];
                 let b = &kb[i];
-                let ord = sort_cmp_column(
-                    self.dialect,
-                    spec.dir,
-                    spec.nulls,
-                    a.as_param(),
-                    b.as_param(),
-                );
+                let ord = sort_cmp_column_scalar(self.dialect, spec.dir, spec.nulls, a, b);
                 if ord != Ordering::Equal {
                     return ord;
                 }

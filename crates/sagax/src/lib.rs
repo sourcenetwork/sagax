@@ -35,7 +35,7 @@ pub use sagax_core::{
     Ledger, MemoryCatalog, MemoryGrant, MemorySpillStore, NoopNotifier, NullOrder, OpCounters,
     ParamValue, Result, RunStats, SGAX_FORMAT_VERSION, SagaxError, ScalarValue, ScanBound,
     ScanRange, SimdTier, SortDir, SourceId, SpillHandle, SpillStore, StandardDialect,
-    UnlimitedLedger, default_encode_sort_key, sort_cmp_column, std_func,
+    UnlimitedLedger, default_encode_sort_key, sort_cmp_column, sort_cmp_column_scalar, std_func,
 };
 pub use sagax_data::{
     ChunkArena, ColumnBatch, ColumnBufferRef, ColumnData, ColumnVector, DEFAULT_CHUNK_CAP,

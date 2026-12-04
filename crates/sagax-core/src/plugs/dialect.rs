@@ -9,7 +9,8 @@ use rapidhash::RapidHashMap;
 use super::sort_key::{KeyWriter, default_encode_sort_key};
 use crate::error::{Result, SagaxError};
 use crate::types::{
-    CostClass, DataType, Digest32, FuncId, NullOrder, ParamValue, ScalarValue, SortDir, cmp_i64_f64,
+    CostClass, DataType, Digest32, FuncId, NullOrder, ParamValue, ScalarValue, SortDir,
+    canon_f64_cmp, cmp_i64_f64,
 };
 
 /// Metadata describing a host dialect scalar/vector function.
@@ -94,6 +95,14 @@ pub trait Dialect: Send + Sync {
     /// placement, and the encoder stops as soon as the writer is full.
     fn compare(&self, a: ParamValue<'_>, b: ParamValue<'_>) -> Ordering {
         a.total_cmp(&b)
+    }
+
+    /// [`Dialect::compare`] over borrowed [`ScalarValue`]s.
+    ///
+    /// Must agree with `compare` on every pair; the default converts both sides. An
+    /// implementation overrides it to compare same-variant values without the conversion.
+    fn compare_scalar(&self, a: &ScalarValue, b: &ScalarValue) -> Ordering {
+        self.compare(a.as_param(), b.as_param())
     }
 
     /// Compare two values for equality according to strict or coercing dialect rules.
@@ -305,6 +314,19 @@ impl Dialect for StandardDialect {
 
     fn function_meta(&self, id: FuncId) -> Option<&FuncMeta> {
         self.funcs.get(&id)
+    }
+
+    fn compare_scalar(&self, a: &ScalarValue, b: &ScalarValue) -> Ordering {
+        match (a, b) {
+            (ScalarValue::Int64(x), ScalarValue::Int64(y)) => x.cmp(y),
+            (ScalarValue::Float64(x), ScalarValue::Float64(y)) => canon_f64_cmp(*x, *y),
+            (ScalarValue::Timestamp(x), ScalarValue::Timestamp(y)) => x.cmp(y),
+            (ScalarValue::String(x), ScalarValue::String(y)) => x.cmp(y),
+            (ScalarValue::Bytes(x), ScalarValue::Bytes(y)) => x.cmp(y),
+            (ScalarValue::Bool(x), ScalarValue::Bool(y)) => x.cmp(y),
+            (ScalarValue::Null, ScalarValue::Null) => Ordering::Equal,
+            _ => a.total_cmp(b),
+        }
     }
 
     fn eval_scalar(&self, id: FuncId, args: &[ScalarValue]) -> Result<ScalarValue> {

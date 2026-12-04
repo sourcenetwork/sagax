@@ -15,7 +15,7 @@ pub use plugs::{
     IndexSchema, JobNotifier, KeyBounds, KeyWriter, Ledger, MemoryCatalog, MemoryGrant,
     MemorySpillStore, NoopNotifier, OpCounters, RunStats, ScanBound, ScanRange, SpillHandle,
     SpillStore, StandardDialect, UnlimitedLedger, VectorAdapter, default_encode_sort_key,
-    sort_cmp_column, std_func,
+    sort_cmp_column, sort_cmp_column_scalar, std_func,
 };
 pub use types::{
     AggregateKind, CollectionId, CostClass, DataType, Digest32, FieldId, FuncId, HostStepId,

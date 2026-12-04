@@ -1,7 +1,7 @@
 //! Extended expression instruction handlers (`Case`, `LogicLazy`, `CallDialect`, `Json*`, `ListPred`, `ListAgg`, `Distance`, `TupleCmp`, `TimeBucket`).
 
 use sagax_core::{
-    DataType, Dialect, FuncId, ParamValue, Result, SagaxError, ScalarValue, sort_cmp_column,
+    DataType, Dialect, FuncId, ParamValue, Result, SagaxError, ScalarValue, sort_cmp_column_scalar,
 };
 use sagax_data::vector::ColumnData;
 use sagax_data::{ChunkArena, ColumnVector, DataChunk};
@@ -487,7 +487,7 @@ pub(super) fn eval_extended_inst(
                         .get(i)
                         .copied()
                         .unwrap_or((sagax_core::SortDir::Asc, sagax_core::NullOrder::NullsFirst));
-                    let ord = sort_cmp_column(dialect, dir, nulls, lv.as_param(), rv.as_param());
+                    let ord = sort_cmp_column_scalar(dialect, dir, nulls, &lv, &rv);
                     if ord != core::cmp::Ordering::Equal {
                         let hit = match op {
                             BinaryOp::Eq | BinaryOp::StrictEq => false,

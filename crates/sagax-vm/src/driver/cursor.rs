@@ -210,6 +210,7 @@ impl DriverCore<'_> {
             | PipeStageWait::WaitingHostStep { .. } => return Ok(false),
             PipeStageWait::WaitingPage => {
                 if input.is_some() {
+                    self.scratch.release_lent();
                     self.scratch.cursor = None;
                 }
                 return Ok(input.as_ref().is_some_and(|i| InputId::of(i).is_some()));

@@ -138,8 +138,17 @@ impl DriverScratch<'static> {
 }
 
 impl<'p> DriverScratch<'p> {
+    /// Drop every lent column and view the pooled chunks hold (invariant L2): the input they
+    /// were bound from is about to be released or replaced by the host.
+    pub(super) fn release_lent(&mut self) {
+        self.pools.release_lent();
+        self.batch_pred_chunk.reset();
+        self.batch_out_chunk.reset();
+    }
+
     /// Reset every field typed by `'p`, dropping what a run left in them.
     pub(super) fn clear_run(&mut self) {
+        self.release_lent();
         self.active_sink = None;
         self.wait = PipeStageWait::Idle;
         self.cursor = None;

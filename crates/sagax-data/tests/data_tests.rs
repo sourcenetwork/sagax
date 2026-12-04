@@ -192,8 +192,9 @@ fn dfv_tagged_layout_staged_decode_equals_column_batch() {
         len: 2,
     };
     let mut col_chunk = DataChunk::with_schema(&[DataType::String, DataType::Int64], 8);
-    unsafe { batch.load_chunk_range(&[FieldId(0), FieldId(1)], 0, 2, false, &mut col_chunk) }
-        .unwrap();
+    let fids = [FieldId(0), FieldId(1)];
+    batch.check_columns(&fids).unwrap();
+    unsafe { batch.bind_range(&fids, 0, 2, &mut col_chunk) }.unwrap();
     assert_eq!(
         unsafe { col_chunk.columns[0].get_scalar(0) },
         ScalarValue::String("alice_very_long_name".to_owned())

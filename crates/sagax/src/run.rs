@@ -408,7 +408,9 @@ fn snapshot_resume_input(inp: &ResumeInput<'_>) -> OwnedShadowInput {
                 })
                 .collect();
             let mut chunk = sagax_data::DataChunk::with_schema(&col_types, b.len);
-            let ok = unsafe { b.load_chunk_range(&fids, 0, b.len, true, &mut chunk) }.is_ok();
+            let ok = b.check_columns(&fids).is_ok()
+                // SAFETY: just checked; the rows are copied out below, before `b` is released.
+                && unsafe { b.bind_range(&fids, 0, b.len, &mut chunk) }.is_ok();
             let mut rows = Vec::new();
             if ok {
                 for ri in 0..b.len {

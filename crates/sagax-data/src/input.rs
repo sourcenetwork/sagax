@@ -5,8 +5,8 @@
 
 use sagax_core::{DataType, FieldId, JsonValue, Result, SagaxError};
 
-use crate::bitmap::ValidityBitmap;
-use crate::string_view::{ChunkArena, StringView};
+use crate::bitmap::SelectionVector;
+use crate::string_view::StringView;
 use crate::vector::{ColumnData, ColumnVector, DataChunk};
 
 /// Single row entry within a host-provided [`RowPage`].
@@ -127,266 +127,217 @@ pub struct ColumnBatch<'a> {
 }
 
 impl<'a> ColumnBatch<'a> {
-    /// Materialize a slice `[start..end]` of this batch into `dst` [`DataChunk`] using the requested
-    /// `projection` field order.
+    /// Check the columns of `projection` once for the whole batch: every buffer covers the batch
+    /// length, offsets of `Utf8` and `Binary` columns are non-negative, non-decreasing and inside
+    /// `data`, and a `Utf8` column holds valid UTF-8 with every value boundary on a character
+    /// boundary (which makes each value valid on its own). [`ColumnBatch::bind_range`] relies on it.
+    ///
+    /// An invalid batch fails with [`SagaxError::ColumnBatch`], also for rows that are null or not
+    /// selected: the check is over the buffers, not over the rows a query reads.
+    pub fn check_columns(&self, projection: &[FieldId]) -> Result<()> {
+        for &fid in projection {
+            let buf = self.buffer(fid)?;
+            check_buffer(buf, self.len)?;
+        }
+        Ok(())
+    }
+
+    fn buffer(&self, fid: FieldId) -> Result<&ColumnBufferRef<'a>> {
+        self.columns
+            .iter()
+            .find(|(id, _)| *id == fid)
+            .map(|(_, buf)| buf)
+            .ok_or_else(|| {
+                SagaxError::ColumnBatch(format!("missing field {:?} in ColumnBatch", fid))
+            })
+    }
+
+    /// Bind rows `[start, end)` of `projection` into the columns of `dst`, one column per field
+    /// in order, without copying a fixed-width value or a validity bit: `Int64`, `Float64` and
+    /// `Timestamp` values and the validity of every column are lent from the batch buffers.
+    /// `Utf8` and `Binary` columns get one 16-byte view per value in the column's pooled view
+    /// vector. Bool values are unpacked to one byte per row, and `FixedVector`, `Json` and
+    /// `List` values are copied.
+    ///
+    /// Sets `dst.row_count`. When `dst.row_count` already equals `end - start` the caller has set
+    /// `dst.selection` over these rows and views are built for the selected rows only, the other
+    /// slots being [`StringView::EMPTY`], so no slot refers to bytes the query does not read;
+    /// otherwise every row is bound and the selection is reset to all rows.
     ///
     /// # Safety
-    /// For `Utf8` and `Binary` columns with values > 12 bytes, the batch's underlying `data` slice
-    /// must outlive `dst`'s usage within the current `resume` step (or `copy_long_views` must be
-    /// `true` to intern into `dst.arena`).
-    pub unsafe fn load_chunk_range(
+    /// [`ColumnBatch::check_columns`] must have passed for `projection` on this batch, and the
+    /// buffers must stay readable and unchanged until `dst`'s columns are cleared (the driver does
+    /// so before the host's borrow of the batch ends). No per-value writer may run on the bound
+    /// columns meanwhile.
+    pub unsafe fn bind_range(
         &self,
         projection: &[FieldId],
         start: usize,
         end: usize,
-        copy_long_views: bool,
         dst: &mut DataChunk,
     ) -> Result<()> {
         if start > end || end > self.len {
             return Err(SagaxError::ColumnBatch(format!(
                 "invalid batch range {start}..{end} for batch len {}",
                 self.len
+            )));
+        }
+        if dst.columns.len() != projection.len() {
+            return Err(SagaxError::ColumnBatch(format!(
+                "projection len {} does not match chunk columns {}",
+                projection.len(),
+                dst.columns.len()
             )));
         }
         let count = end - start;
-        dst.reset();
-        if dst.columns.len() != projection.len() {
-            return Err(SagaxError::ColumnBatch(format!(
-                "projection len {} does not match chunk columns {}",
-                projection.len(),
-                dst.columns.len()
-            )));
+        let all_rows = dst.row_count != count;
+        if all_rows {
+            dst.selection.reset_flat(count);
+            dst.row_count = count;
         }
-
-        for (col_idx, &fid) in projection.iter().enumerate() {
-            let (_, buf) = self
-                .columns
-                .iter()
-                .find(|(id, _)| *id == fid)
-                .ok_or_else(|| {
-                    SagaxError::ColumnBatch(format!("missing field {:?} in ColumnBatch", fid))
-                })?;
-            let vec_out = &mut dst.columns[col_idx];
-            unsafe {
-                load_column_slice(
-                    buf,
-                    start,
-                    end,
-                    None,
-                    copy_long_views,
-                    vec_out,
-                    &mut dst.arena,
-                )?
-            };
+        let sel = (!all_rows && !(dst.selection.is_flat() && dst.selection.len() == count))
+            .then_some(&dst.selection);
+        for (col, &fid) in dst.columns.iter_mut().zip(projection) {
+            let buf = self.buffer(fid)?;
+            // SAFETY: forwarded from this function's contract.
+            unsafe { bind_column(buf, start, end, sel, col)? };
         }
-        dst.row_count = count;
-        dst.selection.reset_flat(count);
         Ok(())
-    }
-
-    /// Materialize only the selected local rows (`selected_local` offsets relative to `start`) from `[start..end]`.
-    ///
-    /// # Safety
-    /// Same lifetime contract as [`ColumnBatch::load_chunk_range`].
-    pub unsafe fn load_selected_range(
-        &self,
-        projection: &[FieldId],
-        start: usize,
-        end: usize,
-        selected_local: &[u16],
-        copy_long_views: bool,
-        dst: &mut DataChunk,
-    ) -> Result<()> {
-        if start > end || end > self.len {
-            return Err(SagaxError::ColumnBatch(format!(
-                "invalid batch range {start}..{end} for batch len {}",
-                self.len
-            )));
-        }
-        dst.reset();
-        if dst.columns.len() != projection.len() {
-            return Err(SagaxError::ColumnBatch(format!(
-                "projection len {} does not match chunk columns {}",
-                projection.len(),
-                dst.columns.len()
-            )));
-        }
-        for (col_idx, &fid) in projection.iter().enumerate() {
-            let (_, buf) = self
-                .columns
-                .iter()
-                .find(|(id, _)| *id == fid)
-                .ok_or_else(|| {
-                    SagaxError::ColumnBatch(format!("missing field {:?} in ColumnBatch", fid))
-                })?;
-            let vec_out = &mut dst.columns[col_idx];
-            unsafe {
-                load_column_slice(
-                    buf,
-                    start,
-                    end,
-                    Some(selected_local),
-                    copy_long_views,
-                    vec_out,
-                    &mut dst.arena,
-                )?
-            };
-        }
-        dst.row_count = selected_local.len();
-        dst.selection.reset_flat(selected_local.len());
-        Ok(())
-    }
-
-    /// Borrow an `Int64`/`Timestamp` raw slice directly for zero-copy predicate evaluation.
-    pub fn borrow_i64_slice(
-        &self,
-        fid: FieldId,
-        start: usize,
-        end: usize,
-    ) -> Option<(&[i64], &[u8])> {
-        if start > end || end > self.len {
-            return None;
-        }
-        let (_, buf) = self.columns.iter().find(|(id, _)| *id == fid)?;
-        match buf {
-            ColumnBufferRef::Int64 { values, validity }
-            | ColumnBufferRef::Timestamp { values, validity } => {
-                if values.len() < end {
-                    return None;
-                }
-                Some((&values[start..end], validity))
-            }
-            _ => None,
-        }
-    }
-
-    /// Borrow a `Float64` raw slice directly for zero-copy predicate evaluation.
-    pub fn borrow_f64_slice(
-        &self,
-        fid: FieldId,
-        start: usize,
-        end: usize,
-    ) -> Option<(&[f64], &[u8])> {
-        if start > end || end > self.len {
-            return None;
-        }
-        let (_, buf) = self.columns.iter().find(|(id, _)| *id == fid)?;
-        match buf {
-            ColumnBufferRef::Float64 { values, validity } => {
-                if values.len() < end {
-                    return None;
-                }
-                Some((&values[start..end], validity))
-            }
-            _ => None,
-        }
     }
 }
 
-unsafe fn load_column_slice(
+/// One column's share of [`ColumnBatch::check_columns`] over `rows` rows.
+fn check_buffer(buf: &ColumnBufferRef<'_>, rows: usize) -> Result<()> {
+    let short = |what: &str| {
+        Err(SagaxError::ColumnBatch(format!(
+            "{what} buffer shorter than batch length"
+        )))
+    };
+    match buf {
+        ColumnBufferRef::Null { len } if *len < rows => short("Null"),
+        ColumnBufferRef::Bool { bits, .. } if bits.len() * 8 < rows => short("Bool"),
+        ColumnBufferRef::Int64 { values, .. } | ColumnBufferRef::Timestamp { values, .. }
+            if values.len() < rows =>
+        {
+            short("Int64")
+        }
+        ColumnBufferRef::Float64 { values, .. } if values.len() < rows => short("Float64"),
+        ColumnBufferRef::Json { values, .. } if values.len() < rows => short("Json"),
+        ColumnBufferRef::FixedVector { dim, data, .. } => {
+            let need = rows.checked_mul(*dim as usize).ok_or_else(|| {
+                SagaxError::ColumnBatch("FixedVector buffer size overflow".to_owned())
+            })?;
+            if data.len() < need {
+                return Err(SagaxError::ColumnBatch(
+                    "FixedVector buffer shorter than batch length * dim".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        ColumnBufferRef::Utf8 { offsets, data, .. } => check_offsets(offsets, data, rows, true),
+        ColumnBufferRef::Binary { offsets, data, .. } => check_offsets(offsets, data, rows, false),
+        ColumnBufferRef::List { offsets, child, .. } => {
+            if offsets.len() <= rows {
+                return Err(SagaxError::ColumnBatch(
+                    "List offsets buffer shorter than batch length + 1".to_owned(),
+                ));
+            }
+            let mut prev = 0usize;
+            for &o in &offsets[..=rows] {
+                let o = usize::try_from(o).map_err(|_| {
+                    SagaxError::ColumnBatch("negative List offset in column batch".to_owned())
+                })?;
+                if o < prev {
+                    return Err(SagaxError::ColumnBatch(
+                        "descending List offsets".to_owned(),
+                    ));
+                }
+                prev = o;
+            }
+            check_buffer(child, prev)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Offsets of a `Utf8` or `Binary` column: `rows + 1` non-negative, non-decreasing entries inside
+/// `data`; for `utf8`, the bytes they span are valid UTF-8 and no interior offset splits a
+/// character, so every value between two offsets is valid UTF-8 on its own.
+fn check_offsets(offsets: &[i32], data: &[u8], rows: usize, utf8: bool) -> Result<()> {
+    let bad = |m: &str| Err(SagaxError::ColumnBatch(m.to_owned()));
+    if offsets.len() <= rows {
+        return bad("offsets buffer shorter than batch length + 1");
+    }
+    let offsets = &offsets[..=rows];
+    let mut prev = 0i32;
+    // One pass, no early exit per value: a bad offset sets a flag.
+    let mut ordered = offsets[0] >= 0;
+    for &o in offsets {
+        ordered &= o >= prev;
+        prev = o;
+    }
+    if !ordered {
+        return bad("negative or descending offset in column batch");
+    }
+    let (first, last) = (offsets[0] as usize, offsets[rows] as usize);
+    if last > data.len() {
+        return Err(SagaxError::ColumnBatch(format!(
+            "invalid offset slice {first}..{last} for data len {}",
+            data.len()
+        )));
+    }
+    if !utf8 {
+        return Ok(());
+    }
+    let span = &data[first..last];
+    let mut on_boundary = true;
+    for &o in offsets.iter().take(rows).skip(1) {
+        // `o <= last <= data.len()`; an offset at `last` ends the span and needs no test.
+        on_boundary &= o as usize >= last || data[o as usize] & 0xC0 != 0x80;
+    }
+    if !on_boundary || core::str::from_utf8(span).is_err() {
+        return bad("invalid UTF-8 in lent column batch");
+    }
+    Ok(())
+}
+
+/// Bind one column of a checked batch (see [`ColumnBatch::bind_range`]). `sel` limits the views
+/// of `Utf8` and `Binary` columns to the selected rows.
+unsafe fn bind_column(
     buf: &ColumnBufferRef<'_>,
     start: usize,
     end: usize,
-    selected_local: Option<&[u16]>,
-    copy_long_views: bool,
+    sel: Option<&SelectionVector>,
     out: &mut ColumnVector,
-    arena: &mut ChunkArena,
 ) -> Result<()> {
-    let count = selected_local.map_or(end - start, <[u16]>::len);
+    let count = end - start;
     out.clear();
     match (buf, &mut out.data) {
-        (ColumnBufferRef::Null { len, .. }, ColumnData::Null) => {
-            if *len < end {
-                return Err(SagaxError::ColumnBatch(
-                    "Null buffer shorter than batch length".to_owned(),
-                ));
-            }
-            out.validity = ValidityBitmap::new_all_null(count);
+        (ColumnBufferRef::Null { .. }, ColumnData::Null) => {
+            out.validity.reset_all_null(count);
+            return Ok(());
         }
         (ColumnBufferRef::Bool { bits, validity }, ColumnData::Bool(dst)) => {
-            if bits.len() * 8 < end {
-                return Err(SagaxError::ColumnBatch(
-                    "Bool buffer shorter than batch length".to_owned(),
-                ));
-            }
             dst.reserve(count);
-            match selected_local {
-                Some(sel) => {
-                    for &loc in sel {
-                        let i = start + loc as usize;
-                        dst.push((bits[i / 8] >> (i % 8)) & 1);
-                    }
-                    out.validity = slice_selected_validity(validity, start, sel);
-                }
-                None => {
-                    for i in start..end {
-                        dst.push((bits[i / 8] >> (i % 8)) & 1);
-                    }
-                    out.validity = slice_validity(validity, start, end);
-                }
+            for i in start..end {
+                dst.push((bits[i / 8] >> (i % 8)) & 1);
             }
+            // SAFETY: the buffer outlives the binding (contract of `bind_range`).
+            unsafe { out.validity.lend(validity, start, count) };
         }
-        (ColumnBufferRef::Int64 { values, validity }, ColumnData::Int64(dst)) => {
-            let dst = dst.owned_mut();
-            if values.len() < end {
-                return Err(SagaxError::ColumnBatch(
-                    "Int64 buffer shorter than batch length".to_owned(),
-                ));
-            }
-            match selected_local {
-                Some(sel) => {
-                    dst.reserve(count);
-                    for &loc in sel {
-                        dst.push(values[start + loc as usize]);
-                    }
-                    out.validity = slice_selected_validity(validity, start, sel);
-                }
-                None => {
-                    dst.extend_from_slice(&values[start..end]);
-                    out.validity = slice_validity(validity, start, end);
-                }
+        (ColumnBufferRef::Int64 { values, validity }, ColumnData::Int64(dst))
+        | (ColumnBufferRef::Timestamp { values, validity }, ColumnData::Timestamp(dst)) => {
+            // SAFETY: as above; `check_columns` ensured `values.len() >= end`.
+            unsafe {
+                dst.lend(&values[start..end]);
+                out.validity.lend(validity, start, count);
             }
         }
         (ColumnBufferRef::Float64 { values, validity }, ColumnData::Float64(dst)) => {
-            let dst = dst.owned_mut();
-            if values.len() < end {
-                return Err(SagaxError::ColumnBatch(
-                    "Float64 buffer shorter than batch length".to_owned(),
-                ));
-            }
-            match selected_local {
-                Some(sel) => {
-                    dst.reserve(count);
-                    for &loc in sel {
-                        dst.push(values[start + loc as usize]);
-                    }
-                    out.validity = slice_selected_validity(validity, start, sel);
-                }
-                None => {
-                    dst.extend_from_slice(&values[start..end]);
-                    out.validity = slice_validity(validity, start, end);
-                }
-            }
-        }
-        (ColumnBufferRef::Timestamp { values, validity }, ColumnData::Timestamp(dst)) => {
-            let dst = dst.owned_mut();
-            if values.len() < end {
-                return Err(SagaxError::ColumnBatch(
-                    "Timestamp buffer shorter than batch length".to_owned(),
-                ));
-            }
-            match selected_local {
-                Some(sel) => {
-                    dst.reserve(count);
-                    for &loc in sel {
-                        dst.push(values[start + loc as usize]);
-                    }
-                    out.validity = slice_selected_validity(validity, start, sel);
-                }
-                None => {
-                    dst.extend_from_slice(&values[start..end]);
-                    out.validity = slice_validity(validity, start, end);
-                }
+            // SAFETY: as above.
+            unsafe {
+                dst.lend(&values[start..end]);
+                out.validity.lend(validity, start, count);
             }
         }
         (
@@ -405,52 +356,31 @@ unsafe fn load_column_slice(
             },
             ColumnData::Bytes(dst),
         ) => {
-            if offsets.len() <= end {
-                return Err(SagaxError::ColumnBatch(
-                    "offsets buffer shorter than batch length + 1".to_owned(),
-                ));
+            let offs = &offsets[start..=end];
+            match sel {
+                None => {
+                    dst.reserve(count);
+                    for w in offs.windows(2) {
+                        // SAFETY: `check_columns` ensured `0 <= w[0] <= w[1] <= data.len()`.
+                        let bytes = unsafe { data.get_unchecked(w[0] as usize..w[1] as usize) };
+                        // SAFETY: the data buffer outlives the binding.
+                        dst.push(unsafe { StringView::from_borrowed(bytes) });
+                    }
+                }
+                Some(sel) => {
+                    dst.resize(count, StringView::EMPTY);
+                    for p in 0..sel.len() {
+                        let i = sel.get(p) as usize;
+                        // SAFETY: as above, for the row `i < count` of the checked batch.
+                        let bytes =
+                            unsafe { data.get_unchecked(offs[i] as usize..offs[i + 1] as usize) };
+                        // SAFETY: the data buffer outlives the binding.
+                        dst[i] = unsafe { StringView::from_borrowed(bytes) };
+                    }
+                }
             }
-            let is_utf8 = matches!(buf, ColumnBufferRef::Utf8 { .. });
-            dst.reserve(count);
-            let val_bm = match selected_local {
-                Some(sel) => slice_selected_validity(validity, start, sel),
-                None => slice_validity(validity, start, end),
-            };
-            for pos in 0..count {
-                if !val_bm.is_valid(pos) {
-                    dst.push(StringView::EMPTY);
-                    continue;
-                }
-                let i = match selected_local {
-                    Some(sel) => start + sel[pos] as usize,
-                    None => start + pos,
-                };
-                let s_off = usize::try_from(offsets[i]).map_err(|_| {
-                    SagaxError::ColumnBatch("negative offset in column batch".to_owned())
-                })?;
-                let e_off = usize::try_from(offsets[i + 1]).map_err(|_| {
-                    SagaxError::ColumnBatch("negative offset in column batch".to_owned())
-                })?;
-                if e_off < s_off || e_off > data.len() {
-                    return Err(SagaxError::ColumnBatch(format!(
-                        "invalid offset slice {s_off}..{e_off} for data len {}",
-                        data.len()
-                    )));
-                }
-                let slice = &data[s_off..e_off];
-                if is_utf8 && core::str::from_utf8(slice).is_err() {
-                    return Err(SagaxError::ColumnBatch(
-                        "invalid UTF-8 in lent column batch".to_owned(),
-                    ));
-                }
-                let view = if copy_long_views {
-                    StringView::from_arena(slice, arena)
-                } else {
-                    unsafe { StringView::from_borrowed(slice) }
-                };
-                dst.push(view);
-            }
-            out.validity = val_bm;
+            // SAFETY: as above.
+            unsafe { out.validity.lend(validity, start, count) };
         }
         (
             ColumnBufferRef::FixedVector {
@@ -469,48 +399,14 @@ unsafe fn load_column_slice(
                 )));
             }
             let d = *bdim as usize;
-            let need = end.checked_mul(d).ok_or_else(|| {
-                SagaxError::ColumnBatch("FixedVector buffer size overflow".to_owned())
-            })?;
-            if data.len() < need {
-                return Err(SagaxError::ColumnBatch(
-                    "FixedVector buffer shorter than batch length * dim".to_owned(),
-                ));
-            }
-            match selected_local {
-                Some(sel) => {
-                    dst.reserve(count * d);
-                    for &loc in sel {
-                        let i = start + loc as usize;
-                        dst.extend_from_slice(&data[i * d..(i + 1) * d]);
-                    }
-                    out.validity = slice_selected_validity(validity, start, sel);
-                }
-                None => {
-                    dst.extend_from_slice(&data[start * d..need]);
-                    out.validity = slice_validity(validity, start, end);
-                }
-            }
+            dst.extend_from_slice(&data[start * d..end * d]);
+            // SAFETY: as above.
+            unsafe { out.validity.lend(validity, start, count) };
         }
         (ColumnBufferRef::Json { values, validity }, ColumnData::Json(dst)) => {
-            if values.len() < end {
-                return Err(SagaxError::ColumnBatch(
-                    "Json buffer shorter than batch length".to_owned(),
-                ));
-            }
-            match selected_local {
-                Some(sel) => {
-                    dst.reserve(count);
-                    for &loc in sel {
-                        dst.push(values[start + loc as usize].clone());
-                    }
-                    out.validity = slice_selected_validity(validity, start, sel);
-                }
-                None => {
-                    dst.extend_from_slice(&values[start..end]);
-                    out.validity = slice_validity(validity, start, end);
-                }
-            }
+            dst.extend_from_slice(&values[start..end]);
+            // SAFETY: as above.
+            unsafe { out.validity.lend(validity, start, count) };
         }
         (
             ColumnBufferRef::List {
@@ -524,57 +420,23 @@ unsafe fn load_column_slice(
                 child: dchild,
             },
         ) => {
-            if offsets.len() <= end {
-                return Err(SagaxError::ColumnBatch(
-                    "List offsets buffer shorter than batch length + 1".to_owned(),
-                ));
-            }
-            let val_bm = match selected_local {
-                Some(sel) => slice_selected_validity(validity, start, sel),
-                None => slice_validity(validity, start, end),
-            };
+            // SAFETY: as above.
+            unsafe { out.validity.lend(validity, start, count) };
             let mut sub_vec = ColumnVector::with_capacity(elem_type.clone(), 0);
             for pos in 0..count {
-                if !val_bm.is_valid(pos) {
+                if !out.validity.is_valid(pos) {
                     doff.push(dchild.len() as u32);
                     continue;
                 }
-                let i = match selected_local {
-                    Some(sel) => start + sel[pos] as usize,
-                    None => start + pos,
-                };
-                let s_off = usize::try_from(offsets[i]).map_err(|_| {
-                    SagaxError::ColumnBatch("negative List offset in column batch".to_owned())
-                })?;
-                let e_off = usize::try_from(offsets[i + 1]).map_err(|_| {
-                    SagaxError::ColumnBatch("negative List offset in column batch".to_owned())
-                })?;
-                if e_off < s_off {
-                    return Err(SagaxError::ColumnBatch(
-                        "descending List offsets".to_owned(),
-                    ));
-                }
-                sub_vec.clear();
-                unsafe {
-                    load_column_slice(
-                        child,
-                        s_off,
-                        e_off,
-                        None,
-                        copy_long_views,
-                        &mut sub_vec,
-                        arena,
-                    )?
-                };
-                dchild.append_range(
-                    &sub_vec,
-                    0,
-                    sub_vec.len(),
-                    if copy_long_views { Some(arena) } else { None },
-                )?;
+                let (s_off, e_off) = (
+                    offsets[start + pos] as usize,
+                    offsets[start + pos + 1] as usize,
+                );
+                // SAFETY: the child buffer was checked over `0..offsets[len]` by `check_columns`.
+                unsafe { bind_column(child, s_off, e_off, None, &mut sub_vec)? };
+                dchild.append_range(&sub_vec, 0, sub_vec.len(), None)?;
                 doff.push(dchild.len() as u32);
             }
-            out.validity = val_bm;
         }
         (buf_other, _) => {
             return Err(SagaxError::ColumnBatch(format!(
@@ -585,47 +447,6 @@ unsafe fn load_column_slice(
         }
     }
     Ok(())
-}
-
-fn slice_validity(bytes: &[u8], start: usize, end: usize) -> ValidityBitmap {
-    let count = end - start;
-    if bytes.is_empty() {
-        return ValidityBitmap::new_all_valid(count);
-    }
-    // vertexia: allocates a fresh bitmap per chunk, so a lent column with a validity buffer
-    // allocates per chunk; read the lent validity in place through a bit offset instead.
-    let mut bm = ValidityBitmap::new_all_valid(count);
-    for (local, global) in (start..end).enumerate() {
-        let byte_idx = global / 8;
-        let bit_idx = global % 8;
-        let valid = bytes.get(byte_idx).is_some_and(|b| (b >> bit_idx) & 1 == 1);
-        if !valid {
-            bm.set(local, false);
-        }
-    }
-    bm.recompute_all_valid();
-    bm
-}
-
-fn slice_selected_validity(bytes: &[u8], start: usize, selected_local: &[u16]) -> ValidityBitmap {
-    let count = selected_local.len();
-    if bytes.is_empty() {
-        return ValidityBitmap::new_all_valid(count);
-    }
-    // vertexia: allocates a fresh bitmap per chunk, so a lent column with a validity buffer
-    // allocates per chunk; read the lent validity in place through a bit offset instead.
-    let mut bm = ValidityBitmap::new_all_valid(count);
-    for (pos, &loc) in selected_local.iter().enumerate() {
-        let global = start + loc as usize;
-        let byte_idx = global / 8;
-        let bit_idx = global % 8;
-        let valid = bytes.get(byte_idx).is_some_and(|b| (b >> bit_idx) & 1 == 1);
-        if !valid {
-            bm.set(pos, false);
-        }
-    }
-    bm.recompute_all_valid();
-    bm
 }
 
 /// Verify that a [`DataType`] matches a [`ColumnBufferRef`].

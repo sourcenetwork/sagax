@@ -76,6 +76,16 @@ impl ChunkPools {
         (pools, schemas)
     }
 
+    /// Clear the source and stage chunks of every pipeline, so no column points into host memory
+    /// (a lent column or a view into a page or batch) once the input it was bound from is gone.
+    pub(super) fn release_lent(&mut self) {
+        let chunks = self
+            .source
+            .iter_mut()
+            .chain(self.stage.iter_mut().flatten());
+        chunks.for_each(DataChunk::reset);
+    }
+
     /// Clear the packing chunk of every pipeline (a new run starts with nothing packed).
     pub(super) fn reset_packs(&mut self) {
         for chunk in &mut self.pack {

@@ -128,7 +128,8 @@ fn staged_dfv_decode_matches_column_batch_and_fallback_handles_corrupt() {
         )],
         len: 8,
     };
-    unsafe { batch.load_chunk_range(&[FieldId(1)], 0, 8, false, &mut chunk_col) }.unwrap();
+    batch.check_columns(&[FieldId(1)]).unwrap();
+    unsafe { batch.bind_range(&[FieldId(1)], 0, 8, &mut chunk_col) }.unwrap();
     for r in 0..8 {
         assert_eq!(unsafe { cols[0].get_scalar(r) }, unsafe {
             chunk_col.columns[0].get_scalar(r)

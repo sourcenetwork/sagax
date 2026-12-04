@@ -3,7 +3,6 @@
 mod cursor;
 mod decode;
 mod exec;
-mod place;
 mod pools;
 use pools::Slot;
 mod scratch;

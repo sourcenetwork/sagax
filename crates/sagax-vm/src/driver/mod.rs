@@ -250,6 +250,34 @@ impl<'p> PipelineDriver<'p> {
         self.core.scratch.state.set_native_hooks(hooks);
     }
 
+    /// The sampler of this driver's scratch, which the single-document path times its call with.
+    pub fn sampler(&mut self) -> &mut crate::gate::Sampler {
+        &mut self.core.scratch.state.sampler
+    }
+
+    /// As [`PipelineDriver::resume`], counting the call as one interpreted kernel call and timing
+    /// it when the sampler says so. The caller passes `interpreted` as true only for a run that
+    /// holds no native entry.
+    pub fn resume_counted(
+        &mut self,
+        input: Option<ResumeInput<'_>>,
+        budget_rows: usize,
+        sink: &mut dyn RowSink,
+        interpreted: bool,
+    ) -> Result<Step> {
+        if !interpreted {
+            return self.resume(input, budget_rows, sink);
+        }
+        let start = self.core.scratch.state.sampler.start();
+        let res = self.resume(input, budget_rows, sink);
+        let c = crate::gate::finish(start);
+        let stats = &mut self.core.scratch.state.stats;
+        stats.kernel_calls += c.kernel_calls;
+        stats.sampled_calls += c.sampled_calls;
+        stats.sampled_cycles += c.sampled_cycles;
+        res
+    }
+
     /// Borrow accumulated execution counters.
     pub fn stats(&self) -> &RunStats {
         &self.core.scratch.state.stats

@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 
 use kovan::AtomOption;
 use kovan_queue::array_queue::ArrayQueue;
-use sagax_core::{Dialect, Digest32};
+use sagax_core::{Dialect, Digest32, SampleCounts};
 use sagax_data::LayoutRegistry;
 use sagax_data::native::NativePlan;
 use sagax_jit::{CodeTag, KernelClass};
@@ -216,6 +216,12 @@ pub struct RunCounts {
     pub rows_processed: AtomicU64,
     /// Estimated cumulative interpreter time in nanoseconds.
     pub interp_cost_ns: AtomicU64,
+    /// Interpreted kernel calls across all runs.
+    pub kernel_calls: AtomicU64,
+    /// Kernel calls the runs timed.
+    pub sampled_calls: AtomicU64,
+    /// Cycle-counter cycles the timed calls took.
+    pub sampled_cycles: AtomicU64,
     /// The cache epoch a worker read when a query of this record finished, for coldest-record
     /// eviction.
     pub last_used_tick: AtomicU64,
@@ -327,16 +333,36 @@ impl PlanRecord {
 
     /// Record local run statistics once at query completion; `tick` is the cache epoch the worker
     /// read.
-    pub fn record_run(&self, rows: u64, est_ns: u64, tick: u64) {
+    pub fn record_run(&self, rows: u64, est_ns: u64, sample: SampleCounts, tick: u64) {
         let c = &self.counts;
         c.use_count.fetch_add(1, Ordering::Relaxed);
-        for (counter, add) in [(&c.rows_processed, rows), (&c.interp_cost_ns, est_ns)] {
+        for (counter, add) in [
+            (&c.rows_processed, rows),
+            (&c.interp_cost_ns, est_ns),
+            (&c.kernel_calls, sample.kernel_calls),
+            (&c.sampled_calls, sample.sampled_calls),
+            (&c.sampled_cycles, sample.sampled_cycles),
+        ] {
             // A zero add is no write: it would still take the line from the other cores.
             if add != 0 {
                 counter.fetch_add(add, Ordering::Relaxed);
             }
         }
         c.last_used_tick.store(tick, Ordering::Relaxed);
+    }
+
+    /// The cycles the interpreter has spent on this plan across all its runs: the sampled cycles
+    /// scaled by every call over the sampled calls, in `u128`. `None` while no call was sampled,
+    /// and saturated at `u64::MAX`.
+    pub fn estimated_cycles(&self) -> Option<u64> {
+        let c = &self.counts;
+        let sampled = u128::from(c.sampled_calls.load(Ordering::Relaxed));
+        if sampled == 0 {
+            return None;
+        }
+        let calls = u128::from(c.kernel_calls.load(Ordering::Relaxed));
+        let cycles = u128::from(c.sampled_cycles.load(Ordering::Relaxed));
+        Some(u64::try_from(cycles * calls / sampled).unwrap_or(u64::MAX))
     }
 
     /// Publish `kernel` into [`PlanRecord::native_slot`] with a fresh generation and the

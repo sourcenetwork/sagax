@@ -636,8 +636,12 @@ pub struct RunStats {
     pub spill_bytes: u64,
     /// Peak bytes reserved against [`Ledger`] during this run.
     pub peak_memory_bytes: u64,
-    /// Sampled CPU cycles spent inside execution kernels (0 when unavailable).
-    pub elapsed_cycles: u64,
+    /// Interpreted kernel calls: one per `resume` of a run holding no native entry.
+    pub kernel_calls: u64,
+    /// Kernel calls bracketed by two cycle-counter reads.
+    pub sampled_calls: u64,
+    /// Cycle-counter cycles the sampled calls took (0 when the target has no counter).
+    pub sampled_cycles: u64,
     /// Number of malformed/opaque rows handled via `FallbackDecoder`.
     pub fallback_decodes: u64,
     /// Lent batches the driver checked itself when their cursor opened (a batch the host passed
@@ -645,6 +649,17 @@ pub struct RunStats {
     pub batches_checked: u64,
     /// Per-filter predicate selectivity observations `(pred_slot, evaluated, dropped)`.
     pub filter_stats: Vec<(u16, u64, u64)>,
+}
+
+impl RunStats {
+    /// The run's kernel-call counters, as added to its record at the run's end.
+    pub fn sample(&self) -> crate::SampleCounts {
+        crate::SampleCounts {
+            kernel_calls: self.kernel_calls,
+            sampled_calls: self.sampled_calls,
+            sampled_cycles: self.sampled_cycles,
+        }
+    }
 }
 
 #[cfg(test)]

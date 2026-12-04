@@ -5,12 +5,14 @@
 //! functions, memory ledger accounting, job nudges, spill storage, and
 //! execution counters.
 
+pub mod cycles;
 pub mod error;
 pub mod hash;
 pub mod plugs;
 pub mod types;
 pub mod vector;
 
+pub use cycles::{SampleCounts, counter_hz, cycles};
 pub use error::{Result, SagaxError};
 pub use hash::{HASH_SECRETS, HASH_SEED, HASH_START, NULL_WORD, hash_bytes, hash_word};
 pub use plugs::{

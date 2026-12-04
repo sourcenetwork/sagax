@@ -5,7 +5,9 @@ use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use sagax_cache::PlanRecord;
-use sagax_core::{DataType, ParamValue, Result, RunStats, SagaxError, ScalarValue};
+use sagax_core::{
+    DataType, ParamValue, Result, RunStats, SagaxError, SampleCounts, ScalarValue,
+};
 use sagax_data::{RowEntry, RowPage};
 use sagax_jit::LoadMode;
 use sagax_vm::state::NativeHooks;
@@ -86,11 +88,16 @@ impl RunRecord<'_> {
 /// added to the record, and a record that has earned code, has code on disk no job has checked,
 /// or has spent more interpreter time than the compile threshold asks for it. A [`QueryRun`] and
 /// the single-document fast path both end here, so they cannot disagree.
-pub(crate) fn finish_run(engine: &EngineInner, record: &RunRecord<'_>, rows: u64) {
+pub(crate) fn finish_run(
+    engine: &EngineInner,
+    record: &RunRecord<'_>,
+    rows: u64,
+    sample: SampleCounts,
+) {
     let rows = rows.max(1);
     let est_ns = rows.saturating_mul(25).saturating_add(200);
     let rec = record.get();
-    rec.record_run(rows, est_ns, engine.cache.epoch());
+    rec.record_run(rows, est_ns, sample, engine.cache.epoch());
 
     // vertexia: the estimate is a constant per row and per call, compared with a constant
     // threshold; it becomes the plan's sampled interpreter time against its measured compile time.
@@ -180,6 +187,9 @@ impl QueryRun<'_> {
             self.generation = generation;
         }
 
+        // A call of a run that holds a native entry is not counted.
+        let interpreted = generation == 0;
+
         if let Some(rec) = &mut self.shadow {
             let ident = input.as_ref().and_then(input_ident);
             let owned_inp = input.as_ref().map(|inp| {
@@ -200,9 +210,11 @@ impl QueryRun<'_> {
                 inner: sink,
                 captured: &mut rec.native_rows,
             };
-            self.driver.resume(input, budget_rows, &mut proxy)
+            self.driver
+                .resume_counted(input, budget_rows, &mut proxy, interpreted)
         } else {
-            self.driver.resume(input, budget_rows, sink)
+            self.driver
+                .resume_counted(input, budget_rows, sink, interpreted)
         };
         drop(guard);
 
@@ -232,8 +244,9 @@ impl QueryRun<'_> {
             if self.shadow.is_some() {
                 self.verify_shadow_result(false);
             }
-            let rows = self.driver.stats().total_rows_in;
-            finish_run(self.engine, &self.record, rows);
+            let stats = self.driver.stats();
+            let (rows, sample) = (stats.total_rows_in, stats.sample());
+            finish_run(self.engine, &self.record, rows, sample);
         }
         Ok(step)
     }

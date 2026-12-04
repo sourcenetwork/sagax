@@ -5,6 +5,7 @@ use std::sync::Arc;
 use sagax_cache::PlanRecord;
 use sagax_core::{ParamValue, Result, ScalarValue};
 use sagax_data::{DataChunk, FallbackDecoder, RowEntry, RowPage};
+use sagax_vm::gate::finish as sample_finish;
 use sagax_vm::{ResumeInput, RowSink, SinkStatus, Step, eval_single_row_filter};
 
 use crate::engine::{EngineInner, Workspace, begin_run, run_record};
@@ -23,11 +24,13 @@ pub(crate) fn eval_single_doc<'a>(
     let record = run_record(engine, record, settled);
     let rec = record.get();
 
-    let fast_res = {
+    let (fast_res, call_start) = {
         let scratch = workspace.scratch.get_or_insert_with(Box::default);
+        // A single-document request is one kernel call, timed when the sampler says so.
+        let call_start = scratch.sampler().start();
         let pins = rec.pins();
         let fallback: Option<&dyn FallbackDecoder> = engine.fallback.as_deref();
-        eval_single_row_filter(
+        let res = eval_single_row_filter(
             &rec.program,
             params,
             entry,
@@ -37,12 +40,13 @@ pub(crate) fn eval_single_doc<'a>(
             &engine.simd,
             engine.knobs,
             scratch,
-        )?
+        )?;
+        (res, call_start)
     };
 
     if let Some(matched) = fast_res {
         // One call over one row, ended as a `QueryRun` ends: the same counts and the same request.
-        finish_run(engine, &record, 1);
+        finish_run(engine, &record, 1, sample_finish(call_start));
         return Ok(matched);
     }
 

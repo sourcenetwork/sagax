@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use kovan_map::HopscotchMap;
 use kovan_queue::array_queue::ArrayQueue;
-use sagax_core::{Dialect, JobNotifier, Ledger, Result, SimdTier};
+use sagax_core::{Dialect, JobNotifier, Ledger, Result, SimdTier, counter_hz, cycles};
 use sagax_data::LayoutRegistry;
 use sagax_jit::{
     CompiledKernel, ExecutableMapping, JitCompiler, KernelClass, LoadMode,
@@ -123,6 +123,13 @@ pub struct QueryCache {
     carried_over_snap: AtomicU64,
     stray_files: u64,
     epoch: AtomicU64,
+    /// Start of the cache's clock: jobs read time against it.
+    started: Instant,
+    /// Nanoseconds and cycle-counter cycles jobs have spent, each summed over every job since
+    /// start; their ratio turns a cycle count into time on a target whose counter has no stated
+    /// frequency.
+    job_ns: AtomicU64,
+    job_cycles: AtomicU64,
     dissemination: Option<Arc<dyn PlanDisseminationCallback>>,
 }
 
@@ -207,6 +214,9 @@ impl QueryCache {
             carried_over_snap: AtomicU64::new(0),
             stray_files,
             epoch: AtomicU64::new(1),
+            started: Instant::now(),
+            job_ns: AtomicU64::new(0),
+            job_cycles: AtomicU64::new(0),
             dissemination,
         })
     }
@@ -416,11 +426,45 @@ impl QueryCache {
         dialect: &Arc<dyn Dialect>,
         layouts: &Arc<LayoutRegistry>,
     ) -> bool {
+        // Time is read here, in jobs, never on a worker's path.
+        let (t0, c0) = (self.started.elapsed(), cycles());
         let ran = self.run_one_job(compiler, expected_catalog_ver, dialect, layouts);
         if ran {
             self.epoch.fetch_add(1, Ordering::Relaxed);
+            let ns = u64::try_from(self.started.elapsed().saturating_sub(t0).as_nanos())
+                .unwrap_or(u64::MAX);
+            self.job_ns.fetch_add(ns, Ordering::Relaxed);
+            self.job_cycles
+                .fetch_add(cycles().saturating_sub(c0), Ordering::Relaxed);
         }
         ran
+    }
+
+    /// Nanoseconds for `cycles` counter cycles: the counter's stated frequency where the target
+    /// has one (aarch64), else the ratio of the nanoseconds to the cycles jobs have summed.
+    /// `None` until a job has run (a record enters the index only through one, so the first
+    /// request is made after it) or where the target has no counter.
+    pub fn cycles_to_ns(&self, cycles: u64) -> Option<u64> {
+        let hz = counter_hz();
+        let (num, den) = if hz != 0 {
+            (1_000_000_000, u128::from(hz))
+        } else {
+            let job_cycles = self.job_cycles.load(Ordering::Relaxed);
+            if job_cycles == 0 {
+                return None;
+            }
+            (
+                u128::from(self.job_ns.load(Ordering::Relaxed)),
+                u128::from(job_cycles),
+            )
+        };
+        Some(u64::try_from(u128::from(cycles) * num / den).unwrap_or(u64::MAX))
+    }
+
+    /// The nanoseconds the interpreter has spent on `record` across all its runs, from its sampled
+    /// calls; `None` while it has none or the clock is not known yet.
+    pub fn estimated_ns(&self, record: &PlanRecord) -> Option<u64> {
+        self.cycles_to_ns(record.estimated_cycles()?)
     }
 
     fn run_one_job(
@@ -1175,5 +1219,84 @@ mod tests {
         cache.handle_persist_and_load(vec![(Arc::clone(&rec), kernel())]);
         assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 1);
         assert!(rec.try_claim_compile() && rec.try_start_compile());
+    }
+
+    #[test]
+    fn the_estimate_scales_the_sampled_cycles_by_every_call_over_the_sampled_calls() {
+        let cache = small_cache();
+        let rec = record(b"estimate");
+        assert_eq!(rec.estimated_cycles(), None, "no call sampled yet");
+        assert_eq!(cache.estimated_ns(&rec), None);
+        // Two runs: 10 calls with 2 timed at 300 cycles, then 6 calls with 1 timed at 100.
+        let tick = cache.epoch();
+        rec.record_run(
+            10,
+            0,
+            SampleCounts {
+                kernel_calls: 10,
+                sampled_calls: 2,
+                sampled_cycles: 300,
+            },
+            tick,
+        );
+        rec.record_run(
+            6,
+            0,
+            SampleCounts {
+                kernel_calls: 6,
+                sampled_calls: 1,
+                sampled_cycles: 100,
+            },
+            tick,
+        );
+        // 400 sampled cycles * 16 calls / 3 sampled calls.
+        assert_eq!(rec.estimated_cycles(), Some(400 * 16 / 3));
+        // The products overflow u64 and stay exact in u128.
+        let big = record(b"big");
+        big.record_run(
+            1,
+            0,
+            SampleCounts {
+                kernel_calls: u64::MAX,
+                sampled_calls: u64::MAX,
+                sampled_cycles: u64::MAX / 2,
+            },
+            tick,
+        );
+        assert_eq!(big.estimated_cycles(), Some(u64::MAX / 2));
+    }
+
+    #[test]
+    fn cycles_become_nanoseconds_by_the_ratio_the_jobs_summed() {
+        let cache = small_cache();
+        if counter_hz() != 0 {
+            // The counter states its frequency: no job ratio is read.
+            assert_eq!(
+                cache.cycles_to_ns(counter_hz()),
+                Some(1_000_000_000),
+                "one second of counter cycles"
+            );
+            return;
+        }
+        assert_eq!(cache.cycles_to_ns(1_000), None, "no job has run");
+        cache.job_ns.store(500, Ordering::Relaxed);
+        cache.job_cycles.store(1_000, Ordering::Relaxed);
+        assert_eq!(cache.cycles_to_ns(4_000), Some(2_000));
+    }
+
+    #[test]
+    fn a_job_that_ran_adds_its_time_and_cycles_to_the_sums() {
+        let cache = small_cache();
+        let (d, l) = (
+            Arc::new(StandardDialect::new()) as Arc<dyn Dialect>,
+            Arc::new(LayoutRegistry::new()),
+        );
+        assert!(!cache.run_job(None, 1, &d, &l), "no job queued");
+        assert_eq!(cache.job_cycles.load(Ordering::Relaxed), 0);
+        assert!(cache.push_job(CacheJob::AddRecord(record(b"timed"))));
+        assert!(cache.run_job(None, 1, &d, &l));
+        if cycles() != 0 {
+            assert!(cache.job_cycles.load(Ordering::Relaxed) > 0);
+        }
     }
 }

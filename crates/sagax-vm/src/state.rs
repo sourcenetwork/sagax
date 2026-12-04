@@ -6,6 +6,8 @@
 use core::ffi::c_void;
 
 use sagax_core::{OpCounters, RunStats};
+
+use crate::gate::Sampler;
 use sagax_data::{DEFAULT_CHUNK_CAP, SelectionMode};
 
 /// Optional native kernel entrypoints attached to a running pipeline stage.
@@ -92,6 +94,9 @@ pub struct PipelineState {
     pub knobs: ExecutionKnobs,
     /// Currently attached native kernel hooks (updated whenever a tier switch occurs at a step).
     pub native: NativeHooks,
+    /// The countdown and random state that pick the interpreted kernel calls to time; kept across
+    /// runs so the draw continues, never reset.
+    pub sampler: Sampler,
 }
 
 impl PipelineState {
@@ -116,7 +121,9 @@ impl PipelineState {
                 steps_requested: 0,
                 spill_bytes: 0,
                 peak_memory_bytes: 0,
-                elapsed_cycles: 0,
+                kernel_calls: 0,
+                sampled_calls: 0,
+                sampled_cycles: 0,
                 fallback_decodes: 0,
                 batches_checked: 0,
                 filter_stats: Vec::new(),
@@ -128,6 +135,7 @@ impl PipelineState {
             filter_last_selectivity: vec![1.0; n],
             knobs,
             native,
+            sampler: Sampler::new(),
         }
     }
 
@@ -164,7 +172,9 @@ impl PipelineState {
         self.stats.steps_requested = 0;
         self.stats.spill_bytes = 0;
         self.stats.peak_memory_bytes = 0;
-        self.stats.elapsed_cycles = 0;
+        self.stats.kernel_calls = 0;
+        self.stats.sampled_calls = 0;
+        self.stats.sampled_cycles = 0;
         self.stats.fallback_decodes = 0;
         self.stats.batches_checked = 0;
         self.stats.filter_stats.clear();

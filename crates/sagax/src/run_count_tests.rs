@@ -144,3 +144,67 @@ fn a_plan_run_often_over_one_row_asks_for_a_compile() {
         "five calls over one row must have asked for native code"
     );
 }
+
+#[test]
+fn a_single_document_request_adds_one_kernel_call() {
+    let (engine, bytes, raw) = setup(u64::MAX);
+    let mut ws = engine.workspace();
+    let prep = indexed(&engine, &mut ws, &bytes);
+    let params = [ParamValue::Int64(2)];
+    for n in 1..=20u64 {
+        assert!(
+            prep.eval_single_doc(&mut ws, &params, &entry(&raw))
+                .unwrap()
+        );
+        let counts = &prep.record.counts;
+        assert_eq!(counts.kernel_calls.load(Ordering::Relaxed), n);
+        let sampled = counts.sampled_calls.load(Ordering::Relaxed);
+        assert!(sampled <= n);
+        if !sagax_vm::gate::SAMPLING {
+            assert_eq!(sampled, 0, "a target without a native tier counts no sample");
+        }
+    }
+    if sagax_vm::gate::SAMPLING {
+        // Twenty calls at a mean gap of SAMPLE_PERIOD (8) are timed at least once.
+        assert!(prep.record.counts.sampled_calls.load(Ordering::Relaxed) > 0);
+        assert!(prep.record.estimated_cycles().is_some());
+    }
+}
+
+#[test]
+fn a_run_of_n_interpreted_resumes_adds_n_kernel_calls() {
+    let (engine, bytes, raw) = setup(u64::MAX);
+    let mut ws = engine.workspace();
+    let prep = indexed(&engine, &mut ws, &bytes);
+    let params = [ParamValue::Int64(2)];
+    let mut sink = sagax_vm::MemoryRowSink::default();
+    let first = [entry(&raw)];
+    let mut run = prep.start_in_workspace(&mut ws, &params).unwrap();
+    let (mut calls, mut pages) = (0u64, 0u64);
+    let mut current: Option<crate::RowPage<'_>> = None;
+    loop {
+        calls += 1;
+        match run
+            .resume(current.map(crate::ResumeInput::Page), 1_000, &mut sink)
+            .unwrap()
+        {
+            crate::Step::Done => break,
+            crate::Step::NeedPage(_) => {
+                let entries: &[RowEntry<'_>] = if pages == 0 { &first } else { &[] };
+                pages += 1;
+                current = Some(crate::RowPage {
+                    page_id: pages,
+                    entries,
+                });
+            }
+            crate::Step::Yield => {}
+            other => panic!("unexpected step {other:?}"),
+        }
+    }
+    drop(run);
+    assert_eq!(
+        prep.record.counts.kernel_calls.load(Ordering::Relaxed),
+        calls,
+        "every resume of a run without native code is a kernel call"
+    );
+}

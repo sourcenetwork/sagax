@@ -186,6 +186,11 @@ impl<'p> DriverScratch<'p> {
     }
 
     /// Reset every field typed by `'p`, dropping what a run left in them.
+    /// The sampler that picks the kernel calls to time; the single-document path draws from it.
+    pub fn sampler(&mut self) -> &mut crate::gate::Sampler {
+        &mut self.state.sampler
+    }
+
     pub(super) fn clear_run(&mut self) {
         self.release_lent();
         let Self {

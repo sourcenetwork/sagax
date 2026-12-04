@@ -580,7 +580,10 @@ fn a_row_over_four_gib_goes_to_the_fallback_and_its_setters_refuse_big_values() 
             if wanted.len() == 1 {
                 return row.set_i64(0, 99);
             }
-            let text = std::str::from_utf8(entry.value).unwrap();
+            let text = {
+                // SAFETY: zero bytes are valid UTF-8; this keeps the zeroed pages untouched.
+                unsafe { std::str::from_utf8_unchecked(entry.value) }
+            };
             let refused = |r: sagax_core::Result<()>| {
                 let e = r
                     .expect_err("a value over 4 GiB must be refused")
@@ -591,7 +594,10 @@ fn a_row_over_four_gib_goes_to_the_fallback_and_its_setters_refuse_big_values() 
             refused(row.set_str_copied(0, text));
             refused(row.set_scalar(
                 0,
-                &ScalarValue::String(String::from_utf8(vec![0u8; N]).unwrap()),
+                &ScalarValue::String(
+                    // SAFETY: zero bytes are valid UTF-8; the zeroed pages stay untouched.
+                    unsafe { String::from_utf8_unchecked(vec![0u8; N]) },
+                ),
             ));
             refused(row.set_bytes_in_page(1, entry.value));
             refused(row.set_bytes_copied(1, entry.value));
@@ -665,4 +671,73 @@ fn a_row_over_four_gib_goes_to_the_fallback_and_its_setters_refuse_big_values() 
     )
     .unwrap();
     assert_eq!(scratch.fallback_rows(), 2);
+}
+
+/// A failed list setter leaves nothing behind, so a retry of the same index reads back clean.
+#[test]
+fn a_failed_list_setter_leaves_no_orphan_items_for_the_retry() {
+    struct Retry;
+    impl FallbackDecoder for Retry {
+        fn decode_fallback(
+            &self,
+            _: LayoutId,
+            _: &RowEntry<'_>,
+            _: &[FieldId],
+        ) -> sagax_core::Result<Vec<ScalarValue>> {
+            Ok(vec![])
+        }
+        fn decode_fallback_into<'p>(
+            &self,
+            _: LayoutId,
+            _: &RowEntry<'p>,
+            _: &[FieldId],
+            row: &mut FallbackRow<'_, 'p>,
+        ) -> sagax_core::Result<()> {
+            let bad =
+                ScalarValue::List(vec![ScalarValue::Int64(1), ScalarValue::String("x".into())]);
+            assert!(row.set_scalar(0, &bad).is_err());
+            row.set_scalar(0, &ScalarValue::List(vec![ScalarValue::Int64(2)]))?;
+            row.set_i64(1, 3)
+        }
+    }
+    let spec = spec_of(
+        LayoutEncoding::FixedTuple,
+        vec![
+            field(
+                1,
+                DataType::List(Box::new(DataType::Int64)),
+                FieldEncoding::List,
+            ),
+            field(2, DataType::Int64, FieldEncoding::VarIntSigned),
+        ],
+    );
+    let garbage = [0xff, 0xfe, 0xfd];
+    let entries = [entry(&spec, &garbage)];
+    let mut out = sagax_data::layout::empty_chunk_for_fields(&spec, &WANTED, 1).unwrap();
+    decode(
+        &spec,
+        &entries,
+        Some(&Retry),
+        &mut DecodeScratch::default(),
+        &mut out,
+    )
+    .unwrap();
+    // SAFETY: the chunk owns its arena.
+    assert_eq!(
+        unsafe { out.columns[0].get_scalar(0) },
+        ScalarValue::List(vec![ScalarValue::Int64(2)])
+    );
+}
+
+/// A CBOR item that misses a later column names that column's type, not column 0's.
+#[test]
+fn a_dfv1_miss_in_a_later_column_names_that_column() {
+    let spec = &four_layouts()[0];
+    let both = [FieldId(1), FieldId(2)];
+    let raw = dfv1(&[(0, "age", &[0x01]), (0, "name", &[0x01])]);
+    assert!(
+        miss_text(spec, &both, &raw).contains("CBOR uint incompatible with column String"),
+        "{}",
+        miss_text(spec, &both, &raw)
+    );
 }

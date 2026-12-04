@@ -358,7 +358,9 @@ unsafe fn filter_f64_param_sse2(vals: &[f64], op: CmpKind, param: f64, out_idx: 
         }
         i += 2;
     }
-    scalar::append_f64_param(&vals[..n], i, op, param, out_idx);
+    if i < n {
+        scalar::append_f64_param(&vals[..n], i, op, param, out_idx);
+    }
 }
 
 #[target_feature(enable = "sse2")]

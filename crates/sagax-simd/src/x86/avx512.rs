@@ -291,7 +291,9 @@ unsafe fn filter_i64_param_avx512(vals: &[i64], op: CmpKind, param: i64, out_idx
         }
         i += 8;
     }
-    scalar::append_i64_param(&vals[..n], i, op, param, out_idx);
+    if i < n {
+        scalar::append_i64_param(&vals[..n], i, op, param, out_idx);
+    }
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
@@ -389,7 +391,9 @@ unsafe fn filter_f64_param_avx512(vals: &[f64], op: CmpKind, param: f64, out_idx
         }
         i += 8;
     }
-    scalar::append_f64_param(&vals[..n], i, op, param, out_idx);
+    if i < n {
+        scalar::append_f64_param(&vals[..n], i, op, param, out_idx);
+    }
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]

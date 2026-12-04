@@ -197,7 +197,9 @@ fn filter_i64_param_wasm(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Ve
         }
         i += 2;
     }
-    scalar::append_i64_param(&vals[..n], i, op, param, out_idx);
+    if i < n {
+        scalar::append_i64_param(&vals[..n], i, op, param, out_idx);
+    }
 }
 
 fn filter_i64_param_bitmap_wasm(vals: &[i64], op: CmpKind, param: i64, out_words: &mut [u64]) {
@@ -281,7 +283,9 @@ fn filter_f64_param_wasm(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Ve
         }
         i += 2;
     }
-    scalar::append_f64_param(&vals[..n], i, op, param, out_idx);
+    if i < n {
+        scalar::append_f64_param(&vals[..n], i, op, param, out_idx);
+    }
 }
 
 fn filter_f64_param_bitmap_wasm(vals: &[f64], op: CmpKind, param: f64, out_words: &mut [u64]) {

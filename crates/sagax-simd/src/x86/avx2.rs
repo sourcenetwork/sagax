@@ -302,7 +302,9 @@ unsafe fn filter_i64_param_avx2(vals: &[i64], op: CmpKind, param: i64, out_idx: 
         }
         i += 4;
     }
-    scalar::append_i64_param(&vals[..n], i, op, param, out_idx);
+    if i < n {
+        scalar::append_i64_param(&vals[..n], i, op, param, out_idx);
+    }
 }
 
 #[target_feature(enable = "avx2")]
@@ -394,7 +396,9 @@ unsafe fn filter_f64_param_avx2(vals: &[f64], op: CmpKind, param: f64, out_idx: 
         }
         i += 4;
     }
-    scalar::append_f64_param(&vals[..n], i, op, param, out_idx);
+    if i < n {
+        scalar::append_f64_param(&vals[..n], i, op, param, out_idx);
+    }
 }
 
 #[target_feature(enable = "avx2")]

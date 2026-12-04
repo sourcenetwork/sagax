@@ -167,16 +167,19 @@ macro_rules! with_cmp {
 
 /// Append each candidate index of `it` whose flag is set, without a branch on the flag and
 /// without a capacity test per row: room for every candidate is reserved once.
+///
+/// # Safety
+/// `it` yields at most `it.len()` items.
 #[inline(always)]
-fn emit(out: &mut Vec<u16>, it: impl ExactSizeIterator<Item = (u16, bool)>) {
+unsafe fn emit(out: &mut Vec<u16>, it: impl ExactSizeIterator<Item = (u16, bool)>) {
     let n = it.len();
     out.reserve(n);
     let len = out.len();
     let base = out.as_mut_ptr();
     let mut k = len;
-    for (idx, hit) in it.take(n) {
-        // SAFETY: `k - len` never exceeds the candidates written so far, which is below
-        // `n`, and `len + n` was reserved above, so `k < capacity`.
+    for (idx, hit) in it {
+        // SAFETY: `it` yields at most `n` items (caller contract), so `k - len` stays below
+        // `n` and `len + n` was reserved above, so `k < capacity`.
         unsafe { base.add(k).write(idx) };
         k += usize::from(hit);
     }
@@ -192,13 +195,17 @@ fn param_idx<T: Copy>(
     out: &mut Vec<u16>,
     cmp: impl Fn(T, T) -> bool,
 ) {
-    emit(
-        out,
-        vals[start..]
-            .iter()
-            .enumerate()
-            .map(|(j, &v)| ((start + j) as u16, cmp(v, param))),
-    );
+    // SAFETY: the iterator is built only from std slice iterators (Iter, Zip, Enumerate,
+    // Map), whose len is exact.
+    unsafe {
+        emit(
+            out,
+            vals[start..]
+                .iter()
+                .enumerate()
+                .map(|(j, &v)| ((start + j) as u16, cmp(v, param))),
+        )
+    }
 }
 
 #[inline(always)]
@@ -209,14 +216,18 @@ fn col_idx<T: Copy>(
     out: &mut Vec<u16>,
     cmp: impl Fn(T, T) -> bool,
 ) {
-    emit(
-        out,
-        a[start..]
-            .iter()
-            .zip(&b[start..])
-            .enumerate()
-            .map(|(j, (&x, &y))| ((start + j) as u16, cmp(x, y))),
-    );
+    // SAFETY: the iterator is built only from std slice iterators (Iter, Zip, Enumerate,
+    // Map), whose len is exact.
+    unsafe {
+        emit(
+            out,
+            a[start..]
+                .iter()
+                .zip(&b[start..])
+                .enumerate()
+                .map(|(j, (&x, &y))| ((start + j) as u16, cmp(x, y))),
+        )
+    }
 }
 
 #[inline(always)]
@@ -227,12 +238,16 @@ fn selected_idx<T: Copy>(
     out: &mut Vec<u16>,
     cmp: impl Fn(T, T) -> bool,
 ) {
-    emit(
-        out,
-        selection
-            .iter()
-            .map(|&idx| (idx, vals.get(idx as usize).is_some_and(|&v| cmp(v, param)))),
-    );
+    // SAFETY: the iterator is built only from std slice iterators (Iter, Zip, Enumerate,
+    // Map), whose len is exact.
+    unsafe {
+        emit(
+            out,
+            selection
+                .iter()
+                .map(|&idx| (idx, vals.get(idx as usize).is_some_and(|&v| cmp(v, param)))),
+        )
+    }
 }
 
 #[inline(always)]

@@ -972,4 +972,124 @@ theorem join_eq_reference (c : Cfg K) (rows : List (BRow K B))
 
 end Kinds
 
+/-! ### Spill
+
+A spilled join cuts the build side into segments (R0 first, then each partition) and joins each
+with the probe rows that can match it, writing the passing pairs to a run per pass. Two facts
+make the output equal the reference. `segments_eq_reference`: the matches of a probe key are the
+matches of each segment, concatenated in plan order, because the matches of a split list are the
+concatenation of the matches of its parts. `merge_sorted_runs_eq`: merging two runs of records
+keyed by probe arrival, the first run's record first on a tie, gives a run ordered by arrival that
+holds, for each arrival, the first run's records and then the second's. The runs of a probe
+partition are in pass order, so merging them two at a time in order (the code merges `fan` at a
+time, the same fold) restores, per probe row, the build order of the reference. -/
+
+/-- The matches of a probe key over the build rows are the matches over each segment of a split of
+the rows, in plan order. -/
+theorem segments_eq_reference {K R : Type} (eq : K → K → Bool)
+    (segs : List (List (Option K × R))) (rows : List (Option K × R))
+    (hsplit : segs.flatten = rows) (k : Option K) :
+    (segs.map (fun s => refMatches eq s k)).flatten = refMatches eq rows k := by
+  subst hsplit
+  induction segs with
+  | nil => simp [refMatches]
+  | cons s rest ih =>
+    simp only [List.map_cons, List.flatten_cons, ih]
+    unfold refMatches
+    simp [List.filter_append, List.map_append]
+
+/-- Merge two runs of records by probe arrival; on a tie the first run's record goes first. -/
+def merge2 {α : Type} : List (Nat × α) → List (Nat × α) → List (Nat × α)
+  | [], b => b
+  | x :: xs, [] => x :: xs
+  | x :: xs, y :: ys =>
+    if x.1 ≤ y.1 then x :: merge2 xs (y :: ys) else y :: merge2 (x :: xs) ys
+termination_by a b => a.length + b.length
+
+/-- A run is ordered by probe arrival. -/
+def ArrSorted {α : Type} (l : List (Nat × α)) : Prop := l.Pairwise (fun x y => x.1 ≤ y.1)
+
+theorem mem_merge2 {α : Type} (r : Nat × α) :
+    ∀ (a b : List (Nat × α)), r ∈ merge2 a b → r ∈ a ∨ r ∈ b
+  | [], b, h => Or.inr (by simpa [merge2] using h)
+  | x :: xs, [], h => Or.inl (by simpa [merge2] using h)
+  | x :: xs, y :: ys, h => by
+    by_cases hle : x.1 ≤ y.1
+    · rw [merge2, if_pos hle, List.mem_cons] at h
+      rcases h with rfl | h
+      · exact Or.inl (by simp)
+      · rcases mem_merge2 r xs (y :: ys) h with h | h
+        · exact Or.inl (by simp [h])
+        · exact Or.inr h
+    · rw [merge2, if_neg hle, List.mem_cons] at h
+      rcases h with rfl | h
+      · exact Or.inr (by simp)
+      · rcases mem_merge2 r (x :: xs) ys h with h | h
+        · exact Or.inl h
+        · exact Or.inr (by simp [h])
+termination_by a b _ => a.length + b.length
+
+theorem merge2_sorted {α : Type} :
+    ∀ (a b : List (Nat × α)), ArrSorted a → ArrSorted b → ArrSorted (merge2 a b)
+  | [], b, _, hb => by simpa [merge2] using hb
+  | x :: xs, [], ha, _ => by simpa [merge2] using ha
+  | x :: xs, y :: ys, ha, hb => by
+    unfold ArrSorted at *
+    obtain ⟨hx, hxs⟩ := List.pairwise_cons.mp ha
+    obtain ⟨hy, hys⟩ := List.pairwise_cons.mp hb
+    by_cases hle : x.1 ≤ y.1
+    · rw [merge2, if_pos hle]
+      refine List.pairwise_cons.mpr ⟨fun r hr => ?_, merge2_sorted xs (y :: ys) hxs hb⟩
+      rcases mem_merge2 r xs (y :: ys) hr with h | h
+      · exact hx r h
+      · rcases List.mem_cons.mp h with rfl | h
+        · exact hle
+        · exact Nat.le_trans hle (hy r h)
+    · rw [merge2, if_neg hle]
+      refine List.pairwise_cons.mpr ⟨fun r hr => ?_, merge2_sorted (x :: xs) ys ha hys⟩
+      rcases mem_merge2 r (x :: xs) ys hr with h | h
+      · rcases List.mem_cons.mp h with rfl | h
+        · exact Nat.le_of_lt (Nat.not_le.mp hle)
+        · exact Nat.le_trans (Nat.le_of_lt (Nat.not_le.mp hle)) (hx r h)
+      · exact hy r h
+termination_by a b _ _ => a.length + b.length
+
+/-- For each arrival, the merged run holds the first run's records with it, then the second's. -/
+theorem merge2_filter {α : Type} (i : Nat) :
+    ∀ (a b : List (Nat × α)), ArrSorted a →
+      (merge2 a b).filter (fun r => r.1 = i) =
+        a.filter (fun r => r.1 = i) ++ b.filter (fun r => r.1 = i)
+  | [], b, _ => by simp [merge2]
+  | x :: xs, [], _ => by simp [merge2]
+  | x :: xs, y :: ys, ha => by
+    unfold ArrSorted at ha
+    obtain ⟨hx, hxs⟩ := List.pairwise_cons.mp ha
+    by_cases hle : x.1 ≤ y.1
+    · have ih := merge2_filter i xs (y :: ys) hxs
+      rw [merge2, if_pos hle, List.filter_cons, ih]
+      by_cases hxi : x.1 = i <;> simp [hxi, List.filter_cons]
+    · have ih := merge2_filter i (x :: xs) ys ha
+      have hlt : y.1 < x.1 := Nat.not_le.mp hle
+      have hF : y.1 = i → (x :: xs).filter (fun r => r.1 = i) = [] := by
+        intro hyi
+        apply List.filter_eq_nil_iff.mpr
+        intro r hr
+        rcases List.mem_cons.mp hr with rfl | h
+        · simp; omega
+        · simp; have := hx r h; omega
+      rw [merge2, if_neg hle, List.filter_cons, ih]
+      by_cases hyi : y.1 = i
+      · rw [hF hyi]; simp [hyi, List.filter_cons]
+      · simp [hyi, List.filter_cons]
+termination_by a b _ => a.length + b.length
+
+/-- Merging two runs ordered by probe arrival gives a run ordered by probe arrival that holds, for
+each arrival, the first run's records and then the second's: the build order of the reference. -/
+theorem merge_sorted_runs_eq {α : Type} (a b : List (Nat × α)) (ha : ArrSorted a)
+    (hb : ArrSorted b) :
+    ArrSorted (merge2 a b) ∧
+      ∀ i, (merge2 a b).filter (fun r => r.1 = i) =
+        a.filter (fun r => r.1 = i) ++ b.filter (fun r => r.1 = i) :=
+  ⟨merge2_sorted a b ha hb, fun i => merge2_filter i a b ha⟩
+
 end SagaxProofs.JoinTable

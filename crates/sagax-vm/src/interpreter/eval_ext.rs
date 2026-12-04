@@ -1,6 +1,8 @@
 //! Extended expression instruction handlers (`Case`, `LogicLazy`, `CallDialect`, `Json*`, `ListPred`, `ListAgg`, `Distance`, `TupleCmp`, `TimeBucket`).
 
-use sagax_core::{DataType, Dialect, FuncId, ParamValue, Result, SagaxError, ScalarValue};
+use sagax_core::{
+    DataType, Dialect, FuncId, ParamValue, Result, SagaxError, ScalarValue, sort_cmp_column,
+};
 use sagax_data::vector::ColumnData;
 use sagax_data::{ChunkArena, ColumnVector, DataChunk};
 use sagax_plan::reference::{eval_agg_values, eval_distance};
@@ -485,24 +487,7 @@ pub(super) fn eval_extended_inst(
                         .get(i)
                         .copied()
                         .unwrap_or((sagax_core::SortDir::Asc, sagax_core::NullOrder::NullsFirst));
-                    let ord = match (lv.is_null(), rv.is_null()) {
-                        (true, true) => core::cmp::Ordering::Equal,
-                        (true, false) => match nulls {
-                            sagax_core::NullOrder::NullsFirst => core::cmp::Ordering::Less,
-                            sagax_core::NullOrder::NullsLast => core::cmp::Ordering::Greater,
-                        },
-                        (false, true) => match nulls {
-                            sagax_core::NullOrder::NullsFirst => core::cmp::Ordering::Greater,
-                            sagax_core::NullOrder::NullsLast => core::cmp::Ordering::Less,
-                        },
-                        (false, false) => {
-                            let c = dialect.compare(lv.as_param(), rv.as_param());
-                            match dir {
-                                sagax_core::SortDir::Asc => c,
-                                sagax_core::SortDir::Desc => c.reverse(),
-                            }
-                        }
-                    };
+                    let ord = sort_cmp_column(dialect, dir, nulls, lv.as_param(), rv.as_param());
                     if ord != core::cmp::Ordering::Equal {
                         let hit = match op {
                             BinaryOp::Eq | BinaryOp::StrictEq => false,

@@ -4,6 +4,7 @@ use core::cmp::Ordering;
 
 use sagax_core::{
     AggregateKind, Dialect, JsonValue, NullOrder, Result, SagaxError, ScalarValue, SortDir,
+    sort_cmp_column,
 };
 
 use super::ReferenceEvaluator;
@@ -269,24 +270,8 @@ impl<'a> ReferenceEvaluator<'a> {
                         .get(i)
                         .copied()
                         .unwrap_or((SortDir::Asc, NullOrder::NullsFirst));
-                    let ord = match (lv.is_null(), rv.is_null()) {
-                        (true, true) => Ordering::Equal,
-                        (true, false) => match nulls {
-                            NullOrder::NullsFirst => Ordering::Less,
-                            NullOrder::NullsLast => Ordering::Greater,
-                        },
-                        (false, true) => match nulls {
-                            NullOrder::NullsFirst => Ordering::Greater,
-                            NullOrder::NullsLast => Ordering::Less,
-                        },
-                        (false, false) => {
-                            let c = self.dialect.compare(lv.as_param(), rv.as_param());
-                            match dir {
-                                SortDir::Asc => c,
-                                SortDir::Desc => c.reverse(),
-                            }
-                        }
-                    };
+                    let ord =
+                        sort_cmp_column(self.dialect, dir, nulls, lv.as_param(), rv.as_param());
                     if ord != Ordering::Equal {
                         let res = match op {
                             BinaryOp::Eq => false,

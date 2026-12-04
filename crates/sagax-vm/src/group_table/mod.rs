@@ -31,10 +31,15 @@ mod aggs;
 mod dir;
 mod keys;
 mod pairs;
+mod rows;
+mod settle;
+mod spill;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_pairs;
+#[cfg(test)]
+mod tests_spill;
 
 use sagax_core::{DataType, Dialect, Result, SagaxError, SpillStore};
 use sagax_data::kept::{AppendSrc, ChargedVec, KeptConfig, KeptStore, RowAddr, RunMemory};
@@ -46,6 +51,8 @@ use dir::Directory;
 use keys::{eq_rows, eq_store};
 
 pub(crate) use aggs::{AggOp, AggSpec, SumInput};
+#[allow(unused_imports)]
+pub(crate) use spill::SpillTable;
 use aggs::{AggPlan, Ctx};
 
 /// Rows of a chunk.

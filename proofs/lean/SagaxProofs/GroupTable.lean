@@ -131,4 +131,106 @@ theorem write_in_place_preserves_other_cells_bytes (heap bs : List UInt8) (loc k
     congr 1
     omega
 
+
+/-! ### Settle
+
+A spilled table keeps its state, and the rows that arrive after the spill wait in a stream in
+arrival order. Settling folds the stream into the state, so the result is the table that never
+spilled. A pass that applies the rows of the keys that fit and leaves the rest for the next pass
+is the same, because the passes split the stream by key. -/
+
+/-- Settling the stream after the spill equals folding every row in arrival order. -/
+theorem settle_eq_sequential (st : State) (pre post : List (Nat × Int)) :
+    update (update st pre) post = update st (pre ++ post) := by
+  simp [update, List.foldl_append]
+
+theorem reference_filter_in (rows : List (Nat × Int)) (p : Nat → Bool) (j : Nat)
+    (h : p j = true) : reference (rows.filter (fun r => p r.1)) j = reference rows j := by
+  induction rows with
+  | nil => simp [reference]
+  | cons r rs ih =>
+    by_cases hj : r.1 = j
+    · simp [reference, List.filter_cons, hj, h] at ih ⊢
+      exact ih
+    · simp [reference, List.filter_cons, hj] at ih ⊢
+      by_cases hp : p r.1 = true <;> simp [hp, hj, ih]
+
+theorem reference_filter_out (rows : List (Nat × Int)) (p : Nat → Bool) (j : Nat)
+    (h : p j = false) : reference (rows.filter (fun r => p r.1)) j = 0 := by
+  induction rows with
+  | nil => simp [reference]
+  | cons r rs ih =>
+    have hj : r.1 ≠ j ∨ p r.1 = false := by
+      by_cases e : r.1 = j
+      · exact Or.inr (by rw [e]; exact h)
+      · exact Or.inl e
+    by_cases hp : p r.1 = true
+    · have hne : r.1 ≠ j := by
+        rcases hj with h1 | h1
+        · exact h1
+        · rw [hp] at h1; exact absurd h1 (by simp)
+      simp [reference, List.filter_cons, hp, hne] at ih ⊢
+      exact ih
+    · simp [reference, List.filter_cons, hp] at ih ⊢
+      exact ih
+
+/-- Passes that split the stream by key (the keys the first pass held, then the rest) leave every
+key's total as the single sequential fold. -/
+theorem settle_passes_eq (st : State) (rows : List (Nat × Int)) (p : Nat → Bool) (j : Nat) :
+    update (update st (rows.filter (fun r => p r.1))) (rows.filter (fun r => !p r.1)) j
+      = update st rows j := by
+  rw [update_add, update_add, update_add]
+  by_cases h : p j = true
+  · have h2 : (fun r : Nat × Int => !p r.1) = fun r => (fun k => !p k) r.1 := rfl
+    rw [reference_filter_in rows p j h, h2, reference_filter_out rows (fun k => !p k) j (by simp [h])]
+    simp
+  · have hf : p j = false := by simpa using h
+    have h2 : (fun r : Nat × Int => !p r.1) = fun r => (fun k => !p k) r.1 := rfl
+    rw [reference_filter_out rows p j hf, h2, reference_filter_in rows (fun k => !p k) j (by simp [hf])]
+    simp
+
+/-- Merge two lists of arrivals, each increasing, by the least head. -/
+def merge : List Nat → List Nat → List Nat
+  | [], ys => ys
+  | x :: xs, [] => x :: xs
+  | x :: xs, y :: ys =>
+    if x < y then x :: merge xs (y :: ys) else y :: merge (x :: xs) ys
+termination_by xs ys => xs.length + ys.length
+
+theorem merge_nil_right (xs : List Nat) : merge xs [] = xs := by
+  cases xs <;> simp [merge]
+
+theorem merge_left (a : Nat) (A B : List Nat) (h : ∀ y ∈ B, a < y) :
+    merge (a :: A) B = a :: merge A B := by
+  cases B with
+  | nil => simp [merge_nil_right]
+  | cons y ys =>
+    have : a < y := h y (by simp)
+    simp [merge, this]
+
+theorem merge_right (a : Nat) (A B : List Nat) (h : ∀ x ∈ A, a < x) :
+    merge A (a :: B) = a :: merge A B := by
+  cases A with
+  | nil => simp [merge]
+  | cons x xs =>
+    have : a < x := h x (by simp)
+    have hn : ¬ x < a := by omega
+    simp [merge, hn]
+
+/-- Rows of a spilled aggregate go to partitions by hash and each partition keeps them in arrival
+order. Merging the partitions by arrival gives back the order the rows arrived in. -/
+theorem partition_merge_by_arrival_eq (l : List Nat) (h : l.Pairwise (· < ·)) (p : Nat → Bool) :
+    merge (l.filter p) (l.filter (fun x => !p x)) = l := by
+  induction l with
+  | nil => simp [merge]
+  | cons a t ih =>
+    rw [List.pairwise_cons] at h
+    have iht := ih h.2
+    by_cases hp : p a = true
+    · simp only [List.filter_cons, hp, if_true, Bool.not_true, Bool.false_eq_true, if_false]
+      rw [merge_left a _ _ (fun y hy => h.1 y (List.mem_of_mem_filter hy)), iht]
+    · have hf : p a = false := by simpa using hp
+      simp only [List.filter_cons, hf, Bool.false_eq_true, if_false, Bool.not_false, if_true]
+      rw [merge_right a _ _ (fun x hx => h.1 x (List.mem_of_mem_filter hx)), iht]
+
 end SagaxProofs.GroupTable

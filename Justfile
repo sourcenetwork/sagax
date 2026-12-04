@@ -78,6 +78,9 @@ lean:
         exit 1
     fi
 
+miri:
+    cargo +nightly miri test -p sagax-data --lib lent_tests
+
 pbt:
     cargo test --manifest-path pbt/Cargo.toml --release --no-fail-fast
 

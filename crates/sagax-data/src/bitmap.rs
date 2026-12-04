@@ -12,9 +12,9 @@ struct LentBits {
 /// Packed validity bitmap with bit `i` set (`1`) when row `i` is non-null.
 ///
 /// A bitmap is owned (`words`) or lent (reads host bytes in place, see [`Self::lend`]). A lent
-/// bitmap with nulls keeps `words` empty. `set` and `push` take the owned path and copy a lent
-/// bitmap first, off the per-row path; a bitmap that is lent and all valid stays lent until a
-/// null is written.
+/// bitmap with nulls keeps `words` empty. `push` copies a lent bitmap first, off the per-row
+/// path; `set` carries no lent test, so a writer calls [`Self::own`] once before its row loop.
+/// A bitmap that is lent and all valid stays lent until a null is written.
 #[derive(Debug, Default)]
 pub struct ValidityBitmap {
     words: Vec<u64>,
@@ -57,6 +57,39 @@ fn tail_mask(len: usize, w: usize) -> u64 {
         u64::MAX
     } else {
         (1u64 << rem) - 1
+    }
+}
+
+/// Row-bit word `w` of lent bytes: two unaligned little-endian loads shifted by the bit offset,
+/// bytes past the end read as zero.
+#[inline]
+fn word_of(l: &LentBits, w: usize) -> u64 {
+    let Some(b0) = w.checked_mul(8).filter(|&b| b < l.nbytes) else {
+        return 0;
+    };
+    let avail = l.nbytes - b0;
+    let (lo, hi) = if avail >= 9 {
+        // SAFETY: `b0 + 9 <= nbytes`, so the 8-byte load and the next byte are in bounds.
+        unsafe {
+            (
+                u64::from_le(l.bytes.add(b0).cast::<u64>().read_unaligned()),
+                u64::from(*l.bytes.add(b0 + 8)),
+            )
+        }
+    } else {
+        let mut buf = [0u8; 9];
+        // SAFETY: `b0 < nbytes` and `avail = nbytes - b0 < 9`, so `avail` bytes from `bytes + b0`
+        // are in bounds and the pointer offset stays inside the bytes.
+        unsafe { core::ptr::copy_nonoverlapping(l.bytes.add(b0), buf.as_mut_ptr(), avail) };
+        let mut lo = [0u8; 8];
+        lo.copy_from_slice(&buf[..8]);
+        (u64::from_le_bytes(lo), u64::from(buf[8]))
+    };
+    let s = u32::from(l.bit_offset);
+    if s == 0 {
+        lo
+    } else {
+        (lo >> s) | (hi << (64 - s))
     }
 }
 
@@ -216,7 +249,8 @@ impl ValidityBitmap {
         (byte >> (bit % 8)) & 1 == 1
     }
 
-    /// Set row `idx` validity bit.
+    /// Set row `idx` validity bit. A lent bitmap must be made owned first ([`Self::own`]):
+    /// the per-value path carries no lent test.
     #[inline]
     pub fn set(&mut self, idx: usize, valid: bool) {
         if idx >= self.len {
@@ -231,10 +265,8 @@ impl ValidityBitmap {
         }
         let b = idx % 64;
         let w = idx / 64;
-        if w >= self.words.len() {
-            // Only a lent bitmap with nulls has no word here.
-            self.own_n(self.len);
-        }
+        // A lent bitmap with nulls has no words: writers own it once per call ([`Self::own`]).
+        debug_assert!(self.lent.is_none(), "per-value write into a lent bitmap");
         let Some(word) = self.words.get_mut(w) else {
             return;
         };
@@ -279,7 +311,8 @@ impl ValidityBitmap {
             return;
         }
         if self.lent.is_some() {
-            self.own_n(self.len);
+            self.rescan_lent();
+            return;
         }
         if self.words.is_empty() {
             self.all_valid = true;
@@ -313,8 +346,15 @@ impl ValidityBitmap {
         }
         let wc = n.div_ceil(64);
         self.words.truncate(wc);
-        for (a, &b) in self.words.iter_mut().zip(other.words.iter()) {
-            *a &= b;
+        if other.lent.is_some() {
+            for (w, a) in self.words.iter_mut().enumerate() {
+                *a &= other.word(w);
+            }
+            self.mask_last_word();
+        } else {
+            for (a, &b) in self.words.iter_mut().zip(other.words.iter()) {
+                *a &= b;
+            }
         }
         self.recompute_all_valid();
     }
@@ -366,6 +406,9 @@ impl ValidityBitmap {
     /// # Safety
     /// `bytes` must stay readable and unchanged for as long as this bitmap is read, and the
     /// bitmap must be cleared (or owned again) before that borrow ends.
+    ///
+    /// An empty validity buffer means all valid for a copied bitmap but reads as all null here:
+    /// never lend one, use [`Self::new_all_valid`] instead.
     pub unsafe fn lend(&mut self, bytes: &[u8], first_bit: usize, len: usize) {
         let skip = (first_bit / 8).min(bytes.len());
         let rest = &bytes[skip..];
@@ -376,8 +419,24 @@ impl ValidityBitmap {
             nbytes: rest.len(),
             bit_offset: (first_bit % 8) as u8,
         });
+        self.rescan_lent();
+    }
+
+    /// Recompute `all_valid` of a lent bitmap from its host bytes, without owning it.
+    fn rescan_lent(&mut self) {
+        // `word` answers all ones while `all_valid` is set, so clear it before the scan.
+        self.all_valid = false;
+        let len = self.len;
         self.all_valid =
             (0..len.div_ceil(64)).all(|w| self.word(w) & tail_mask(len, w) == tail_mask(len, w));
+    }
+
+    /// Make a lent bitmap owned (a no-op when owned). Per-value writers call it once per call
+    /// or chunk, before their row loop.
+    pub fn own(&mut self) {
+        if self.lent.is_some() {
+            self.own_n(self.len);
+        }
     }
 
     /// Row-bit word `w` (rows `64 * w .. 64 * w + 64`): two unaligned little-endian loads shifted
@@ -385,37 +444,12 @@ impl ValidityBitmap {
     /// masked. Little-endian targets only (x86_64, aarch64, wasm32).
     #[inline]
     pub fn word(&self, w: usize) -> u64 {
-        let Some(l) = self.lent else {
-            return if self.all_valid {
-                u64::MAX
-            } else {
-                self.words.get(w).copied().unwrap_or(0)
-            };
-        };
-        let b0 = w * 8;
-        let avail = l.nbytes.saturating_sub(b0);
-        let (lo, hi) = if avail >= 9 {
-            // SAFETY: `b0 + 9 <= nbytes`, so the 8-byte load and the next byte are in bounds.
-            unsafe {
-                (
-                    u64::from_le(l.bytes.add(b0).cast::<u64>().read_unaligned()),
-                    u64::from(*l.bytes.add(b0 + 8)),
-                )
-            }
-        } else {
-            let mut buf = [0u8; 9];
-            let n = avail.min(9);
-            // SAFETY: `n <= avail` bytes from `bytes + b0` are in bounds.
-            unsafe { core::ptr::copy_nonoverlapping(l.bytes.add(b0), buf.as_mut_ptr(), n) };
-            let mut lo = [0u8; 8];
-            lo.copy_from_slice(&buf[..8]);
-            (u64::from_le_bytes(lo), u64::from(buf[8]))
-        };
-        let s = u32::from(l.bit_offset);
-        if s == 0 {
-            lo
-        } else {
-            (lo >> s) | (hi << (64 - s))
+        if self.all_valid {
+            return u64::MAX;
+        }
+        match self.lent {
+            Some(l) => word_of(&l, w),
+            None => self.words.get(w).copied().unwrap_or(0),
         }
     }
 
@@ -433,7 +467,12 @@ impl ValidityBitmap {
 
     /// Clear the bits at or above `len` in the last word.
     fn mask_last_word(&mut self) {
-        let rem = self.len % 64;
+        self.mask_last_word_to(self.len);
+    }
+
+    /// Clear the bits at or above `n` in the last word.
+    fn mask_last_word_to(&mut self, n: usize) {
+        let rem = n % 64;
         if rem > 0
             && let Some(last) = self.words.last_mut()
         {
@@ -445,24 +484,17 @@ impl ValidityBitmap {
     /// is written only when a caller broke the read-only contract.
     #[cold]
     fn own_n(&mut self, n: usize) {
-        if self.lent.is_none() {
+        let Some(l) = self.lent.take() else {
+            return;
+        };
+        self.words.clear();
+        if self.all_valid {
             return;
         }
         let n = n.min(self.len);
-        if self.all_valid {
-            self.lent = None;
-            self.words.clear();
-            return;
-        }
-        let words: Vec<u64> = (0..n.div_ceil(64)).map(|w| self.word(w)).collect();
-        self.lent = None;
-        self.words = words;
-        let rem = n % 64;
-        if rem > 0
-            && let Some(last) = self.words.last_mut()
-        {
-            *last &= (1u64 << rem) - 1;
-        }
+        self.words
+            .extend((0..n.div_ceil(64)).map(|w| word_of(&l, w)));
+        self.mask_last_word_to(n);
     }
 
     fn materialize_words(&mut self) {
@@ -868,6 +900,7 @@ mod lent_tests {
             let mut b = ValidityBitmap::default();
             // SAFETY: `data` outlives `b`.
             unsafe { b.lend(&data, off, len) };
+            b.own();
             b.set(5, !want.is_valid(5));
             assert!(!b.is_lent());
             let mut w = want.clone();
@@ -889,6 +922,170 @@ mod lent_tests {
             b.clear();
             assert!(!b.is_lent() && b.is_empty());
         }
+    }
+
+    fn lent_of(bytes: &[u8], first: usize, len: usize) -> ValidityBitmap {
+        let mut b = ValidityBitmap::default();
+        // SAFETY: every caller keeps `bytes` alive past the bitmap's last read.
+        unsafe { b.lend(bytes, first, len) };
+        b
+    }
+
+    #[test]
+    fn a_window_past_the_bytes_reads_null_row_by_row() {
+        let bytes = [0xffu8, 0x0f];
+        let b = lent_of(&bytes, 0, 200);
+        for i in 0..200 {
+            assert_eq!(b.is_valid(i), i < 12, "row {i}");
+        }
+        assert_eq!(b.count_valid(), 12);
+        for w in 1..6 {
+            assert_eq!(b.word(w), 0, "word {w}");
+        }
+        assert_eq!(b.word(usize::MAX / 4), 0);
+        let mut want = ValidityBitmap::new_all_null(200);
+        (0..12).for_each(|i| want.set(i, true));
+        assert_eq!(b, want);
+    }
+
+    #[test]
+    fn word_ignores_bytes_after_the_lent_slice() {
+        for n in [1usize, 7, 8, 9, 15, 16, 17] {
+            for off in 0..8 {
+                let mut data = vec![0u8; n];
+                data[0] = 1;
+                data.extend([0xffu8; 24]);
+                let b = lent_of(&data[..n], off, (n * 8).saturating_sub(off).max(1));
+                for w in 0..4 {
+                    let mut want = 0u64;
+                    for j in 0..64 {
+                        let bit = off + 64 * w + j;
+                        want |=
+                            u64::from(bit < n * 8 && (data[bit / 8] >> (bit % 8)) & 1 == 1) << j;
+                    }
+                    assert_eq!(b.word(w), want, "n {n} off {off} word {w}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_validity_buffer_lent_reads_null() {
+        let b = lent_of(&[], 0, 5);
+        assert!((0..5).all(|i| !b.is_valid(i)));
+        assert_eq!(b.count_valid(), 0);
+        let z = lent_of(&[], 0, 0);
+        assert!(z.is_empty() && z.is_all_valid());
+    }
+
+    #[test]
+    fn equality_tells_rows_apart() {
+        let data = [0b1111_0110u8, 0xff];
+        let b = lent_of(&data, 0, 16);
+        let mut other = b.clone();
+        assert_eq!(b, other);
+        other.set(0, true);
+        assert_ne!(b, other);
+        assert_ne!(b, ValidityBitmap::new_all_valid(16));
+        assert_ne!(b, ValidityBitmap::new_all_valid(15));
+        assert_ne!(lent_of(&data, 1, 8), lent_of(&data, 0, 8));
+    }
+
+    #[test]
+    fn owned_words_keep_bits_past_len_zero() {
+        let mut data = vec![0xffu8; 16];
+        data[0] = 0xfe;
+        let lent = lent_of(&data, 0, 70);
+        let tail = |b: &ValidityBitmap| *b.words().unwrap().last().unwrap();
+        assert_eq!(tail(&lent.clone()), (1u64 << 6) - 1);
+        let mut c = ValidityBitmap::new_all_null(70);
+        c.copy_from(&lent);
+        assert_eq!(tail(&c), (1u64 << 6) - 1);
+        let mut o = lent_of(&data, 0, 70);
+        o.own();
+        assert!(!o.is_lent());
+        assert_eq!(tail(&o), (1u64 << 6) - 1);
+    }
+
+    #[test]
+    fn bit_and_with_a_lent_operand_clears_its_nulls() {
+        let host = [0b1111_1110u8];
+        let lent = lent_of(&host, 0, 8);
+        let mut a = ValidityBitmap::new_all_valid(8);
+        a.bit_and(&lent);
+        assert!(!a.is_valid(0));
+        assert!((1..8).all(|i| a.is_valid(i)));
+        assert_eq!(a.count_valid(), 7);
+
+        let mut wide = vec![0xffu8; 20];
+        wide[9] = 0;
+        let lent = lent_of(&wide, 3, 130);
+        let mut a = ValidityBitmap::new_all_valid(130);
+        a.bit_and(&lent);
+        assert_eq!(a, lent.clone());
+    }
+
+    #[test]
+    fn growing_a_lent_all_valid_bitmap_stays_consistent() {
+        let host = [0xffu8, 0x00];
+        let mut b = lent_of(&host, 0, 8);
+        assert!(b.is_all_valid());
+        b.push(true);
+        assert!(b.is_valid(8));
+        assert_eq!(b.count_valid(), 9);
+        assert_eq!(b.word(0) & 0x1ff, 0x1ff);
+        assert_eq!(b, ValidityBitmap::new_all_valid(9));
+
+        let mut b = lent_of(&host, 0, 8);
+        b.resize(12, true);
+        assert_eq!(b.word(0) & 0xfff, 0xfff);
+        assert_eq!(b, ValidityBitmap::new_all_valid(12));
+    }
+
+    #[test]
+    fn resize_and_words_mut_on_a_lent_bitmap_copy_it() {
+        let data = bytes_of(40, 11);
+        let want = ValidityBitmap::from_lsb_bytes(&copied(&data, 2, 150), 150);
+        let mut b = lent_of(&data, 2, 150);
+        b.resize(100, true);
+        assert!(!b.is_lent());
+        assert!((0..100).all(|i| b.is_valid(i) == want.is_valid(i)));
+        let mut b = lent_of(&data, 2, 150);
+        let words = b.words_mut().to_vec();
+        assert!(!b.is_lent());
+        assert_eq!(&words[..2], &want.words().unwrap()[..2]);
+    }
+
+    #[test]
+    fn recompute_all_valid_rescans_a_lent_bitmap_in_place() {
+        let mut data = vec![0xffu8; 20];
+        let mut b = lent_of(&data, 1, 130);
+        b.recompute_all_valid();
+        assert!(b.is_lent() && b.is_all_valid());
+        data[8] = 0xf7;
+        let mut b = lent_of(&data, 1, 130);
+        b.recompute_all_valid();
+        assert!(b.is_lent() && !b.is_all_valid());
+        assert!(!b.is_valid(66));
+        let mut e = ValidityBitmap::default();
+        // SAFETY: `data` outlives `e`.
+        unsafe { e.lend(&[], 0, 0) };
+        e.recompute_all_valid();
+        assert!(e.is_all_valid());
+    }
+
+    #[test]
+    fn owning_a_lent_bitmap_keeps_its_word_capacity() {
+        let mut b = ValidityBitmap::new_all_null(64 * 100);
+        let cap = b.words.capacity();
+        let mut data = vec![0xffu8; 40];
+        data[3] = 0;
+        // SAFETY: `data` outlives `b`.
+        unsafe { b.lend(&data, 0, 300) };
+        assert!(b.words.capacity() >= cap);
+        b.own();
+        assert!(b.words.capacity() >= cap);
+        assert_eq!(b.words.len(), 5);
     }
 
     #[test]

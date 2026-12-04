@@ -1,7 +1,6 @@
 //! Streaming stage execution, vectorized hash join probe, sparse packing, and zero-alloc sink feeding.
 
 use sagax_core::{DataType, Dialect, ParamValue, Result, SagaxError, ScalarValue};
-use sagax_data::ChunkArena;
 use sagax_plan::{JoinKind, SinkMode, UnnestMode, tokenize_text};
 
 use super::cursor::PendingHold;

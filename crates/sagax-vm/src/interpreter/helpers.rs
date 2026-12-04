@@ -19,7 +19,7 @@ use super::pool::{Operand, begin};
 use super::prepared::FilterScratch;
 use super::prims::{self, Form, PrimBufs};
 use crate::bytecode::{ExprCode, RegInst};
-use crate::state::{ExecutionKnobs, StageFn, StageTable};
+use crate::state::{StageFn, StageTable};
 use sagax_data::native::KernelClass;
 
 /// Lightweight zero-copy view over a chunk's columns paired with a custom [`SelectionVector`].

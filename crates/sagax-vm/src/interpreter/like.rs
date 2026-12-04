@@ -1,9 +1,13 @@
-//! `LIKE` / `ILIKE` pattern matching without per-row allocation.
+//! `LIKE` / `ILIKE` pattern compilation.
 //!
-//! A compiled pattern holds byte ranges into the borrowed pattern string; only the
-//! case-insensitive wildcard form keeps lowercased characters, in a pool the caller owns.
+//! A compiled pattern holds a shape and, for the plain shapes, a byte range into the borrowed
+//! pattern string. The matching itself is the text primitive of `sagax-simd`
+//! ([`sagax_simd::text`]): the per-row path here and the vector path of the interpreter call the
+//! same matcher, so they cannot disagree and no character buffer is allocated.
 
 use core::ops::Range;
+
+use sagax_simd::text::{LikeShape, like_bytes};
 
 /// Pre-parsed pattern matcher for SQL `LIKE` / `ILIKE` predicates.
 ///
@@ -19,19 +23,16 @@ pub enum PreparedLike {
     Suffix(Range<usize>),
     /// Surrounding `%` only (`%needle%`).
     Contains(Range<usize>),
-    /// General wildcard pattern.
+    /// General wildcard pattern over the whole pattern string.
     Wildcard {
         /// Case-insensitive matching flag.
         case_insensitive: bool,
-        /// Lowercased pattern characters in the caller's pool (case-insensitive only).
-        chars: Range<usize>,
     },
 }
 
 impl PreparedLike {
-    /// Compile `pattern`; a case-insensitive wildcard appends its lowercased characters to
-    /// `pat_chars`.
-    pub fn compile(pattern: &str, case_insensitive: bool, pat_chars: &mut Vec<char>) -> Self {
+    /// Compile `pattern`.
+    pub fn compile(pattern: &str, case_insensitive: bool) -> Self {
         let len = pattern.len();
         if !case_insensitive && !pattern.contains('_') {
             let pct_count = pattern.bytes().filter(|&b| b == b'%').count();
@@ -53,117 +54,31 @@ impl PreparedLike {
         if len > 0 && pattern.bytes().all(|b| b == b'%') {
             return Self::Prefix(0..0);
         }
-        let start = pat_chars.len();
-        if case_insensitive {
-            pat_chars.extend(pattern.chars().flat_map(|c| c.to_lowercase()));
-        }
-        Self::Wildcard {
-            case_insensitive,
-            chars: start..pat_chars.len(),
+        Self::Wildcard { case_insensitive }
+    }
+
+    /// The shape and the part of `pattern` (the string this matcher was compiled from) the
+    /// matcher compares with: the range of a plain shape, the whole pattern of a wildcard.
+    pub fn shape<'p>(&self, pattern: &'p str) -> (LikeShape, &'p [u8]) {
+        let piece = |r: &Range<usize>| pattern.as_bytes().get(r.clone()).unwrap_or(&[]);
+        match self {
+            Self::Exact(r) => (LikeShape::Exact, piece(r)),
+            Self::Prefix(r) => (LikeShape::Prefix, piece(r)),
+            Self::Suffix(r) => (LikeShape::Suffix, piece(r)),
+            Self::Contains(r) => (LikeShape::Contains, piece(r)),
+            Self::Wildcard {
+                case_insensitive: false,
+            } => (LikeShape::Wildcard, pattern.as_bytes()),
+            Self::Wildcard {
+                case_insensitive: true,
+            } => (LikeShape::WildcardCi, pattern.as_bytes()),
         }
     }
 
     /// Test whether `haystack` matches `pattern`, the string this matcher was compiled from.
-    ///
-    /// `pat_chars` is the pool passed to [`Self::compile`]; `hay_chars` is scratch for the
-    /// case-insensitive form and keeps its capacity across calls.
     #[inline]
-    pub fn matches(
-        &self,
-        pattern: &str,
-        pat_chars: &[char],
-        hay_chars: &mut Vec<char>,
-        haystack: &str,
-    ) -> bool {
-        let piece = |r: &Range<usize>| pattern.get(r.clone()).unwrap_or("");
-        match self {
-            Self::Exact(r) => haystack == piece(r),
-            Self::Prefix(r) => haystack.starts_with(piece(r)),
-            Self::Suffix(r) => haystack.ends_with(piece(r)),
-            Self::Contains(r) => haystack.contains(piece(r)),
-            Self::Wildcard {
-                case_insensitive: false,
-                ..
-            } => match_str(haystack, pattern),
-            Self::Wildcard {
-                case_insensitive: true,
-                chars,
-            } => {
-                hay_chars.clear();
-                hay_chars.extend(haystack.chars().flat_map(|c| c.to_lowercase()));
-                match_chars(hay_chars, pat_chars.get(chars.clone()).unwrap_or(&[]))
-            }
-        }
+    pub fn matches(&self, pattern: &str, haystack: &str) -> bool {
+        let (shape, piece) = self.shape(pattern);
+        like_bytes(shape, haystack.as_bytes(), piece)
     }
-}
-
-/// Wildcard match over lowercased character slices (`_` one character, `%` any run).
-fn match_chars(s: &[char], p: &[char]) -> bool {
-    let (mut si, mut pi) = (0usize, 0usize);
-    let (mut star_pi, mut match_si) = (None, 0usize);
-    while si < s.len() {
-        if pi < p.len() && p[pi] == '%' {
-            star_pi = Some(pi);
-            match_si = si;
-            pi += 1;
-        } else if pi < p.len() && (p[pi] == '_' || p[pi] == s[si]) {
-            si += 1;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            match_si += 1;
-            si = match_si;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '%' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-/// The character at byte offset `i` and its encoded length.
-#[inline]
-fn char_at(s: &str, i: usize) -> Option<(char, usize)> {
-    s.get(i..)?.chars().next().map(|c| (c, c.len_utf8()))
-}
-
-/// Same matching as [`match_chars`] decoding both strings in place, so it allocates nothing.
-fn match_str(s: &str, p: &str) -> bool {
-    let (mut si, mut pi) = (0usize, 0usize);
-    let (mut star_pi, mut match_si) = (None, 0usize);
-    while si < s.len() {
-        let Some((sc, sl)) = char_at(s, si) else {
-            return false;
-        };
-        match char_at(p, pi) {
-            Some(('%', pl)) => {
-                star_pi = Some(pi + pl);
-                match_si = si;
-                pi += pl;
-            }
-            Some((pc, pl)) if pc == '_' || pc == sc => {
-                si += sl;
-                pi += pl;
-            }
-            _ => match star_pi {
-                Some(sp) => {
-                    pi = sp;
-                    match_si += sl_at(s, match_si);
-                    si = match_si;
-                }
-                None => return false,
-            },
-        }
-    }
-    while p.as_bytes().get(pi) == Some(&b'%') {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-#[inline]
-fn sl_at(s: &str, i: usize) -> usize {
-    char_at(s, i).map_or(1, |(_, l)| l)
 }

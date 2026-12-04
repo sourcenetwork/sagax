@@ -382,10 +382,9 @@ fn like_every_pattern_form_matches_the_reference() {
                     "{hay:?} {} {pattern:?}",
                     if ci { "ILIKE" } else { "LIKE" }
                 );
-                let mut chars = Vec::new();
-                let like = PreparedLike::compile(pattern, ci, &mut chars);
+                let like = PreparedLike::compile(pattern, ci);
                 assert_eq!(
-                    like.matches(pattern, &chars, &mut Vec::new(), hay),
+                    like.matches(pattern, hay),
                     want,
                     "{like:?} {hay:?} {pattern:?}"
                 );

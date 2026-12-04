@@ -561,6 +561,27 @@ fn exec_inst(
         } => {
             let s = rf.col(*src);
             let pat = params.value(*pattern_param as usize);
+            if matches!(pat, ParamValue::Null) && matches!(s.data, ColumnData::String(_)) {
+                begin(out_col, &DataType::Bool);
+                out_col.pad_nulls_to(row_count);
+                return Ok(());
+            }
+            if let ParamValue::String(pattern) = pat {
+                // The pattern compiles once per slot; the matcher then runs over the column.
+                let shape = tables.like_shape(*pattern_param, pattern, *case_insensitive);
+                if prims::like(
+                    s,
+                    shape.0,
+                    shape.1,
+                    row_count,
+                    view.selection,
+                    simd,
+                    bufs,
+                    out_col,
+                )? {
+                    return Ok(());
+                }
+            }
             begin(out_col, &DataType::Bool);
             let out = &mut *out_col;
             for row in 0..row_count {

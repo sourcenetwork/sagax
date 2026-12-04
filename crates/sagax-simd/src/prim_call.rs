@@ -270,6 +270,32 @@ impl SimdTable {
         run_cmp(crate::text::cmp_view, op as u8, a, b, sel, out, StringView::EMPTY)
     }
 
+    /// Match String values against one pattern piece under a selection: the rows that are
+    /// selected, valid and match. `piece` is the pattern's byte range of the shape (see
+    /// [`crate::text::LikeShape`]); the whole pattern for a wildcard shape. The same body serves
+    /// every tier. Every view must point at bytes that stay alive and unmoved for the call.
+    pub fn like(
+        &self,
+        shape: crate::text::LikeShape,
+        hay: NumIn<'_, StringView>,
+        piece: &[u8],
+        sel: Sel<'_>,
+        out: CmpOut<'_>,
+    ) -> Result<usize> {
+        use crate::text::{LikeText, like_view};
+        // SAFETY: `LikeText` is `repr(transparent)` over `StringView`: same size and layout.
+        let hay = match hay {
+            NumIn::Col(v, valid) => NumIn::Col(
+                unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<LikeText>(), v.len()) },
+                valid,
+            ),
+            NumIn::Scalar(v) => NumIn::Scalar(LikeText(v)),
+        };
+        // SAFETY: the view borrows `piece`, which outlives the call.
+        let pat = NumIn::Scalar(LikeText(unsafe { StringView::from_borrowed(piece) }));
+        run_cmp(like_view, shape as u8, hay, pat, sel, out, LikeText::default())
+    }
+
     /// The set rows of `words` below `rows` as ascending indices in `out`; returns the count.
     pub fn mask_to_idx(&self, words: &[u64], rows: usize, out: &mut [u16]) -> Result<usize> {
         if rows > MAX_ROWS || words.len() < rows.div_ceil(64) || out.len() < rows {

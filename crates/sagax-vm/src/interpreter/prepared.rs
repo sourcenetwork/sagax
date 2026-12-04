@@ -9,6 +9,8 @@ use sagax_data::vector::{ColumnData, ColumnVector};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::OnceLock;
 
+use sagax_simd::text::LikeShape;
+
 use super::like::PreparedLike;
 use super::pool::ExprPool;
 
@@ -428,8 +430,6 @@ pub struct PreparedParamTables {
     /// Entries of `in_lists` in use; the rest keep their allocations for the next run.
     in_live: usize,
     likes: Vec<LikeEntry>,
-    pat_chars: Vec<char>,
-    hay_chars: Vec<char>,
     builds: u64,
     /// Pooled probe the raw `IN` path refills per row.
     probe: ScalarValue,
@@ -441,8 +441,6 @@ impl Default for PreparedParamTables {
             in_lists: Vec::new(),
             in_live: 0,
             likes: Vec::new(),
-            pat_chars: Vec::new(),
-            hay_chars: Vec::new(),
             builds: 0,
             probe: ScalarValue::Null,
         }
@@ -454,7 +452,6 @@ impl PreparedParamTables {
     pub fn clear(&mut self) {
         self.in_live = 0;
         self.likes.clear();
-        self.pat_chars.clear();
         self.builds = 0;
     }
 
@@ -513,14 +510,13 @@ impl PreparedParamTables {
         Ok(tbl.contains(list_items(list_val), probe, dialect))
     }
 
-    /// Evaluate `haystack LIKE pattern`, compiling the pattern once per `(slot, ci)`.
-    pub fn like_matches(
+    /// The compiled matcher of `pattern`, built once per `(slot, ci)` and per pattern storage.
+    fn like_entry(
         &mut self,
         param_slot: u16,
         pattern: &str,
         case_insensitive: bool,
-        haystack: &str,
-    ) -> bool {
+    ) -> &PreparedLike {
         let ident = (pattern.as_ptr() as usize, pattern.len());
         let found = self
             .likes
@@ -529,7 +525,7 @@ impl PreparedParamTables {
         let idx = match found {
             Some(p) if self.likes[p].ident == ident => p,
             other => {
-                let like = PreparedLike::compile(pattern, case_insensitive, &mut self.pat_chars);
+                let like = PreparedLike::compile(pattern, case_insensitive);
                 self.builds += 1;
                 match other {
                     Some(p) => {
@@ -549,8 +545,30 @@ impl PreparedParamTables {
                 }
             }
         };
-        self.likes[idx]
-            .like
-            .matches(pattern, &self.pat_chars, &mut self.hay_chars, haystack)
+        &self.likes[idx].like
+    }
+
+    /// Evaluate `haystack LIKE pattern`, compiling the pattern once per `(slot, ci)`.
+    pub fn like_matches(
+        &mut self,
+        param_slot: u16,
+        pattern: &str,
+        case_insensitive: bool,
+        haystack: &str,
+    ) -> bool {
+        self.like_entry(param_slot, pattern, case_insensitive)
+            .matches(pattern, haystack)
+    }
+
+    /// The shape and pattern piece of `pattern` for the vector matcher, compiled once per
+    /// `(slot, ci)`.
+    pub(super) fn like_shape<'p>(
+        &mut self,
+        param_slot: u16,
+        pattern: &'p str,
+        case_insensitive: bool,
+    ) -> (LikeShape, &'p [u8]) {
+        self.like_entry(param_slot, pattern, case_insensitive)
+            .shape(pattern)
     }
 }

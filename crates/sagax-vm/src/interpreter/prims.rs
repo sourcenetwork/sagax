@@ -12,6 +12,7 @@ use sagax_core::{DataType, ParamValue, Result, SagaxError};
 use sagax_data::vector::ColumnData;
 use sagax_data::{ColumnVector, SelectionVector, ValidityBitmap};
 use sagax_plan::{BinaryOp, UnaryOp};
+use sagax_simd::text::LikeShape;
 use sagax_simd::{ArithKind, ArithOut, CmpKind, SimdTable, into_error};
 
 use super::helpers::op_to_cmp_kind;
@@ -327,6 +328,30 @@ pub(super) fn unary(
         }
         _ => Ok(false),
     }
+}
+
+/// Evaluate `src LIKE pattern` over a String column into `dst` as a Bool column: a row is NULL
+/// where it is not selected or the value is NULL. `Ok(false)` when `src` is not a String column
+/// the primitive can read: `dst` is then untouched.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn like(
+    src: &ColumnVector,
+    shape: LikeShape,
+    piece: &[u8],
+    rows: usize,
+    selection: &SelectionVector,
+    simd: &SimdTable,
+    bufs: &mut PrimBufs,
+    dst: &mut ColumnVector,
+) -> Result<bool> {
+    let Some(Side::Str(hay, false)) = Side::of_col(src, rows) else {
+        return Ok(false);
+    };
+    let (vals, valid) = bufs.sized(rows);
+    simd.like(shape, hay, piece, sel_of(selection, rows), CmpOut::Bool { vals, valid })?;
+    begin(dst, &DataType::Bool);
+    store_bool(dst, &bufs.vals, &bufs.valid, rows)?;
+    Ok(true)
 }
 
 /// The rows of word `w` that lie below `rows`.

@@ -120,6 +120,10 @@ pub fn eval_single_row_filter(
             .zip(schema[..projection.len()].iter())
             .all(|(col, ty)| &col.data_type == ty)
         && scratch.pred_fids.len() == pred_cols.len()
+        && scratch.staged_pred_cols.iter().copied().eq(pred_cols
+            .iter()
+            .copied()
+            .filter(|&c| (c as usize) < projection.len()))
         && scratch
             .pred_fids
             .iter()

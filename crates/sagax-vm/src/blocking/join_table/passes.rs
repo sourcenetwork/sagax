@@ -186,7 +186,7 @@ impl JoinTable {
                 &fin.pchunk,
                 &ps.key_pos,
                 ps.stage_cols.get(..nleft).ok_or_else(corrupt)?,
-                on.as_deref_mut(),
+                on.as_mut().map(|o| &mut **o as &mut dyn OnFilter),
                 &mut fin.pout,
                 &mut fin.pass.cursor,
                 budget_left,
@@ -194,7 +194,11 @@ impl JoinTable {
             if decides {
                 for &h in self.hits.as_slice() {
                     let h = usize::from(h);
-                    let w = fin.chunk_hits.as_mut_slice().get_mut(h / 64).ok_or_else(corrupt)?;
+                    let w = fin
+                        .chunk_hits
+                        .as_mut_slice()
+                        .get_mut(h / 64)
+                        .ok_or_else(corrupt)?;
                     *w |= 1 << (h % 64);
                 }
             }
@@ -205,7 +209,12 @@ impl JoinTable {
                 if decides {
                     let bits = ps.bits.get_mut(pb).ok_or_else(corrupt)?;
                     for i in 0..fin.pchunk.row_count {
-                        let w = fin.chunk_hits.as_slice().get(i / 64).copied().ok_or_else(corrupt)?;
+                        let w = fin
+                            .chunk_hits
+                            .as_slice()
+                            .get(i / 64)
+                            .copied()
+                            .ok_or_else(corrupt)?;
                         bits.step((w >> (i % 64)) & 1 == 1, spill)?;
                     }
                 }
@@ -259,7 +268,15 @@ impl JoinTable {
                 .ok_or_else(corrupt)?;
             // SAFETY: the record's views point into the segment's pages and the probe page, which
             // stay in memory through this call; the strings are the ones the stores validated.
-            unsafe { run.append_all(&fin.rec, &fin.rec_cols, self.addrs.as_mut_slice(), mem, spill) }
+            unsafe {
+                run.append_all(
+                    &fin.rec,
+                    &fin.rec_cols,
+                    self.addrs.as_mut_slice(),
+                    mem,
+                    spill,
+                )
+            }
         })();
         swap_columns(&mut fin.pout, &mut fin.rec, w);
         res
@@ -287,7 +304,8 @@ impl JoinTable {
             let page = fin.seg.um_page;
             let rows = self.store.page_rows(page).ok_or_else(corrupt)?;
             let seg: &mut Seg = &mut fin.seg;
-            fin.uchunk.reset_for_schema(&fin.um_types, DEFAULT_CHUNK_CAP);
+            fin.uchunk
+                .reset_for_schema(&fin.um_types, DEFAULT_CHUNK_CAP);
             let mut n = 0;
             for slot in 0..rows {
                 let addr = RowAddr::new(page, slot as u16);
@@ -323,7 +341,13 @@ impl JoinTable {
                 let un = fin.unmatched.get_mut(seg.src).ok_or_else(corrupt)?;
                 // SAFETY: the views point into the segment's pages, in memory until the unload.
                 unsafe {
-                    un.append_all(&fin.uchunk, &fin.um_cols, self.addrs.as_mut_slice(), mem, spill)
+                    un.append_all(
+                        &fin.uchunk,
+                        &fin.um_cols,
+                        self.addrs.as_mut_slice(),
+                        mem,
+                        spill,
+                    )
                 }?;
             }
             *budget_left = budget_left.saturating_sub(rows.max(1));

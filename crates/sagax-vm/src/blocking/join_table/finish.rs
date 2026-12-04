@@ -194,7 +194,9 @@ pub(super) struct Job {
 
 impl Job {
     fn close_old(&mut self, mem: &mut RunMemory, spill: &dyn SpillStore) -> Result<()> {
-        self.rds.iter_mut().try_for_each(|r| r.close_old(mem, spill))
+        self.rds
+            .iter_mut()
+            .try_for_each(|r| r.close_old(mem, spill))
     }
 
     fn release(self, mem: &mut RunMemory, spill: &dyn SpillStore) -> Result<()> {
@@ -392,9 +394,14 @@ impl JoinTable {
                         self.fin_seal_done(sp);
                     }
                 }
-                Stage::Scan => {
-                    self.fin_scan(sp, simd, on.as_deref_mut(), mem, spill, budget_left)?
-                }
+                Stage::Scan => self.fin_scan(
+                    sp,
+                    simd,
+                    on.as_mut().map(|o| &mut **o as &mut dyn OnFilter),
+                    mem,
+                    spill,
+                    budget_left,
+                )?,
                 Stage::Unmatched => self.fin_unmatched(sp, mem, spill, budget_left)?,
                 Stage::Unload => self.fin_unload(sp, mem, spill)?,
                 Stage::Compact => self.fin_compact(sp, mem, spill, budget_left)?,
@@ -411,9 +418,7 @@ impl JoinTable {
         mem: &mut RunMemory,
         spill: &dyn SpillStore,
     ) -> Result<()> {
-        let Spill {
-            sz, fin, probe, ..
-        } = sp;
+        let Spill { sz, fin, probe, .. } = sp;
         let marks = self.marks_matched();
         if probe.is_none() && !marks {
             fin.stage = Stage::Done;
@@ -524,9 +529,7 @@ impl JoinTable {
     ) -> Result<()> {
         let Spill { sz, fin, .. } = sp;
         if fin.job.is_none() {
-            while fin.merge_b < sz.p
-                && fin.runs.get(fin.merge_b).is_none_or(|r| r.len() <= 1)
-            {
+            while fin.merge_b < sz.p && fin.runs.get(fin.merge_b).is_none_or(|r| r.len() <= 1) {
                 fin.merge_b += 1;
             }
             if fin.merge_b >= sz.p {

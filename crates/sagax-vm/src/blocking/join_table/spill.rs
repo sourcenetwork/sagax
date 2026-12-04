@@ -14,9 +14,7 @@ use sagax_data::kept::{
     AppendSrc, ChargedVec, KeptConfig, KeptStore, PAGE_MAX, PAGE_MIN, RowAddr, RunMemory,
     page_size_for,
 };
-use sagax_data::{
-    ColumnData, ColumnVector, DEFAULT_CHUNK_CAP, DataChunk, SelectionVector,
-};
+use sagax_data::{ColumnData, ColumnVector, DEFAULT_CHUNK_CAP, DataChunk, SelectionVector};
 use sagax_plan::JoinKind;
 use sagax_simd::SimdTable;
 
@@ -35,8 +33,6 @@ const BITS_BYTES: usize = 2048;
 /// How a spilled join is cut, from its budget.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Sizes {
-    /// The page size the plan counts in: the budget over 64, between one pooled minimum and maximum.
-    pub(super) unit: usize,
     /// Partitions: the largest power of two, at most 256 and at least 2, whose merge readers (a
     /// run and a probe stream each, two pages each) take at most a quarter of the budget.
     pub(super) p: usize,
@@ -51,11 +47,10 @@ pub(super) struct Sizes {
 pub(super) fn sizes(budget: usize) -> Sizes {
     let unit = (budget / 64).clamp(PAGE_MIN, PAGE_MAX);
     let mut p = 2;
-    while p < 256 && (8 * p + 4).saturating_mul(unit).saturating_mul(4) <= budget {
+    while p < 256 && (8usize * p + 4).saturating_mul(unit).saturating_mul(4) <= budget {
         p *= 2;
     }
     Sizes {
-        unit,
         p,
         reserve: (4 * p + 4) * unit + OUT_CHUNK_BYTES + SCRATCH_BYTES + p * BITS_BYTES,
         fan: (budget / unit / 4).max(2),
@@ -363,7 +358,11 @@ fn bucket_range(part_cnt: &ChargedVec<u32>, b: usize) -> Result<(usize, usize)> 
     let start = if b == 0 {
         0
     } else {
-        part_cnt.as_slice().get(b - 1).copied().ok_or_else(corrupt)? as usize
+        part_cnt
+            .as_slice()
+            .get(b - 1)
+            .copied()
+            .ok_or_else(corrupt)? as usize
     };
     Ok((start, end))
 }
@@ -407,6 +406,7 @@ impl JoinTable {
 
     /// How a spilled join was cut, once its passes have run: the partitions, the segments of R0 and
     /// the most segments of one build partition. `None` for a table that did not spill.
+    #[cfg(test)]
     pub(crate) fn spill_shape(&self) -> Option<(usize, u32, u32)> {
         let sp = self.sp.as_ref()?;
         let most = sp.fin.part_segs.iter().copied().max().unwrap_or(0);
@@ -447,7 +447,11 @@ impl JoinTable {
 
     /// The first spill: the pages built so far are written as they are, and later build rows go
     /// to partitions.
-    pub(super) fn first_spill(&mut self, mem: &mut RunMemory, spill: &dyn SpillStore) -> Result<()> {
+    pub(super) fn first_spill(
+        &mut self,
+        mem: &mut RunMemory,
+        spill: &dyn SpillStore,
+    ) -> Result<()> {
         let sz = sizes(self.budget);
         let mut schema: Vec<DataType> = Vec::with_capacity(self.width + 2);
         for i in 0..=self.width {
@@ -561,7 +565,11 @@ impl JoinTable {
     }
 
     /// End of the build side of a spilled table: every partition page is written to spill.
-    pub(crate) fn finish_build(&mut self, mem: &mut RunMemory, spill: &dyn SpillStore) -> Result<()> {
+    pub(crate) fn finish_build(
+        &mut self,
+        mem: &mut RunMemory,
+        spill: &dyn SpillStore,
+    ) -> Result<()> {
         if self.phase != Phase::Build {
             return Err(SagaxError::Execution(
                 "the build side of a join ends once".to_owned(),
@@ -709,7 +717,13 @@ impl JoinTable {
             // SAFETY: this function's contract: the chunk's long views are live and its String
             // values are UTF-8; the stage holds the chunk's own columns until swapped back below.
             res = unsafe {
-                part.append_all(&ps.stage, &ps.stage_cols, self.addrs.as_mut_slice(), mem, spill)
+                part.append_all(
+                    &ps.stage,
+                    &ps.stage_cols,
+                    self.addrs.as_mut_slice(),
+                    mem,
+                    spill,
+                )
             };
             if res.is_err() {
                 break;
@@ -849,8 +863,6 @@ impl JoinTable {
             return 0;
         };
         let parts = |v: &[PartStore]| v.iter().map(|p| p.meta.total_bytes()).sum::<u64>();
-        sp.r0.total_bytes()
-            + parts(&sp.parts)
-            + sp.probe.as_ref().map_or(0, |p| parts(&p.parts))
+        sp.r0.total_bytes() + parts(&sp.parts) + sp.probe.as_ref().map_or(0, |p| parts(&p.parts))
     }
 }

@@ -310,13 +310,17 @@ impl JoinTable {
     fn build_candidates(&mut self, chunk: &DataChunk, left_cols: &[usize]) -> Result<()> {
         let cnt = self.pair_pos.len();
         self.pair_sel.set_indices(self.pair_pos.as_slice());
-        self.cand.reset_for_schema(&self.out_schema, DEFAULT_CHUNK_CAP);
+        self.cand
+            .reset_for_schema(&self.out_schema, DEFAULT_CHUNK_CAP);
         for (dst, &c) in self.cand.columns.iter_mut().zip(left_cols) {
             let src = chunk.columns.get(c).ok_or_else(corrupt)?;
             dst.append_selected(src, &self.pair_sel, None)?;
         }
-        self.store
-            .gather(self.pair_addr.as_slice(), &self.right_cols, &mut self.gather)?;
+        self.store.gather(
+            self.pair_addr.as_slice(),
+            &self.right_cols,
+            &mut self.gather,
+        )?;
         for (dst, src) in self
             .cand
             .columns

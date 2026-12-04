@@ -3,7 +3,7 @@
 //! a probe row with many matches, the drain of unmatched build rows, and the output chunk held
 //! across a sink that is full (no value is copied).
 
-use sagax_core::ScalarValue;
+use sagax_core::{Ledger, ScalarValue};
 use sagax_data::{CellRef, DEFAULT_CHUNK_CAP, DataChunk};
 use sagax_plan::JoinKind;
 
@@ -35,14 +35,30 @@ fn on_fails_at_seven(row: &Row) -> Result<bool, ()> {
 fn six_kinds_without_an_on_filter_match_the_reference() {
     let right: Vec<Row> = (0..300)
         .map(|i| {
-            let k = if i % 9 == 0 { ScalarValue::Null } else { ScalarValue::Int64(i % 7) };
-            vec![k, ScalarValue::String(long(i as u64)), ScalarValue::Int64(i)]
+            let k = if i % 9 == 0 {
+                ScalarValue::Null
+            } else {
+                ScalarValue::Int64(i % 7)
+            };
+            vec![
+                k,
+                ScalarValue::String(long(i as u64)),
+                ScalarValue::Int64(i),
+            ]
         })
         .collect();
     let left: Vec<Row> = (0..120)
         .map(|i| {
-            let k = if i % 11 == 0 { ScalarValue::Null } else { ScalarValue::Int64(i % 10) };
-            vec![k, ScalarValue::String(format!("left-{i:0>20}")), ScalarValue::Int64(i)]
+            let k = if i % 11 == 0 {
+                ScalarValue::Null
+            } else {
+                ScalarValue::Int64(i % 10)
+            };
+            vec![
+                k,
+                ScalarValue::String(format!("left-{i:0>20}")),
+                ScalarValue::Int64(i),
+            ]
         })
         .collect();
     check(&Case {
@@ -83,10 +99,22 @@ fn six_kinds_with_an_on_filter_match_the_reference() {
 #[test]
 fn an_on_filter_that_rejects_every_candidate_pads_left_and_full_and_passes_anti() {
     let right: Vec<Row> = (0..40)
-        .map(|i| vec![ScalarValue::Int64(i % 4), ScalarValue::String(long(i as u64)), ScalarValue::Int64(i)])
+        .map(|i| {
+            vec![
+                ScalarValue::Int64(i % 4),
+                ScalarValue::String(long(i as u64)),
+                ScalarValue::Int64(i),
+            ]
+        })
         .collect();
     let left: Vec<Row> = (0..20)
-        .map(|i| vec![ScalarValue::Int64(i % 6), ScalarValue::String(format!("l{i}")), ScalarValue::Int64(i)])
+        .map(|i| {
+            vec![
+                ScalarValue::Int64(i % 6),
+                ScalarValue::String(format!("l{i}")),
+                ScalarValue::Int64(i),
+            ]
+        })
         .collect();
     let case = Case {
         right_schema: &INT_STR_INT,
@@ -100,7 +128,17 @@ fn an_on_filter_that_rejects_every_candidate_pads_left_and_full_and_passes_anti(
     for kind in KINDS {
         check_on(&case, kind, Some((&never as &OnFn<'_>, false)));
     }
-    let all = oracle_kind(&left, &right, &[0], &[0], JoinKind::Anti, Some(&never as &OnFn<'_>), 3, 3).unwrap();
+    let all = oracle_kind(
+        &left,
+        &right,
+        &[0],
+        &[0],
+        JoinKind::Anti,
+        Some(&never as &OnFn<'_>),
+        3,
+        3,
+    )
+    .unwrap();
     assert_eq!(all.len(), left.len(), "every left row is anti");
 }
 
@@ -109,9 +147,19 @@ fn semi_and_anti_with_an_on_filter_that_fails_on_a_later_candidate_fail_as_the_r
     // Key 1 has ten build rows; the filter passes the first candidate and fails at the one whose
     // right column 2 is 7, so a join that stopped at the first passing pair would not fail.
     let right: Vec<Row> = (0..10)
-        .map(|i| vec![ScalarValue::Int64(1), ScalarValue::String(long(i as u64)), ScalarValue::Int64(i)])
+        .map(|i| {
+            vec![
+                ScalarValue::Int64(1),
+                ScalarValue::String(long(i as u64)),
+                ScalarValue::Int64(i),
+            ]
+        })
         .collect();
-    let left: Vec<Row> = vec![vec![ScalarValue::Int64(1), ScalarValue::String("l".to_owned()), ScalarValue::Int64(0)]];
+    let left: Vec<Row> = vec![vec![
+        ScalarValue::Int64(1),
+        ScalarValue::String("l".to_owned()),
+        ScalarValue::Int64(0),
+    ]];
     let case = Case {
         right_schema: &INT_STR_INT,
         right: &right,
@@ -122,7 +170,17 @@ fn semi_and_anti_with_an_on_filter_that_fails_on_a_later_candidate_fail_as_the_r
     };
     for kind in KINDS {
         assert!(
-            oracle_kind(&left, &right, &[0], &[0], kind, Some(&on_fails_at_seven as &OnFn<'_>), 3, 3).is_err(),
+            oracle_kind(
+                &left,
+                &right,
+                &[0],
+                &[0],
+                kind,
+                Some(&on_fails_at_seven as &OnFn<'_>),
+                3,
+                3
+            )
+            .is_err(),
             "{kind:?}: the reference fails"
         );
         // The table is told the filter can fail, so every candidate runs and it fails too.
@@ -134,12 +192,26 @@ fn semi_and_anti_with_an_on_filter_that_fails_on_a_later_candidate_fail_as_the_r
 fn right_and_full_drain_unmatched_and_null_key_build_rows_in_build_order() {
     let right: Vec<Row> = (0..3000)
         .map(|i| {
-            let k = if i % 10 == 0 { ScalarValue::Null } else { ScalarValue::Int64(i) };
-            vec![k, ScalarValue::String(long(i as u64)), ScalarValue::Int64(i)]
+            let k = if i % 10 == 0 {
+                ScalarValue::Null
+            } else {
+                ScalarValue::Int64(i)
+            };
+            vec![
+                k,
+                ScalarValue::String(long(i as u64)),
+                ScalarValue::Int64(i),
+            ]
         })
         .collect();
     let left: Vec<Row> = (0..30)
-        .map(|i| vec![ScalarValue::Int64(i * 101), ScalarValue::String(format!("l{i}")), ScalarValue::Int64(i)])
+        .map(|i| {
+            vec![
+                ScalarValue::Int64(i * 101),
+                ScalarValue::String(format!("l{i}")),
+                ScalarValue::Int64(i),
+            ]
+        })
         .collect();
     let case = Case {
         right_schema: &INT_STR_INT,
@@ -158,20 +230,36 @@ fn right_and_full_drain_unmatched_and_null_key_build_rows_in_build_order() {
 #[test]
 fn selections_of_the_probe_chunk_are_honoured_for_every_kind() {
     let right: Vec<Row> = (0..90)
-        .map(|i| vec![ScalarValue::Int64(i % 9), ScalarValue::String(long(i as u64)), ScalarValue::Int64(i)])
+        .map(|i| {
+            vec![
+                ScalarValue::Int64(i % 9),
+                ScalarValue::String(long(i as u64)),
+                ScalarValue::Int64(i),
+            ]
+        })
         .collect();
     let left: Vec<Row> = (0..60)
-        .map(|i| vec![ScalarValue::Int64(i % 11), ScalarValue::String(format!("l{i}")), ScalarValue::Int64(i)])
+        .map(|i| {
+            vec![
+                ScalarValue::Int64(i % 11),
+                ScalarValue::String(format!("l{i}")),
+                ScalarValue::Int64(i),
+            ]
+        })
         .collect();
     let lsel: Vec<u16> = (0..60).filter(|i| i % 2 == 0).collect();
     let picked: Vec<Row> = lsel.iter().map(|&i| left[usize::from(i)].clone()).collect();
     for kind in KINDS {
         let want = oracle_kind(&picked, &right, &[0], &[0], kind, None, 3, 3).unwrap();
         let mut h = harness();
-        let cfg = JoinConfig { budget: 1 << 30, kind };
+        let cfg = JoinConfig {
+            budget: 1 << 30,
+            kind,
+        };
         let mut t = JoinTable::new(&INT_STR_INT, &[0], cfg, &mut h.mem).expect("new");
         for mut c in chunks_of(&INT_STR_INT, &right) {
-            t.ingest(&h.simd, &mut c, &mut h.mem, &h.spill).expect("ingest");
+            t.ingest(&h.simd, &mut c, &mut h.mem, &h.spill)
+                .expect("ingest");
         }
         let mut budget = usize::MAX;
         assert!(t.seal(&mut h.mem, &mut budget).expect("seal"));
@@ -182,7 +270,16 @@ fn selections_of_the_probe_chunk_are_honoured_for_every_kind() {
         loop {
             let mut budget = usize::MAX;
             let st = t
-                .probe(&h.simd, &lc, &[0], &[0, 1, 2], None, &mut out, &mut cursor, &mut budget)
+                .probe(
+                    &h.simd,
+                    &lc,
+                    &[0],
+                    &[0, 1, 2],
+                    None,
+                    &mut out,
+                    &mut cursor,
+                    &mut budget,
+                )
                 .expect("probe");
             got.extend(rows_of(&out));
             if st == Probed::Done {
@@ -192,7 +289,9 @@ fn selections_of_the_probe_chunk_are_honoured_for_every_kind() {
         let mut drain = DrainCursor::default();
         loop {
             let mut budget = usize::MAX;
-            let st = t.drain(&INT_STR_INT, &mut out, &mut drain, &mut budget).expect("drain");
+            let st = t
+                .drain(&INT_STR_INT, &mut out, &mut drain, &mut budget)
+                .expect("drain");
             got.extend(rows_of(&out));
             if st == Probed::Done {
                 break;
@@ -207,21 +306,39 @@ fn selections_of_the_probe_chunk_are_honoured_for_every_kind() {
 fn a_probe_row_with_many_candidates_stays_within_its_budget_for_every_kind() {
     const PROBE_BUDGET: usize = 300;
     let right: Vec<Row> = (0..100_000i64)
-        .map(|i| vec![ScalarValue::Int64(7), ScalarValue::String(format!("p{i}")), ScalarValue::Int64(i)])
+        .map(|i| {
+            vec![
+                ScalarValue::Int64(7),
+                ScalarValue::String(format!("p{i}")),
+                ScalarValue::Int64(i),
+            ]
+        })
         .collect();
-    let left = vec![vec![ScalarValue::Int64(7), ScalarValue::String("l".to_owned()), ScalarValue::Int64(0)]];
+    let left = vec![vec![
+        ScalarValue::Int64(7),
+        ScalarValue::String("l".to_owned()),
+        ScalarValue::Int64(0),
+    ]];
     // Right column 2 is even.
     let even = |row: &Row| -> Result<bool, ()> { Ok(int(&row[5]) % 2 == 0) };
     for kind in KINDS {
         let mut h = harness();
-        let cfg = JoinConfig { budget: 1 << 30, kind };
+        let cfg = JoinConfig {
+            budget: 1 << 30,
+            kind,
+        };
         let mut t = JoinTable::new(&INT_STR_INT, &[0], cfg, &mut h.mem).expect("new");
         for mut c in chunks_of(&INT_STR_INT, &right) {
-            t.ingest(&h.simd, &mut c, &mut h.mem, &h.spill).expect("ingest");
+            t.ingest(&h.simd, &mut c, &mut h.mem, &h.spill)
+                .expect("ingest");
         }
         let mut budget = usize::MAX;
         assert!(t.seal(&mut h.mem, &mut budget).expect("seal"));
-        let mut on = TestOn { f: &even as &OnFn<'_>, can_fail: false, last: 0 };
+        let mut on = TestOn {
+            f: &even as &OnFn<'_>,
+            can_fail: false,
+            last: 0,
+        };
         let lc = chunk_of(&INT_STR_INT, &left);
         let (mut out, mut cursor) = (DataChunk::empty(), ProbeCursor::default());
         let (mut rows, mut calls) = (0usize, 0usize);
@@ -239,7 +356,11 @@ fn a_probe_row_with_many_candidates_stays_within_its_budget_for_every_kind() {
                     &mut budget,
                 )
                 .expect("probe");
-            assert!(on.last <= PROBE_BUDGET, "{kind:?}: {} candidates in one call", on.last);
+            assert!(
+                on.last <= PROBE_BUDGET,
+                "{kind:?}: {} candidates in one call",
+                on.last
+            );
             assert!(out.selection.len() <= DEFAULT_CHUNK_CAP);
             on.last = 0;
             rows += out.selection.len();
@@ -251,7 +372,9 @@ fn a_probe_row_with_many_candidates_stays_within_its_budget_for_every_kind() {
         let mut drain = DrainCursor::default();
         loop {
             let mut budget = PROBE_BUDGET;
-            let st = t.drain(&INT_STR_INT, &mut out, &mut drain, &mut budget).expect("drain");
+            let st = t
+                .drain(&INT_STR_INT, &mut out, &mut drain, &mut budget)
+                .expect("drain");
             assert!(out.selection.len() <= PROBE_BUDGET);
             rows += out.selection.len();
             if st == Probed::Done {
@@ -272,24 +395,40 @@ fn a_probe_row_with_many_candidates_stays_within_its_budget_for_every_kind() {
         }
         t.release(&mut h.mem, &h.spill).expect("release");
         h.mem.end_run(0);
-        assert_eq!(h.ledger.used_bytes(), 0, "{kind:?}");
+        assert_eq!(Ledger::used_bytes(&*h.ledger), 0, "{kind:?}");
     }
 }
 
 #[test]
 fn a_sink_that_is_full_inside_an_output_chunk_resumes_without_a_copy() {
     let right: Vec<Row> = (0..64)
-        .map(|i| vec![ScalarValue::Int64(i % 8), ScalarValue::String(long(i as u64)), ScalarValue::Int64(i)])
+        .map(|i| {
+            vec![
+                ScalarValue::Int64(i % 8),
+                ScalarValue::String(long(i as u64)),
+                ScalarValue::Int64(i),
+            ]
+        })
         .collect();
     let left: Vec<Row> = (0..200)
-        .map(|i| vec![ScalarValue::Int64(i % 12), ScalarValue::String(format!("left-customer-{i:0>20}")), ScalarValue::Int64(i)])
+        .map(|i| {
+            vec![
+                ScalarValue::Int64(i % 12),
+                ScalarValue::String(format!("left-customer-{i:0>20}")),
+                ScalarValue::Int64(i),
+            ]
+        })
         .collect();
     for kind in [JoinKind::Inner, JoinKind::Left, JoinKind::Semi] {
         let mut h = harness();
-        let cfg = JoinConfig { budget: 1 << 30, kind };
+        let cfg = JoinConfig {
+            budget: 1 << 30,
+            kind,
+        };
         let mut t = JoinTable::new(&INT_STR_INT, &[0], cfg, &mut h.mem).expect("new");
         for mut c in chunks_of(&INT_STR_INT, &right) {
-            t.ingest(&h.simd, &mut c, &mut h.mem, &h.spill).expect("ingest");
+            t.ingest(&h.simd, &mut c, &mut h.mem, &h.spill)
+                .expect("ingest");
         }
         let mut budget = usize::MAX;
         assert!(t.seal(&mut h.mem, &mut budget).expect("seal"));
@@ -303,7 +442,16 @@ fn a_sink_that_is_full_inside_an_output_chunk_resumes_without_a_copy() {
         loop {
             let mut budget = usize::MAX;
             let st = t
-                .probe(&h.simd, &lc, &[0], &[0, 1, 2], None, &mut out, &mut cursor, &mut budget)
+                .probe(
+                    &h.simd,
+                    &lc,
+                    &[0],
+                    &[0, 1, 2],
+                    None,
+                    &mut out,
+                    &mut cursor,
+                    &mut budget,
+                )
                 .expect("probe");
             // The sink takes 25 rows, is full, and the host holds the chunk; the next resume offers
             // the rest from the emit position. The chunk is not touched in between.
@@ -314,7 +462,11 @@ fn a_sink_that_is_full_inside_an_output_chunk_resumes_without_a_copy() {
                 let take = 25.min(rows.len() - emit_pos);
                 emitted.extend(rows[emit_pos..emit_pos + take].iter().cloned());
                 emit_pos += take;
-                assert_eq!(held, ptr_snapshot(&out), "the held chunk is not copied or moved");
+                assert_eq!(
+                    held,
+                    ptr_snapshot(&out),
+                    "the held chunk is not copied or moved"
+                );
             }
             // Every long left view is the probe chunk's own bytes, every long right view a store page's.
             for (j, p) in held.iter().enumerate() {
@@ -322,8 +474,14 @@ fn a_sink_that_is_full_inside_an_output_chunk_resumes_without_a_copy() {
                 let probe_row = int(&rows[j][2]) as usize;
                 // SAFETY: the probe chunk's views point at its arena, alive here.
                 let src = unsafe { lc.columns[1].cell(probe_row) }.expect("cell");
-                let CellRef::Str(s) = src else { panic!("string") };
-                assert_eq!(left_ptr, Some(s.as_ptr() as usize), "{kind:?}: left view copied");
+                let CellRef::Str(s) = src else {
+                    panic!("string")
+                };
+                assert_eq!(
+                    left_ptr,
+                    Some(s.as_ptr() as usize),
+                    "{kind:?}: left view copied"
+                );
                 if let Some(r) = right_ptr {
                     assert!(
                         pages.iter().any(|range| range.contains(&(r as *const u8))),
@@ -362,11 +520,27 @@ fn ptr_snapshot(out: &DataChunk) -> Vec<(Option<usize>, Option<usize>)> {
 
 #[test]
 fn an_unmatched_probe_row_of_a_left_join_reads_a_null_right_side() {
-    let right: Vec<Row> = vec![vec![ScalarValue::Int64(1), ScalarValue::String(long(1)), ScalarValue::Int64(1)]];
+    let right: Vec<Row> = vec![vec![
+        ScalarValue::Int64(1),
+        ScalarValue::String(long(1)),
+        ScalarValue::Int64(1),
+    ]];
     let left: Vec<Row> = vec![
-        vec![ScalarValue::Int64(2), ScalarValue::String("a".to_owned()), ScalarValue::Int64(0)],
-        vec![ScalarValue::Int64(1), ScalarValue::String("b".to_owned()), ScalarValue::Int64(1)],
-        vec![ScalarValue::Null, ScalarValue::String("c".to_owned()), ScalarValue::Int64(2)],
+        vec![
+            ScalarValue::Int64(2),
+            ScalarValue::String("a".to_owned()),
+            ScalarValue::Int64(0),
+        ],
+        vec![
+            ScalarValue::Int64(1),
+            ScalarValue::String("b".to_owned()),
+            ScalarValue::Int64(1),
+        ],
+        vec![
+            ScalarValue::Null,
+            ScalarValue::String("c".to_owned()),
+            ScalarValue::Int64(2),
+        ],
     ];
     let mut h = harness();
     let got = super::tests::run_kind(

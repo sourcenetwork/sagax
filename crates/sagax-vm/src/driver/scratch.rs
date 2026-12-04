@@ -9,9 +9,9 @@ use sagax_data::{DataChunk, DecodeScratch};
 use sagax_simd::SimdTable;
 
 use super::cursor::{InputCursor, PendingHold};
+use super::join::JoinRun;
 use super::pools::{ChunkPools, schemas_match};
 use super::row_program::{ColPerm, PipeProgram};
-use super::join::JoinRun;
 use super::{BlockingSinkState, PipeStageWait};
 use crate::bytecode::{BytecodeProgram, PipelineCode, PipelineSource};
 use crate::interpreter::{FilterScratch, ParamCache, PreparedParamTables};

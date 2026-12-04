@@ -86,7 +86,7 @@ const _: () = assert!(DEFAULT_CHUNK_CAP <= u16::MAX as usize);
 const PAGE_BITS: usize = DEFAULT_CHUNK_CAP;
 /// Words of matched bits per store page.
 pub(super) const WORDS_PER_PAGE: usize = PAGE_BITS / 64;
-const _: () = assert!(DEFAULT_CHUNK_CAP % 64 == 0);
+const _: () = assert!(DEFAULT_CHUNK_CAP.is_multiple_of(64));
 
 /// How a join table is bounded and what it keeps.
 #[derive(Clone, Copy, Debug)]
@@ -330,6 +330,7 @@ impl JoinTable {
     }
 
     /// Rows kept in the store, rows with a NULL key included when the table keeps them.
+    #[cfg(test)]
     pub(crate) fn rows(&self) -> u64 {
         self.rows
     }
@@ -341,11 +342,6 @@ impl JoinTable {
             core::mem::take(&mut self.probe_hits),
             core::mem::take(&mut self.probe_misses),
         )
-    }
-
-    /// Whether seal has finished, so the table can be probed.
-    pub(crate) fn is_sealed(&self) -> bool {
-        self.phase == Phase::Sealed
     }
 
     /// Append the selected rows of a build chunk. The chunk holds exactly the build columns of the

@@ -39,10 +39,16 @@ pub(super) fn push_stored(
         (ColumnData::Float64(v), CellRef::Float64(x)) => v.owned_mut().push(x),
         // SAFETY: the bytes lie in a kept page or large value that stays in memory until the
         // chunk is released (the caller's contract); the page never moves.
-        (ColumnData::String(v), CellRef::Str(s)) => v.push(unsafe { StringView::from_borrowed(s.as_bytes()) }),
+        (ColumnData::String(v), CellRef::Str(s)) => {
+            v.push(unsafe { StringView::from_borrowed(s.as_bytes()) })
+        }
         // SAFETY: as above.
-        (ColumnData::Bytes(v), CellRef::Bytes(b)) => v.push(unsafe { StringView::from_borrowed(b) }),
-        (ColumnData::FixedVector { data, .. }, CellRef::FixedVector(f)) => data.extend_from_slice(f),
+        (ColumnData::Bytes(v), CellRef::Bytes(b)) => {
+            v.push(unsafe { StringView::from_borrowed(b) })
+        }
+        (ColumnData::FixedVector { data, .. }, CellRef::FixedVector(f)) => {
+            data.extend_from_slice(f)
+        }
         _ => return Err(corrupt()),
     }
     validity.push(true);

@@ -84,7 +84,9 @@ impl BitStream {
             }
             self.rd.clear();
             for c in self.bytes.as_slice().as_chunks::<8>().0 {
-                self.rd.push(u64::from_le_bytes(*c)).map_err(|_| corrupt())?;
+                self.rd
+                    .push(u64::from_le_bytes(*c))
+                    .map_err(|_| corrupt())?;
             }
             self.rd_base = base;
         }
@@ -132,7 +134,7 @@ impl BitStream {
         if !self.write {
             return Ok(());
         }
-        if self.ord % 64 != 0 {
+        if !self.ord.is_multiple_of(64) {
             self.push_word(self.cur_new, spill)?;
         }
         self.flush(spill)?;

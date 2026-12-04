@@ -10,6 +10,9 @@ use sagax_plan::SetOpKind;
 
 use super::{HashableKey, row_approx_bytes};
 
+/// Sorted nest children per key: pre-encoded sort key bytes plus the row.
+pub type SortedNestEntries = RapidHashMap<HashableKey, Vec<(Vec<u8>, Vec<ScalarValue>)>>;
+
 /// Nested join child collector grouped by parent join key with `Ledger` accounting.
 pub struct NestJoinState<'l> {
     /// Collected child rows per key.

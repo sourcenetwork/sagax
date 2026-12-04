@@ -337,9 +337,7 @@ impl<'p> DriverCore<'p> {
     ) -> Result<Option<Step>> {
         let pipe_idx = self.scratch.state.pipeline_idx;
         let StageOp::HashJoinProbe {
-            op_index,
-            table_id,
-            ..
+            op_index, table_id, ..
         } = &prog.pipelines[pipe_idx].stages[idx]
         else {
             return Err(not_a_join());
@@ -626,8 +624,8 @@ impl<'p> DriverCore<'p> {
         let stages = &prog.pipelines[pipe_idx].stages;
         loop {
             let from = self.scratch.join.end_stage;
-            let Some(idx) = (from..stages.len())
-                .find(|&i| matches!(stages[i], StageOp::HashJoinProbe { .. }))
+            let Some(idx) =
+                (from..stages.len()).find(|&i| matches!(stages[i], StageOp::HashJoinProbe { .. }))
             else {
                 return Ok(None);
             };
@@ -680,13 +678,13 @@ impl<'p> DriverCore<'p> {
                     }
                     let (probed, rows) = self.finish_once(prog, idx, phase, budget_left)?;
                     if probed == Probed::Done {
-                        self.scratch.join.end_phase =
-                            if phase == EndPhase::Probe && matches!(kind, JoinKind::Right | JoinKind::Full)
-                            {
-                                EndPhase::Drain
-                            } else {
-                                EndPhase::Done
-                            };
+                        self.scratch.join.end_phase = if phase == EndPhase::Probe
+                            && matches!(kind, JoinKind::Right | JoinKind::Full)
+                        {
+                            EndPhase::Drain
+                        } else {
+                            EndPhase::Done
+                        };
                     }
                     if rows > 0 {
                         self.scratch.state.record_op(*op_index, 0, rows);

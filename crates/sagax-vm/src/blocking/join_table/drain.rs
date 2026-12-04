@@ -58,8 +58,11 @@ impl JoinTable {
             col.pad_nulls_to(cnt);
         }
         if cnt > 0 {
-            self.store
-                .gather(self.pair_addr.as_slice(), &self.right_cols, &mut self.gather)?;
+            self.store.gather(
+                self.pair_addr.as_slice(),
+                &self.right_cols,
+                &mut self.gather,
+            )?;
             for (dst, src) in out
                 .columns
                 .iter_mut()

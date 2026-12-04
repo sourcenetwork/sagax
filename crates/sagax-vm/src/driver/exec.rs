@@ -5,7 +5,9 @@ use sagax_core::{NullOrder, ParamValue, Result, SagaxError, SortDir};
 use super::agg_sink::{GroupSink, roomy_ledger};
 use super::pools::Slot;
 use super::{BlockingSinkState, DriverCore, PipeStageWait, RowSink, Step};
-use crate::blocking::{BoundedTopK, DistinctState, ExternalHashGroupBy, ExternalSort, NestJoinState};
+use crate::blocking::{
+    BoundedTopK, DistinctState, ExternalHashGroupBy, ExternalSort, NestJoinState,
+};
 use crate::bytecode::{BytecodeProgram, PipelineSink, PipelineSource, StageOp};
 
 impl DriverCore<'_> {

@@ -62,9 +62,7 @@ impl RowCursor {
                 return Ok(None);
             }
             let rows = store.page_rows(self.page).ok_or_else(|| {
-                SagaxError::Execution(
-                    "a build page of the join is not in memory".to_owned(),
-                )
+                SagaxError::Execution("a build page of the join is not in memory".to_owned())
             })?;
             if self.slot < rows {
                 let addr = RowAddr::new(self.page, self.slot as u16);
@@ -142,7 +140,8 @@ impl JoinTable {
                 }
                 Step::Pass1 => {
                     while *budget_left > 0 {
-                        let Some((addr, _)) = self.st.cursor.next(&self.store, self.row_end())? else {
+                        let Some((addr, _)) = self.st.cursor.next(&self.store, self.row_end())?
+                        else {
                             mem.reserve_vec(&mut self.dir.dups, self.dup_words)?;
                             self.st.step = Step::ZeroDups;
                             break;
@@ -175,7 +174,8 @@ impl JoinTable {
                 }
                 Step::Pass3 => {
                     while *budget_left > 0 {
-                        let Some((addr, ord)) = self.st.cursor.next(&self.store, self.row_end())? else {
+                        let Some((addr, ord)) = self.st.cursor.next(&self.store, self.row_end())?
+                        else {
                             mem.release_vec(std::mem::take(&mut self.slot_of))?;
                             mem.release_vec(std::mem::take(&mut self.counts))?;
                             self.phase = Phase::Sealed;
@@ -209,7 +209,8 @@ impl JoinTable {
         mem.reserve_vec(&mut self.dir.entries, cap)?;
         mem.reserve_vec(&mut self.counts, cap)?;
         mem.reserve_vec(&mut self.slot_of, rows)?;
-        mem.reserve_vec(&mut self.matched_bits, self.matched_words())?;
+        let words = self.matched_words();
+        mem.reserve_vec(&mut self.matched_bits, words)?;
         self.dir.mask = (cap - 1) as u64;
         self.st = SealState {
             cursor: RowCursor::at(self.seg_lo),

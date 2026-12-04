@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use sagax_core::{DataType, Dialect, NullOrder, Result, SagaxError, ScalarValue, SortDir};
 use sagax_data::vector::ColumnData;
 use sagax_data::{ChunkArena, ColumnVector, DataChunk, RowEntry, SortKeyEncoder, StringView};
-use sagax_plan::UnnestMode;
+use sagax_plan::{JoinKind, UnnestMode};
 use sagax_simd::SimdTable;
 
 use super::{BlockingSinkState, DriverCore, topk_rank};

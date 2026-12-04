@@ -1156,7 +1156,11 @@ fn a_ledger_that_refuses_the_working_memory_stops_the_compile_and_frees_the_clai
     let metrics = cache.metrics();
     assert!(hit.native_slot.load().is_none());
     assert_eq!(metrics.compiles, 0);
-    assert_eq!(metrics.dropped_jobs, 1);
+    assert_eq!(
+        metrics.dropped_jobs, 0,
+        "a refusal is not a dropped request"
+    );
+    assert_eq!(metrics.compile_working_refusals, 1);
     assert!(
         cache.request_compile(Arc::clone(&hit)),
         "a later run must be able to ask again"

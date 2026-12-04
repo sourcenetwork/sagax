@@ -80,9 +80,13 @@ pub struct CacheMetrics {
     pub compiles: u64,
     /// Native kernels discarded due to relocation/trap check or compiler error.
     pub compile_rejections: u64,
-    /// Requests dropped because the bounded job queue was full, or because the ledger refused the
-    /// working memory of a compile.
+    /// Requests dropped because a bounded queue was full.
     pub dropped_jobs: u64,
+    /// Compiles that did not start because the ledger refused their working memory.
+    pub compile_working_refusals: u64,
+    /// Runs and calls left interpreted because the ledger refused the memory to load their
+    /// native stages.
+    pub native_load_refusals: u64,
     /// Unrecognized non-`.sgax` files observed in the cache directory.
     pub stray_files: u64,
     /// Failed disk write batches.
@@ -111,7 +115,23 @@ pub struct CacheMetrics {
 /// [`KernelClass::index`]. Not measured yet: a class is charged nothing until its peak is
 /// measured and recorded here, and [`QueryCache::with_compile_working_bytes`] sets the numbers a
 /// host or a test knows better.
+// vertexia: every class is charged 0, so the compiler's working memory is outside the ledger
+// until each class's peak is measured. Upgrade path: record the measured peak per class here.
 pub const COMPILE_WORKING_BYTES: [usize; KernelClass::COUNT] = [0; KernelClass::COUNT];
+
+/// Releases the seeding claims of a record's plan when a compile job ends.
+struct SeedingRelease<'a> {
+    cache: &'a QueryCache,
+    record: Arc<PlanRecord>,
+}
+
+impl Drop for SeedingRelease<'_> {
+    fn drop(&mut self) {
+        if let Some(plan) = self.record.native_plan() {
+            self.cache.release_seeding(plan);
+        }
+    }
+}
 
 /// Bytes reserved from the ledger for one compile job, released when it drops.
 struct WorkingReservation<'a> {
@@ -168,12 +188,16 @@ pub struct QueryCache {
     compiles: AtomicU64,
     compile_rejections: AtomicU64,
     dropped_jobs: AtomicU64,
+    compile_working_refusals: AtomicU64,
+    native_load_refusals: AtomicU64,
     write_failures: AtomicU64,
     disk_verifications: AtomicU64,
     stale_tag_recompiles: AtomicU64,
     unusable_code_recompiles: AtomicU64,
     compile_ns_sum: [AtomicU64; KernelClass::COUNT],
     compile_ns_cnt: [AtomicU64; KernelClass::COUNT],
+    /// A class with no average and no seed has one request in flight that starts its average.
+    seeding: [AtomicBool; KernelClass::COUNT],
     evicted_segments_snap: AtomicU64,
     carried_over_snap: AtomicU64,
     stray_files: u64,
@@ -264,12 +288,15 @@ impl QueryCache {
             compiles: AtomicU64::new(0),
             compile_rejections: AtomicU64::new(0),
             dropped_jobs: AtomicU64::new(0),
+            compile_working_refusals: AtomicU64::new(0),
+            native_load_refusals: AtomicU64::new(0),
             write_failures: AtomicU64::new(0),
             disk_verifications: AtomicU64::new(0),
             stale_tag_recompiles: AtomicU64::new(0),
             unusable_code_recompiles: AtomicU64::new(0),
             compile_ns_sum: [const { AtomicU64::new(0) }; KernelClass::COUNT],
             compile_ns_cnt: [const { AtomicU64::new(0) }; KernelClass::COUNT],
+            seeding: [const { AtomicBool::new(false) }; KernelClass::COUNT],
             evicted_segments_snap: AtomicU64::new(0),
             carried_over_snap: AtomicU64::new(0),
             stray_files,
@@ -326,6 +353,12 @@ impl QueryCache {
                 &gate,
             ));
         }
+    }
+
+    /// Count a run or call that stayed interpreted because the ledger refused the memory of its
+    /// native stage table.
+    pub fn note_native_refusal(&self) {
+        self.native_load_refusals.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Return configured optional 32-byte integrity key.
@@ -474,9 +507,12 @@ impl QueryCache {
     // The refused job comes back to the caller by value, as `ArrayQueue::push` returns it.
     #[allow(clippy::result_large_err)]
     fn enqueue_job(&self, job: CacheJob) -> core::result::Result<(), CacheJob> {
-        self.jobs.push(job)?;
+        // The count is added before the push and taken back on a refusal, so it never falls
+        // below the queue's length however a pop interleaves with a push.
         self.jobs_len.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        self.jobs.push(job).inspect_err(|_| {
+            self.jobs_len.fetch_sub(1, Ordering::Relaxed);
+        })
     }
 
     fn dequeue_job(&self) -> Option<CacheJob> {
@@ -489,9 +525,11 @@ impl QueryCache {
         &self,
         record: Arc<PlanRecord>,
     ) -> core::result::Result<(), Arc<PlanRecord>> {
-        self.compile_requests.push(record)?;
+        // Added before the push, as for the job queue.
         self.compiles_len.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        self.compile_requests.push(record).inspect_err(|_| {
+            self.compiles_len.fetch_sub(1, Ordering::Relaxed);
+        })
     }
 
     fn dequeue_compile(&self) -> Option<Arc<PlanRecord>> {
@@ -507,6 +545,9 @@ impl QueryCache {
             return true;
         };
         self.dropped_jobs.fetch_add(1, Ordering::Relaxed);
+        if let Some(plan) = dropped.native_plan() {
+            self.release_seeding(plan);
+        }
         dropped.release_compile_claim();
         false
     }
@@ -603,15 +644,43 @@ impl QueryCache {
     /// Whether the interpreter time spent on `record` so far pays for compiling its plan: the
     /// plan has an entry, and its estimate is at least the expected compile time. A plan whose
     /// expected time is not known (its first compile in this process, no seed) asks without the
-    /// test, which starts the class's average; a plan whose expected time is known but whose
+    /// test, which starts the class's average, but only the first request of each such class
+    /// (claimed with a compare-exchange, released when that compile job ends or the request is
+    /// not queued, see [`Self::release_seeding`]); a plan whose expected time is known but whose
     /// estimate is not (no call sampled yet, or no clock) does not ask.
     pub fn earns_compile(&self, record: &PlanRecord) -> bool {
         let Some(plan) = record.native_plan().filter(|p| !p.entries.is_empty()) else {
             return false;
         };
         match self.expected_compile_ns(plan) {
-            None => true,
+            None => {
+                let mut first = false;
+                for stage in plan
+                    .entries
+                    .iter()
+                    .filter(|s| self.class_ns_unknown(s.class))
+                {
+                    first |= self.seeding[stage.class.index()]
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok();
+                }
+                first
+            }
             Some(expected) => self.estimated_ns(record).is_some_and(|est| est >= expected),
+        }
+    }
+
+    /// Whether `class` has neither a timed compile nor a seed.
+    fn class_ns_unknown(&self, class: KernelClass) -> bool {
+        let i = class.index();
+        COMPILE_NS_SEED[i].is_none() && self.compile_ns_cnt[i].load(Ordering::Relaxed) == 0
+    }
+
+    /// Give back the seeding claims `plan` holds: its compile ended without an average, or the
+    /// request that earned them was not queued, so the next request of the class may start it.
+    pub fn release_seeding(&self, plan: &NativePlan) {
+        for stage in plan.entries.iter() {
+            self.seeding[stage.class.index()].store(false, Ordering::Release);
         }
     }
 
@@ -704,7 +773,11 @@ impl QueryCache {
     /// push-back that finds the queue full releases that record's claim and counts a drop.
     fn pick_hottest(&self) -> Option<Arc<PlanRecord>> {
         let mut best: Option<(u64, Arc<PlanRecord>)> = None;
-        for _ in 0..self.compiles_len.load(Ordering::Relaxed) {
+        let scan = self
+            .compiles_len
+            .load(Ordering::Relaxed)
+            .min(self.compile_requests.capacity());
+        for _ in 0..scan {
             let Some(record) = self.dequeue_compile() else {
                 break;
             };
@@ -1001,6 +1074,11 @@ impl QueryCache {
 
     fn handle_compile_job(&self, record: Arc<PlanRecord>, compiler: Option<&JitCompiler>) {
         let record = self.index.get(record.key.as_bytes()).unwrap_or(record);
+        // Whichever way the job ends, the classes it was seeding are free to be seeded again.
+        let _seeding = SeedingRelease {
+            cache: self,
+            record: Arc::clone(&record),
+        };
         if record.native_slot.load().is_some() {
             return;
         }
@@ -1040,7 +1118,8 @@ impl QueryCache {
             .map(|s| self.compile_working[s.class.index()])
             .sum();
         let Ok(_working) = WorkingReservation::take(&*self.ledger, working) else {
-            self.dropped_jobs.fetch_add(1, Ordering::Relaxed);
+            self.compile_working_refusals
+                .fetch_add(1, Ordering::Relaxed);
             record.release_compile_claim();
             return;
         };
@@ -1189,6 +1268,8 @@ impl QueryCache {
             compiles: self.compiles.load(Ordering::Relaxed),
             compile_rejections: self.compile_rejections.load(Ordering::Relaxed),
             dropped_jobs: self.dropped_jobs.load(Ordering::Relaxed),
+            compile_working_refusals: self.compile_working_refusals.load(Ordering::Relaxed),
+            native_load_refusals: self.native_load_refusals.load(Ordering::Relaxed),
             stray_files: self.stray_files,
             write_failures: self.write_failures.load(Ordering::Relaxed),
             load_mode: self.load_mode as u8,
@@ -1229,6 +1310,10 @@ impl Drop for QueryCache {
 }
 
 #[cfg(test)]
+#[path = "cache_repair_tests.rs"]
+mod repair_tests;
+
+#[cfg(test)]
 mod tests {
     use sagax_core::SampleCounts;
     use sagax_core::{BYTECODE_VERSION, CappedLedger, Digest32, NoopNotifier, StandardDialect};
@@ -1241,7 +1326,7 @@ mod tests {
     use super::*;
     use crate::record::{DiskCodeLoc, PlanCode, RecordPins};
 
-    fn record(key: &[u8]) -> Arc<PlanRecord> {
+    pub(super) fn record(key: &[u8]) -> Arc<PlanRecord> {
         let program = Arc::new(BytecodeProgram {
             version: BYTECODE_VERSION,
             param_types: Vec::new(),
@@ -1305,7 +1390,7 @@ mod tests {
         );
     }
 
-    fn small_cache() -> QueryCache {
+    pub(super) fn small_cache() -> QueryCache {
         QueryCache::open(
             CacheConfig::memory()
                 .max_memory(1024 * 1024)
@@ -1320,7 +1405,7 @@ mod tests {
         .unwrap()
     }
 
-    fn fill(cache: &QueryCache) {
+    pub(super) fn fill(cache: &QueryCache) {
         while cache.enqueue_job(CacheJob::EvictStalePins).is_ok() {}
     }
 
@@ -1329,7 +1414,7 @@ mod tests {
     }
 
     /// Fill the compile queue with requests of records that hold no claim.
-    fn fill_compiles(cache: &QueryCache) {
+    pub(super) fn fill_compiles(cache: &QueryCache) {
         while cache.enqueue_compile(record(b"filler")).is_ok() {}
     }
 
@@ -1337,7 +1422,7 @@ mod tests {
         while cache.dequeue_compile().is_some() {}
     }
 
-    fn one_stage_plan() -> NativePlan {
+    pub(super) fn one_stage_plan() -> NativePlan {
         NativePlan {
             entries: Box::new([NativeStage::new(0, KernelClass::MultiFilter)]),
         }
@@ -1493,7 +1578,12 @@ mod tests {
     }
 
     /// A record with a one-stage plan that has run `cost` ns of interpreter time, requested.
-    fn requested(cache: &QueryCache, key: &[u8], cost: u64, use_count: u64) -> Arc<PlanRecord> {
+    pub(super) fn requested(
+        cache: &QueryCache,
+        key: &[u8],
+        cost: u64,
+        use_count: u64,
+    ) -> Arc<PlanRecord> {
         let rec = record(key);
         rec.set_native_plan(one_stage_plan());
         // One call, timed: its cycles are the plan's whole interpreter time.
@@ -1507,14 +1597,14 @@ mod tests {
     }
 
     /// One compile of `class` that took `ns`, as `handle_compile_job` records it.
-    fn timed_compile(cache: &QueryCache, class: KernelClass, ns: u64) {
+    pub(super) fn timed_compile(cache: &QueryCache, class: KernelClass, ns: u64) {
         cache.compile_ns_sum[class.index()].fetch_add(ns, Ordering::Relaxed);
         cache.compile_ns_cnt[class.index()].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Make `rec` look like a plan the interpreter has spent `ns` nanoseconds on, whatever the
     /// target's counter: one timed call, with the clock set to one nanosecond per cycle.
-    fn spent(cache: &QueryCache, rec: &PlanRecord, ns: u64) {
+    pub(super) fn spent(cache: &QueryCache, rec: &PlanRecord, ns: u64) {
         let ratio = counter_hz() == 0;
         if ratio {
             cache.job_ns.store(1_000, Ordering::Relaxed);

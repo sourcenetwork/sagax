@@ -56,11 +56,13 @@ tla:
     fail=0
     for m in CacheDiskLifecycle CacheFindOrAdd GroupTable PincDissemination KeptStore PipelineDriver RowViewLifetime SpillProtocol ZeroAllocExecution HashJoin; do
         s=$SECONDS
-        # `<model>.cfg` is the main config; `<model>_nospill.cfg` is a further passing config of the same model.
-        bases=("$m.cfg" "${m}_nospill.cfg")
+        # `<model>.cfg` is the main config; `<model>_nospill.cfg` and every `<model>_green*.cfg` are
+        # further cases of the same model that must hold.
+        bases=("$m.cfg" "${m}_nospill.cfg" "${m}"_green*.cfg)
         [ -e "$m.cfg" ] || [ -e "${m}_nospill.cfg" ] || { echo "FAIL $m: no $m.cfg or ${m}_nospill.cfg found" >&2; fail=1; }
         for b in "${bases[@]}"; do
             [ -e "$b" ] || continue
+            s=$SECONDS
             run "$b" "$m"; code=$?
             if [ $code -eq 0 ]; then echo "ok   $b ($((SECONDS-s))s)"
             else echo "FAIL $b: expected exit 0, TLC exited $code" >&2; tail -n 20 "$meta/out" >&2; fail=1; fi

@@ -11,7 +11,7 @@ use sagax_core::{Result, SagaxError, ScalarValue};
 use super::codec::{read_json_value, read_value};
 use super::layout::Kind;
 use super::layout::RowAddr;
-use super::store::{KeptStore, damaged};
+use super::store::{KeptStore, Page, damaged};
 use crate::DEFAULT_CHUNK_CAP;
 use crate::string_view::StringView;
 use crate::vector::{ColumnData, ColumnVector, DataChunk};
@@ -77,46 +77,68 @@ impl KeptStore {
             _ => col.clear(),
         }
         let ColumnVector { data, validity, .. } = col;
-        for (i, a) in addrs.iter().enumerate() {
+        let at = kc.data_off as usize;
+        // Each address resolved to its page and validity once; the type is matched once, then one
+        // loop per kind.
+        let rows = addrs.iter().enumerate().map(|(i, a)| {
             let (p, slot) = self.locate(*a)?;
             let valid = kc.kind != Kind::Null && self.is_valid(p, kc, slot)?;
-            let word = |at: usize| -> Result<[u8; 8]> {
-                p.buf.region(at, 8)?.try_into().map_err(|_| damaged())
-            };
-            match (&mut *data, kc.kind) {
-                (ColumnData::Null, _) => {}
-                (ColumnData::Bool(v), _) => {
+            Ok::<_, SagaxError>((i, p, slot, valid))
+        });
+        let word = |p: &Page, at: usize| -> Result<[u8; 8]> {
+            p.buf.region(at, 8)?.try_into().map_err(|_| damaged())
+        };
+        match data {
+            ColumnData::Null => {}
+            ColumnData::Bool(v) => {
+                for r in rows {
+                    let (i, p, slot, valid) = r?;
                     if valid {
-                        v[i] = p.buf.region(kc.data_off as usize + slot, 1)?[0];
+                        *v.get_mut(i).ok_or_else(damaged)? = p.buf.region(at + slot, 1)?[0];
                         validity.set(i, true);
                     }
                 }
-                (ColumnData::Int64(v) | ColumnData::Timestamp(v), _) => {
+            }
+            ColumnData::Int64(v) | ColumnData::Timestamp(v) => {
+                for r in rows {
+                    let (i, p, slot, valid) = r?;
                     if valid {
-                        v[i] = i64::from_le_bytes(word(kc.data_off as usize + slot * 8)?);
+                        *v.get_mut(i).ok_or_else(damaged)? =
+                            i64::from_le_bytes(word(p, at + slot * 8)?);
                         validity.set(i, true);
                     }
                 }
-                (ColumnData::Float64(v), _) => {
+            }
+            ColumnData::Float64(v) => {
+                for r in rows {
+                    let (i, p, slot, valid) = r?;
                     if valid {
-                        v[i] = f64::from_le_bytes(word(kc.data_off as usize + slot * 8)?);
+                        *v.get_mut(i).ok_or_else(damaged)? =
+                            f64::from_le_bytes(word(p, at + slot * 8)?);
                         validity.set(i, true);
                     }
                 }
-                (ColumnData::String(v) | ColumnData::Bytes(v), _) => {
+            }
+            ColumnData::String(v) | ColumnData::Bytes(v) => {
+                for r in rows {
+                    let (i, p, slot, valid) = r?;
                     if valid {
                         let b = self.slot_bytes(p, kc, slot)?;
                         // SAFETY: `b` lies in a page or large value that stays in memory while
                         // the chunk is held (the fence), and the page never moves.
-                        v[i] = unsafe { StringView::from_borrowed(b) };
+                        *v.get_mut(i).ok_or_else(damaged)? =
+                            unsafe { StringView::from_borrowed(b) };
                         validity.set(i, true);
                     }
                 }
-                (ColumnData::FixedVector { dim, data }, _) => {
+            }
+            ColumnData::FixedVector { dim, data } => {
+                let d = *dim as usize;
+                for r in rows {
+                    let (_, p, slot, valid) = r?;
                     validity.push(valid);
-                    let d = *dim as usize;
                     if valid {
-                        let raw = p.buf.region(kc.data_off as usize + slot * d * 4, d * 4)?;
+                        let raw = p.buf.region(at + slot * d * 4, d * 4)?;
                         data.extend(
                             raw.as_chunks::<4>()
                                 .0
@@ -127,7 +149,10 @@ impl KeptStore {
                         data.resize(data.len() + d, 0.0);
                     }
                 }
-                (ColumnData::Json(v), _) => {
+            }
+            ColumnData::Json(v) => {
+                for r in rows {
+                    let (_, p, slot, valid) = r?;
                     validity.push(valid);
                     v.push(if valid {
                         read_json_value(self.slot_bytes(p, kc, slot)?)?
@@ -135,7 +160,10 @@ impl KeptStore {
                         sagax_core::JsonValue::Null
                     });
                 }
-                (ColumnData::List { offsets, child, .. }, _) => {
+            }
+            ColumnData::List { offsets, child, .. } => {
+                for r in rows {
+                    let (_, p, slot, valid) = r?;
                     validity.push(valid);
                     if valid {
                         let ScalarValue::List(items) = read_value(self.slot_bytes(p, kc, slot)?)?
@@ -148,9 +176,12 @@ impl KeptStore {
                     }
                     offsets.push(child.len() as u32);
                 }
-                (ColumnData::Tuple { rows, .. }, _) => {
+            }
+            ColumnData::Tuple { rows: out, .. } => {
+                for r in rows {
+                    let (_, p, slot, valid) = r?;
                     validity.push(valid);
-                    rows.push(if valid {
+                    out.push(if valid {
                         let ScalarValue::List(items) = read_value(self.slot_bytes(p, kc, slot)?)?
                         else {
                             return Err(damaged());

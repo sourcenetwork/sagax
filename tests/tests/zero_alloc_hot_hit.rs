@@ -278,7 +278,7 @@ fn warm_1row_hit_with_native_code_loaded_allocates_zero_heap_bytes() {
     let mut sink = NoAllocSink::default();
     let mut ws = engine.workspace();
 
-    let mut hit = |ws: &mut sagax::Workspace, sink: &mut NoAllocSink| {
+    let hit = |ws: &mut sagax::Workspace, sink: &mut NoAllocSink| {
         let pb = ws.plan_builder(&[DataType::Int64]).unwrap();
         let _ = pb.finish_node(&plan_root).unwrap();
         let prepared = engine.prepare_workspace(ws).unwrap();

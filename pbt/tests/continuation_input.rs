@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use sagax::{
     CappedLedger, CollectionId, ColumnBatch, ExecutionKnobs, Expr, FieldId, MemoryRowSink,
-    MemorySpillStore, NativeHooks, PipelineDriver, PlanLowerer, PlanNode, PlanSpec, Result,
-    ReferenceEvaluator, ResumeInput, RowEntry, RowPage, ScalarValue, SimdTable, StandardDialect, Step,
+    MemorySpillStore, NativeHooks, PipelineDriver, PlanLowerer, PlanNode, PlanSpec,
+    ReferenceEvaluator, Result, ResumeInput, RowEntry, RowPage, ScalarValue, SimdTable,
+    StandardDialect, Step,
 };
 use sagax_pbt::{OwnedColumns, SampleHost, borrow_params, sample_catalog};
 
@@ -360,7 +361,11 @@ fn limit_source_case(source: PlanNode, width: usize, kept: bool) {
     let mut d = driver(&prog, &p_refs, &host, 64).expect("driver");
     let mut sink = MemoryRowSink::default();
     let rows: Vec<Vec<ScalarValue>> = host.rows.iter().map(|r| r[..width].to_vec()).collect();
-    let step = d.resume(Some(ResumeInput::DecodedRows { rows, eof: false }), 100, &mut sink);
+    let step = d.resume(
+        Some(ResumeInput::DecodedRows { rows, eof: false }),
+        100,
+        &mut sink,
+    );
     assert!(matches!(step, Ok(Step::Done)), "{step:?}");
     assert_eq!(sink.rows, expected);
 }

@@ -34,7 +34,9 @@ fn tables() -> Vec<SimdTable> {
 
 /// Selection shapes over `n` rows: none, every row, sparse, and one row.
 fn selections(n: usize, rng: &mut Rng) -> Vec<Option<Vec<u16>>> {
-    let sparse: Vec<u16> = (0..n as u16).filter(|_| rng.next() % 3 == 0).collect();
+    let sparse: Vec<u16> = (0..n as u16)
+        .filter(|_| rng.next().is_multiple_of(3))
+        .collect();
     let mut out = vec![None, Some((0..n as u16).collect()), Some(sparse)];
     if n > 0 {
         out.push(Some(vec![(rng.next() % n as u64) as u16]));

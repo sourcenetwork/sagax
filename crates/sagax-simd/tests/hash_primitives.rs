@@ -44,7 +44,9 @@ fn view(bytes: &[u8]) -> RawView {
 
 /// Selection shapes over `n` rows: none, every row, sparse, and one row.
 fn selections(n: usize, rng: &mut Rng) -> Vec<Option<Vec<u16>>> {
-    let sparse: Vec<u16> = (0..n as u16).filter(|_| rng.next() % 3 == 0).collect();
+    let sparse: Vec<u16> = (0..n as u16)
+        .filter(|_| rng.next().is_multiple_of(3))
+        .collect();
     let mut out = vec![None, Some((0..n as u16).collect()), Some(sparse)];
     if n > 0 {
         out.push(Some(vec![(rng.next() % n as u64) as u16]));
@@ -99,7 +101,7 @@ fn fixed_width_primitives_equal_key_hash_in_every_tier() {
         let i64s: Vec<i64> = (0..len)
             .map(|_| {
                 let r = rng.next();
-                if r % 3 == 0 {
+                if r.is_multiple_of(3) {
                     I64_EDGES[(r >> 8) as usize % 8]
                 } else {
                     r as i64
@@ -119,7 +121,7 @@ fn fixed_width_primitives_equal_key_hash_in_every_tier() {
         let bools: Vec<u8> = (0..len).map(|_| (rng.next() & 1) as u8).collect();
         let h0: Vec<u64> = (0..len)
             .map(|_| {
-                if rng.next() % 5 == 0 {
+                if rng.next().is_multiple_of(5) {
                     HASH_START
                 } else {
                     rng.next()
@@ -188,7 +190,7 @@ fn view_primitive_equals_key_hash_in_every_tier() {
             .map(|_| {
                 let l = (rng.next() % 41) as usize;
                 let mut v = base[..l].to_vec();
-                if l > 0 && rng.next() % 2 == 0 {
+                if l > 0 && rng.next().is_multiple_of(2) {
                     let at = (rng.next() as usize) % l;
                     v[at] ^= 1;
                 }

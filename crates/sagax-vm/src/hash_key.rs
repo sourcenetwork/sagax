@@ -151,13 +151,13 @@ mod tests {
             let sel: Vec<u16> = (0..n as u16).filter(|i| i % 3 != 1).collect();
             let mut h = vec![7u64; n];
             hash_key_columns(&t, cols, Some(&sel), &mut h).expect("hash");
-            for row in 0..n {
+            for (row, &got) in h.iter().enumerate() {
                 let want = if sel.contains(&(row as u16)) {
                     fold(cols, row)
                 } else {
                     7
                 };
-                assert_eq!(h[row], want, "{:?} sel row {row}", t.tier);
+                assert_eq!(got, want, "{:?} sel row {row}", t.tier);
             }
         }
     }

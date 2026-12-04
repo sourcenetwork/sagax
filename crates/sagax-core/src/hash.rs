@@ -162,7 +162,8 @@ mod tests {
     fn distribution_is_balanced_on_structured_and_random_keys() {
         const N: usize = 1 << 16;
         let mut rng = Rng(0xdead_beef_cafe_f00d);
-        let shapes: [(&str, fn(usize, &mut Rng) -> u64); 3] = [
+        type Shape = (&'static str, fn(usize, &mut Rng) -> u64);
+        let shapes: [Shape; 3] = [
             ("sequential", |i, _| i as u64),
             ("clustered", |i, _| {
                 ((i as u64 / 64) << 32) | (i as u64 % 64)

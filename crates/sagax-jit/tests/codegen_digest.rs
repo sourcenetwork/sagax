@@ -12,12 +12,12 @@
 //! append-only (epoch, triple, digest) record checked against the merge base closes that.
 
 use sagax_core::{CODEGEN_EPOCH, Result};
-use sagax_jit::compiler::{NativeFilterTerm, NativeKeyKind, NativeTermKind, TaggedDecodeSpec};
+use sagax_data::layout::FieldEncoding;
 use sagax_data::native::{
     FilterPart, FilterShape, KernelClass, NativePlan, NativeStage, PartKind, PartOp, WalkFraming,
     WalkShape, WalkSlotKey,
 };
-use sagax_data::layout::FieldEncoding;
+use sagax_jit::compiler::{NativeFilterTerm, NativeKeyKind, NativeTermKind, TaggedDecodeSpec};
 use sagax_jit::{JitCompiler, StageShape};
 use sagax_plan::BinaryOp;
 
@@ -190,7 +190,14 @@ fn plan_digests(c: &JitCompiler) -> Vec<(String, [u8; 32])> {
             class: KernelClass::FilterLoop,
         }]),
     };
-    let ops = [PartOp::Eq, PartOp::Ne, PartOp::Lt, PartOp::Le, PartOp::Gt, PartOp::Ge];
+    let ops = [
+        PartOp::Eq,
+        PartOp::Ne,
+        PartOp::Lt,
+        PartOp::Le,
+        PartOp::Gt,
+        PartOp::Ge,
+    ];
     let kinds = [
         PartKind::Int64,
         PartKind::Float64,
@@ -201,7 +208,12 @@ fn plan_digests(c: &JitCompiler) -> Vec<(String, [u8; 32])> {
     for kind in kinds {
         for op in ops {
             let shape = FilterShape {
-                parts: vec![FilterPart { col: 0, param: 0, kind, op }],
+                parts: vec![FilterPart {
+                    col: 0,
+                    param: 0,
+                    kind,
+                    op,
+                }],
             };
             out.push(digest_of(c, &format!("filterloop/{kind:?}/{op:?}"), |c| {
                 c.compile_plan(&filter_plan, &[StageShape::FilterLoop(&shape)])
@@ -244,7 +256,10 @@ fn walk_cases() -> Vec<(
     vec![
         (
             WalkFraming::Dfv1,
-            vec![WalkSlotKey::Name(b"a".to_vec()), WalkSlotKey::Name(b"title".to_vec())],
+            vec![
+                WalkSlotKey::Name(b"a".to_vec()),
+                WalkSlotKey::Name(b"title".to_vec()),
+            ],
             vec![],
             vec![],
             0,
@@ -330,7 +345,7 @@ fn ir_digest_is_stable_scoped_to_the_call_and_needs_a_compile() {
     // a closure that never reaches the code generator yields no digest, not a stale one
     let err = compiler.with_ir_digest(|c| c.compile_fixed_decode(2));
     assert!(err.is_ok());
-    let none =
-        compiler.with_ir_digest(|_| Err(sagax_core::SagaxError::JitRejected("no compile".into())));
+    let none = compiler
+        .with_ir_digest::<()>(|_| Err(sagax_core::SagaxError::JitRejected("no compile".into())));
     assert!(none.is_err());
 }

@@ -343,7 +343,8 @@ impl QueryCache {
             return false;
         }
         let priority = record
-            .counts.use_count
+            .counts
+            .use_count
             .load(Ordering::Relaxed)
             .saturating_add(record.counts.rows_processed.load(Ordering::Relaxed));
         let queued = self.push_job(CacheJob::CompilePlan {
@@ -862,13 +863,8 @@ impl QueryCache {
                     aligned,
                     Arc::clone(&self.release_queue),
                 ));
-                let loaded = LoadedKernel::new(
-                    mapping,
-                    0,
-                    kernel.code.len(),
-                    kernel.tag,
-                    kernel.class,
-                );
+                let loaded =
+                    LoadedKernel::new(mapping, 0, kernel.code.len(), kernel.tag, kernel.class);
                 record.publish_kernel(loaded);
                 self.emit_dissemination(&record, PlanEventKind::Compiled, elapsed_ns);
             } else {

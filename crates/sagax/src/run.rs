@@ -95,8 +95,8 @@ pub(crate) fn finish_run(engine: &EngineInner, record: &RunRecord<'_>, rows: u64
     // vertexia: the estimate is a constant per row and per call, compared with a constant
     // threshold; it becomes the plan's sampled interpreter time against its measured compile time.
     let earned = rec.earned.load(Ordering::Relaxed);
-    let disk_unchecked = rec.disk_unchecked.load(Ordering::Relaxed)
-        && !rec.verify_requested.load(Ordering::Relaxed);
+    let disk_unchecked =
+        rec.disk_unchecked.load(Ordering::Relaxed) && !rec.verify_requested.load(Ordering::Relaxed);
     let hot = rec.counts.interp_cost_ns.load(Ordering::Relaxed) >= engine.compile_threshold_ns;
     if !(earned || disk_unchecked || hot)
         || !rec.in_index.load(Ordering::Acquire)
@@ -110,9 +110,7 @@ pub(crate) fn finish_run(engine: &EngineInner, record: &RunRecord<'_>, rows: u64
         && !rec.compile_requested.load(Ordering::Acquire)
         && let Some(spec) = infer_engine_compile_spec(engine, &rec.program, &rec.pins().layouts)
     {
-        engine
-            .cache
-            .request_compile(Arc::clone(record.arc()), spec);
+        engine.cache.request_compile(Arc::clone(record.arc()), spec);
     }
 }
 

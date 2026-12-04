@@ -492,7 +492,11 @@ fn a_record_queues_one_disk_verification() {
 }
 
 /// The `i`th of 24 distinct plans of at most two Int64 terms, none of which ships native.
-fn stale_variant(i: usize, dialect: &Arc<dyn Dialect>, layouts: &Arc<LayoutRegistry>) -> Arc<PlanRecord> {
+fn stale_variant(
+    i: usize,
+    dialect: &Arc<dyn Dialect>,
+    layouts: &Arc<LayoutRegistry>,
+) -> Arc<PlanRecord> {
     const OPS: [BinaryOp; 6] = [
         BinaryOp::Gt,
         BinaryOp::Ge,
@@ -501,7 +505,14 @@ fn stale_variant(i: usize, dialect: &Arc<dyn Dialect>, layouts: &Arc<LayoutRegis
         BinaryOp::Eq,
         BinaryOp::Ne,
     ];
-    make_test_record_with(1, dialect, layouts, ((i / 6) % 2) as u16, OPS[i % 6], 1 + i / 12)
+    make_test_record_with(
+        1,
+        dialect,
+        layouts,
+        ((i / 6) % 2) as u16,
+        OPS[i % 6],
+        1 + i / 12,
+    )
 }
 
 /// Write the segment `seg_id` of `dir`: every record of `recs`, newest last, each with stored
@@ -570,7 +581,9 @@ fn a_segment_with_more_stale_records_than_the_queue_holds_leaves_every_one_earne
     let (dialect, layouts) = plugs();
     let mut old = comp.tag().clone();
     old.codegen_epoch = sagax_core::CODEGEN_EPOCH - 1;
-    let recs: Vec<_> = (0..20).map(|i| stale_variant(i, &dialect, &layouts)).collect();
+    let recs: Vec<_> = (0..20)
+        .map(|i| stale_variant(i, &dialect, &layouts))
+        .collect();
     write_segment(&dir, 1, &recs, &old);
 
     let cache = QueryCache::open(
@@ -627,7 +640,10 @@ fn recovery_holds_at_most_one_segment_of_records() {
     assert_eq!(store.recovering_len(), 0, "open reads no record");
 
     let first = store.next_recovered().unwrap();
-    assert_eq!(first.record.segment_id, 3, "the newest segment is read first");
+    assert_eq!(
+        first.record.segment_id, 3,
+        "the newest segment is read first"
+    );
     assert_eq!(
         store.recovering_len(),
         3,

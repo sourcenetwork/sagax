@@ -130,7 +130,12 @@ fn run_once(
 ) {
     let prepared = prepare(engine, ws, plan);
     let mut run = prepared.start_in_workspace(ws, params).unwrap();
-    let mut sink = CountSink::default();
+    // Full after each row: the run holds a chunk at every call, which grows the pooled scratch
+    // the counted run then reuses.
+    let mut sink = CountSink {
+        full: true,
+        ..CountSink::default()
+    };
     let mut eof = false;
     loop {
         let input = if eof {
@@ -302,6 +307,7 @@ fn an_evicted_mapping_is_released_while_a_suspended_run_holds_code_from_it() {
         );
         // A read of the slot lets the reclaimer run.
         let _ = prepared.record.native_slot.load();
+        kovan::flush();
         std::thread::yield_now();
     }
     // The run continues on the interpreter and finishes with every row.

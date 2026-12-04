@@ -2,9 +2,9 @@
 
 mod decode;
 mod filter;
-mod hash;
 #[cfg(feature = "jit")]
 mod filter_loop;
+mod hash;
 #[cfg(feature = "jit")]
 mod layout_walk;
 
@@ -244,7 +244,11 @@ impl JitCompiler {
     /// failure discards the blob and the plan stays interpreted. `shapes[i]` describes
     /// `plan.entries[i]`; the generated entry of a stage is
     /// `extern "C" fn(ctx: *const NativeCtx, args: *const <class argument block>) -> u32`.
-    pub fn compile_plan(&self, plan: &NativePlan, shapes: &[StageShape<'_>]) -> Result<CompiledPlan> {
+    pub fn compile_plan(
+        &self,
+        plan: &NativePlan,
+        shapes: &[StageShape<'_>],
+    ) -> Result<CompiledPlan> {
         #[cfg(feature = "jit")]
         {
             if plan.entries.is_empty() {
@@ -334,7 +338,11 @@ impl JitCompiler {
                 let this = *blake3::hash(ctx.func.display().to_string().as_bytes()).as_bytes();
                 // The digest of a plan chains its functions in order.
                 let d = match prev {
-                    Some(p) => *blake3::Hasher::new().update(&p).update(&this).finalize().as_bytes(),
+                    Some(p) => *blake3::Hasher::new()
+                        .update(&p)
+                        .update(&this)
+                        .finalize()
+                        .as_bytes(),
                     None => this,
                 };
                 c.set(Some(Some(d)));
@@ -367,8 +375,7 @@ mod tests {
     use super::*;
     use cranelift_codegen::ir::types::I64;
     use cranelift_codegen::ir::{
-        AbiParam, ExtFuncData, ExternalName, InstBuilder, Signature, UserExternalName,
-        UserFuncName,
+        AbiParam, ExtFuncData, ExternalName, InstBuilder, Signature, UserExternalName, UserFuncName,
     };
     use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 
@@ -378,7 +385,8 @@ mod tests {
         sig.params.push(AbiParam::new(I64));
         sig.returns.push(AbiParam::new(I64));
         let mut ctx = cranelift_codegen::Context::new();
-        ctx.func = cranelift_codegen::ir::Function::with_name_signature(UserFuncName::user(0, 90), sig);
+        ctx.func =
+            cranelift_codegen::ir::Function::with_name_signature(UserFuncName::user(0, 90), sig);
         let mut fb = FunctionBuilderContext::new();
         {
             let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb);

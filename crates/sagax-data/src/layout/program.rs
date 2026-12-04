@@ -385,7 +385,8 @@ impl SlotTable {
     pub fn miss_of(&self, r: usize) -> (DecodeMiss, u32) {
         let code = self.reason.get(r).copied().unwrap_or(0);
         if code != 0
-            && let Some(miss) = miss_from_walk_reason(code, self.reason_arg.get(r).copied().unwrap_or(0))
+            && let Some(miss) =
+                miss_from_walk_reason(code, self.reason_arg.get(r).copied().unwrap_or(0))
         {
             return (miss, 0);
         }

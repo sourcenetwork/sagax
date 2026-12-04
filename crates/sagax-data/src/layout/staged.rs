@@ -69,9 +69,9 @@ impl<'a> Rows<'a> {
     pub(super) fn native_target(&self) -> (u32, *const u16) {
         match self.target {
             DecodeTarget::All => (0, core::ptr::null()),
-            DecodeTarget::Dense(sel) | DecodeTarget::AtSelectedRows { selection: sel, .. } => {
-                sel.indices().map_or((0, core::ptr::null()), |i| (1, i.as_ptr()))
-            }
+            DecodeTarget::Dense(sel) | DecodeTarget::AtSelectedRows { selection: sel, .. } => sel
+                .indices()
+                .map_or((0, core::ptr::null()), |i| (1, i.as_ptr())),
         }
     }
 

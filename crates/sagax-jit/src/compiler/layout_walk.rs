@@ -130,16 +130,10 @@ pub(super) fn build_layout_walk(
             helpers,
             core::mem::offset_of!(HelperTable, utf8_valid) as i32,
         );
-        let pos_slot = b.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            8,
-            3,
-        ));
-        let val_slot = b.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            8,
-            3,
-        ));
+        let pos_slot =
+            b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+        let val_slot =
+            b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
         let pos_slot = b.ins().stack_addr(I64, pos_slot, 0);
         let val_slot = b.ins().stack_addr(I64, val_slot, 0);
 
@@ -237,7 +231,9 @@ pub(super) fn build_layout_walk(
         g.raw = g.b.ins().load(I64, nt, pa, 0);
         g.rawlen = g.b.ins().load(I64, nt, la, 0);
         let max_len = g.k(i64::from(u32::MAX));
-        let fits = g.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, g.rawlen, max_len);
+        let fits =
+            g.b.ins()
+                .icmp(IntCC::UnsignedLessThanOrEqual, g.rawlen, max_len);
         g.ensure(fits, wm::ROW_LEN);
         let z = g.k(0);
         g.b.def_var(pos, z);
@@ -288,7 +284,10 @@ pub(super) fn build_layout_walk(
         // Conversion: one call per slot of the stage, the interpreter's primitive.
         for (blk, slots) in [
             (first_convert, 0..shape.stage1.min(shape.slots.len())),
-            (second_convert, shape.stage1.min(shape.slots.len())..shape.slots.len()),
+            (
+                second_convert,
+                shape.stage1.min(shape.slots.len())..shape.slots.len(),
+            ),
         ] {
             g.b.switch_to_block(blk);
             for slot in slots {
@@ -405,10 +404,7 @@ impl Gen<'_, '_> {
 
     /// Continue when `a + b` did not wrap (`sum >= a`), else end the row with reason `code`.
     fn ensure_no_wrap(&mut self, sum: Value, a: Value, code: u8) {
-        let ok = self
-            .b
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, sum, a);
+        let ok = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, sum, a);
         self.ensure(ok, code);
     }
 
@@ -698,10 +694,7 @@ impl Gen<'_, '_> {
         self.b.ins().brif(none_left, part_next, &[], lookup, &[]);
         self.b.switch_to_block(lookup);
         if !groups.is_empty() {
-            let name_ptr = {
-                let a = self.b.ins().iadd(self.raw, name_start);
-                a
-            };
+            let name_ptr = self.b.ins().iadd(self.raw, name_start);
             // bucket = (len * 31 + first + 7 * last) & 255, 0 for the empty name
             let bucket_var = self.b.declare_var(I64);
             let zero = self.k(0);

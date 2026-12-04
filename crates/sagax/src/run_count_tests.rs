@@ -99,11 +99,7 @@ fn entry(raw: &[u8]) -> RowEntry<'_> {
 }
 
 /// The plan, prepared and indexed, so runs borrow the shared record.
-fn indexed<'e>(
-    engine: &'e Engine,
-    ws: &mut Workspace,
-    bytes: &[u8],
-) -> crate::PreparedPlan<'e> {
+fn indexed<'e>(engine: &'e Engine, ws: &mut Workspace, bytes: &[u8]) -> crate::PreparedPlan<'e> {
     let _ = engine.prepare(ws, bytes).unwrap();
     while engine.run_job() {}
     engine.prepare(ws, bytes).unwrap()
@@ -116,7 +112,10 @@ fn a_single_document_request_adds_one_run_and_its_row_to_the_record() {
     let prep = indexed(&engine, &mut ws, &bytes);
     let params = [ParamValue::Int64(2)];
     for n in 1..=3u64 {
-        assert!(prep.eval_single_doc(&mut ws, &params, &entry(&raw)).unwrap());
+        assert!(
+            prep.eval_single_doc(&mut ws, &params, &entry(&raw))
+                .unwrap()
+        );
         let counts = &prep.record.counts;
         assert_eq!(counts.use_count.load(Ordering::Relaxed), n);
         assert_eq!(counts.rows_processed.load(Ordering::Relaxed), n);
@@ -135,7 +134,10 @@ fn a_plan_run_often_over_one_row_asks_for_a_compile() {
             !prep.record.compile_requested.load(Ordering::Acquire),
             "no request before call {call}"
         );
-        assert!(prep.eval_single_doc(&mut ws, &params, &entry(&raw)).unwrap());
+        assert!(
+            prep.eval_single_doc(&mut ws, &params, &entry(&raw))
+                .unwrap()
+        );
     }
     assert!(
         prep.record.compile_requested.load(Ordering::Acquire),

@@ -20,9 +20,9 @@ pub use buf::Buf;
 pub use cell::{CellRef, RowRef, Rows};
 pub use input::{ColumnBatch, ColumnBufferRef, RowEntry, RowPage};
 pub use layout::{
-    DecodeMiss, NativeWalk, DecodeScratch, DecodeTarget, FallbackDecoder, FallbackRow, FieldEncoding,
+    DecodeMiss, DecodeScratch, DecodeTarget, FallbackDecoder, FallbackRow, FieldEncoding,
     LayoutDecoder, LayoutEncoder, LayoutEncoding, LayoutField, LayoutId, LayoutRegistry,
-    LayoutSpec, TaggedPartHeader,
+    LayoutSpec, NativeWalk, TaggedPartHeader,
 };
 pub use sort_key::SortKeyEncoder;
 pub use string_view::{ChunkArena, StringView};

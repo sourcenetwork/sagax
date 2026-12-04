@@ -87,7 +87,8 @@ fn run_end_stores_the_epoch_it_read_in_its_record() {
     let prep = engine.prepare(&mut ws, &bytes).unwrap();
     assert_eq!(
         prep.record
-            .counts.last_used_tick
+            .counts
+            .last_used_tick
             .load(core::sync::atomic::Ordering::Relaxed),
         epoch
     );
@@ -451,7 +452,8 @@ fn a_handle_whose_settled_record_was_trimmed_takes_the_shared_record_again() {
     );
     let uses = shared
         .record
-        .counts.use_count
+        .counts
+        .use_count
         .load(std::sync::atomic::Ordering::Relaxed);
     let rows: Vec<Vec<crate::ScalarValue>> =
         (5..8).map(|v| vec![crate::ScalarValue::Int64(v)]).collect();
@@ -473,7 +475,8 @@ fn a_handle_whose_settled_record_was_trimmed_takes_the_shared_record_again() {
     assert_eq!(
         shared
             .record
-            .counts.use_count
+            .counts
+            .use_count
             .load(std::sync::atomic::Ordering::Relaxed),
         uses + 1,
         "the start ran the record another handle indexed"
@@ -493,7 +496,10 @@ fn a_start_that_finds_the_settled_cell_mid_store_runs_the_found_record_and_gives
         Arc::strong_count(&indexed),
         Arc::strong_count(&indexed.program),
     );
-    let uses = indexed.counts.use_count.load(std::sync::atomic::Ordering::Relaxed);
+    let uses = indexed
+        .counts
+        .use_count
+        .load(std::sync::atomic::Ordering::Relaxed);
     let rows: Vec<Vec<crate::ScalarValue>> =
         (5..8).map(|v| vec![crate::ScalarValue::Int64(v)]).collect();
     let got = run_rows(&prep, &mut ws, &rows);
@@ -512,7 +518,10 @@ fn a_start_that_finds_the_settled_cell_mid_store_runs_the_found_record_and_gives
         .unwrap();
     assert_eq!(got, want);
     assert_eq!(
-        indexed.counts.use_count.load(std::sync::atomic::Ordering::Relaxed),
+        indexed
+            .counts
+            .use_count
+            .load(std::sync::atomic::Ordering::Relaxed),
         uses + 1,
         "the start ran the indexed record"
     );

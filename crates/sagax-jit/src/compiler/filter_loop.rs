@@ -368,7 +368,8 @@ pub(super) fn build_filter_loop(
         let i = b.declare_var(I64);
         let z = b.ins().iconst(I64, 0);
         b.def_var(i, z);
-        let (fold_hdr, fold_body, fold_end) = (b.create_block(), b.create_block(), b.create_block());
+        let (fold_hdr, fold_body, fold_end) =
+            (b.create_block(), b.create_block(), b.create_block());
         b.ins().jump(fold_hdr, &[]);
         b.switch_to_block(fold_hdr);
         let iv = b.use_var(i);
@@ -488,12 +489,7 @@ fn unsigned_cc(op: PartOp) -> IntCC {
 
 /// One part for the row in `env.row`: a null cell or a failed comparison goes to `env.fail`,
 /// a pass to `env.pass`.
-fn emit_part(
-    b: &mut FunctionBuilder<'_>,
-    nt: MemFlagsData,
-    part: &FilterPart,
-    env: &Env,
-) {
+fn emit_part(b: &mut FunctionBuilder<'_>, nt: MemFlagsData, part: &FilterPart, env: &Env) {
     let row = b.use_var(env.row);
     let c_off = i32::from(part.col) * 8;
     let v_off = i32::from(part.col) * 16;
@@ -532,9 +528,7 @@ fn emit_part(
             let a = b.ins().iadd(base, off);
             let v = b.ins().load(F64, nt, a, 0);
             let pf = b.ins().bitcast(F64, MemFlagsData::new(), param);
-            let call = b
-                .ins()
-                .call_indirect(env.f64_sig, env.f64_cmp_fn, &[v, pf]);
+            let call = b.ins().call_indirect(env.f64_sig, env.f64_cmp_fn, &[v, pf]);
             let c = b.inst_results(call)[0];
             b.ins().icmp_imm_s(signed_cc(part.op), c, 0)
         }
@@ -566,7 +560,13 @@ fn emit_part(
 /// Equality of the view at `a` and the view at `bptr` as an `I8` 0 or 1: length first, then the
 /// 4-byte prefix, then (up to 12 bytes) the inline bytes; only two long views with equal prefix
 /// call the element function.
-fn view_eq(b: &mut FunctionBuilder<'_>, nt: MemFlagsData, env: &Env, a: Value, bptr: Value) -> Value {
+fn view_eq(
+    b: &mut FunctionBuilder<'_>,
+    nt: MemFlagsData,
+    env: &Env,
+    a: Value,
+    bptr: Value,
+) -> Value {
     let res = b.declare_var(I8);
     let no = b.ins().iconst(I8, 0);
     b.def_var(res, no);
@@ -604,7 +604,9 @@ fn view_eq(b: &mut FunctionBuilder<'_>, nt: MemFlagsData, env: &Env, a: Value, b
     let same_prefix = b.ins().icmp(IntCC::Equal, pa, pb);
     b.ins().brif(same_prefix, prefix_ok, &[], join, &[]);
     b.switch_to_block(prefix_ok);
-    let call = b.ins().call_indirect(env.view_sig, env.sv_eq_fn, &[a, bptr]);
+    let call = b
+        .ins()
+        .call_indirect(env.view_sig, env.sv_eq_fn, &[a, bptr]);
     let rc = b.inst_results(call)[0];
     let eq = b.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
     b.def_var(res, eq);
@@ -618,7 +620,13 @@ fn view_eq(b: &mut FunctionBuilder<'_>, nt: MemFlagsData, env: &Env, a: Value, b
 /// prefixes as big-endian words, then (both up to 12 bytes) the rest of the inline bytes, then
 /// the lengths; the element function is called when a view is longer than 12 bytes and the
 /// prefixes are equal.
-fn view_cmp(b: &mut FunctionBuilder<'_>, nt: MemFlagsData, env: &Env, a: Value, bptr: Value) -> Value {
+fn view_cmp(
+    b: &mut FunctionBuilder<'_>,
+    nt: MemFlagsData,
+    env: &Env,
+    a: Value,
+    bptr: Value,
+) -> Value {
     let res = b.declare_var(I32);
     let la = b.ins().load(I32, nt, a, 0);
     let lb = b.ins().load(I32, nt, bptr, 0);
@@ -654,7 +662,9 @@ fn view_cmp(b: &mut FunctionBuilder<'_>, nt: MemFlagsData, env: &Env, a: Value, 
     b.ins().brif(both, inline_both, &[], call_it, &[]);
 
     b.switch_to_block(call_it);
-    let call = b.ins().call_indirect(env.view_sig, env.sv_cmp_fn, &[a, bptr]);
+    let call = b
+        .ins()
+        .call_indirect(env.view_sig, env.sv_cmp_fn, &[a, bptr]);
     let c = b.inst_results(call)[0];
     b.def_var(res, c);
     b.ins().jump(join, &[]);

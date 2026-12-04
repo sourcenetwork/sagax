@@ -35,10 +35,10 @@ pub mod engine;
 #[cfg(test)]
 mod epoch_tests;
 mod run;
-mod settled;
-mod single_doc;
 #[cfg(test)]
 mod run_count_tests;
+mod settled;
+mod single_doc;
 #[cfg(test)]
 mod tier_switch_tests;
 

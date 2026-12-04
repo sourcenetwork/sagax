@@ -45,7 +45,7 @@ struct ConvertState<'a> {
 ///
 /// # Safety
 /// `state` is the `convert` pointer of the [`WalkArgs`] the running stage was given, which
-/// [`NativeWalk::run`] builds and keeps alive for the call.
+/// `NativeWalk::run` builds and keeps alive for the call.
 pub unsafe extern "C" fn native_convert_slot(state: *mut c_void, slot: u32) {
     // SAFETY: per the contract above `state` points to the live `ConvertState` of the running
     // stage; the pointers inside were taken from exclusive borrows that outlive the call and
@@ -53,12 +53,20 @@ pub unsafe extern "C" fn native_convert_slot(state: *mut c_void, slot: u32) {
     let st = unsafe { &mut *state.cast::<ConvertState<'_>>() };
     let slot = slot as usize;
     // SAFETY: as above.
-    let (table, dst, arena, gather) =
-        unsafe { (&mut *st.table, &mut *st.dst, &mut *st.arena, &mut *st.gather) };
+    let (table, dst, arena, gather) = unsafe {
+        (
+            &mut *st.table,
+            &mut *st.dst,
+            &mut *st.arena,
+            &mut *st.gather,
+        )
+    };
     if let Some(col) = dst.get_mut(slot)
         && col.is_flat()
     {
-        convert_slot(st.program, slot, st.entries, st.rows, table, col, arena, gather);
+        convert_slot(
+            st.program, slot, st.entries, st.rows, table, col, arena, gather,
+        );
     }
 }
 

@@ -25,6 +25,11 @@ before-and-after numbers from `benches` (in-repo) and `benches/datafusion` (comp
 allocation counts. A phase is done when the gate, the property suites and the comparison crate's
 tests are green and the numbers are recorded in the status table.
 
+Nothing regresses (operator, 2026-12-04): a step is not merged while any line of the in-repo
+benches or of the comparison crate is slower than its base outside the run-to-run spread. Base and
+change are measured interleaved on a machine doing nothing else; a slower line is profiled and
+fixed before the step lands.
+
 Formal artefacts move with the code (operator, 2026-12-03): every phase that changes a state
 machine updates or adds its TLA+ model in `proofs/tla`, with a green config and a red config that
 must violate, and every phase that changes an encoding, an order or a data structure law adds its

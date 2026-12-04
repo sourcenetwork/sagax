@@ -81,6 +81,7 @@ pub use sagax_plan::{
     SortKeySpec, TimeUnit, TypeChecker, TypedPlanInfo, UnaryOp, UnnestMode, decode_plan,
     encode_plan,
 };
+pub use sagax_simd::agg::{AggPrims, ExtF64, ExtI64, SumF64, SumInt, SumMixed};
 pub use sagax_simd::hash::{RawView, ValidBits};
 pub use sagax_simd::{CmpKind, SimdTable};
 pub use sagax_vm::{

@@ -34,12 +34,6 @@ pub(crate) fn sse2_table() -> SimdTable {
         filter_f64_selected: scalar::filter_f64_selected,
         bitmap_and: bitmap_and_entry,
         bitmap_or: bitmap_or_entry,
-        sum_i64: sum_i64_entry,
-        min_i64: min_i64_entry,
-        max_i64: max_i64_entry,
-        sum_f64: sum_f64_entry,
-        min_f64: min_f64_entry,
-        max_f64: max_f64_entry,
         dot_f32: dot_f32_entry,
         euclidean_f32: euclidean_f32_entry,
         cosine_f32: cosine_f32_entry,
@@ -48,6 +42,7 @@ pub(crate) fn sse2_table() -> SimdTable {
         hash_ts: hash_ts_entry,
         hash_bool: hash_bool_entry,
         hash_view: hash_view_entry,
+        agg: crate::agg::SCALAR,
     }
 }
 
@@ -106,30 +101,6 @@ fn bitmap_and_entry(dst: &mut [u64], src: &[u64]) {
 fn bitmap_or_entry(dst: &mut [u64], src: &[u64]) {
     // SAFETY: reached only through the table; see the module invariant.
     unsafe { bitmap_or_sse2(dst, src) }
-}
-fn sum_i64_entry(vals: &[i64]) -> i64 {
-    // SAFETY: reached only through the table; see the module invariant.
-    unsafe { sum_i64_sse2(vals) }
-}
-fn min_i64_entry(vals: &[i64]) -> Option<i64> {
-    // SAFETY: reached only through the table; see the module invariant.
-    unsafe { min_i64_sse2(vals) }
-}
-fn max_i64_entry(vals: &[i64]) -> Option<i64> {
-    // SAFETY: reached only through the table; see the module invariant.
-    unsafe { max_i64_sse2(vals) }
-}
-fn sum_f64_entry(vals: &[f64]) -> f64 {
-    // SAFETY: reached only through the table; see the module invariant.
-    unsafe { sum_f64_sse2(vals) }
-}
-fn min_f64_entry(vals: &[f64]) -> Option<f64> {
-    // SAFETY: reached only through the table; see the module invariant.
-    unsafe { min_f64_sse2(vals) }
-}
-fn max_f64_entry(vals: &[f64]) -> Option<f64> {
-    // SAFETY: reached only through the table; see the module invariant.
-    unsafe { max_f64_sse2(vals) }
 }
 fn dot_f32_entry(a: &[f32], b: &[f32]) -> f64 {
     // SAFETY: reached only through the table; see the module invariant.
@@ -491,122 +462,6 @@ unsafe fn bitmap_or_sse2(dst: &mut [u64], src: &[u64]) {
         i += 2;
     }
     scalar::bitmap_or(&mut dst[i..n], &src[i..n]);
-}
-
-#[target_feature(enable = "sse2")]
-unsafe fn sum_i64_sse2(vals: &[i64]) -> i64 {
-    let n = vals.len();
-    let mut i = 0;
-    let mut acc = _mm_setzero_si128();
-    while i + 2 <= n {
-        unsafe {
-            let v = _mm_loadu_si128(vals.as_ptr().add(i).cast::<__m128i>());
-            acc = _mm_add_epi64(acc, v);
-        }
-        i += 2;
-    }
-    let mut tmp = [0i64; 2];
-    unsafe { _mm_storeu_si128(tmp.as_mut_ptr().cast::<__m128i>(), acc) };
-    tmp[0]
-        .wrapping_add(tmp[1])
-        .wrapping_add(scalar::sum_i64(&vals[i..n]))
-}
-
-#[target_feature(enable = "sse2")]
-unsafe fn min_i64_sse2(vals: &[i64]) -> Option<i64> {
-    if vals.is_empty() {
-        return None;
-    }
-    let mut best = [vals[0], vals.get(1).copied().unwrap_or(vals[0])];
-    let mut vbest = unsafe { _mm_loadu_si128(best.as_ptr().cast::<__m128i>()) };
-    let mut i = 2;
-    while i + 2 <= vals.len() {
-        let v = unsafe { _mm_loadu_si128(vals.as_ptr().add(i).cast::<__m128i>()) };
-        let mask = unsafe { cmp_mask2_i64_sse2(v, vbest, CmpKind::Lt) };
-        if mask != 0 {
-            let mut lane_vals = [0i64; 2];
-            unsafe {
-                _mm_storeu_si128(best.as_mut_ptr().cast::<__m128i>(), vbest);
-                _mm_storeu_si128(lane_vals.as_mut_ptr().cast::<__m128i>(), v);
-            }
-            if (mask & 1) != 0 {
-                best[0] = lane_vals[0];
-            }
-            if (mask & 2) != 0 {
-                best[1] = lane_vals[1];
-            }
-            vbest = unsafe { _mm_loadu_si128(best.as_ptr().cast::<__m128i>()) };
-        }
-        i += 2;
-    }
-    unsafe { _mm_storeu_si128(best.as_mut_ptr().cast::<__m128i>(), vbest) };
-    let mut out = best[0].min(best[1]);
-    for &v in &vals[i..] {
-        out = out.min(v);
-    }
-    Some(out)
-}
-
-#[target_feature(enable = "sse2")]
-unsafe fn max_i64_sse2(vals: &[i64]) -> Option<i64> {
-    if vals.is_empty() {
-        return None;
-    }
-    let mut best = [vals[0], vals.get(1).copied().unwrap_or(vals[0])];
-    let mut vbest = unsafe { _mm_loadu_si128(best.as_ptr().cast::<__m128i>()) };
-    let mut i = 2;
-    while i + 2 <= vals.len() {
-        let v = unsafe { _mm_loadu_si128(vals.as_ptr().add(i).cast::<__m128i>()) };
-        let mask = unsafe { cmp_mask2_i64_sse2(v, vbest, CmpKind::Gt) };
-        if mask != 0 {
-            let mut lane_vals = [0i64; 2];
-            unsafe {
-                _mm_storeu_si128(best.as_mut_ptr().cast::<__m128i>(), vbest);
-                _mm_storeu_si128(lane_vals.as_mut_ptr().cast::<__m128i>(), v);
-            }
-            if (mask & 1) != 0 {
-                best[0] = lane_vals[0];
-            }
-            if (mask & 2) != 0 {
-                best[1] = lane_vals[1];
-            }
-            vbest = unsafe { _mm_loadu_si128(best.as_ptr().cast::<__m128i>()) };
-        }
-        i += 2;
-    }
-    unsafe { _mm_storeu_si128(best.as_mut_ptr().cast::<__m128i>(), vbest) };
-    let mut out = best[0].max(best[1]);
-    for &v in &vals[i..] {
-        out = out.max(v);
-    }
-    Some(out)
-}
-
-#[target_feature(enable = "sse2")]
-unsafe fn sum_f64_sse2(vals: &[f64]) -> f64 {
-    let n = vals.len();
-    let mut i = 0;
-    let mut acc = _mm_setzero_pd();
-    while i + 2 <= n {
-        unsafe {
-            let v = _mm_loadu_pd(vals.as_ptr().add(i));
-            acc = _mm_add_pd(acc, v);
-        }
-        i += 2;
-    }
-    let mut tmp = [0.0f64; 2];
-    unsafe { _mm_storeu_pd(tmp.as_mut_ptr(), acc) };
-    tmp[0] + tmp[1] + scalar::sum_f64(&vals[i..n])
-}
-
-#[target_feature(enable = "sse2")]
-unsafe fn min_f64_sse2(vals: &[f64]) -> Option<f64> {
-    scalar::min_f64(vals)
-}
-
-#[target_feature(enable = "sse2")]
-unsafe fn max_f64_sse2(vals: &[f64]) -> Option<f64> {
-    scalar::max_f64(vals)
 }
 
 #[target_feature(enable = "sse2")]

@@ -44,7 +44,8 @@ fn prop_simd_tiers_equal_scalar() {
         let mut s_idx = Vec::new();
         (scalar.add_i64)(&a, &b, &mut s_out);
         (scalar.filter_i64_param)(&a, op, param, &mut s_idx);
-        let s_sum = (scalar.sum_i64)(&a);
+        let mut s_sum = sagax::SumInt::default();
+        (scalar.agg.sum_int_reduce)(&a, None, None, &mut s_sum);
         let s_dot = (scalar.dot_f32)(&fa, &fb);
         let s_cos = (scalar.cosine_f32)(&fa, &fb);
 
@@ -59,8 +60,10 @@ fn prop_simd_tiers_equal_scalar() {
             if t_idx != s_idx {
                 return Err(format!("filter_i64_param mismatch on {:?}", tbl.tier));
             }
-            if (tbl.sum_i64)(&a) != s_sum {
-                return Err(format!("sum_i64 mismatch on {:?}", tbl.tier));
+            let mut t_sum = sagax::SumInt::default();
+            (tbl.agg.sum_int_reduce)(&a, None, None, &mut t_sum);
+            if t_sum != s_sum {
+                return Err(format!("sum_int_reduce mismatch on {:?}", tbl.tier));
             }
             if ((tbl.dot_f32)(&fa, &fb) - s_dot).abs() > 1e-6 {
                 return Err(format!("dot_f32 mismatch on {:?}", tbl.tier));

@@ -34,12 +34,6 @@ pub(crate) fn avx2_table() -> SimdTable {
         filter_f64_selected: scalar::filter_f64_selected,
         bitmap_and: bitmap_and_entry,
         bitmap_or: bitmap_or_entry,
-        sum_i64: sum_i64_entry,
-        min_i64: min_i64_entry,
-        max_i64: max_i64_entry,
-        sum_f64: sum_f64_entry,
-        min_f64: min_f64_entry,
-        max_f64: max_f64_entry,
         dot_f32: dot_f32_entry,
         euclidean_f32: euclidean_f32_entry,
         cosine_f32: cosine_f32_entry,
@@ -48,6 +42,7 @@ pub(crate) fn avx2_table() -> SimdTable {
         hash_ts: hash_ts_entry,
         hash_bool: hash_bool_entry,
         hash_view: hash_view_entry,
+        agg: crate::agg::SCALAR,
     }
 }
 
@@ -114,28 +109,6 @@ fn bitmap_and_entry(dst: &mut [u64], src: &[u64]) {
 fn bitmap_or_entry(dst: &mut [u64], src: &[u64]) {
     // SAFETY: reached only through the table; see the module invariant.
     unsafe { bitmap_or_avx2(dst, src) }
-}
-fn sum_i64_entry(vals: &[i64]) -> i64 {
-    // SAFETY: reached only through the table; see the module invariant.
-    unsafe { sum_i64_avx2(vals) }
-}
-fn min_i64_entry(vals: &[i64]) -> Option<i64> {
-    // SAFETY: reached only through the table; see the module invariant.
-    unsafe { min_i64_avx2(vals) }
-}
-fn max_i64_entry(vals: &[i64]) -> Option<i64> {
-    // SAFETY: reached only through the table; see the module invariant.
-    unsafe { max_i64_avx2(vals) }
-}
-fn sum_f64_entry(vals: &[f64]) -> f64 {
-    // SAFETY: reached only through the table; see the module invariant.
-    unsafe { sum_f64_avx2(vals) }
-}
-fn min_f64_entry(vals: &[f64]) -> Option<f64> {
-    scalar::min_f64(vals)
-}
-fn max_f64_entry(vals: &[f64]) -> Option<f64> {
-    scalar::max_f64(vals)
 }
 fn dot_f32_entry(a: &[f32], b: &[f32]) -> f64 {
     // SAFETY: reached only through the table; see the module invariant.
@@ -531,92 +504,6 @@ unsafe fn bitmap_or_avx2(dst: &mut [u64], src: &[u64]) {
         i += 4;
     }
     scalar::bitmap_or(&mut dst[i..n], &src[i..n]);
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn sum_i64_avx2(vals: &[i64]) -> i64 {
-    let n = vals.len();
-    let mut i = 0;
-    let mut acc = _mm256_setzero_si256();
-    while i + 4 <= n {
-        unsafe {
-            let v = _mm256_loadu_si256(vals.as_ptr().add(i).cast::<__m256i>());
-            acc = _mm256_add_epi64(acc, v);
-        }
-        i += 4;
-    }
-    let mut tmp = [0i64; 4];
-    unsafe { _mm256_storeu_si256(tmp.as_mut_ptr().cast::<__m256i>(), acc) };
-    tmp[0]
-        .wrapping_add(tmp[1])
-        .wrapping_add(tmp[2])
-        .wrapping_add(tmp[3])
-        .wrapping_add(scalar::sum_i64(&vals[i..n]))
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn min_i64_avx2(vals: &[i64]) -> Option<i64> {
-    if vals.len() < 4 {
-        return scalar::min_i64(vals);
-    }
-    let mut acc = unsafe { _mm256_loadu_si256(vals.as_ptr().cast::<__m256i>()) };
-    let mut i = 4usize;
-    while i + 4 <= vals.len() {
-        unsafe {
-            let v = _mm256_loadu_si256(vals.as_ptr().add(i).cast::<__m256i>());
-            let is_lt = _mm256_cmpgt_epi64(acc, v);
-            acc = _mm256_blendv_epi8(acc, v, is_lt);
-        }
-        i += 4;
-    }
-    let mut tmp = [0i64; 4];
-    unsafe { _mm256_storeu_si256(tmp.as_mut_ptr().cast::<__m256i>(), acc) };
-    let mut best = tmp[0].min(tmp[1]).min(tmp[2]).min(tmp[3]);
-    for &v in &vals[i..] {
-        best = best.min(v);
-    }
-    Some(best)
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn max_i64_avx2(vals: &[i64]) -> Option<i64> {
-    if vals.len() < 4 {
-        return scalar::max_i64(vals);
-    }
-    let mut acc = unsafe { _mm256_loadu_si256(vals.as_ptr().cast::<__m256i>()) };
-    let mut i = 4usize;
-    while i + 4 <= vals.len() {
-        unsafe {
-            let v = _mm256_loadu_si256(vals.as_ptr().add(i).cast::<__m256i>());
-            let is_gt = _mm256_cmpgt_epi64(v, acc);
-            acc = _mm256_blendv_epi8(acc, v, is_gt);
-        }
-        i += 4;
-    }
-    let mut tmp = [0i64; 4];
-    unsafe { _mm256_storeu_si256(tmp.as_mut_ptr().cast::<__m256i>(), acc) };
-    let mut best = tmp[0].max(tmp[1]).max(tmp[2]).max(tmp[3]);
-    for &v in &vals[i..] {
-        best = best.max(v);
-    }
-    Some(best)
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn sum_f64_avx2(vals: &[f64]) -> f64 {
-    let n = vals.len();
-    let mut i = 0;
-    let mut acc = _mm256_setzero_pd();
-    while i + 4 <= n {
-        unsafe {
-            let v = _mm256_loadu_pd(vals.as_ptr().add(i));
-            acc = _mm256_add_pd(acc, v);
-        }
-        i += 4;
-    }
-    let mut tmp = [0.0f64; 4];
-    unsafe { _mm256_storeu_pd(tmp.as_mut_ptr(), acc) };
-    tmp[0] + tmp[1] + tmp[2] + tmp[3] + scalar::sum_f64(&vals[i..n])
 }
 
 #[target_feature(enable = "avx2")]

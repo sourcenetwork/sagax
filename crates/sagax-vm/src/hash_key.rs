@@ -15,8 +15,9 @@ const _: () = assert!(
         && core::mem::align_of::<StringView>() == core::mem::align_of::<RawView>()
 );
 
-/// The validity of `n` rows as the primitives read it; `None` when every row is valid.
-fn valid_bits(v: &ValidityBitmap, n: usize) -> Option<ValidBits<'_>> {
+/// The validity of `n` rows as the primitives read it; `None` when every row is valid. `n` must
+/// not exceed the bitmap's length.
+pub(crate) fn valid_bits(v: &ValidityBitmap, n: usize) -> Option<ValidBits<'_>> {
     if v.is_all_valid() {
         return None;
     }

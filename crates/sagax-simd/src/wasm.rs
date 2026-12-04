@@ -29,12 +29,6 @@ pub fn simd128_table() -> SimdTable {
         filter_f64_selected: scalar::filter_f64_selected,
         bitmap_and: bitmap_and_wasm,
         bitmap_or: bitmap_or_wasm,
-        sum_i64: sum_i64_wasm,
-        min_i64: min_i64_wasm,
-        max_i64: max_i64_wasm,
-        sum_f64: sum_f64_wasm,
-        min_f64: scalar::min_f64,
-        max_f64: scalar::max_f64,
         dot_f32: dot_f32_wasm,
         euclidean_f32: euclidean_f32_wasm,
         cosine_f32: cosine_f32_wasm,
@@ -43,6 +37,7 @@ pub fn simd128_table() -> SimdTable {
         hash_ts: hash_ts_entry,
         hash_bool: hash_bool_entry,
         hash_view: hash_view_entry,
+        agg: crate::agg::SCALAR,
     }
 }
 
@@ -347,66 +342,6 @@ fn bitmap_or_wasm(dst: &mut [u64], src: &[u64]) {
         i += 2;
     }
     scalar::bitmap_or(&mut dst[i..n], &src[i..n]);
-}
-
-fn sum_i64_wasm(vals: &[i64]) -> i64 {
-    let mut acc = i64x2_splat(0);
-    let mut i = 0;
-    while i + 2 <= vals.len() {
-        let v = unsafe { v128_load(vals.as_ptr().add(i).cast::<v128>()) };
-        acc = i64x2_add(acc, v);
-        i += 2;
-    }
-    i64x2_extract_lane::<0>(acc)
-        .wrapping_add(i64x2_extract_lane::<1>(acc))
-        .wrapping_add(scalar::sum_i64(&vals[i..]))
-}
-
-fn min_i64_wasm(vals: &[i64]) -> Option<i64> {
-    if vals.len() < 2 {
-        return scalar::min_i64(vals);
-    }
-    let mut acc = unsafe { v128_load(vals.as_ptr().cast::<v128>()) };
-    let mut i = 2;
-    while i + 2 <= vals.len() {
-        let v = unsafe { v128_load(vals.as_ptr().add(i).cast::<v128>()) };
-        acc = v128_bitselect(v, acc, i64x2_lt(v, acc));
-        i += 2;
-    }
-    let mut best = i64x2_extract_lane::<0>(acc).min(i64x2_extract_lane::<1>(acc));
-    for &v in &vals[i..] {
-        best = best.min(v);
-    }
-    Some(best)
-}
-
-fn max_i64_wasm(vals: &[i64]) -> Option<i64> {
-    if vals.len() < 2 {
-        return scalar::max_i64(vals);
-    }
-    let mut acc = unsafe { v128_load(vals.as_ptr().cast::<v128>()) };
-    let mut i = 2;
-    while i + 2 <= vals.len() {
-        let v = unsafe { v128_load(vals.as_ptr().add(i).cast::<v128>()) };
-        acc = v128_bitselect(v, acc, i64x2_gt(v, acc));
-        i += 2;
-    }
-    let mut best = i64x2_extract_lane::<0>(acc).max(i64x2_extract_lane::<1>(acc));
-    for &v in &vals[i..] {
-        best = best.max(v);
-    }
-    Some(best)
-}
-
-fn sum_f64_wasm(vals: &[f64]) -> f64 {
-    let mut acc = f64x2_splat(0.0);
-    let mut i = 0;
-    while i + 2 <= vals.len() {
-        let v = unsafe { v128_load(vals.as_ptr().add(i).cast::<v128>()) };
-        acc = f64x2_add(acc, v);
-        i += 2;
-    }
-    f64x2_extract_lane::<0>(acc) + f64x2_extract_lane::<1>(acc) + scalar::sum_f64(&vals[i..])
 }
 
 fn dot_f32_wasm(a: &[f32], b: &[f32]) -> f64 {

@@ -2,10 +2,21 @@
 
 use sagax_core::{Dialect, Result, ScalarValue};
 use sagax_data::{ColumnData, ColumnVector, DataChunk};
+use sagax_simd::SimdTable;
+use sagax_simd::agg::{SumF64, SumInt};
 
 use super::HashableKey;
 use super::acc::Accumulator;
+use crate::hash_key::valid_bits;
 use super::group::{ExternalHashGroupBy, GroupSlot};
+
+/// A flat selection is the first `rows` rows of a column, which may hold more.
+fn head<'a, T>(vals: &'a [T], sel: Option<&[u16]>, rows: usize) -> &'a [T] {
+    match sel {
+        None => vals.get(..rows).unwrap_or(vals),
+        Some(_) => vals,
+    }
+}
 
 impl<'l> ExternalHashGroupBy<'l> {
     /// Vectorized zero-allocation fast path for ungrouped aggregates (`keep_members == false`).
@@ -14,6 +25,7 @@ impl<'l> ExternalHashGroupBy<'l> {
         chunk: &DataChunk,
         acols: &[(Option<&ColumnVector>, Option<&ColumnVector>)],
         dialect: &dyn Dialect,
+        simd: &SimdTable,
     ) -> Result<()> {
         if self.partition_mode || self.keep_members {
             let mut inputs = Vec::with_capacity(acols.len());
@@ -56,7 +68,7 @@ impl<'l> ExternalHashGroupBy<'l> {
         let sel_len = chunk.selection.len();
         let mut acc_added = 0usize;
         for (acc, &(ec, fc)) in self.groups[0].accs.iter_mut().zip(acols.iter()) {
-            if fc.is_none() && Self::try_update_ungrouped_vectorized(acc, ec, chunk)? {
+            if fc.is_none() && Self::try_update_ungrouped_vectorized(acc, ec, chunk, simd)? {
                 continue;
             }
             for pos in 0..sel_len {
@@ -80,20 +92,35 @@ impl<'l> ExternalHashGroupBy<'l> {
         Ok(())
     }
 
+    /// Update `acc` from the whole chunk with one reduction primitive, for any selection shape
+    /// and any validity; `false` when the accumulator or the column needs the per-row path.
     fn try_update_ungrouped_vectorized(
         acc: &mut Accumulator,
         ec: Option<&ColumnVector>,
         chunk: &DataChunk,
+        simd: &SimdTable,
     ) -> Result<bool> {
-        let sel_len = chunk.selection.len();
-        match (acc, ec) {
-            (Accumulator::Count(c), None) => {
-                *c += sel_len as i64;
-                Ok(true)
-            }
-            (Accumulator::Count(c), Some(col)) if col.validity.is_all_valid() => {
-                *c += sel_len as i64;
-                Ok(true)
+        let agg = &simd.agg;
+        let sel = chunk.selection.indices();
+        let rows = chunk.selection.len();
+        let Some(col) = ec else {
+            return match acc {
+                Accumulator::Count(c) => {
+                    (agg.count_reduce)(rows, None, sel, c);
+                    Ok(true)
+                }
+                _ => Ok(false),
+            };
+        };
+        if col.len() < chunk.row_count
+            || (!col.validity.is_all_valid() && col.validity.len() < col.len())
+        {
+            return Ok(false);
+        }
+        let valid = valid_bits(&col.validity, col.len());
+        match (acc, &col.data) {
+            (Accumulator::Count(c), _) => {
+                (agg.count_reduce)(rows, valid, sel, c);
             }
             (
                 Accumulator::Sum {
@@ -102,18 +129,29 @@ impl<'l> ExternalHashGroupBy<'l> {
                     count,
                     ..
                 },
-                Some(col),
-            ) if chunk.selection.is_flat()
-                && col.validity.is_all_valid()
-                && matches!(&col.data, ColumnData::Int64(_)) =>
-            {
-                if let ColumnData::Int64(vals) = &col.data {
-                    for &v in &vals[..chunk.row_count] {
-                        *int_sum += i128::from(v);
-                    }
-                    *count += chunk.row_count;
-                }
-                Ok(true)
+                ColumnData::Int64(vals),
+            ) => {
+                let mut st = SumInt::default();
+                (agg.sum_int_reduce)(head(vals, sel, rows), valid, sel, &mut st);
+                *int_sum += st.total();
+                *count += st.count as usize;
+            }
+            (
+                Accumulator::Sum {
+                    float_sum,
+                    has_float: true,
+                    count,
+                    ..
+                },
+                ColumnData::Int64(vals),
+            ) => {
+                let mut st = SumF64 {
+                    sum: *float_sum,
+                    count: 0,
+                };
+                (agg.avg_int_reduce)(head(vals, sel, rows), valid, sel, &mut st);
+                *float_sum = st.sum;
+                *count += st.count as usize;
             }
             (
                 Accumulator::Sum {
@@ -122,50 +160,40 @@ impl<'l> ExternalHashGroupBy<'l> {
                     has_float,
                     count,
                 },
-                Some(col),
-            ) if chunk.selection.is_flat()
-                && col.validity.is_all_valid()
-                && matches!(&col.data, ColumnData::Float64(_)) =>
-            {
-                if let ColumnData::Float64(vals) = &col.data {
-                    if !*has_float {
-                        *float_sum = *int_sum as f64;
-                        *has_float = true;
-                    }
-                    for &v in &vals[..chunk.row_count] {
-                        *float_sum += v;
-                    }
-                    *count += chunk.row_count;
-                }
-                Ok(true)
-            }
-            (Accumulator::Avg { sum, count }, Some(col))
-                if chunk.selection.is_flat() && col.validity.is_all_valid() =>
-            {
-                match &col.data {
-                    ColumnData::Int64(vals) => {
-                        let mut local = 0.0f64;
-                        for &v in &vals[..chunk.row_count] {
-                            local += v as f64;
-                        }
-                        *sum += local;
-                        *count += chunk.row_count;
-                        Ok(true)
-                    }
-                    ColumnData::Float64(vals) => {
-                        let mut local = 0.0f64;
-                        for &v in &vals[..chunk.row_count] {
-                            local += v;
-                        }
-                        *sum += local;
-                        *count += chunk.row_count;
-                        Ok(true)
-                    }
-                    _ => Ok(false),
+                ColumnData::Float64(vals),
+            ) => {
+                let mut st = SumF64 {
+                    sum: if *has_float { *float_sum } else { *int_sum as f64 },
+                    count: 0,
+                };
+                (agg.sum_f64_reduce)(head(vals, sel, rows), valid, sel, &mut st);
+                if st.count > 0 {
+                    *float_sum = st.sum;
+                    *has_float = true;
+                    *count += st.count as usize;
                 }
             }
-            _ => Ok(false),
+            (Accumulator::Avg { sum, count }, ColumnData::Int64(vals)) => {
+                let mut st = SumF64 {
+                    sum: *sum,
+                    count: 0,
+                };
+                (agg.avg_int_reduce)(head(vals, sel, rows), valid, sel, &mut st);
+                *sum = st.sum;
+                *count += st.count as usize;
+            }
+            (Accumulator::Avg { sum, count }, ColumnData::Float64(vals)) => {
+                let mut st = SumF64 {
+                    sum: *sum,
+                    count: 0,
+                };
+                (agg.sum_f64_reduce)(head(vals, sel, rows), valid, sel, &mut st);
+                *sum = st.sum;
+                *count += st.count as usize;
+            }
+            _ => return Ok(false),
         }
+        Ok(true)
     }
 
     /// Borrowed single-UTF8-key group insertion avoiding `String`/`Vec` allocations on hits.

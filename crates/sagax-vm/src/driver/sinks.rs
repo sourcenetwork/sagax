@@ -289,7 +289,12 @@ impl DriverCore<'_> {
                         .iter()
                         .map(|(e, f)| (e.as_deref(), f.as_deref()))
                         .collect();
-                    return agg_state.push_ungrouped_chunk(chunk, &borrowed, dialect);
+                    return agg_state.push_ungrouped_chunk(
+                        chunk,
+                        &borrowed,
+                        dialect,
+                        &self.scratch.simd,
+                    );
                 }
 
                 let agg_inputs = &mut self.scratch.agg_inputs;

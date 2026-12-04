@@ -9,6 +9,7 @@ use sagax::{
     StandardDialect, UnnestMode,
 };
 use sagax_data::{ColumnBufferRef, RowPage};
+use sagax_simd::agg::SumInt;
 use sagax_simd::scalar;
 use sagax_vm::bytecode::{PipelineCode, PipelineSink, PipelineSource, RegId, RegInst, StageOp};
 
@@ -39,7 +40,10 @@ fn simd_matches_scalar_across_lengths_and_ops() {
             (scalar_table.filter_i64_param)(&a, ck, 0, &mut idx_s);
             assert_eq!(idx_t, idx_s, "mismatch len={len} ck={ck:?}");
         }
-        assert_eq!((tier_table.sum_i64)(&a), (scalar_table.sum_i64)(&a));
+        let (mut sum_t, mut sum_s) = (SumInt::default(), SumInt::default());
+        (tier_table.agg.sum_int_reduce)(&a, None, None, &mut sum_t);
+        (scalar_table.agg.sum_int_reduce)(&a, None, None, &mut sum_s);
+        assert_eq!(sum_t, sum_s);
         let fa: Vec<f32> = (0..len).map(|i| i as f32 * 0.1).collect();
         let fb: Vec<f32> = (0..len).map(|i| (len - i) as f32 * 0.1).collect();
         assert!(((tier_table.dot_f32)(&fa, &fb) - scalar::dot_f32(&fa, &fb)).abs() < 1e-2);

@@ -25,6 +25,7 @@ macro_rules! dispatch_cmp {
     };
 }
 
+pub mod agg;
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
 pub mod hash;
@@ -85,7 +86,7 @@ impl CmpKind {
 pub type CheckedBinOpI64 = fn(&[i64], &[i64], &mut [i64]) -> Result<()>;
 
 /// Function pointer table for vector arithmetic, checked ops, comparisons, bitmap ops,
-/// reductions, and vector distance primitives.
+/// aggregates, and vector distance primitives.
 #[derive(Clone, Copy, Debug)]
 pub struct SimdTable {
     /// Active SIMD tier selected for this table.
@@ -128,18 +129,6 @@ pub struct SimdTable {
     pub bitmap_and: fn(&mut [u64], &[u64]),
     /// Bitwise `dst[i] |= src[i]` over packed bitmap words.
     pub bitmap_or: fn(&mut [u64], &[u64]),
-    /// Wrapping sum of `i64` slice.
-    pub sum_i64: fn(&[i64]) -> i64,
-    /// Minimum of non-empty `i64` slice.
-    pub min_i64: fn(&[i64]) -> Option<i64>,
-    /// Maximum of non-empty `i64` slice.
-    pub max_i64: fn(&[i64]) -> Option<i64>,
-    /// Sum of `f64` slice.
-    pub sum_f64: fn(&[f64]) -> f64,
-    /// Minimum of non-empty `f64` slice.
-    pub min_f64: fn(&[f64]) -> Option<f64>,
-    /// Maximum of non-empty `f64` slice.
-    pub max_f64: fn(&[f64]) -> Option<f64>,
     /// `f32` inner product `sum(a[i] * b[i])`.
     pub dot_f32: fn(&[f32], &[f32]) -> f64,
     /// `f32` Euclidean distance `sqrt(sum((a[i] - b[i])^2))`.
@@ -159,6 +148,8 @@ pub struct SimdTable {
     /// Key hash of a string or bytes view column, the nano form over the value's bytes at every
     /// length. Unsafe: the pointer of every selected valid view longer than 12 bytes must be valid.
     pub hash_view: hash::HashView,
+    /// The aggregate primitives (Count, Sum, Avg, Min, Max; grouped and reduction forms).
+    pub agg: agg::AggPrims,
 }
 
 impl SimdTable {

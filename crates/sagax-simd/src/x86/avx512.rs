@@ -34,12 +34,6 @@ pub(crate) fn avx512_table() -> SimdTable {
         filter_f64_selected: scalar::filter_f64_selected,
         bitmap_and: bitmap_and_entry,
         bitmap_or: bitmap_or_entry,
-        sum_i64: sum_i64_entry,
-        min_i64: min_i64_entry,
-        max_i64: max_i64_entry,
-        sum_f64: sum_f64_entry,
-        min_f64: min_f64_entry,
-        max_f64: max_f64_entry,
         dot_f32: dot_f32_entry,
         euclidean_f32: euclidean_f32_entry,
         cosine_f32: cosine_f32_entry,
@@ -48,6 +42,7 @@ pub(crate) fn avx512_table() -> SimdTable {
         hash_ts: hash_ts_entry,
         hash_bool: hash_bool_entry,
         hash_view: hash_view_entry,
+        agg: crate::agg::SCALAR,
     }
 }
 
@@ -114,28 +109,6 @@ fn bitmap_and_entry(dst: &mut [u64], src: &[u64]) {
 fn bitmap_or_entry(dst: &mut [u64], src: &[u64]) {
     // SAFETY: reached only through the table; see the module invariant.
     unsafe { bitmap_or_avx512(dst, src) }
-}
-fn sum_i64_entry(vals: &[i64]) -> i64 {
-    // SAFETY: reached only through the table; see the module invariant.
-    unsafe { sum_i64_avx512(vals) }
-}
-fn min_i64_entry(vals: &[i64]) -> Option<i64> {
-    // SAFETY: reached only through the table; see the module invariant.
-    unsafe { min_i64_avx512(vals) }
-}
-fn max_i64_entry(vals: &[i64]) -> Option<i64> {
-    // SAFETY: reached only through the table; see the module invariant.
-    unsafe { max_i64_avx512(vals) }
-}
-fn sum_f64_entry(vals: &[f64]) -> f64 {
-    // SAFETY: reached only through the table; see the module invariant.
-    unsafe { sum_f64_avx512(vals) }
-}
-fn min_f64_entry(vals: &[f64]) -> Option<f64> {
-    scalar::min_f64(vals)
-}
-fn max_f64_entry(vals: &[f64]) -> Option<f64> {
-    scalar::max_f64(vals)
 }
 fn dot_f32_entry(a: &[f32], b: &[f32]) -> f64 {
     // SAFETY: reached only through the table; see the module invariant.
@@ -538,94 +511,6 @@ unsafe fn bitmap_or_avx512(dst: &mut [u64], src: &[u64]) {
         i += 8;
     }
     scalar::bitmap_or(&mut dst[i..n], &src[i..n]);
-}
-
-#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn sum_i64_avx512(vals: &[i64]) -> i64 {
-    let n = vals.len();
-    let mut i = 0;
-    let mut acc = _mm512_setzero_si512();
-    while i + 8 <= n {
-        unsafe {
-            let v = _mm512_loadu_si512(vals.as_ptr().add(i).cast::<__m512i>());
-            acc = _mm512_add_epi64(acc, v);
-        }
-        i += 8;
-    }
-    let mut tmp = [0i64; 8];
-    unsafe { _mm512_storeu_si512(tmp.as_mut_ptr().cast::<__m512i>(), acc) };
-    tmp.into_iter()
-        .fold(0i64, i64::wrapping_add)
-        .wrapping_add(scalar::sum_i64(&vals[i..n]))
-}
-
-#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn min_i64_avx512(vals: &[i64]) -> Option<i64> {
-    if vals.len() < 8 {
-        return scalar::min_i64(vals);
-    }
-    let mut acc = unsafe { _mm512_loadu_si512(vals.as_ptr().cast::<__m512i>()) };
-    let mut i = 8;
-    while i + 8 <= vals.len() {
-        unsafe {
-            let v = _mm512_loadu_si512(vals.as_ptr().add(i).cast::<__m512i>());
-            acc = _mm512_min_epi64(acc, v);
-        }
-        i += 8;
-    }
-    let mut tmp = [0i64; 8];
-    unsafe { _mm512_storeu_si512(tmp.as_mut_ptr().cast::<__m512i>(), acc) };
-    let mut best = tmp[0];
-    for &x in &tmp[1..] {
-        best = best.min(x);
-    }
-    for &x in &vals[i..] {
-        best = best.min(x);
-    }
-    Some(best)
-}
-
-#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn max_i64_avx512(vals: &[i64]) -> Option<i64> {
-    if vals.len() < 8 {
-        return scalar::max_i64(vals);
-    }
-    let mut acc = unsafe { _mm512_loadu_si512(vals.as_ptr().cast::<__m512i>()) };
-    let mut i = 8;
-    while i + 8 <= vals.len() {
-        unsafe {
-            let v = _mm512_loadu_si512(vals.as_ptr().add(i).cast::<__m512i>());
-            acc = _mm512_max_epi64(acc, v);
-        }
-        i += 8;
-    }
-    let mut tmp = [0i64; 8];
-    unsafe { _mm512_storeu_si512(tmp.as_mut_ptr().cast::<__m512i>(), acc) };
-    let mut best = tmp[0];
-    for &x in &tmp[1..] {
-        best = best.max(x);
-    }
-    for &x in &vals[i..] {
-        best = best.max(x);
-    }
-    Some(best)
-}
-
-#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn sum_f64_avx512(vals: &[f64]) -> f64 {
-    let n = vals.len();
-    let mut i = 0;
-    let mut acc = _mm512_setzero_pd();
-    while i + 8 <= n {
-        unsafe {
-            let v = _mm512_loadu_pd(vals.as_ptr().add(i));
-            acc = _mm512_add_pd(acc, v);
-        }
-        i += 8;
-    }
-    let mut tmp = [0.0f64; 8];
-    unsafe { _mm512_storeu_pd(tmp.as_mut_ptr(), acc) };
-    tmp.into_iter().sum::<f64>() + scalar::sum_f64(&vals[i..n])
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]

@@ -31,12 +31,6 @@ pub const fn scalar_table() -> SimdTable {
         filter_f64_selected,
         bitmap_and,
         bitmap_or,
-        sum_i64,
-        min_i64,
-        max_i64,
-        sum_f64,
-        min_f64,
-        max_f64,
         dot_f32,
         euclidean_f32,
         cosine_f32,
@@ -45,6 +39,7 @@ pub const fn scalar_table() -> SimdTable {
         hash_ts,
         hash_bool,
         hash_view,
+        agg: crate::agg::SCALAR,
     }
 }
 
@@ -484,36 +479,6 @@ pub fn bitmap_or(dst: &mut [u64], src: &[u64]) {
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d |= s;
     }
-}
-
-/// Scalar wrapping `i64` sum.
-pub fn sum_i64(vals: &[i64]) -> i64 {
-    vals.iter().copied().fold(0i64, i64::wrapping_add)
-}
-
-/// Scalar `i64` minimum.
-pub fn min_i64(vals: &[i64]) -> Option<i64> {
-    vals.iter().copied().min()
-}
-
-/// Scalar `i64` maximum.
-pub fn max_i64(vals: &[i64]) -> Option<i64> {
-    vals.iter().copied().max()
-}
-
-/// Scalar `f64` sum.
-pub fn sum_f64(vals: &[f64]) -> f64 {
-    vals.iter().copied().sum()
-}
-
-/// Scalar `f64` minimum using canonical total order.
-pub fn min_f64(vals: &[f64]) -> Option<f64> {
-    vals.iter().copied().min_by(|a, b| canon_f64_cmp(*a, *b))
-}
-
-/// Scalar `f64` maximum using canonical total order.
-pub fn max_f64(vals: &[f64]) -> Option<f64> {
-    vals.iter().copied().max_by(|a, b| canon_f64_cmp(*a, *b))
 }
 
 /// Scalar `f32` dot product accumulated in `f64`.

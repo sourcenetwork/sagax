@@ -29,12 +29,6 @@ pub fn neon_table() -> SimdTable {
         filter_f64_selected: scalar::filter_f64_selected,
         bitmap_and: bitmap_and_neon,
         bitmap_or: bitmap_or_neon,
-        sum_i64: sum_i64_neon,
-        min_i64: min_i64_neon,
-        max_i64: max_i64_neon,
-        sum_f64: sum_f64_neon,
-        min_f64: scalar::min_f64,
-        max_f64: scalar::max_f64,
         dot_f32: dot_f32_neon,
         euclidean_f32: euclidean_f32_neon,
         cosine_f32: cosine_f32_neon,
@@ -43,6 +37,7 @@ pub fn neon_table() -> SimdTable {
         hash_ts: hash_ts_entry,
         hash_bool: hash_bool_entry,
         hash_view: hash_view_entry,
+        agg: crate::agg::SCALAR,
     }
 }
 
@@ -293,74 +288,6 @@ fn bitmap_or_neon(dst: &mut [u64], src: &[u64]) {
         i += 2;
     }
     scalar::bitmap_or(&mut dst[i..n], &src[i..n]);
-}
-
-fn sum_i64_neon(vals: &[i64]) -> i64 {
-    let mut acc = unsafe { vdupq_n_s64(0) };
-    let mut i = 0;
-    while i + 2 <= vals.len() {
-        unsafe {
-            acc = vaddq_s64(acc, vld1q_s64(vals.as_ptr().add(i)));
-        }
-        i += 2;
-    }
-    let s = unsafe { vaddvq_s64(acc) };
-    s.wrapping_add(scalar::sum_i64(&vals[i..]))
-}
-
-fn min_i64_neon(vals: &[i64]) -> Option<i64> {
-    if vals.len() < 2 {
-        return scalar::min_i64(vals);
-    }
-    let mut acc = unsafe { vld1q_s64(vals.as_ptr()) };
-    let mut i = 2;
-    while i + 2 <= vals.len() {
-        unsafe {
-            let v = vld1q_s64(vals.as_ptr().add(i));
-            let lt = vcltq_s64(v, acc);
-            acc = vbslq_s64(lt, v, acc);
-        }
-        i += 2;
-    }
-    let mut best = unsafe { vgetq_lane_s64(acc, 0).min(vgetq_lane_s64(acc, 1)) };
-    for &v in &vals[i..] {
-        best = best.min(v);
-    }
-    Some(best)
-}
-
-fn max_i64_neon(vals: &[i64]) -> Option<i64> {
-    if vals.len() < 2 {
-        return scalar::max_i64(vals);
-    }
-    let mut acc = unsafe { vld1q_s64(vals.as_ptr()) };
-    let mut i = 2;
-    while i + 2 <= vals.len() {
-        unsafe {
-            let v = vld1q_s64(vals.as_ptr().add(i));
-            let gt = vcgtq_s64(v, acc);
-            acc = vbslq_s64(gt, v, acc);
-        }
-        i += 2;
-    }
-    let mut best = unsafe { vgetq_lane_s64(acc, 0).max(vgetq_lane_s64(acc, 1)) };
-    for &v in &vals[i..] {
-        best = best.max(v);
-    }
-    Some(best)
-}
-
-fn sum_f64_neon(vals: &[f64]) -> f64 {
-    let mut acc = unsafe { vdupq_n_f64(0.0) };
-    let mut i = 0;
-    while i + 2 <= vals.len() {
-        unsafe {
-            acc = vaddq_f64(acc, vld1q_f64(vals.as_ptr().add(i)));
-        }
-        i += 2;
-    }
-    let s = unsafe { vaddvq_f64(acc) };
-    s + scalar::sum_f64(&vals[i..])
 }
 
 fn dot_f32_neon(a: &[f32], b: &[f32]) -> f64 {

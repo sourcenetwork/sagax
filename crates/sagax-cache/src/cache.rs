@@ -527,7 +527,7 @@ impl QueryCache {
                     priority: p,
                 } => heap.push((p, r, s)),
                 other => {
-                    let _ = self.jobs.push(other);
+                    self.requeue(other);
                     break;
                 }
             }
@@ -658,6 +658,22 @@ impl QueryCache {
         }
     }
 
+    /// Push a job back after a worker deferred it. When the queue is full the job is dropped, and
+    /// the claim it held is released so a later run can ask again instead of never asking.
+    fn requeue(&self, job: CacheJob) {
+        let Err(dropped) = self.jobs.push(job) else {
+            return;
+        };
+        self.dropped_jobs.fetch_add(1, Ordering::Relaxed);
+        match dropped {
+            CacheJob::VerifyDiskCode(record) => {
+                record.verify_requested.store(false, Ordering::Release)
+            }
+            CacheJob::CompilePlan { record, .. } => record.release_compile_claim(),
+            _ => {}
+        }
+    }
+
     fn handle_verify_disk(&self, record: Arc<PlanRecord>, compiler: Option<&JitCompiler>) {
         let Some(loc_guard) = record.disk_loc.load() else {
             return;
@@ -678,7 +694,7 @@ impl QueryCache {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            let _ = self.jobs.push(CacheJob::VerifyDiskCode(record));
+            self.requeue(CacheJob::VerifyDiskCode(record));
             return;
         }
         let res = {
@@ -769,7 +785,7 @@ impl QueryCache {
                 {
                     batch.push((r, k));
                 } else {
-                    let _ = self.jobs.push(next);
+                    self.requeue(next);
                     break;
                 }
             }
@@ -907,5 +923,81 @@ impl Drop for QueryCache {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sagax_core::{BYTECODE_VERSION, CappedLedger, Digest32, NoopNotifier, StandardDialect};
+    use sagax_data::LayoutRegistry;
+    use sagax_jit::{CodeTag, KernelClass};
+    use sagax_plan::PlanKey;
+    use sagax_vm::BytecodeProgram;
+
+    use super::*;
+    use crate::record::{DiskCodeLoc, RecordPins};
+
+    fn record(key: &[u8]) -> Arc<PlanRecord> {
+        let program = Arc::new(BytecodeProgram {
+            version: BYTECODE_VERSION,
+            param_types: Vec::new(),
+            pipelines: Vec::new(),
+            num_buffers: 0,
+            num_join_tables: 0,
+            num_nest_states: 0,
+            num_set_states: 0,
+            num_rf_states: 0,
+            num_ops: 0,
+            final_schema: Vec::new(),
+        });
+        Arc::new(PlanRecord::new(
+            PlanKey::from_bytes(key),
+            Box::new([]),
+            program,
+            0,
+            RecordPins {
+                dialect: Arc::new(StandardDialect::new()),
+                layouts: Arc::new(LayoutRegistry::new()),
+            },
+        ))
+    }
+
+    #[test]
+    fn a_dropped_verify_requeue_lets_a_later_run_ask_again() {
+        let cache = QueryCache::open(
+            CacheConfig::memory()
+                .max_memory(1024 * 1024)
+                .job_queue_cap(16)
+                .build()
+                .unwrap(),
+            Arc::new(CappedLedger::new(1024 * 1024)),
+            Arc::new(NoopNotifier),
+            None,
+        )
+        .unwrap();
+        let rec = record(b"verify");
+        rec.disk_loc.store_some(DiskCodeLoc {
+            segment_id: 1,
+            code_offset: 0,
+            code_len: 0,
+            code_digest: Digest32([0; 32]),
+            code_tag: CodeTag::current("", "", ""),
+            kernel_class: KernelClass::LayoutDecode,
+            verified: false,
+        });
+        assert!(rec.try_claim_verify());
+        // Another job holds the store and the queue is full: the deferral cannot be queued.
+        cache.store_busy.store(true, Ordering::Release);
+        while cache
+            .jobs
+            .push(CacheJob::AddRecord(record(b"filler")))
+            .is_ok()
+        {}
+        cache.handle_verify_disk(Arc::clone(&rec), None);
+        assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 1);
+        assert!(
+            rec.try_claim_verify(),
+            "the dropped request must release its claim"
+        );
     }
 }

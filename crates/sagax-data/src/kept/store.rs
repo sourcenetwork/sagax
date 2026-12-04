@@ -317,8 +317,12 @@ impl KeptStore {
         let (p, slot) = self.locate(addr)?;
         let raw = p.buf.region(ko + slot * 8, 8)?;
         let off = rd_u32(raw, 0).ok_or_else(damaged)? as usize;
-        let len = usize::from(u16::from_le_bytes([raw[4], raw[5]]));
-        let cut = u16::from_le_bytes([raw[6], raw[7]]);
+        let tail: [u8; 4] = raw
+            .get(4..8)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(damaged)?;
+        let len = usize::from(u16::from_le_bytes([tail[0], tail[1]]));
+        let cut = u16::from_le_bytes([tail[2], tail[3]]);
         if off < self.layout.heap_start as usize || off + len > p.heap_top as usize {
             return Err(damaged());
         }

@@ -75,7 +75,7 @@ impl KeptStore {
         spill: &dyn SpillStore,
     ) -> Result<()> {
         self.mem_page(page)?;
-        let (lo, hi) = self.pages.as_slice()[page].larges;
+        let (lo, hi) = self.pages.as_slice().get(page).ok_or_else(damaged)?.larges;
         for i in lo..hi {
             let Some(l) = self.larges.as_mut_slice().get_mut(i as usize) else {
                 return Err(damaged());
@@ -97,7 +97,7 @@ impl KeptStore {
             mem.give_page(buf)?;
         }
         self.write_header(page)?;
-        let PageSlot::Mem(p) = &self.pages.as_slice()[page].slot else {
+        let Some(PageSlot::Mem(p)) = self.pages.as_slice().get(page).map(|e| &e.slot) else {
             return Err(released());
         };
         let len = p.heap_top;
@@ -110,10 +110,12 @@ impl KeptStore {
             spill.drop_spill(handle);
             return Err(e);
         }
-        let slot = std::mem::replace(
-            &mut self.pages.as_mut_slice()[page].slot,
-            PageSlot::Spilled { handle, len },
-        );
+        let entry = self
+            .pages
+            .as_mut_slice()
+            .get_mut(page)
+            .ok_or_else(damaged)?;
+        let slot = std::mem::replace(&mut entry.slot, PageSlot::Spilled { handle, len });
         if let PageSlot::Mem(p) = slot {
             self.held = self.held.saturating_sub(p.buf.len_bytes());
             mem.give_page(p.buf)?;
@@ -201,7 +203,11 @@ impl KeptStore {
             mem.give_page(p.buf)?;
             return Err(e);
         }
-        self.pages.as_mut_slice()[page].slot = PageSlot::Mem(p);
+        self.pages
+            .as_mut_slice()
+            .get_mut(page)
+            .ok_or_else(damaged)?
+            .slot = PageSlot::Mem(p);
         self.held += held;
         spill.drop_spill(handle);
         Ok(())
@@ -257,7 +263,11 @@ impl KeptStore {
             return Err(e);
         }
         self.held += buf.len_bytes();
-        self.larges.as_mut_slice()[idx].mem = Some(buf);
+        self.larges
+            .as_mut_slice()
+            .get_mut(idx)
+            .ok_or_else(damaged)?
+            .mem = Some(buf);
         Ok(())
     }
 
@@ -281,8 +291,7 @@ impl KeptStore {
     /// calls it only when no chunk gathered from those pages is held: at its next gather or when
     /// its held chunk has been emitted. A read of a freed page is an error.
     pub fn fence(&mut self, mem: &mut RunMemory, spill: &dyn SpillStore) -> Result<()> {
-        for i in 0..self.retired.len() {
-            let page = self.retired.as_slice()[i];
+        while let Some(page) = self.retired.pop() {
             self.free_page(page, mem, spill)?;
         }
         self.retired.clear();

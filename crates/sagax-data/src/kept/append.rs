@@ -123,16 +123,24 @@ fn write_words<T: Copy>(
 }
 
 /// A page row whose value is out of line: its slot names the large value `idx`.
-fn put_large_slot(slot: &mut [u8], kind: Kind, len: u32, prefix: [u8; 4], idx: u32) {
+fn put_large_slot(slot: &mut [u8], kind: Kind, len: u32, prefix: [u8; 4], idx: u32) -> Result<()> {
     let loc = (LARGE_BIT | idx).to_le_bytes();
     if kind.is_view() {
-        slot[..4].copy_from_slice(&len.to_le_bytes());
-        slot[4..8].copy_from_slice(&prefix);
-        slot[8..12].copy_from_slice(&loc);
+        put(slot, 0, &len.to_le_bytes())?;
+        put(slot, 4, &prefix)?;
+        put(slot, 8, &loc)
     } else {
-        slot[..4].copy_from_slice(&loc);
-        slot[4..8].copy_from_slice(&len.to_le_bytes());
+        put(slot, 0, &loc)?;
+        put(slot, 4, &len.to_le_bytes())
     }
+}
+
+/// Copy `bytes` to offset `at` of a slot, or fail when the slot is too short for it.
+fn put(slot: &mut [u8], at: usize, bytes: &[u8]) -> Result<()> {
+    slot.get_mut(at..at + bytes.len())
+        .ok_or_else(mismatch)?
+        .copy_from_slice(bytes);
+    Ok(())
 }
 
 impl KeptStore {
@@ -299,7 +307,7 @@ impl KeptStore {
                     let len = self.nested.len() - start;
                     value_len(len)?;
                     let end = u32::try_from(self.nested.len()).map_err(|_| mismatch())?;
-                    self.spans[nci * rpp + i] = (start as u32, end);
+                    *self.spans.get_mut(nci * rpp + i).ok_or_else(outside)? = (start as u32, end);
                     if len > LARGE_MIN {
                         any_large = true;
                     } else {
@@ -454,9 +462,13 @@ impl KeptStore {
             let mark = self.larges.len();
             let mut nci = 0;
             for k in 0..self.layout.cols.len() {
-                let kc = &self.layout.cols[k];
+                let kc = self.layout.cols.get(k).ok_or_else(mismatch)?;
                 let (kind, data_off, width) = (kc.kind, kc.data_off as usize, kc.width());
-                let col = src.chunk.columns.get(src.cols[k]).ok_or_else(mismatch)?;
+                let col = src
+                    .chunk
+                    .columns
+                    .get(*src.cols.get(k).ok_or_else(mismatch)?)
+                    .ok_or_else(mismatch)?;
                 let valid = col.validity.is_valid(phys);
                 let found = if kind.is_view() && valid {
                     let view = view_data(col)?.get(phys).ok_or_else(outside)?;
@@ -464,10 +476,14 @@ impl KeptStore {
                     (view.len() as usize > LARGE_MIN)
                         .then(|| (unsafe { view.as_bytes() }, view.prefix_bytes()))
                 } else if kind.is_nested() {
-                    let (s, e) = self.spans[nci * rpp + off + i];
+                    let (s, e) = *self.spans.get(nci * rpp + off + i).ok_or_else(outside)?;
                     nci += 1;
-                    (valid && (e - s) as usize > LARGE_MIN)
-                        .then(|| (&nested[s as usize..e as usize], [0; 4]))
+                    if valid && (e - s) as usize > LARGE_MIN {
+                        let b = nested.get(s as usize..e as usize).ok_or_else(outside)?;
+                        Some((b, [0; 4]))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -487,7 +503,7 @@ impl KeptStore {
                 };
                 let page = self.mem_page_mut(pi)?;
                 let slot = page.buf.region_mut(data_off + (r0 + i) * width, width)?;
-                put_large_slot(slot, kind, bytes.len() as u32, prefix, idx);
+                put_large_slot(slot, kind, bytes.len() as u32, prefix, idx)?;
             }
         }
         Ok((count, false))
@@ -705,10 +721,11 @@ impl KeptStore {
                             let raw: [u8; 16] = unsafe { core::mem::transmute_copy(view) };
                             slot.copy_from_slice(&raw);
                         } else if len as usize <= LARGE_MIN {
-                            slot[..4].copy_from_slice(&len.to_le_bytes());
-                            slot[4..8].copy_from_slice(&view.prefix_bytes());
-                            slot[8..12].copy_from_slice(&offs.as_slice()[i].to_le_bytes());
-                            slot[12..].fill(0);
+                            let o = offs.as_slice().get(i).ok_or_else(outside)?;
+                            put(slot, 0, &len.to_le_bytes())?;
+                            put(slot, 4, &view.prefix_bytes())?;
+                            put(slot, 8, &o.to_le_bytes())?;
+                            put(slot, 12, &[0; 4])?;
                         }
                     }
                 }
@@ -718,19 +735,21 @@ impl KeptStore {
                     let dst_at = at + r0 * 8;
                     for (i, n) in offs.as_mut_slice().iter_mut().enumerate().take(count) {
                         *n = 0;
-                        let (s, e) = spans[base + off + i];
+                        let (s, e) = *spans.get(base + off + i).ok_or_else(outside)?;
                         if e > s && (e - s) as usize <= LARGE_MIN {
-                            buf.write_at(top, &nested[s as usize..e as usize])?;
+                            let b = nested.get(s as usize..e as usize).ok_or_else(outside)?;
+                            buf.write_at(top, b)?;
                             *n = top as u32;
                             top += (e - s) as usize;
                         }
                     }
                     let dst = buf.region_mut(dst_at, count * 8)?;
                     for (i, slot) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-                        let (s, e) = spans[base + off + i];
+                        let (s, e) = *spans.get(base + off + i).ok_or_else(outside)?;
                         if e > s && (e - s) as usize <= LARGE_MIN {
-                            slot[..4].copy_from_slice(&offs.as_slice()[i].to_le_bytes());
-                            slot[4..].copy_from_slice(&(e - s).to_le_bytes());
+                            let o = offs.as_slice().get(i).ok_or_else(outside)?;
+                            put(slot, 0, &o.to_le_bytes())?;
+                            put(slot, 4, &(e - s).to_le_bytes())?;
                         }
                     }
                 }
@@ -743,7 +762,7 @@ impl KeptStore {
                 let mut cut = NO_CUT;
                 for (c, kcol) in keys.cols.iter().enumerate() {
                     w.begin_segment(keys.width);
-                    let col = &src.chunk.columns[kcol.col];
+                    let col = src.chunk.columns.get(kcol.col).ok_or_else(mismatch)?;
                     // SAFETY: forwarded from the caller's contract.
                     let cell = unsafe { col.cell(phys)? };
                     match param_of(&cell) {
@@ -770,9 +789,9 @@ impl KeptStore {
                 }
                 let len = w.len();
                 let slot = buf.region_mut(ko as usize + (r0 + i) * 8, 8)?;
-                slot[..4].copy_from_slice(&(top as u32).to_le_bytes());
-                slot[4..6].copy_from_slice(&(len as u16).to_le_bytes());
-                slot[6..].copy_from_slice(&cut.to_le_bytes());
+                put(slot, 0, &(top as u32).to_le_bytes())?;
+                put(slot, 4, &(len as u16).to_le_bytes())?;
+                put(slot, 6, &cut.to_le_bytes())?;
                 top += len;
             }
         }
@@ -806,7 +825,7 @@ fn write_valid(
     for i in 0..count {
         if col.validity.is_valid(sel.get(pos + i) as usize) {
             let b = shift + i;
-            bits[b / 8] |= 1 << (b % 8);
+            *bits.get_mut(b / 8).ok_or_else(outside)? |= 1 << (b % 8);
         }
     }
     Ok(())

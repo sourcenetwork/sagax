@@ -511,7 +511,7 @@ pub(crate) unsafe fn validity_and_vec<L: Lanes>(
     // SAFETY: a pair of words `w, w + 1` below `len / 64` lies inside both windows, whose
     // readable bytes start at `ptr + bit_offset / 8` and cover `bit_offset % 8 + len` bits.
     unsafe {
-        if !a.ptr.is_null() && !b.ptr.is_null() && a.bit_offset % 8 == 0 && b.bit_offset % 8 == 0 {
+        if !a.ptr.is_null() && !b.ptr.is_null() && a.bit_offset.is_multiple_of(8) && b.bit_offset.is_multiple_of(8) {
             let full_words = (a.len.min(b.len) / 64) as usize;
             let pa = a.ptr.add((a.bit_offset / 8) as usize);
             let pb = b.ptr.add((b.bit_offset / 8) as usize);

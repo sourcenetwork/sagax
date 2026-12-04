@@ -136,7 +136,7 @@ impl<'a> Side<'a> {
     /// An operand of a binary instruction.
     pub(super) fn of_operand(o: &Operand<'a>, rows: usize) -> Option<Self> {
         match o {
-            Operand::Col(c) | Operand::Reg(c) => Self::of_col(*c, rows),
+            Operand::Col(c) | Operand::Reg(c) => Self::of_col(c, rows),
             Operand::Param(arg, _) => Self::of_param(arg.value),
         }
     }

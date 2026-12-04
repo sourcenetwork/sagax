@@ -538,7 +538,7 @@ fn exec_inst(
             let list_val = params.value(*list_param as usize);
             let items = super::prepared::list_items(&list_val);
             // Built on the first live row; later rows find it by slot.
-            if view.selection.len() > 0 {
+            if !view.selection.is_empty() {
                 let (tbl, _) = tables.in_list(*list_param, &list_val, dialect)?;
                 if let Some(t) = tbl.probe_table(&s.data)
                     && prims::in_probe(

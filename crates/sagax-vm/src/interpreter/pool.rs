@@ -38,7 +38,6 @@ pub(super) enum Operand<'a> {
 }
 
 impl<'a> Operand<'a> {
-
     /// Declared type of the operand.
     #[inline]
     pub(super) fn data_type(&self) -> &'a DataType {

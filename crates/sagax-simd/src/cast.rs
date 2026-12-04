@@ -44,10 +44,10 @@ pub(crate) fn cast_i64_f64(a: &[i64], valid: BitsRef, sel: Sel<'_>, out: &mut [f
         }
         return true;
     }
-    for w in 0..words {
+    for (w, ov) in out_valid.iter_mut().enumerate().take(words) {
         // SAFETY: the window covers `rows` rows by the caller's contract.
         let m = sel_word(&sel, w) & unsafe { word_at(valid, w) };
-        out_valid[w] = m;
+        *ov = m;
         let base = w * 64;
         let end = (base + 64).min(rows);
         for (k, (o, v)) in out[base..end].iter_mut().zip(&a[base..end]).enumerate() {

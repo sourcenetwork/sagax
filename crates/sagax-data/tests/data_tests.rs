@@ -1263,7 +1263,7 @@ fn selection_forms_over_the_same_rows_agree() {
         assert_eq!(wa, wb);
 
         // A narrowing filter keeps the same rows in both forms.
-        let pred = |r: usize| r % 2 == 0;
+        let pred = |r: usize| r.is_multiple_of(2);
         idx.filter_in_place(pred);
         bits.filter_in_place(pred);
         assert!(bits.is_bitmap(), "filtering keeps the bits form");

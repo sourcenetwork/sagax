@@ -150,7 +150,7 @@ pub fn word_bits(rows: impl IntoIterator<Item = usize>, n: usize) -> Vec<u64> {
 /// Which operand is a column: `(true, true)`, `(true, false)` or `(false, true)`.
 pub const SHAPES: [(bool, bool); 3] = [(true, true), (true, false), (false, true)];
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn exercise_cmp<T: Copy + core::fmt::Debug>(
     call: &dyn Fn(CmpKind, NumIn<'_, T>, NumIn<'_, T>, Sel<'_>, CmpOut<'_>) -> sagax_core::Result<usize>,
     test: &dyn Fn(T, T, CmpKind) -> bool,

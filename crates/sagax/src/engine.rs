@@ -18,8 +18,10 @@ use sagax_data::{FallbackDecoder, LayoutRegistry};
 use sagax_jit::{HelperTable, JitCompiler, KernelClass, LoadMode};
 use sagax_plan::{PlanBuilder, PlanKey, PlanSpec, TypeChecker, decode_plan};
 use sagax_simd::SimdTable;
-use sagax_data::native::NativeStageFn;
-use sagax_vm::state::{ExecutionKnobs, MultiFilterFn, NativeHooks, StageEntry, StageFn, TaggedDecodeFn};
+use sagax_data::native::{NativePlan, NativeStageFn};
+use sagax_vm::state::{
+    ExecutionKnobs, MultiFilterFn, NativeHooks, StageEntry, StageFn, StageTable, TaggedDecodeFn,
+};
 use sagax_vm::{
     BytecodeProgram, DEFAULT_WORKSPACE_RETAINED_BYTES, DriverEnv, DriverScratch, PipelineDriver,
     PlanLowerer,
@@ -861,6 +863,16 @@ pub(crate) fn run_env_of<'e>(engine: &'e EngineInner, record: &RunRecord<'e>) ->
     }
 }
 
+/// The stage entries of `kernel`, each with its entry point typed by the signature of its class.
+fn stage_entries(kernel: &LoadedKernel) -> impl ExactSizeIterator<Item = StageEntry> + '_ {
+    kernel.entries.iter().map(|entry| StageEntry {
+        op_index: entry.op_index,
+        class: entry.class,
+        form: entry.form,
+        func: stage_fn(kernel, entry),
+    })
+}
+
 /// Load the entries of `kernel` into the stage table of `driver`, with the context of the engine's
 /// helper table. The kernel is read under the caller's guard and not kept: only entry points are
 /// copied, into rows the ledger already holds, so a warm tier switch allocates nothing.
@@ -869,13 +881,25 @@ pub(crate) fn load_kernel(
     driver: &mut PipelineDriver<'_>,
     kernel: &LoadedKernel,
 ) -> Result<()> {
-    let entries = kernel.entries.iter().map(|entry| StageEntry {
-        op_index: entry.op_index,
-        class: entry.class,
-        form: entry.form,
-        func: stage_fn(kernel, entry),
-    });
-    driver.load_native(&engine.ledger, engine.helpers.native_ctx(), entries)
+    driver.load_native(&engine.ledger, engine.helpers.native_ctx(), stage_entries(kernel))
+}
+
+/// Fill `table` for one single-document call: the rows of the record's plan, and the entries of
+/// its code when `kernel` is loaded. The table keeps nothing from an earlier call.
+pub(crate) fn fill_single_stages(
+    engine: &EngineInner,
+    table: &mut StageTable,
+    plan: Option<&NativePlan>,
+    kernel: Option<&LoadedKernel>,
+) -> Result<()> {
+    table.set_plan(&engine.ledger, plan.map_or(&[], |p| &p.entries))?;
+    match kernel {
+        Some(k) => table.load(&engine.ledger, engine.helpers.native_ctx(), stage_entries(k)),
+        None => {
+            table.unload();
+            Ok(())
+        }
+    }
 }
 
 /// The entry point of `entry`, typed by the signature of its class.

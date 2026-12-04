@@ -207,6 +207,26 @@ fn prop_three_way_parity_random_multi_predicates() {
             return Err("native jit diverged from reference evaluator".to_owned());
         }
 
+        // The generated layout walk tier: it must answer as the interpreter does, from a cold
+        // run through the tier flip to a warm native run.
+        let eng_walk = Engine::builder()
+            .catalog(Arc::clone(&cat) as Arc<dyn sagax::Catalog>)
+            .dialect(Arc::clone(&dialect) as Arc<dyn sagax::Dialect>)
+            .layouts(host.registry())
+            .cache(CacheConfig::memory().max_memory(2 * 1024 * 1024).build().unwrap())
+            .compile_policy(sagax::CompilePolicy::FirstRun)
+            .measure_native(&[sagax::KernelClass::LayoutWalk])
+            .build()
+            .map_err(|e| e.to_string())?;
+        let cold = drive_engine_sample(&eng_walk, &plan_bytes, &params, &host)
+            .map_err(|e| e.to_string())?;
+        while eng_walk.run_job() {}
+        let warm = drive_engine_sample(&eng_walk, &plan_bytes, &params, &host)
+            .map_err(|e| e.to_string())?;
+        if cold != expected || warm != expected {
+            return Err("layout walk tier diverged from reference evaluator".to_owned());
+        }
+
         // Verify mangled canonical plan bytes never panic Engine::prepare.
         let mangled = mangle(&plan_bytes, g);
         let mut ws = eng_interp.workspace();

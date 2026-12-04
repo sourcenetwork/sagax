@@ -770,3 +770,89 @@ fn warm_lent_batch_with_nulls_allocates_nothing() {
     assert_eq!(cut.rows - before, expected(n).0, "checked stopped run");
     assert_eq!(ops, 0, "a warm checked batch stopped inside allocated");
 }
+
+/// A warm row-page scan whose layout walk is generated code allocates the same for 4 pages as for
+/// 32, so the walk adds no allocation per chunk or per row.
+#[test]
+fn warm_scan_with_the_layout_walk_loaded_allocates_nothing_per_page() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (age_schema, age_layout) = field(1, 1, "age");
+    let (score_schema, score_layout) = field(2, 2, "score");
+    let mut catalog = MemoryCatalog::new(1);
+    catalog.insert_collection(CollectionSchema {
+        id: CollectionId(9),
+        name: "Docs".to_owned(),
+        fields: vec![age_schema, score_schema],
+    });
+    let layout = LayoutSpec {
+        id: LayoutId::CollectionValue(CollectionId(9)),
+        encoding: LayoutEncoding::DefraDfv1(vec!["age".to_owned(), "score".to_owned()]),
+        fields: vec![age_layout, score_layout],
+    };
+    let mut layouts = LayoutRegistry::new();
+    layouts.register(layout.clone());
+    let engine = Engine::builder()
+        .catalog(Arc::new(catalog))
+        .dialect(Arc::new(StandardDialect::new()))
+        .layouts(Arc::new(layouts))
+        .cache(CacheConfig::memory().max_memory(4 * 1024 * 1024).build().unwrap())
+        .compile_policy(sagax::CompilePolicy::FirstRun)
+        .measure_native(&[sagax::KernelClass::LayoutWalk])
+        .build()
+        .unwrap();
+    let plan_root = PlanNode::Filter {
+        input: Box::new(PlanNode::Scan {
+            collection: CollectionId(9),
+            projection: vec![FieldId(1), FieldId(2)],
+            reverse: false,
+            include_meta: false,
+        }),
+        predicates: vec![Expr::Binary {
+            op: BinaryOp::Ge,
+            left: Box::new(Expr::Column(0)),
+            right: Box::new(Expr::Param(0)),
+        }],
+    };
+    let encoded: Vec<Vec<u8>> = (0..PAGE_DOCS as i64)
+        .map(|i| {
+            let mut raw = Vec::new();
+            LayoutEncoder::encode_row(
+                &layout,
+                &[ScalarValue::Int64(i % 4), ScalarValue::Int64(i)],
+                &mut raw,
+            )
+            .unwrap();
+            raw
+        })
+        .collect();
+    let entries: Vec<RowEntry<'_>> = encoded
+        .iter()
+        .enumerate()
+        .map(|(i, raw)| RowEntry {
+            key: &[],
+            value: raw,
+            doc_id: None,
+            deleted: false,
+            version: i as u64 + 1,
+        })
+        .collect();
+    let params = [ParamValue::Int64(2)];
+    let mut ws = engine.workspace();
+    let mut run = |ws: &mut Workspace, pages, count| {
+        let mut sink = ChunkSink::default();
+        let allocs = run_pages(
+            &engine, ws, &plan_root, &params, &entries, pages, None, &mut sink, count, 1 << 20,
+        );
+        (allocs, sink.rows)
+    };
+    // The first run asks for the walk; the job compiles it; a warm-up run loads it.
+    let _ = run(&mut ws, 4, false);
+    while engine.run_job() {}
+    let _ = run(&mut ws, 4, false);
+    let (few, few_rows) = run(&mut ws, 4, true);
+    let (many, many_rows) = run(&mut ws, 32, true);
+    assert_eq!(few_rows * 8, many_rows, "the walk keeps the rows the filter keeps");
+    assert_eq!(few, many, "allocations per run must not grow with pages");
+}

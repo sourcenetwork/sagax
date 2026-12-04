@@ -9,6 +9,7 @@ use std::sync::Arc;
 use sagax_core::{Ledger, OpCounters, Result, RunStats};
 
 use crate::gate::Sampler;
+use sagax_data::layout::NativeWalk;
 use sagax_data::native::{InputForm, KernelClass, NativeCtx, NativeStage, NativeStageFn};
 use sagax_data::{DEFAULT_CHUNK_CAP, SelectionMode};
 
@@ -266,6 +267,16 @@ impl StageTable {
             .and_then(|r| r.func.filter(|_| rows >= r.min_rows as usize))
     }
 
+    /// The generated walk of the decode at `op_index`, ready to run a chunk of `rows` rows: loaded,
+    /// at least as wide as the stage needs, and with the context it is called with.
+    #[inline]
+    pub fn walk(&self, op_index: u16, rows: usize) -> Option<NativeWalk<'_>> {
+        match (self.callable(op_index, KernelClass::LayoutWalk, rows)?, self.ctx.as_ref()) {
+            (StageFn::Stage(entry), Some(ctx)) => Some(NativeWalk { ctx, entry }),
+            _ => None,
+        }
+    }
+
     /// The entry of `class` anywhere in the plan, for the class that has one per plan.
     #[inline]
     pub fn any_of(&self, class: KernelClass) -> Option<StageFn> {
@@ -396,9 +407,15 @@ impl PipelineState {
 
     /// Reset all counters and scratch vectors in place for reuse without heap allocations.
     pub fn reset_for_program(&mut self, num_ops: u16, knobs: ExecutionKnobs, native: NativeHooks) {
+        self.native.reset(native);
+        self.reset_ops(num_ops, knobs);
+    }
+
+    /// As [`Self::reset_for_program`], leaving the stage table as it is: a caller that fills the
+    /// table itself for every call (the single-document path) resets the rest of the state here.
+    pub fn reset_ops(&mut self, num_ops: u16, knobs: ExecutionKnobs) {
         self.pipeline_idx = 0;
         self.knobs = knobs;
-        self.native.reset(native);
 
         let n = num_ops as usize;
         if self.stats.operators.len() > n {

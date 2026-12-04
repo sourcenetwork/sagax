@@ -295,3 +295,23 @@ fn first_run_asks_at_the_end_of_the_first_run_and_not_before() {
     drop(run);
     assert!(prep.record.compile_requested.load(Ordering::Acquire));
 }
+
+#[test]
+fn a_single_document_request_of_a_plan_with_code_makes_native_calls() {
+    let walk = [crate::KernelClass::LayoutWalk];
+    let (engine, bytes, raw) = setup_with(false, crate::CompilePolicy::FirstRun, &walk);
+    let mut ws = engine.workspace();
+    let prep = indexed(&engine, &mut ws, &bytes);
+    let params = [ParamValue::Int64(2)];
+    let interpreted = prep.eval_single_doc(&mut ws, &params, &entry(&raw)).unwrap();
+    assert_eq!(ws.scratch.as_ref().map(|s| s.native_calls()), Some(0));
+    while engine.run_job() {}
+    assert!(prep.has_native_code(), "the first run asked and the job compiled the walk");
+    let native = prep.eval_single_doc(&mut ws, &params, &entry(&raw)).unwrap();
+    assert_eq!(native, interpreted, "the generated walk answers as the interpreter does");
+    let calls = ws.scratch.as_ref().map(|s| s.native_calls());
+    assert!(calls.is_some_and(|c| c >= 1), "native calls: {calls:?}");
+    // A row the predicate rejects is rejected the same way through the walk.
+    let none = [ParamValue::Int64(100)];
+    assert!(!prep.eval_single_doc(&mut ws, &none, &entry(&raw)).unwrap());
+}

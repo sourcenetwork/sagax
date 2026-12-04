@@ -29,9 +29,10 @@ use sagax_plan::{JoinKind, SinkMode};
 use sagax_simd::SimdTable;
 
 use crate::handle::Shared;
+pub use row_program::walk_shape_of;
 pub use scratch::{DEFAULT_WORKSPACE_RETAINED_BYTES, DriverScratch};
 pub use shared::DriverEnv;
-pub use single_row::eval_single_row_filter;
+pub use single_row::{eval_single_row_filter, eval_single_row_filter_with};
 use types::emit_one_slice;
 pub use types::{
     DocIdSink, HostStepRequest, KeySink, KeysRequest, MemoryRowSink, PageRequest, ResumeInput,

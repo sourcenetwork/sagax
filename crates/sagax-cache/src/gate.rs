@@ -16,14 +16,14 @@ use sagax_core::{DataType, Result, SagaxError, SimdTier};
 use sagax_data::layout::{FieldEncoding, LayoutEncoding};
 use sagax_data::native::{
     FilterPart, FilterShape, FramingKind, InputForm, KernelClass, KeyKind, KeyShape, NativePlan,
-    NativeStage, PartKind, PartOp,
+    NativeStage, PartKind, PartOp, WalkShape,
 };
 use sagax_data::{LayoutId, LayoutRegistry};
 use sagax_jit::StageShape;
 use sagax_jit::compiler::{NativeFilterTerm, NativeTermKind, TaggedDecodeSpec};
 use sagax_plan::BinaryOp;
 use sagax_vm::bytecode::{ExprCode, PipelineCode, PipelineSink, PipelineSource, StageOp};
-use sagax_vm::{BytecodeProgram, RegInst};
+use sagax_vm::{BytecodeProgram, RegInst, walk_shape_of};
 
 /// One row of a gate table: a class on one input form, on or off, with the chunk size it needs and
 /// the measurement that says so.
@@ -159,6 +159,13 @@ fn input_form(source: &PipelineSource, layouts: &LayoutRegistry) -> InputForm {
 /// its pipeline, which the decoded chunk feeds (0 for a pipeline with no stage).
 fn decode_op(pipe: &PipelineCode) -> u16 {
     pipe.stages.first().map_or(0, StageOp::op_index)
+}
+
+/// The walk shape of the decode `pipe` starts, from the same program the driver builds: `None`
+/// when the source has no walkable layout or the scan splits its program.
+fn pipe_walk_shape(pipe: &PipelineCode, layouts: &LayoutRegistry) -> Option<WalkShape> {
+    let leading_filter = matches!(pipe.stages.first(), Some(StageOp::Filter { .. }));
+    walk_shape_of(&pipe.source, leading_filter, layouts)
 }
 
 fn is_comparison(op: BinaryOp) -> bool {
@@ -375,6 +382,7 @@ pub fn select_native(
         let form = input_form(&pipe.source, layouts);
         if matches!(form, InputForm::RowPage(_))
             && !pipe.stages.is_empty()
+            && pipe_walk_shape(pipe, layouts).is_some()
             && let Some(e) = gate.entry(KernelClass::LayoutWalk, form)
         {
             stages.push(native_stage(decode_op(pipe), KernelClass::LayoutWalk, form, e.min_rows));
@@ -445,6 +453,8 @@ pub enum StageInput {
     MultiFilter(Vec<NativeFilterTerm>),
     /// The wire layout of the tagged decode class.
     LayoutDecode(TaggedDecodeSpec),
+    /// The decode program of a generated layout walk.
+    LayoutWalk(WalkShape),
     /// The parts of a generated filter loop.
     FilterLoop(FilterShape),
     /// The key columns of a generated key loop.
@@ -457,6 +467,7 @@ impl StageInput {
         match self {
             Self::MultiFilter(terms) => StageShape::MultiFilter(terms),
             Self::LayoutDecode(spec) => StageShape::LayoutDecode(spec),
+            Self::LayoutWalk(shape) => StageShape::LayoutWalk(shape),
             Self::FilterLoop(shape) => StageShape::FilterLoop(shape),
             Self::KeyLoop(shape) => StageShape::KeyLoop(shape),
         }
@@ -583,12 +594,12 @@ pub fn stage_inputs(
                 filter_shape(program, stage.op_index).map(StageInput::FilterLoop)
             }
             KernelClass::KeyLoop => key_shape(program, stage.op_index).map(StageInput::KeyLoop),
-            // vertexia: the walk shape of a scan depends on the predicate and output columns
-            // the driver gives its decode program at the first chunk of a run, which the
-            // wiring of the walk class fixes; until then a selected walk stage has no input.
-            // Upgrade path: derive it from the program the driver builds, in one function the
-            // driver and this module both call.
-            KernelClass::LayoutWalk => None,
+            KernelClass::LayoutWalk => program
+                .pipelines
+                .iter()
+                .find(|p| decode_op(p) == stage.op_index && !p.stages.is_empty())
+                .and_then(|p| pipe_walk_shape(p, layouts))
+                .map(StageInput::LayoutWalk),
             };
             input.ok_or_else(|| missing(stage.class))
         })
@@ -600,7 +611,7 @@ mod stage_input_tests {
     use super::*;
 
     #[test]
-    fn a_walk_stage_has_no_input_and_names_its_class() {
+    fn a_walk_stage_with_no_pipeline_has_no_input_and_names_its_class() {
         let program = BytecodeProgram {
             version: sagax_core::BYTECODE_VERSION,
             param_types: Vec::new(),

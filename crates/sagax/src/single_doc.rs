@@ -6,9 +6,9 @@ use sagax_cache::PlanRecord;
 use sagax_core::{ParamValue, Result, ScalarValue};
 use sagax_data::{DataChunk, FallbackDecoder, RowEntry, RowPage};
 use sagax_vm::gate::finish as sample_finish;
-use sagax_vm::{ResumeInput, RowSink, SinkStatus, Step, eval_single_row_filter};
+use sagax_vm::{ResumeInput, RowSink, SinkStatus, Step, eval_single_row_filter_with};
 
-use crate::engine::{EngineInner, Workspace, begin_run, run_record};
+use crate::engine::{EngineInner, Workspace, begin_run, fill_single_stages, run_record};
 use crate::run::{finish_run, one_row_is_wide};
 use crate::settled::SetOnce;
 
@@ -30,7 +30,12 @@ pub(crate) fn eval_single_doc<'a>(
         let call_start = scratch.sampler().start();
         let pins = rec.pins();
         let fallback: Option<&dyn FallbackDecoder> = engine.fallback.as_deref();
-        let res = eval_single_row_filter(
+        // The code is read under a guard held for this call only, as a resume holds it.
+        let kernel = rec.native_slot.load();
+        let mut fill = |table: &mut sagax_vm::state::StageTable| {
+            fill_single_stages(engine, table, rec.native_plan(), kernel.as_deref())
+        };
+        let res = eval_single_row_filter_with(
             &rec.program,
             params,
             entry,
@@ -40,6 +45,7 @@ pub(crate) fn eval_single_doc<'a>(
             &engine.simd,
             engine.knobs,
             scratch,
+            &mut fill,
         )?;
         (res, call_start)
     };

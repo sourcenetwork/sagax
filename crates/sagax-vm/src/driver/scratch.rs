@@ -186,6 +186,11 @@ impl<'p> DriverScratch<'p> {
     }
 
     /// Reset every field typed by `'p`, dropping what a run left in them.
+    /// Generated stage calls the last program run made (the single-document path reads it).
+    pub fn native_calls(&self) -> u64 {
+        self.state.stats.native_calls
+    }
+
     /// The sampler that picks the kernel calls to time; the single-document path draws from it.
     pub fn sampler(&mut self) -> &mut crate::gate::Sampler {
         &mut self.state.sampler

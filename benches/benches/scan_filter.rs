@@ -160,6 +160,68 @@ fn main() {
         });
     }
 
+    // The same row-page runs through an engine that selects the generated layout walk
+    // (measure_native), so the whole-run decode of the walk reads against the interpreter lines
+    // above. The line checks that both tiers leave the same count and checksum first.
+    let walk_engine = Engine::builder()
+        .catalog(Arc::clone(&ds.catalog) as Arc<dyn sagax::Catalog>)
+        .dialect(Arc::clone(&dialect) as Arc<dyn sagax::Dialect>)
+        .layouts(Arc::clone(&ds.layouts))
+        .cache(
+            CacheConfig::memory()
+                .max_memory(32 * 1024 * 1024)
+                .build()
+                .expect("walk cache"),
+        )
+        .knobs(ExecutionKnobs {
+            chunk_cap: 1024,
+            ..ExecutionKnobs::default()
+        })
+        .compile_policy(sagax::CompilePolicy::FirstRun)
+        .measure_native(&[sagax::KernelClass::LayoutWalk])
+        .build()
+        .expect("walk engine");
+    let mut wws = walk_engine.workspace();
+    let _ = walk_engine.prepare(&mut wws, &doc_plan).expect("prepare walk");
+    while walk_engine.run_job() {}
+    let walk_prep = walk_engine.prepare(&mut wws, &doc_plan).expect("re-prepare walk");
+    {
+        let params = [
+            ParamValue::Int64(18),
+            ParamValue::Float64(0.0),
+            ParamValue::String("US"),
+        ];
+        let mut warm = walk_prep.start(&wws, &params).expect("warm walk run");
+        let _ = drive_dfv_pages(&mut warm, &entries, 1024);
+    }
+    while walk_engine.run_job() {}
+    let walk_prep = walk_engine.prepare(&mut wws, &doc_plan).expect("walk with code");
+    println!("layout walk active: {}", walk_prep.has_native_code());
+    {
+        let params = [
+            ParamValue::Int64(18),
+            ParamValue::Float64(0.0),
+            ParamValue::String("US"),
+        ];
+        let mut a = prepared_doc.start(&ws, &params).expect("interpreter run");
+        let mut b = walk_prep.start(&wws, &params).expect("walk run");
+        assert_eq!(
+            drive_dfv_pages(&mut a, &entries, 1024),
+            drive_dfv_pages(&mut b, &entries, 1024),
+            "the walk tier disagrees with the engine without it"
+        );
+    }
+    run_bench("dfv_row_pages_100k_sel_~10pct_layout_walk", n as u64, 2, 10, 1, || {
+        let params = [
+            ParamValue::Int64(18),
+            ParamValue::Float64(0.0),
+            ParamValue::String("US"),
+        ];
+        let mut run = walk_prep.start(&wws, &params).expect("start walk run");
+        let (cnt, chk) = drive_dfv_pages(&mut run, &entries, 1024);
+        cnt ^ chk
+    });
+
     // Pure Int64 3-predicate short-circuiting MultiFilter: Interpreter SIMD vs Cranelift Native.
     let i64_plan = build_pure_i64_filter_plan();
     let interp_engine = Engine::builder()

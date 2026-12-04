@@ -646,6 +646,12 @@ impl DriverCore<'_> {
                             pred_cols,
                             out_cols,
                         )?;
+                        let native = s
+                            .state
+                            .native
+                            .walk(decode_op, entries.len())
+                            .filter(|_| !program.is_split());
+                        s.state.stats.native_calls += u64::from(native.is_some());
                         program.first_stage(
                             entries,
                             chunk,
@@ -653,6 +659,7 @@ impl DriverCore<'_> {
                             &mut s.row_table,
                             &mut s.decode_scratch,
                             &mut s.col_perm,
+                            native.as_ref(),
                         )?;
                     }
                     if *include_meta && pred_has_meta {
@@ -676,6 +683,11 @@ impl DriverCore<'_> {
                     {
                         let s = &mut *self.scratch;
                         let program = Self::row_program(&mut s.row_programs, pipe_idx)?;
+                        let native = s
+                            .state
+                            .native
+                            .walk(decode_op, entries.len())
+                            .filter(|_| !program.is_split());
                         let chunk = s.pools.chunk(pipe_idx, Slot::Source);
                         if program.has_second_stage() && !chunk.selection.is_empty() {
                             program.second_stage(
@@ -685,6 +697,7 @@ impl DriverCore<'_> {
                                 &mut s.row_table,
                                 &mut s.decode_scratch,
                                 &mut s.col_perm,
+                                native.as_ref(),
                             )?;
                         }
                     }
@@ -735,6 +748,8 @@ impl DriverCore<'_> {
                     self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
                 {
                     let s = &mut *self.scratch;
+                    let native = s.state.native.walk(decode_op, entries.len());
+                    s.state.stats.native_calls += u64::from(native.is_some());
                     let program = Self::row_program(&mut s.row_programs, pipe_idx)?;
                     program.ensure_identity(spec, digest, projection)?;
                     program.first_stage(
@@ -744,6 +759,7 @@ impl DriverCore<'_> {
                         &mut s.row_table,
                         &mut s.decode_scratch,
                         &mut s.col_perm,
+                        native.as_ref(),
                     )?;
                 }
                 if *include_meta {
@@ -778,6 +794,8 @@ impl DriverCore<'_> {
                 let fb_before = self.scratch.decode_scratch.fallback_rows();
                 {
                     let s = &mut *self.scratch;
+                    let native = s.state.native.walk(decode_op, entries.len());
+                    s.state.stats.native_calls += u64::from(native.is_some());
                     let program = Self::row_program(&mut s.row_programs, pipe_idx)?;
                     program.ensure_identity(spec, digest, key_fields)?;
                     program.first_stage(
@@ -787,6 +805,7 @@ impl DriverCore<'_> {
                         &mut s.row_table,
                         &mut s.decode_scratch,
                         &mut s.col_perm,
+                        native.as_ref(),
                     )?;
                 }
                 self.scratch

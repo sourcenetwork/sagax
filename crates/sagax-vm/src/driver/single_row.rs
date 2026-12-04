@@ -1,13 +1,14 @@
 //! Zero-allocation single-document filter evaluator reusing [`DriverScratch`] in place.
 
 use sagax_core::{Dialect, ParamValue, Result, SagaxError};
+use sagax_data::native::KernelClass;
 use sagax_data::{FallbackDecoder, LayoutId, LayoutRegistry, RowEntry};
 use sagax_simd::SimdTable;
 
 use super::DriverScratch;
 use crate::bytecode::{BytecodeProgram, PipelineSink, PipelineSource, RegInst, StageOp};
 use crate::interpreter::eval_filter_stage_with_scratch;
-use crate::state::{ExecutionKnobs, NativeHooks};
+use crate::state::{ExecutionKnobs, StageTable};
 
 fn supports_single_row_fast_path(program: &BytecodeProgram) -> bool {
     let [pipe] = program.pipelines.as_slice() else {
@@ -50,7 +51,8 @@ fn supports_single_row_fast_path(program: &BytecodeProgram) -> bool {
 }
 
 /// Evaluate a flat `Scan -> Filter* -> LoadCol-Project* -> Emit` bytecode program against a single
-/// [`RowEntry`] without constructing a [`super::PipelineDriver`] or cloning `Arc` handles.
+/// [`RowEntry`] without constructing a [`super::PipelineDriver`] or cloning `Arc` handles, in the
+/// interpreter.
 ///
 /// Returns `Ok(None)` when the program shape requires the full resumable [`super::PipelineDriver`].
 #[allow(clippy::too_many_arguments)]
@@ -64,6 +66,39 @@ pub fn eval_single_row_filter(
     simd: &SimdTable,
     knobs: ExecutionKnobs,
     scratch: &mut DriverScratch<'_>,
+) -> Result<Option<bool>> {
+    eval_single_row_filter_with(
+        program,
+        params,
+        entry,
+        dialect,
+        layouts,
+        fallback,
+        simd,
+        knobs,
+        scratch,
+        &mut |table| {
+            table.unload();
+            Ok(())
+        },
+    )
+}
+
+/// As [`eval_single_row_filter`], with `fill` loading the native stages of the plan into the
+/// scratch's stage table at the start of every call (the table holds nothing from an earlier
+/// call, whose plan may differ). A plan whose decode has a generated walk for one row runs it.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_single_row_filter_with(
+    program: &BytecodeProgram,
+    params: &[ParamValue<'_>],
+    entry: &RowEntry<'_>,
+    dialect: &dyn Dialect,
+    layouts: &LayoutRegistry,
+    fallback: Option<&dyn FallbackDecoder>,
+    simd: &SimdTable,
+    knobs: ExecutionKnobs,
+    scratch: &mut DriverScratch<'_>,
+    fill: &mut dyn FnMut(&mut StageTable) -> Result<()>,
 ) -> Result<Option<bool>> {
     if !supports_single_row_fast_path(program) {
         return Ok(None);
@@ -99,6 +134,7 @@ pub fn eval_single_row_filter(
         projection,
         schema,
         pred_cols,
+        out_cols,
         ..
     } = &pipe.source
     else {
@@ -109,6 +145,23 @@ pub fn eval_single_row_filter(
     let spec = layouts
         .get(layout_id)
         .ok_or_else(|| SagaxError::Layout(format!("no layout registered for {:?}", layout_id)))?;
+
+    // The stages of this plan, loaded for this call. The decode of a leading filter runs a
+    // generated walk when the table has one for the first stage's operator; the walk was built for
+    // the program of a run, which decodes the output columns as its second stage, so the program
+    // is built in that form while the walk runs and in the predicate-only form otherwise.
+    fill(&mut scratch.state.native)?;
+    let decode_op = pipe.stages.first().map_or(0, StageOp::op_index);
+    let leading_filter = matches!(pipe.stages.first(), Some(StageOp::Filter { .. }));
+    let out_has_fields = out_cols.iter().any(|&c| usize::from(c) < projection.len());
+    let walk = leading_filter
+        && out_has_fields
+        && scratch
+            .state
+            .native
+            .callable(decode_op, KernelClass::LayoutWalk, 1)
+            .is_some();
+    let prog_out: &[u16] = if walk { out_cols } else { &[] };
 
     let prog_ptr = (program as *const BytecodeProgram) as usize;
     let digest = layouts.digest();
@@ -123,13 +176,11 @@ pub fn eval_single_row_filter(
             .all(|(col, ty)| &col.data_type == ty)
         && scratch
             .single_program
-            .matches_scan(digest, projection, pred_cols, &[]);
+            .matches_scan(digest, projection, pred_cols, prog_out);
 
     if !cache_hit {
         scratch.last_single_prog_ptr = prog_ptr;
-        scratch
-            .state
-            .reset_for_program(program.num_ops, knobs, NativeHooks::none());
+        scratch.state.reset_ops(program.num_ops, knobs);
         scratch
             .chunk
             .reset_for_schema(&schema[..projection.len()], 1);
@@ -140,11 +191,10 @@ pub fn eval_single_row_filter(
             projection,
             &scratch.chunk.columns,
             pred_cols,
-            &[],
+            prog_out,
         )?;
     } else {
         scratch.state.knobs = knobs;
-        scratch.state.native.reset(NativeHooks::none());
         scratch.filter_scratch.clear();
         scratch.chunk.arena.reset();
         scratch.chunk.row_count = 0;
@@ -154,6 +204,12 @@ pub fn eval_single_row_filter(
     scratch.chunk.selection.reset_flat(1);
 
     if scratch.single_program.has_slots() {
+        let native = scratch
+            .state
+            .native
+            .walk(decode_op, 1)
+            .filter(|_| walk && !scratch.single_program.is_split());
+        scratch.state.stats.native_calls += u64::from(native.is_some());
         scratch.single_program.first_stage(
             std::slice::from_ref(entry),
             &mut scratch.chunk,
@@ -161,6 +217,7 @@ pub fn eval_single_row_filter(
             &mut scratch.row_table,
             &mut scratch.decode_scratch,
             &mut scratch.col_perm,
+            native.as_ref(),
         )?;
     }
 

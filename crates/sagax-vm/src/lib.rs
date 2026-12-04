@@ -22,7 +22,7 @@ pub use bytecode::{
 pub use driver::{
     DEFAULT_WORKSPACE_RETAINED_BYTES, DocIdSink, DriverEnv, DriverScratch, HostStepRequest,
     KeySink, KeysRequest, MemoryRowSink, PageRequest, PipelineDriver, ResumeInput, RowSink,
-    SinkStatus, Step, eval_single_row_filter,
+    SinkStatus, Step, eval_single_row_filter, eval_single_row_filter_with, walk_shape_of,
 };
 pub use handle::Shared;
 pub use lower::PlanLowerer;

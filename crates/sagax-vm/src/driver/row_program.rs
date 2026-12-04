@@ -16,10 +16,14 @@
 //! page rows.
 
 use sagax_core::{Digest32, FieldId, Result, SagaxError};
-use sagax_data::layout::{DecodeProgram, LayoutSpec, SlotTable, Stage};
+use sagax_data::layout::{DecodeProgram, LayoutSpec, NativeWalk, SlotTable, Stage};
+use sagax_data::native::WalkShape;
 use sagax_data::{
-    ColumnVector, DataChunk, DecodeScratch, DecodeTarget, FallbackDecoder, LayoutDecoder, RowEntry,
+    ColumnVector, DataChunk, DecodeScratch, DecodeTarget, FallbackDecoder, LayoutDecoder, LayoutId,
+    LayoutRegistry, RowEntry,
 };
+
+use crate::bytecode::PipelineSource;
 
 /// Destination columns of a scan's slots: the predicate columns first, then the columns only the
 /// output reads, each once, skipping metadata columns (`fields` is the number of field columns).
@@ -147,6 +151,11 @@ impl PipeProgram {
         self.built_for = None;
     }
 
+    /// Whether the scan decodes its stages as two programs, which a generated walk cannot carry.
+    pub(super) fn is_split(&self) -> bool {
+        self.split
+    }
+
     /// Whether the program decodes any field.
     pub(super) fn has_slots(&self) -> bool {
         self.main.slot_count() > 0
@@ -171,9 +180,12 @@ impl PipeProgram {
         table: &mut SlotTable,
         scratch: &mut DecodeScratch,
         perm: &mut ColPerm,
+        native: Option<&NativeWalk<'_>>,
     ) -> Result<()> {
         let program = if self.split { &self.pred } else { &self.main };
         let order = self.cols.get(..program.slot_count()).unwrap_or(&[]);
+        // A generated walk is built for the one program of an unsplit scan.
+        let native = native.filter(|_| !self.split);
         decode_into(
             program,
             order,
@@ -185,6 +197,7 @@ impl PipeProgram {
             table,
             scratch,
             perm,
+            native,
         )
     }
 
@@ -199,6 +212,7 @@ impl PipeProgram {
         table: &mut SlotTable,
         scratch: &mut DecodeScratch,
         perm: &mut ColPerm,
+        native: Option<&NativeWalk<'_>>,
     ) -> Result<()> {
         if self.split {
             let order = self.cols.get(self.n_pred..).unwrap_or(&[]);
@@ -213,6 +227,7 @@ impl PipeProgram {
                 table,
                 scratch,
                 perm,
+                None,
             )
         } else {
             decode_into(
@@ -226,9 +241,57 @@ impl PipeProgram {
                 table,
                 scratch,
                 perm,
+                native,
             )
         }
     }
+}
+
+/// The walk shape of the decode program a run builds for the row source of `source`, the one
+/// function the driver's program choice and the compile's input both go through: built with the
+/// same `ensure_scan` or `ensure_identity` the driver calls, over columns typed from the source
+/// schema. `None` when the source has no row layout, the layout is not registered, the scan splits
+/// its program in two (one generated function cannot carry two programs), or the program fails to
+/// build, so that plan has no native walk.
+pub fn walk_shape_of(
+    source: &PipelineSource,
+    leading_filter: bool,
+    layouts: &LayoutRegistry,
+) -> Option<WalkShape> {
+    let mut program = PipeProgram::default();
+    let digest = layouts.digest();
+    match source {
+        PipelineSource::Scan {
+            collection,
+            projection,
+            schema,
+            pred_cols,
+            out_cols,
+            ..
+        } => {
+            let spec = layouts.get(LayoutId::CollectionValue(*collection))?;
+            let out_has_fields = out_cols.iter().any(|&c| usize::from(c) < projection.len());
+            if out_has_fields && leading_filter {
+                let columns: Vec<ColumnVector> = schema
+                    .iter()
+                    .map(|t| ColumnVector::with_capacity(t.clone(), 0))
+                    .collect();
+                program
+                    .ensure_scan(spec, digest, projection, &columns, pred_cols, out_cols)
+                    .ok()?;
+            } else {
+                program.ensure_identity(spec, digest, projection).ok()?;
+            }
+        }
+        PipelineSource::IndexScan {
+            index, key_fields, ..
+        } => {
+            let spec = layouts.get(LayoutId::IndexKey(*index))?;
+            program.ensure_identity(spec, digest, key_fields).ok()?;
+        }
+        _ => return None,
+    }
+    (!program.split).then(|| program.main.walk_shape())
 }
 
 fn slot_range() -> SagaxError {
@@ -250,6 +313,7 @@ pub(super) fn decode_into(
     table: &mut SlotTable,
     scratch: &mut DecodeScratch,
     perm: &mut ColPerm,
+    native: Option<&NativeWalk<'_>>,
 ) -> Result<()> {
     let n = program.slot_count();
     if !order.is_empty() {
@@ -263,8 +327,20 @@ pub(super) fn decode_into(
     } else {
         DecodeTarget::All
     };
-    let res = match chunk.columns.get_mut(..n) {
-        Some(cols) => LayoutDecoder::decode_staged(
+    let res = match (chunk.columns.get_mut(..n), native) {
+        (Some(cols), Some(native)) => LayoutDecoder::decode_staged_native(
+            program,
+            entries,
+            stage,
+            target,
+            cols,
+            &mut chunk.arena,
+            fallback,
+            table,
+            scratch,
+            native,
+        ),
+        (Some(cols), None) => LayoutDecoder::decode_staged(
             program,
             entries,
             stage,
@@ -275,7 +351,7 @@ pub(super) fn decode_into(
             table,
             scratch,
         ),
-        None => Err(slot_range()),
+        (None, _) => Err(slot_range()),
     };
     if !order.is_empty() {
         perm.restore(&mut chunk.columns);

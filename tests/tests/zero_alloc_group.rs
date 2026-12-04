@@ -164,7 +164,10 @@ fn shapes() -> Vec<(&'static str, PlanNode)> {
     ];
     vec![
         ("int key", aggregate(vec![Expr::Column(0)], numeric_aggs())),
-        ("string40 key", aggregate(vec![Expr::Column(2)], string_aggs)),
+        (
+            "string40 key",
+            aggregate(vec![Expr::Column(2)], string_aggs),
+        ),
         (
             "int and string40 key",
             aggregate(
@@ -312,7 +315,10 @@ fn warm_aggregate_over_row_pages_allocates_and_reserves_the_same_for_4_and_32_pa
             mid - before,
             after - mid
         );
-        assert!(rows_few > 0 && rows_few == rows_many, "{name}: the groups come out");
+        assert!(
+            rows_few > 0 && rows_few == rows_many,
+            "{name}: the groups come out"
+        );
         assert_eq!(few, many, "{name}: allocations must not grow with pages");
         assert_eq!(
             mid - before,

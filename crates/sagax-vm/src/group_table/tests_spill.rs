@@ -32,7 +32,9 @@ fn chunk(rows: &[Row]) -> DataChunk {
     let mut c = DataChunk::with_schema(&schema(), rows.len().max(1));
     let DataChunk { columns, arena, .. } = &mut c;
     for (k, f, v) in rows {
-        columns[0].push_scalar(&ScalarValue::Int64(*k), arena).unwrap();
+        columns[0]
+            .push_scalar(&ScalarValue::Int64(*k), arena)
+            .unwrap();
         let f = f.map_or(ScalarValue::Null, ScalarValue::Float64);
         columns[1].push_scalar(&f, arena).unwrap();
         let v = v.map_or(ScalarValue::Null, ScalarValue::Int64);
@@ -59,13 +61,31 @@ type Groups = Vec<Vec<ScalarValue>>;
 /// Feed `rows` in chunks of `step` through a table of `budget` bytes, read every group back in
 /// emission order, and report whether it spilled, spilled a partition, and made extra passes.
 fn run(rows: &[Row], step: usize, budget: usize, aggs: usize) -> (Groups, bool, bool, usize) {
-    let (simd, d, sp) = (SimdTable::scalar(), StandardDialect::new(), MemorySpillStore::new());
+    let (simd, d, sp) = (
+        SimdTable::scalar(),
+        StandardDialect::new(),
+        MemorySpillStore::new(),
+    );
     let mut m = mem();
-    let mut t = SpillTable::new(&[DataType::Int64], &[0], &specs()[..aggs], &schema(), 0, budget, &d, &mut m)
-        .unwrap();
+    let mut t = SpillTable::new(
+        &[DataType::Int64],
+        &[0],
+        &specs()[..aggs],
+        &schema(),
+        0,
+        budget,
+        &d,
+        &mut m,
+    )
+    .unwrap();
     for part in rows.chunks(step) {
         let mut c = chunk(part);
-        let mut cx = GroupCx { simd: &simd, dialect: &d, mem: &mut m, spill: &sp };
+        let mut cx = GroupCx {
+            simd: &simd,
+            dialect: &d,
+            mem: &mut m,
+            spill: &sp,
+        };
         // SAFETY: the chunk holds only Int64 and Float64 columns, so there is no view to be live.
         unsafe { t.update(&mut c, &[None; 4][..aggs], &mut cx).unwrap() };
     }
@@ -75,14 +95,24 @@ fn run(rows: &[Row], step: usize, budget: usize, aggs: usize) -> (Groups, bool, 
     let mut budget = usize::MAX;
     loop {
         let mut o = DataChunk::empty();
-        let mut cx = GroupCx { simd: &simd, dialect: &d, mem: &mut m, spill: &sp };
+        let mut cx = GroupCx {
+            simd: &simd,
+            dialect: &d,
+            mem: &mut m,
+            spill: &sp,
+        };
         match t.finalize_next(&mut o, &mut budget, &mut cx).unwrap() {
             Finalize::Done => break,
             Finalize::Yield => unreachable!("an unbounded budget never yields"),
             Finalize::Rows => {
                 for r in 0..o.row_count {
                     // SAFETY: Int64 and Float64 output, no view.
-                    out.push(o.columns.iter().map(|c| unsafe { c.get_scalar(r) }).collect());
+                    out.push(
+                        o.columns
+                            .iter()
+                            .map(|c| unsafe { c.get_scalar(r) })
+                            .collect(),
+                    );
                 }
             }
         }
@@ -97,18 +127,27 @@ fn reference(rows: &[Row]) -> Groups {
     let mut order: Vec<i64> = Vec::new();
     let mut by: std::collections::HashMap<i64, Vec<&Row>> = std::collections::HashMap::new();
     for r in rows {
-        by.entry(r.0).or_insert_with(|| {
-            order.push(r.0);
-            Vec::new()
-        })
-        .push(r);
+        by.entry(r.0)
+            .or_insert_with(|| {
+                order.push(r.0);
+                Vec::new()
+            })
+            .push(r);
     }
     order
         .into_iter()
         .map(|k| {
             let rs = &by[&k];
-            let floats: Vec<_> = rs.iter().filter_map(|r| r.1).map(ScalarValue::Float64).collect();
-            let ints: Vec<_> = rs.iter().filter_map(|r| r.2).map(ScalarValue::Int64).collect();
+            let floats: Vec<_> = rs
+                .iter()
+                .filter_map(|r| r.1)
+                .map(ScalarValue::Float64)
+                .collect();
+            let ints: Vec<_> = rs
+                .iter()
+                .filter_map(|r| r.2)
+                .map(ScalarValue::Int64)
+                .collect();
             let sum = if floats.is_empty() {
                 ScalarValue::Null
             } else {
@@ -139,7 +178,8 @@ fn rows(n: i64, keys: i64) -> Vec<Row> {
     (0..n)
         .map(|i| {
             let k = (i * 7919) % keys;
-            let f = (i % 11 != 0).then(|| ((i % 97) as f64 + 0.1) * 10f64.powi((i % 13) as i32 - 6));
+            let f =
+                (i % 11 != 0).then(|| ((i % 97) as f64 + 0.1) * 10f64.powi((i % 13) as i32 - 6));
             (k, f, (i % 7 != 3).then_some(i % 29))
         })
         .collect()
@@ -196,29 +236,56 @@ fn a_spilled_partition_and_two_passes_keep_order_and_the_same_float_bits() {
     same_bits(&loose, &want);
     let (got, spilled, part, passes) = run(&rows, 700, 5 << 20, 3);
     assert!(spilled && part, "the budget must spill a partition");
-    assert!(passes >= 2, "the settle must take at least two passes, took {passes}");
+    assert!(
+        passes >= 2,
+        "the settle must take at least two passes, took {passes}"
+    );
     same_bits(&got, &want);
     same_bits(&got, &loose);
 }
 
 #[test]
 fn an_ungrouped_aggregate_after_a_spill_equals_the_reference() {
-    let (simd, d, sp) = (SimdTable::scalar(), StandardDialect::new(), MemorySpillStore::new());
+    let (simd, d, sp) = (
+        SimdTable::scalar(),
+        StandardDialect::new(),
+        MemorySpillStore::new(),
+    );
     let mut m = mem();
-    let aggs = [AggSpec { op: AggOp::CountDistinct, col: Some(2), ty: DataType::Int64 }];
+    let aggs = [AggSpec {
+        op: AggOp::CountDistinct,
+        col: Some(2),
+        ty: DataType::Int64,
+    }];
     let mut t = SpillTable::new(&[], &[], &aggs, &schema(), 0, 2 << 20, &d, &mut m).unwrap();
     let all = rows(30_000, 1);
     for part in all.chunks(1000) {
         let mut c = chunk(part);
-        let mut cx = GroupCx { simd: &simd, dialect: &d, mem: &mut m, spill: &sp };
+        let mut cx = GroupCx {
+            simd: &simd,
+            dialect: &d,
+            mem: &mut m,
+            spill: &sp,
+        };
         // SAFETY: no views.
         unsafe { t.update(&mut c, &[None], &mut cx).unwrap() };
     }
     let mut o = DataChunk::empty();
     let mut budget = usize::MAX;
-    let mut cx = GroupCx { simd: &simd, dialect: &d, mem: &mut m, spill: &sp };
-    assert_eq!(t.finalize_next(&mut o, &mut budget, &mut cx).unwrap(), Finalize::Rows);
+    let mut cx = GroupCx {
+        simd: &simd,
+        dialect: &d,
+        mem: &mut m,
+        spill: &sp,
+    };
+    assert_eq!(
+        t.finalize_next(&mut o, &mut budget, &mut cx).unwrap(),
+        Finalize::Rows
+    );
     // SAFETY: Int64 output.
-    assert_eq!(unsafe { o.columns[0].get_scalar(0) }, ScalarValue::Int64(29));
+    assert_eq!(
+        unsafe { o.columns[0].get_scalar(0) },
+        ScalarValue::Int64(29)
+    );
     t.release(&mut m, &sp).unwrap();
 }

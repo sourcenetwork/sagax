@@ -23,7 +23,10 @@ use sagax_data::{DataChunk, SelectionVector};
 
 use super::rows::{APPLIED, RowStream};
 use super::spill::{Env, MAX_AGGS, SpillTable, out_of_budget};
-use super::{CAP, Finalize, GroupCx, GroupTable, Given, HEAD_WIDTH, at_slice, bad, key_refs, over, put, room, set, sized};
+use super::{
+    CAP, Finalize, Given, GroupCx, GroupTable, HEAD_WIDTH, at_slice, bad, key_refs, over, put,
+    room, set, sized,
+};
 use crate::hash_key::hash_key_columns;
 
 /// Scratch of a settle, charged once.
@@ -79,7 +82,12 @@ impl Settle {
     ///
     /// # Safety
     /// The loaded page is in memory.
-    unsafe fn apply(&mut self, table: &mut GroupTable, rows: &[u16], cx: &mut GroupCx<'_>) -> Result<()> {
+    unsafe fn apply(
+        &mut self,
+        table: &mut GroupTable,
+        rows: &[u16],
+        cx: &mut GroupCx<'_>,
+    ) -> Result<()> {
         let aggs = self.fsub.len();
         let mut fl: [Option<&[u16]>; MAX_AGGS] = [None; MAX_AGGS];
         for (k, slot) in self.fsub.iter_mut().enumerate() {
@@ -102,7 +110,14 @@ impl Settle {
             arrival: self.arrival.as_slice(),
         };
         // SAFETY: the caller's contract.
-        let r = unsafe { table.update_with(&mut self.chunk, fl.get(..aggs).ok_or_else(over)?, cx, Some(given)) };
+        let r = unsafe {
+            table.update_with(
+                &mut self.chunk,
+                fl.get(..aggs).ok_or_else(over)?,
+                cx,
+                Some(given),
+            )
+        };
         std::mem::swap(&mut self.chunk.selection, &mut self.sel);
         r
     }
@@ -120,7 +135,14 @@ fn pass(
     let mut latched = false;
     let mut applied = 0usize;
     for page in 0..stream.pages() {
-        let n = stream.load(page, &mut ss.chunk, ss.arrival.as_mut_slice(), ss.mask.as_mut_slice(), cx.mem, cx.spill)?;
+        let n = stream.load(
+            page,
+            &mut ss.chunk,
+            ss.arrival.as_mut_slice(),
+            ss.mask.as_mut_slice(),
+            cx.mem,
+            cx.spill,
+        )?;
         if n == 0 {
             continue;
         }
@@ -137,9 +159,16 @@ fn pass(
         if env.key_cols.is_empty() {
             ss.hashes.as_mut_slice().fill(0);
         } else {
-            let Settle { chunk, hashes, cand, .. } = &mut *ss;
+            let Settle {
+                chunk,
+                hashes,
+                cand,
+                ..
+            } = &mut *ss;
             let h = hashes.as_mut_slice().get_mut(..n).ok_or_else(over)?;
-            key_refs(chunk, &env.key_cols, |cols| hash_key_columns(cx.simd, cols, Some(cand.as_slice()), h))?;
+            key_refs(chunk, &env.key_cols, |cols| {
+                hash_key_columns(cx.simd, cols, Some(cand.as_slice()), h)
+            })?;
         }
         ss.done.clear();
         let total = ss.cand.len();
@@ -199,7 +228,14 @@ fn pass(
 }
 
 /// Whether `k` more rows (the first `k` candidates, `hits` when all join existing groups) fit in memory beside `table`.
-fn fits(env: &Env, table: &GroupTable, ss: &mut Settle, k: usize, hits: bool, cx: &mut GroupCx<'_>) -> bool {
+fn fits(
+    env: &Env,
+    table: &GroupTable,
+    ss: &mut Settle,
+    k: usize,
+    hits: bool,
+    cx: &mut GroupCx<'_>,
+) -> bool {
     let Some(head) = ss.cand.as_slice().get(..k) else {
         return false;
     };
@@ -212,8 +248,7 @@ fn fits(env: &Env, table: &GroupTable, ss: &mut Settle, k: usize, hits: bool, cx
         env.bound(&ss.chunk, k, 1, growth)
     };
     std::mem::swap(&mut ss.chunk.selection, &mut ss.sel);
-    table.held().saturating_add(bound) <= env.settle_limit
-        && cx.mem.would_fit(bound)
+    table.held().saturating_add(bound) <= env.settle_limit && cx.mem.would_fit(bound)
 }
 
 /// Settle `stream` into `base` and, for what does not fit, into tables of `extra`.
@@ -286,7 +321,12 @@ fn first_row(table: &GroupTable, page: usize, slot: usize) -> Result<u64> {
 
 /// Move the cursor to the next group of its table, reading its page and giving back the one it
 /// left.
-fn seek(table: &mut GroupTable, c: &mut Cursor, mem: &mut RunMemory, spill: &dyn SpillStore) -> Result<()> {
+fn seek(
+    table: &mut GroupTable,
+    c: &mut Cursor,
+    mem: &mut RunMemory,
+    spill: &dyn SpillStore,
+) -> Result<()> {
     loop {
         if c.page >= table.store.page_count() {
             c.live = false;
@@ -316,13 +356,23 @@ impl SpillTable {
     // pair stream settled in passes of its own would lift the segment-fits-the-budget ceiling.
     pub(super) fn settle(&mut self, cx: &mut GroupCx<'_>) -> Result<()> {
         for i in 0..self.parts.len() {
-            let held = self.parts.get(i).is_some_and(|p| !p.spilled && p.table.is_some());
+            let held = self
+                .parts
+                .get(i)
+                .is_some_and(|p| !p.spilled && p.table.is_some());
             if held {
                 self.spill_part(i, cx)?;
             }
         }
         let mut ss = Settle::new(self.env.aggs.len(), cx.mem)?;
-        let Self { env, g0, g0_rows, g0_extra, parts, .. } = self;
+        let Self {
+            env,
+            g0,
+            g0_rows,
+            g0_extra,
+            parts,
+            ..
+        } = self;
         let mut res = Ok(());
         if let Some(s) = g0_rows.as_mut()
             && s.unapplied() > 0
@@ -359,7 +409,15 @@ impl SpillTable {
                 s.release(cx.mem, cx.spill)?;
             }
         }
-        let mut cur = vec![Cursor { page: 0, slot: 0, first: 0, live: true }; tables.len()];
+        let mut cur = vec![
+            Cursor {
+                page: 0,
+                slot: 0,
+                first: 0,
+                live: true
+            };
+            tables.len()
+        ];
         for (t, c) in tables.iter_mut().zip(cur.iter_mut()) {
             seek(t, c, cx.mem, cx.spill)?;
         }
@@ -379,8 +437,16 @@ impl SpillTable {
         budget: &mut usize,
         cx: &mut GroupCx<'_>,
     ) -> Result<Finalize> {
-        let m = self.merge.as_mut().ok_or_else(|| bad("a merge that was not begun"))?;
-        let Merge { tables, cur, tmp, addrs } = m;
+        let m = self
+            .merge
+            .as_mut()
+            .ok_or_else(|| bad("a merge that was not begun"))?;
+        let Merge {
+            tables,
+            cur,
+            tmp,
+            addrs,
+        } = m;
         if !cur.iter().any(|c| c.live) {
             return Ok(Finalize::Done);
         }
@@ -407,7 +473,10 @@ impl SpillTable {
             // vertexia: a linear scan over the tables per run; a heap of cursors once a query
             // has more than a few hundred tables.
             let Some(i) = best else { break };
-            let (t, c) = (tables.get_mut(i).ok_or_else(over)?, cur.get_mut(i).ok_or_else(over)?);
+            let (t, c) = (
+                tables.get_mut(i).ok_or_else(over)?,
+                cur.get_mut(i).ok_or_else(over)?,
+            );
             let rows = t
                 .store
                 .page_rows(c.page)

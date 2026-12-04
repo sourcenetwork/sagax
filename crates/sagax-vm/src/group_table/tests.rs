@@ -9,7 +9,7 @@ use sagax_core::{
     UnlimitedLedger,
 };
 use sagax_data::kept::RunMemory;
-use sagax_data::{DataChunk, DEFAULT_CHUNK_CAP};
+use sagax_data::{DEFAULT_CHUNK_CAP, DataChunk};
 use sagax_plan::reference::eval_agg_values;
 use sagax_simd::SimdTable;
 
@@ -69,7 +69,11 @@ fn table(m: &mut RunMemory, d: &StandardDialect) -> GroupTable {
 
 /// Feed the rows in chunks of `step` and read every group back.
 fn run(rows: &[(i64, Option<i64>)], step: usize) -> BTreeMap<i64, Vec<ScalarValue>> {
-    let (simd, d, sp) = (SimdTable::scalar(), StandardDialect::new(), MemorySpillStore::new());
+    let (simd, d, sp) = (
+        SimdTable::scalar(),
+        StandardDialect::new(),
+        MemorySpillStore::new(),
+    );
     let mut m = mem();
     let mut t = table(&mut m, &d);
     for part in rows.chunks(step) {
@@ -81,7 +85,10 @@ fn run(rows: &[(i64, Option<i64>)], step: usize) -> BTreeMap<i64, Vec<ScalarValu
             spill: &sp,
         };
         // SAFETY: the chunk holds only Int64 columns, so there is no view to be live.
-        unsafe { t.update(&mut c, &[None, None, None, None, None], &mut cx).unwrap() };
+        unsafe {
+            t.update(&mut c, &[None, None, None, None, None], &mut cx)
+                .unwrap()
+        };
     }
     let mut out = BTreeMap::new();
     let mut budget = usize::MAX;
@@ -98,8 +105,14 @@ fn run(rows: &[(i64, Option<i64>)], step: usize) -> BTreeMap<i64, Vec<ScalarValu
             Finalize::Yield => unreachable!("an unbounded budget never yields"),
             Finalize::Rows => {
                 for r in 0..o.row_count {
-                    let v: Vec<_> = o.columns.iter().map(|c| unsafe { c.get_scalar(r) }).collect();
-                    let ScalarValue::Int64(k) = v[0] else { panic!("key") };
+                    let v: Vec<_> = o
+                        .columns
+                        .iter()
+                        .map(|c| unsafe { c.get_scalar(r) })
+                        .collect();
+                    let ScalarValue::Int64(k) = v[0] else {
+                        panic!("key")
+                    };
                     assert!(out.insert(k, v[1..].to_vec()).is_none(), "group twice");
                 }
             }
@@ -152,14 +165,28 @@ fn grouped_aggregates_match_the_reference_at_every_chunk_size() {
 
 #[test]
 fn growth_to_ten_million_groups_touches_a_bounded_number_of_slots_per_call() {
-    let (simd, d, sp) = (SimdTable::scalar(), StandardDialect::new(), MemorySpillStore::new());
+    let (simd, d, sp) = (
+        SimdTable::scalar(),
+        StandardDialect::new(),
+        MemorySpillStore::new(),
+    );
     let mut m = mem();
-    let mut t = GroupTable::new(&[DataType::Int64], &[0], &specs()[..1], 0, usize::MAX >> 1, &d, &mut m)
-        .unwrap();
+    let mut t = GroupTable::new(
+        &[DataType::Int64],
+        &[0],
+        &specs()[..1],
+        0,
+        usize::MAX >> 1,
+        &d,
+        &mut m,
+    )
+    .unwrap();
     let mut worst = 0;
     let mut next = 0i64;
     while next < 10_000_000 {
-        let rows: Vec<_> = (next..next + DEFAULT_CHUNK_CAP as i64).map(|k| (k, None)).collect();
+        let rows: Vec<_> = (next..next + DEFAULT_CHUNK_CAP as i64)
+            .map(|k| (k, None))
+            .collect();
         next += DEFAULT_CHUNK_CAP as i64;
         let mut c = chunk(&rows);
         let before = t.slots_touched();
@@ -175,7 +202,10 @@ fn growth_to_ten_million_groups_touches_a_bounded_number_of_slots_per_call() {
     }
     // Every inserted row moves 2 and clears 16 slots at most: a call never works in proportion to
     // the table.
-    assert!(worst <= (DEFAULT_CHUNK_CAP as u64) * 18, "worst call touched {worst} slots");
+    assert!(
+        worst <= (DEFAULT_CHUNK_CAP as u64) * 18,
+        "worst call touched {worst} slots"
+    );
     assert_eq!(t.groups(), next as u64);
     t.release(&mut m, &sp).unwrap();
 }

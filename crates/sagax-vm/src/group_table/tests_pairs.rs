@@ -54,7 +54,11 @@ fn run(
     rows: &Rows,
     step: usize,
 ) -> BTreeMap<i64, Vec<ScalarValue>> {
-    let (simd, d, sp) = (SimdTable::scalar(), StandardDialect::new(), MemorySpillStore::new());
+    let (simd, d, sp) = (
+        SimdTable::scalar(),
+        StandardDialect::new(),
+        MemorySpillStore::new(),
+    );
     let mut m = mem();
     let mut t = GroupTable::new(&[DataType::Int64], &[0], aggs, 0, 1 << 30, &d, &mut m).unwrap();
     let none: Vec<Option<&[u16]>> = aggs.iter().map(|_| None).collect();
@@ -85,8 +89,14 @@ fn run(
             Finalize::Rows => {
                 for r in 0..o.row_count {
                     // SAFETY: the output's views point into pages that are still held.
-                    let v: Vec<_> = o.columns.iter().map(|c| unsafe { c.get_scalar(r) }).collect();
-                    let ScalarValue::Int64(k) = v[0] else { panic!("key") };
+                    let v: Vec<_> = o
+                        .columns
+                        .iter()
+                        .map(|c| unsafe { c.get_scalar(r) })
+                        .collect();
+                    let ScalarValue::Int64(k) = v[0] else {
+                        panic!("key")
+                    };
                     assert!(out.insert(k, v[1..].to_vec()).is_none(), "group twice");
                 }
             }
@@ -109,7 +119,9 @@ fn reference(aggs: &[AggSpec], rows: &Rows) -> BTreeMap<i64, Vec<ScalarValue>> {
     let d = StandardDialect::new();
     let mut by: BTreeMap<i64, Vec<&Vec<ScalarValue>>> = BTreeMap::new();
     for r in rows {
-        let ScalarValue::Int64(k) = r[0] else { panic!("key") };
+        let ScalarValue::Int64(k) = r[0] else {
+            panic!("key")
+        };
         by.entry(k).or_default().push(r);
     }
     by.into_iter()
@@ -171,7 +183,11 @@ fn count_distinct_and_string_extremes_match_the_reference_at_every_chunk_size() 
     let rows = string_rows(6000);
     let want = reference(&aggs, &rows);
     for step in [1, 17, 1000, DEFAULT_CHUNK_CAP] {
-        assert_eq!(run(&string_schema(), &aggs, &rows, step), want, "chunk size {step}");
+        assert_eq!(
+            run(&string_schema(), &aggs, &rows, step),
+            want,
+            "chunk size {step}"
+        );
     }
 }
 
@@ -231,7 +247,11 @@ fn json_and_list_extremes_decode_and_compare_like_the_reference() {
 
 #[test]
 fn an_ungrouped_count_distinct_counts_values_once() {
-    let (simd, d, sp) = (SimdTable::scalar(), StandardDialect::new(), MemorySpillStore::new());
+    let (simd, d, sp) = (
+        SimdTable::scalar(),
+        StandardDialect::new(),
+        MemorySpillStore::new(),
+    );
     let mut m = mem();
     let aggs = [spec(AggOp::CountDistinct, 1, &DataType::Int64)];
     let mut t = GroupTable::new(&[], &[], &aggs, 0, 1 << 30, &d, &mut m).unwrap();
@@ -258,15 +278,25 @@ fn an_ungrouped_count_distinct_counts_values_once() {
         mem: &mut m,
         spill: &sp,
     };
-    assert_eq!(t.finalize_next(&mut o, &mut budget, &mut cx).unwrap(), Finalize::Rows);
+    assert_eq!(
+        t.finalize_next(&mut o, &mut budget, &mut cx).unwrap(),
+        Finalize::Rows
+    );
     // SAFETY: Int64 output.
-    assert_eq!(unsafe { o.columns[0].get_scalar(0) }, ScalarValue::Int64(1234));
+    assert_eq!(
+        unsafe { o.columns[0].get_scalar(0) },
+        ScalarValue::Int64(1234)
+    );
     t.release(&mut m, &sp).unwrap();
 }
 
 #[test]
 fn a_pair_is_a_group_id_and_a_value_and_holds_no_copy_of_the_group_key() {
-    let (simd, d, sp) = (SimdTable::scalar(), StandardDialect::new(), MemorySpillStore::new());
+    let (simd, d, sp) = (
+        SimdTable::scalar(),
+        StandardDialect::new(),
+        MemorySpillStore::new(),
+    );
     let mut m = mem();
     // A String key of 40 bytes and a CountDistinct over an Int64.
     let aggs = [spec(AggOp::CountDistinct, 1, &DataType::Int64)];

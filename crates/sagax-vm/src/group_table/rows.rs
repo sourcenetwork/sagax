@@ -35,7 +35,12 @@ impl RowStream {
     pub(super) fn new(types: &[DataType], used: &[usize]) -> Result<Self> {
         let kept: Vec<DataType> = used
             .iter()
-            .map(|&c| types.get(c).cloned().ok_or_else(|| bad("a column the chunk lacks")))
+            .map(|&c| {
+                types
+                    .get(c)
+                    .cloned()
+                    .ok_or_else(|| bad("a column the chunk lacks"))
+            })
             .collect::<Result<_>>()?;
         let store = KeptStore::with_regions(
             &kept,
@@ -96,8 +101,12 @@ impl RowStream {
             };
             // SAFETY: the caller's contract.
             let got = unsafe {
-                self.store
-                    .append_selected(&src, mem, spill, addrs.get_mut(..n).ok_or_else(over)?)?
+                self.store.append_selected(
+                    &src,
+                    mem,
+                    spill,
+                    addrs.get_mut(..n).ok_or_else(over)?,
+                )?
             };
             if got == 0 {
                 return Err(bad("a stream that took no row"));

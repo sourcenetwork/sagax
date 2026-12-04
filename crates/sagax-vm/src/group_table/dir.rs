@@ -346,15 +346,13 @@ mod tests {
             d.advance(k as usize, &mut mem).unwrap();
             for j in i..i + k {
                 let key = j;
-                let hit = d
-                    .find(h(key), &mut |a| Ok(a == key + 1))
-                    .unwrap();
+                let hit = d.find(h(key), &mut |a| Ok(a == key + 1)).unwrap();
                 assert!(hit.is_none(), "key {key} found before its insert");
                 d.insert(h(key), key + 1, &mut mem).unwrap();
             }
             let did = d.touched() - before;
-            let cap = (CLEAR_PER_INSERT as u64 + MOVE_PER_STEP as u64) * k
-                + MOVE_PER_STEP as u64 * k;
+            let cap =
+                (CLEAR_PER_INSERT as u64 + MOVE_PER_STEP as u64) * k + MOVE_PER_STEP as u64 * k;
             worst = worst.max(did);
             allowed = allowed.max(cap);
             assert!(did <= cap, "a call of {k} rows touched {did} slots");
@@ -429,7 +427,10 @@ mod tests {
                 break;
             }
         }
-        assert!(failed, "growth past the grant must fail, not succeed unaccounted");
+        assert!(
+            failed,
+            "growth past the grant must fail, not succeed unaccounted"
+        );
     }
 
     #[test]
@@ -454,7 +455,9 @@ mod tests {
             Some(77)
         );
         assert!(
-            d.find(h(1_000_000), &mut |a| Ok(a == pending)).unwrap().is_none(),
+            d.find(h(1_000_000), &mut |a| Ok(a == pending))
+                .unwrap()
+                .is_none(),
             "a stale copy kept the pending address"
         );
         assert!(d.patch(h(1_000_000), pending, 78).is_err());

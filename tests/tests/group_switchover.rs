@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sagax::{
     AggSpec, AggregateKind, BinaryOp, CacheConfig, CollectionId, Engine, Expr, FieldId,
-    MemoryRowSink, MemorySpillStore, PlanNode, PlanSpec, ResumeInput, SpillHandle,
-    SpillStore, Step,
+    MemoryRowSink, MemorySpillStore, PlanNode, PlanSpec, ResumeInput, SpillHandle, SpillStore,
+    Step,
 };
 
 /// A spill store that counts the bytes written.

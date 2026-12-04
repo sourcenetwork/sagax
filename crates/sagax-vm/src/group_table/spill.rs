@@ -25,7 +25,7 @@ use super::keys::eq_store;
 use super::rows::RowStream;
 use super::settle::Merge;
 use super::{
-    AggOp, AggSpec, CAP, Finalize, GroupCx, GroupTable, Given, addr_bits, addr_of, at_slice, bad,
+    AggOp, AggSpec, CAP, Finalize, Given, GroupCx, GroupTable, addr_bits, addr_of, at_slice, bad,
     key_refs, over, put, room, set, sized,
 };
 use crate::hash_key::hash_key_columns;
@@ -111,7 +111,13 @@ impl Env {
     /// The most `n` selected rows of `chunk`, spread over `dests` destinations, can newly hold:
     /// pages rounded up to their class (a destination is a table or a stream, never both), the long
     /// values, a directory growth of `dir_growth` bytes and the page copies of a bytes extreme.
-    pub(super) fn bound(&self, chunk: &DataChunk, n: usize, dests: usize, dir_growth: usize) -> usize {
+    pub(super) fn bound(
+        &self,
+        chunk: &DataChunk,
+        n: usize,
+        dests: usize,
+        dir_growth: usize,
+    ) -> usize {
         let pages = dests.min(n) + n.div_ceil(self.rpp.max(1)) + 1;
         let heap = self.heap_bytes(chunk, n);
         pages
@@ -237,10 +243,9 @@ impl SpillTable {
         // tables at their smallest, and at least 2.
         let fit = (budget / base.saturating_mul(8)).clamp(2, MAX_PARTS);
         let parts = 1usize << fit.ilog2();
-        let reserve = parts
-            .saturating_mul(base)
-            .saturating_add(OUT_RESERVE);
-        let settle_limit = budget.saturating_sub(OUT_RESERVE.saturating_add(page.saturating_mul(2)));
+        let reserve = parts.saturating_mul(base).saturating_add(OUT_RESERVE);
+        let settle_limit =
+            budget.saturating_sub(OUT_RESERVE.saturating_add(page.saturating_mul(2)));
         let limit = budget.saturating_sub(reserve);
         let env = Env {
             key_types: key_types.into(),
@@ -259,7 +264,12 @@ impl SpillTable {
             extremes: aggs
                 .iter()
                 .filter(|a| matches!(a.op, AggOp::Min | AggOp::Max))
-                .filter(|a| !matches!(a.ty, DataType::Int64 | DataType::Float64 | DataType::Timestamp))
+                .filter(|a| {
+                    !matches!(
+                        a.ty,
+                        DataType::Int64 | DataType::Float64 | DataType::Timestamp
+                    )
+                })
                 .count(),
         };
         let mut sel = SelectionVector::new_flat(0);
@@ -294,7 +304,9 @@ impl SpillTable {
     }
 
     pub(super) fn g0_mut(&mut self) -> Result<&mut GroupTable> {
-        self.g0.as_mut().ok_or_else(|| bad("a first table that was moved"))
+        self.g0
+            .as_mut()
+            .ok_or_else(|| bad("a first table that was moved"))
     }
 
     /// Whether the table spilled.
@@ -336,7 +348,11 @@ impl SpillTable {
             return Err(bad("a different number of filters and aggregates"));
         }
         let n = chunk.selection.len();
-        let limit = if chunk.selection.is_flat() { n } else { chunk.row_count };
+        let limit = if chunk.selection.is_flat() {
+            n
+        } else {
+            chunk.row_count
+        };
         if limit > CAP {
             return Err(over());
         }
@@ -349,15 +365,15 @@ impl SpillTable {
         if !self.spilled {
             let bound = self.env.bound(chunk, n, 1, self.dir_growth(n));
             let held = self.held();
-            if held.saturating_add(bound) <= self.env.limit
-                && Self::ledger_grants(cx.mem, bound)
-            {
+            if held.saturating_add(bound) <= self.env.limit && Self::ledger_grants(cx.mem, bound) {
                 let Self { g0, sc, .. } = self;
                 let given = Given {
                     hashes: sc.hashes.as_slice(),
                     arrival: sc.arrival.as_slice(),
                 };
-                let g0 = g0.as_mut().ok_or_else(|| bad("a first table that was moved"))?;
+                let g0 = g0
+                    .as_mut()
+                    .ok_or_else(|| bad("a first table that was moved"))?;
                 // SAFETY: forwarded from this function's contract.
                 return unsafe { g0.update_with(chunk, filters, cx, Some(given)) };
             }
@@ -368,7 +384,11 @@ impl SpillTable {
     }
 
     fn dir_growth(&self, n: usize) -> usize {
-        self.g0.iter().map(|g| g.dir.growth_bytes(n)).max().unwrap_or(0)
+        self.g0
+            .iter()
+            .map(|g| g.dir.growth_bytes(n))
+            .max()
+            .unwrap_or(0)
     }
 
     /// Hash the selected rows' keys (the one hash 0 of an ungrouped aggregate).
@@ -379,7 +399,12 @@ impl SpillTable {
         limit: usize,
         cx: &GroupCx<'_>,
     ) -> Result<()> {
-        let hashes = self.sc.hashes.as_mut_slice().get_mut(..limit).ok_or_else(over)?;
+        let hashes = self
+            .sc
+            .hashes
+            .as_mut_slice()
+            .get_mut(..limit)
+            .ok_or_else(over)?;
         if self.env.key_cols.is_empty() {
             hashes.fill(0);
             return Ok(());
@@ -447,7 +472,14 @@ impl SpillTable {
         cx: &mut GroupCx<'_>,
     ) -> Result<()> {
         self.assign(chunk, filters, n)?;
-        let dests = self.sc.order.as_slice().iter().map(|o| o >> 16).collect::<std::collections::BTreeSet<_>>().len();
+        let dests = self
+            .sc
+            .order
+            .as_slice()
+            .iter()
+            .map(|o| o >> 16)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
         let bound = self.env.bound(chunk, n, dests, self.dir_growth(n));
         while self.held().saturating_add(bound) > self.env.limit
             || !Self::ledger_grants(cx.mem, bound)
@@ -479,7 +511,9 @@ impl SpillTable {
         let parts = self.env.parts;
         let grouped = !self.env.key_cols.is_empty();
         let Self { g0, sc, .. } = self;
-        let g0 = g0.as_ref().ok_or_else(|| bad("a first table that was moved"))?;
+        let g0 = g0
+            .as_ref()
+            .ok_or_else(|| bad("a first table that was moved"))?;
         sc.order.clear();
         for p in 0..n {
             let row = usize::from(chunk.selection.get(p));
@@ -503,7 +537,10 @@ impl SpillTable {
                 }
                 Some(list) => {
                     for &row in list.iter() {
-                        *sc.fmask.as_mut_slice().get_mut(usize::from(row)).ok_or_else(over)? |= 1 << k;
+                        *sc.fmask
+                            .as_mut_slice()
+                            .get_mut(usize::from(row))
+                            .ok_or_else(over)? |= 1 << k;
                     }
                 }
             }
@@ -547,13 +584,25 @@ impl SpillTable {
                 _ => Some(parts.get_mut(d - 1).ok_or_else(over)?),
             };
             let stream = match part {
-                None => Some(g0_rows.as_mut().ok_or_else(|| bad("a stream that was not made"))?),
+                None => Some(
+                    g0_rows
+                        .as_mut()
+                        .ok_or_else(|| bad("a stream that was not made"))?,
+                ),
                 Some(p) if p.spilled => p.rows.as_mut(),
                 Some(_) => None,
             };
             if let Some(s) = stream {
                 // SAFETY: forwarded from this function's contract.
-                return unsafe { s.push(chunk, arrival.as_slice(), fmask.as_slice(), cx.mem, cx.spill) };
+                return unsafe {
+                    s.push(
+                        chunk,
+                        arrival.as_slice(),
+                        fmask.as_slice(),
+                        cx.mem,
+                        cx.spill,
+                    )
+                };
             }
             let part = parts.get_mut(d - 1).ok_or_else(over)?;
             if part.table.is_none() {
@@ -576,7 +625,14 @@ impl SpillTable {
                 arrival: arrival.as_slice(),
             };
             // SAFETY: forwarded from this function's contract.
-            unsafe { table.update_with(chunk, fl.get(..filters.len()).ok_or_else(over)?, cx, Some(given)) }
+            unsafe {
+                table.update_with(
+                    chunk,
+                    fl.get(..filters.len()).ok_or_else(over)?,
+                    cx,
+                    Some(given),
+                )
+            }
         })();
         std::mem::swap(&mut chunk.selection, sel);
         res
@@ -699,7 +755,12 @@ impl GroupTable {
         let mut dir = Directory::new(mem)?;
         for page in 0..self.store.page_count() {
             let head = self.store.region(page, self.head_col)?;
-            for (slot, w) in head.as_chunks::<{ super::HEAD_WIDTH }>().0.iter().enumerate() {
+            for (slot, w) in head
+                .as_chunks::<{ super::HEAD_WIDTH }>()
+                .0
+                .iter()
+                .enumerate()
+            {
                 let hash = w
                     .get(..8)
                     .and_then(|b| <[u8; 8]>::try_from(b).ok())
@@ -749,7 +810,9 @@ impl GroupTable {
     /// or a bytes extreme may.
     pub(super) fn hits_grow(&self) -> bool {
         self.pairs.iter().any(Option::is_some)
-            || self.aggs.iter().any(|a| a.width == sagax_data::kept::EXTREME_WIDTH)
+            || self
+                .aggs
+                .iter()
+                .any(|a| a.width == sagax_data::kept::EXTREME_WIDTH)
     }
 }
-

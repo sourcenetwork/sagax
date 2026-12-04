@@ -51,8 +51,8 @@ use dir::Directory;
 use keys::{eq_rows, eq_store};
 
 pub(crate) use aggs::{AggOp, AggSpec, SumInput};
-pub(crate) use spill::SpillTable;
 use aggs::{AggPlan, Ctx};
+pub(crate) use spill::SpillTable;
 
 /// Rows of a chunk.
 const CAP: usize = DEFAULT_CHUNK_CAP;
@@ -556,12 +556,7 @@ impl GroupTable {
 
     /// Copy the given hashes and arrivals of the selected rows into the scratch, or give each row
     /// its arrival (the rows seen before it plus its position) when nothing is given.
-    fn fill_given(
-        &mut self,
-        chunk: &DataChunk,
-        n: usize,
-        given: Option<Given<'_>>,
-    ) -> Result<()> {
+    fn fill_given(&mut self, chunk: &DataChunk, n: usize, given: Option<Given<'_>>) -> Result<()> {
         for p in 0..n {
             let row = usize::from(chunk.selection.get(p));
             match given {
@@ -629,9 +624,7 @@ impl GroupTable {
     }
 
     fn out_of_budget(&self) -> SagaxError {
-        SagaxError::Execution(
-            "the aggregate needs more memory than its budget allows".to_owned(),
-        )
+        SagaxError::Execution("the aggregate needs more memory than its budget allows".to_owned())
     }
 
     fn write_head(&mut self, addr: RowAddr, hash: u64, first_row: u64) -> Result<()> {
@@ -814,10 +807,17 @@ impl GroupTable {
                 (main, sc.order.as_slice())
             };
             let gids = sc.gids.as_slice();
-            drive(store, runs, order, &mut sc.runsel, list, |store, page, sel| {
-                // SAFETY: the caller's contract.
-                unsafe { aggs::apply(plan, acx, col, store, mem, page, sel, Some(gids)) }
-            })?;
+            drive(
+                store,
+                runs,
+                order,
+                &mut sc.runsel,
+                list,
+                |store, page, sel| {
+                    // SAFETY: the caller's contract.
+                    unsafe { aggs::apply(plan, acx, col, store, mem, page, sel, Some(gids)) }
+                },
+            )?;
         }
         Ok(())
     }
@@ -872,9 +872,7 @@ impl GroupTable {
         out.reset_for_schema(&self.out_types, CAP);
         self.store.gather_cols(addrs, &self.key_kept, out, 0)?;
         let keys = self.key_kept.len();
-        let DataChunk {
-            columns, arena, ..
-        } = &mut *out;
+        let DataChunk { columns, arena, .. } = &mut *out;
         for (plan, col) in self.aggs.iter().zip(columns.iter_mut().skip(keys)) {
             aggs::finalize_into(plan, &self.store, addrs, col, arena)?;
         }

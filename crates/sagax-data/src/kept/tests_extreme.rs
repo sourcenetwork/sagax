@@ -41,7 +41,11 @@ fn a_shorter_value_goes_over_the_old_bytes_and_a_longer_one_is_appended() {
     let top = s.page_bytes(a.page()).unwrap().len();
     s.overwrite_bytes(a, 3, b"shorter", true, &mut mem).unwrap();
     assert_eq!(s.extreme_bytes(a, 3).unwrap(), Some(&b"shorter"[..]));
-    assert_eq!(s.page_bytes(a.page()).unwrap().len(), top, "a fitting value was appended");
+    assert_eq!(
+        s.page_bytes(a.page()).unwrap().len(),
+        top,
+        "a fitting value was appended"
+    );
     let long = [b'z'; 90];
     s.overwrite_bytes(a, 3, &long, true, &mut mem).unwrap();
     assert_eq!(s.extreme_bytes(a, 3).unwrap(), Some(&long[..]));
@@ -88,9 +92,17 @@ fn bytes_that_are_not_utf8_are_refused_for_a_string_and_taken_for_bytes() {
     let mut s = store(8);
     let addrs = append_all(&mut s, &c, &mut mem, &sp);
     let bad = [0xff, 0xfe, 0x41];
-    assert!(s.overwrite_bytes(addrs[0], 3, &bad, true, &mut mem).is_err());
-    assert_eq!(s.extreme_bytes(addrs[0], 3).unwrap(), None, "a refused write left a value");
-    s.overwrite_bytes(addrs[0], 3, &bad, false, &mut mem).unwrap();
+    assert!(
+        s.overwrite_bytes(addrs[0], 3, &bad, true, &mut mem)
+            .is_err()
+    );
+    assert_eq!(
+        s.extreme_bytes(addrs[0], 3).unwrap(),
+        None,
+        "a refused write left a value"
+    );
+    s.overwrite_bytes(addrs[0], 3, &bad, false, &mut mem)
+        .unwrap();
     assert_eq!(s.extreme_bytes(addrs[0], 3).unwrap(), Some(&bad[..]));
     s.release(&mut mem, &sp).unwrap();
 }
@@ -102,7 +114,10 @@ fn a_nested_value_round_trips_through_an_extreme() {
     let c = build(&schema(), &rows(3));
     let mut s = store(8);
     let addrs = append_all(&mut s, &c, &mut mem, &sp);
-    let v = ScalarValue::List(vec![ScalarValue::Int64(4), ScalarValue::String("x".repeat(30))]);
+    let v = ScalarValue::List(vec![
+        ScalarValue::Int64(4),
+        ScalarValue::String("x".repeat(30)),
+    ]);
     s.overwrite_value(addrs[1], 3, &v, &mut mem).unwrap();
     assert_eq!(s.extreme_value(addrs[1], 3).unwrap(), Some(v));
     assert_eq!(s.extreme_value(addrs[2], 3).unwrap(), None);
@@ -118,7 +133,8 @@ fn a_value_larger_than_the_page_grows_the_page_and_keeps_the_ledger_balanced() {
     let addrs = append_all(&mut s, &c, &mut mem, &sp);
     let before = gather(&s, &addrs);
     let big = vec![b'q'; 300_000];
-    s.overwrite_bytes(addrs[2], 3, &big, false, &mut mem).unwrap();
+    s.overwrite_bytes(addrs[2], 3, &big, false, &mut mem)
+        .unwrap();
     assert_eq!(s.extreme_bytes(addrs[2], 3).unwrap(), Some(&big[..]));
     assert_eq!(gather(&s, &addrs), before);
     s.release(&mut mem, &sp).unwrap();
@@ -132,16 +148,25 @@ fn an_extreme_survives_a_spill_and_a_read_back_with_its_page() {
     let c = build(&schema(), &rows(5));
     let mut s = store(8);
     let addrs = append_all(&mut s, &c, &mut mem, &sp);
-    s.overwrite_bytes(addrs[0], 3, &[b'k'; 100], false, &mut mem).unwrap();
-    s.overwrite_bytes(addrs[1], 3, b"tiny", false, &mut mem).unwrap();
+    s.overwrite_bytes(addrs[0], 3, &[b'k'; 100], false, &mut mem)
+        .unwrap();
+    s.overwrite_bytes(addrs[1], 3, b"tiny", false, &mut mem)
+        .unwrap();
     s.spill_page(0, &mut mem, &sp).unwrap();
     assert!(s.extreme_bytes(addrs[0], 3).is_err());
     s.read_page(0, &mut mem, &sp).unwrap();
-    assert_eq!(s.extreme_bytes(addrs[0], 3).unwrap(), Some(&[b'k'; 100][..]));
+    assert_eq!(
+        s.extreme_bytes(addrs[0], 3).unwrap(),
+        Some(&[b'k'; 100][..])
+    );
     assert_eq!(s.extreme_bytes(addrs[1], 3).unwrap(), Some(&b"tiny"[..]));
     // A value written after the read back still appends.
-    s.overwrite_bytes(addrs[1], 3, &[b'm'; 500], false, &mut mem).unwrap();
-    assert_eq!(s.extreme_bytes(addrs[1], 3).unwrap(), Some(&[b'm'; 500][..]));
+    s.overwrite_bytes(addrs[1], 3, &[b'm'; 500], false, &mut mem)
+        .unwrap();
+    assert_eq!(
+        s.extreme_bytes(addrs[1], 3).unwrap(),
+        Some(&[b'm'; 500][..])
+    );
     s.release(&mut mem, &sp).unwrap();
 }
 
@@ -152,13 +177,25 @@ fn the_calls_refuse_a_value_column_a_region_of_another_width_and_a_missing_row()
     let c = build(&schema(), &rows(5));
     let mut s = KeptStore::with_regions(&schema(), &[8], cfg(8, 1 << 30)).unwrap();
     let addrs = append_all(&mut s, &c, &mut mem, &sp);
-    assert!(s.overwrite_bytes(addrs[0], 1, b"x", false, &mut mem).is_err());
-    assert!(s.overwrite_bytes(addrs[0], 3, b"x", false, &mut mem).is_err());
+    assert!(
+        s.overwrite_bytes(addrs[0], 1, b"x", false, &mut mem)
+            .is_err()
+    );
+    assert!(
+        s.overwrite_bytes(addrs[0], 3, b"x", false, &mut mem)
+            .is_err()
+    );
     assert!(s.extreme_bytes(addrs[0], 3).is_err());
     let mut t = store(8);
     let addrs = append_all(&mut t, &c, &mut mem, &sp);
-    assert!(t.overwrite_bytes(RowAddr::new(0, 60), 3, b"x", false, &mut mem).is_err());
-    assert!(t.overwrite_bytes(RowAddr::new(9, 0), 3, b"x", false, &mut mem).is_err());
+    assert!(
+        t.overwrite_bytes(RowAddr::new(0, 60), 3, b"x", false, &mut mem)
+            .is_err()
+    );
+    assert!(
+        t.overwrite_bytes(RowAddr::new(9, 0), 3, b"x", false, &mut mem)
+            .is_err()
+    );
     let _ = addrs;
     s.release(&mut mem, &sp).unwrap();
     t.release(&mut mem, &sp).unwrap();

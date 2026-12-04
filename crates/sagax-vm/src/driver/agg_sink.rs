@@ -83,7 +83,8 @@ impl SpillStore for Counted<'_> {
 
     fn write_spill(&self, handle: SpillHandle, bytes: &[u8]) -> Result<()> {
         self.inner.write_spill(handle, bytes)?;
-        self.written.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        self.written
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -352,10 +353,7 @@ impl DriverCore<'_> {
         chunk: &mut DataChunk,
         pipe_sink: &PipelineSink,
     ) -> Result<()> {
-        let PipelineSink::Aggregate {
-            group_by, aggs, ..
-        } = pipe_sink
-        else {
+        let PipelineSink::Aggregate { group_by, aggs, .. } = pipe_sink else {
             return Err(bad("a step that is not an aggregate"));
         };
         let dialect: &dyn Dialect = &*self.dialect;

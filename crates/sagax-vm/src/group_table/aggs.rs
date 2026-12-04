@@ -177,7 +177,9 @@ impl AggPlan {
             _ => return Err(unsupported("a Sum or Avg over a type that is not numeric")),
         };
         if spec.col.is_none() && spec.op != AggOp::Count {
-            return Err(unsupported("an aggregate with no input column other than Count"));
+            return Err(unsupported(
+                "an aggregate with no input column other than Count",
+            ));
         }
         Ok(Self {
             spec,
@@ -290,20 +292,50 @@ pub(super) unsafe fn apply(
             let c = col.ok_or_else(wrong_input)?;
             match (input, &c.data) {
                 (SumInput::Int, ColumnData::Int64(v)) => {
-                    let (v, st) = (v.get(..limit).ok_or_else(short)?, states_mut::<SumInt>(bytes)?);
+                    let (v, st) = (
+                        v.get(..limit).ok_or_else(short)?,
+                        states_mut::<SumInt>(bytes)?,
+                    );
                     run!(cx, sum_int_grouped, sum_int_reduce, v, valid, sel, gids, st)
                 }
                 (SumInput::Float, ColumnData::Float64(v)) => {
-                    let (v, st) = (v.get(..limit).ok_or_else(short)?, states_mut::<SumF64>(bytes)?);
+                    let (v, st) = (
+                        v.get(..limit).ok_or_else(short)?,
+                        states_mut::<SumF64>(bytes)?,
+                    );
                     run!(cx, sum_f64_grouped, sum_f64_reduce, v, valid, sel, gids, st)
                 }
                 (SumInput::Mixed, ColumnData::Int64(v)) => {
-                    let (v, st) = (v.get(..limit).ok_or_else(short)?, states_mut::<SumMixed>(bytes)?);
-                    run!(cx, sum_mixed_int_grouped, sum_mixed_int_reduce, v, valid, sel, gids, st)
+                    let (v, st) = (
+                        v.get(..limit).ok_or_else(short)?,
+                        states_mut::<SumMixed>(bytes)?,
+                    );
+                    run!(
+                        cx,
+                        sum_mixed_int_grouped,
+                        sum_mixed_int_reduce,
+                        v,
+                        valid,
+                        sel,
+                        gids,
+                        st
+                    )
                 }
                 (SumInput::Mixed, ColumnData::Float64(v)) => {
-                    let (v, st) = (v.get(..limit).ok_or_else(short)?, states_mut::<SumMixed>(bytes)?);
-                    run!(cx, sum_mixed_f64_grouped, sum_mixed_f64_reduce, v, valid, sel, gids, st)
+                    let (v, st) = (
+                        v.get(..limit).ok_or_else(short)?,
+                        states_mut::<SumMixed>(bytes)?,
+                    );
+                    run!(
+                        cx,
+                        sum_mixed_f64_grouped,
+                        sum_mixed_f64_reduce,
+                        v,
+                        valid,
+                        sel,
+                        gids,
+                        st
+                    )
                 }
                 _ => Err(wrong_input()),
             }
@@ -391,7 +423,8 @@ unsafe fn extremes_in_pages(
         let g = gids.map_or(Ok(0), |g| g.get(row).copied().ok_or_else(short))?;
         let addr = RowAddr::new(
             page,
-            u16::try_from(g).map_err(|_| SagaxError::Execution("a group slot is out of range".to_owned()))?,
+            u16::try_from(g)
+                .map_err(|_| SagaxError::Execution("a group slot is out of range".to_owned()))?,
         );
         if plan.via == Via::Nested {
             // SAFETY: the caller's contract.
@@ -417,9 +450,11 @@ unsafe fn extremes_in_pages(
                     new.cmp(cur)
                 } else if plan.via == Via::Str {
                     let (a, b) = (as_str(new)?, as_str(cur)?);
-                    cx.dialect.compare(ParamValue::String(a), ParamValue::String(b))
+                    cx.dialect
+                        .compare(ParamValue::String(a), ParamValue::String(b))
                 } else {
-                    cx.dialect.compare(ParamValue::Bytes(new), ParamValue::Bytes(cur))
+                    cx.dialect
+                        .compare(ParamValue::Bytes(new), ParamValue::Bytes(cur))
                 };
                 ord == better
             }
@@ -440,10 +475,7 @@ fn as_str(b: &[u8]) -> Result<&str> {
 fn int_word(c: &ColumnVector, row: usize) -> Result<i64> {
     match &c.data {
         ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.get(row).copied().ok_or_else(short),
-        ColumnData::Bool(v) => v
-            .get(row)
-            .map(|&b| i64::from(b != 0))
-            .ok_or_else(short),
+        ColumnData::Bool(v) => v.get(row).map(|&b| i64::from(b != 0)).ok_or_else(short),
         _ => Err(wrong_input()),
     }
 }
@@ -485,9 +517,7 @@ fn extremes_by_dialect(
             if !c.validity.is_valid(row) {
                 continue;
             }
-            let g = gids.map_or(Ok(0), |g| {
-                g.get(row).map(|&g| g as usize).ok_or_else(short)
-            })?;
+            let g = gids.map_or(Ok(0), |g| g.get(row).map(|&g| g as usize).ok_or_else(short))?;
             let new = *vals.get(row).ok_or_else(short)?;
             let cur = st.get_mut(g).ok_or_else(empty_region)?;
             if cur.valid == 0
@@ -507,13 +537,14 @@ fn extremes_by_dialect(
         if !c.validity.is_valid(row) {
             continue;
         }
-        let g = gids.map_or(Ok(0), |g| {
-            g.get(row).map(|&g| g as usize).ok_or_else(short)
-        })?;
+        let g = gids.map_or(Ok(0), |g| g.get(row).map(|&g| g as usize).ok_or_else(short))?;
         let new = int_word(c, row)?;
         let cur = st.get_mut(g).ok_or_else(empty_region)?;
         if cur.valid == 0
-            || cx.dialect.compare(int_param(c, new)?, int_param(c, cur.val)?) == better
+            || cx
+                .dialect
+                .compare(int_param(c, new)?, int_param(c, cur.val)?)
+                == better
         {
             *cur = ExtI64 { val: new, valid: 1 };
         }
@@ -622,7 +653,10 @@ pub(super) fn finalize_into(
         let at = a.slot();
         match (plan.spec.op, &plan.spec.ty) {
             (AggOp::Count | AggOp::CountDistinct, _) => {
-                let n = states::<i64>(bytes)?.get(at).copied().ok_or_else(empty_region)?;
+                let n = states::<i64>(bytes)?
+                    .get(at)
+                    .copied()
+                    .ok_or_else(empty_region)?;
                 push_i64(out, Some(n))?;
             }
             (AggOp::Sum(SumInput::Int), _) => {
@@ -639,7 +673,9 @@ pub(super) fn finalize_into(
                 push_f64(out, (st.count != 0).then_some(st.sum))?;
             }
             (AggOp::Sum(SumInput::Mixed), _) => {
-                let st = states::<SumMixed>(bytes)?.get(at).ok_or_else(empty_region)?;
+                let st = states::<SumMixed>(bytes)?
+                    .get(at)
+                    .ok_or_else(empty_region)?;
                 let x = if st.count == 0 {
                     None
                 } else if st.has_float != 0 {

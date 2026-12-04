@@ -54,8 +54,12 @@ impl KeptStore {
             return Ok(None);
         }
         let (len, loc, cap) = (word(0)?, word(1)?, word(2)?);
-        let end = (loc as usize).checked_add(cap as usize).ok_or_else(damaged)?;
-        if len > cap || (loc as usize) < self.layout.heap_start as usize || end > p.heap_top as usize
+        let end = (loc as usize)
+            .checked_add(cap as usize)
+            .ok_or_else(damaged)?;
+        if len > cap
+            || (loc as usize) < self.layout.heap_start as usize
+            || end > p.heap_top as usize
         {
             return Err(damaged());
         }

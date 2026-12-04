@@ -78,7 +78,8 @@ impl RowSink for ShadowSinkProxy<'_> {
 }
 
 /// Active query execution state machine driven by `resume`. It borrows the engine and the plan it
-/// runs, and `'p` also bounds the arguments, so starting a run writes no shared reference count.
+/// runs, and `'p` also bounds the arguments, so starting a run clones no engine, program, dialect,
+/// layout, fallback or key-bound handle.
 pub struct QueryRun<'p> {
     pub(crate) engine: &'p EngineInner,
     pub(crate) record: &'p Arc<PlanRecord>,

@@ -1,5 +1,6 @@
 //! The shared plugs and program a driver reads, owned (one `Arc` each) or borrowed from a holder
-//! that outlives the run, so a run started from a held plan writes no reference count.
+//! that outlives the run, so a run started from a held plan clones none of them for the driver
+//! itself (a blocking state still takes its own ledger and spill handles).
 
 use std::collections::VecDeque;
 use std::ops::Deref;
@@ -74,7 +75,7 @@ impl DriverEnv<'static> {
 }
 
 impl<'e> DriverEnv<'e> {
-    /// An environment reading the holder's handles: no reference count is written.
+    /// An environment reading the holder's handles: the driver clones none of them.
     pub fn borrowed(
         program: &'e Arc<BytecodeProgram>,
         dialect: &'e Arc<dyn Dialect>,
@@ -97,8 +98,8 @@ impl<'e> DriverEnv<'e> {
 }
 
 impl<'p> PipelineDriver<'p> {
-    /// Construct a driver reading `env` (see [`DriverEnv::borrowed`] for a run that writes no
-    /// reference count) and reusing worker-owned [`DriverScratch`].
+    /// Construct a driver reading `env` (see [`DriverEnv::borrowed`] for a run that clones none
+    /// of the holder's handles) and reusing worker-owned [`DriverScratch`].
     pub fn with_env(
         env: DriverEnv<'p>,
         params: &'p [ParamValue<'p>],

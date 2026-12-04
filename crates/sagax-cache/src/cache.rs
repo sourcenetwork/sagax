@@ -286,7 +286,8 @@ impl QueryCache {
     }
 
     /// Wait-free, zero-allocation lookup by canonical key byte slice. Workers ONLY call this, and
-    /// it writes nothing: a host counts its own hits and misses.
+    /// it writes no counter (a host counts its own hits and misses); the returned handle is one
+    /// more reference to the record.
     #[inline]
     pub fn lookup(&self, key_bytes: &[u8]) -> Option<Arc<PlanRecord>> {
         self.index.get(key_bytes)

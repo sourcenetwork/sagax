@@ -6,8 +6,10 @@
 //! - Create one [`Workspace`] per worker thread via [`Engine::workspace`].
 //! - Workers call [`Engine::prepare`], [`PreparedPlan::start`], and [`QueryRun::resume`]
 //!   touching memory only and never blocking, locking, or mutating the shared index.
-//! - A [`PreparedPlan`] and the [`QueryRun`] started from it borrow the [`Engine`] and the plan, so a
-//!   run writes no shared reference count; [`PreparedPlan::keep`] makes an owned [`KeptPlan`] for a
+//! - A [`PreparedPlan`] and the [`QueryRun`] started from it borrow the [`Engine`] and the plan, so
+//!   a run clones none of the engine, program, dialect, layout, fallback or key-bound handles (it
+//!   still writes the record's reference count, the ledger and spill counts of each blocking
+//!   state it builds, and the mapping count of a native kernel it runs); [`PreparedPlan::keep`] makes an owned [`KeptPlan`] for a
 //!   plan a host holds beyond that borrow (a subscription), which may move between threads.
 //! - Each [`Workspace`] counts its own plan lookups ([`Workspace::metrics`]); [`Engine::metrics`]
 //!   reports what background jobs see.

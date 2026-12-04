@@ -39,7 +39,7 @@ macro_rules! plan_handle_api {
 
         /// Begin executing this plan with borrowed `params` and worker-owned `workspace` scratch
         /// buffers, enabling zero-allocation warm 1-row hot hits when paired with
-        /// [`QueryRun::recycle_into`]. The run borrows this plan, so it clones no shared handle.
+        /// [`QueryRun::recycle_into`]. The run borrows this plan and its engine, so it clones none of their handles.
         pub fn start_in_workspace<'p>(
             &'p mut self,
             workspace: &mut Workspace,
@@ -571,7 +571,7 @@ impl Default for Workspace {
 }
 
 /// Reusable handle to a lowered and (optionally) natively compiled plan. It borrows the
-/// [`Engine`] that prepared it, so starting a run clones no shared handle; [`PreparedPlan::keep`]
+/// [`Engine`] that prepared it, so starting a run clones no engine handle; [`PreparedPlan::keep`]
 /// makes an owned [`KeptPlan`] for a plan a host holds beyond that borrow.
 #[derive(Clone)]
 pub struct PreparedPlan<'e> {

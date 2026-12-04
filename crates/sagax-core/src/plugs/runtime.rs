@@ -224,6 +224,11 @@ pub trait SpillStore: Send + Sync {
     /// that can read in place overrides it so a read allocates nothing.
     fn read_spill_into(&self, handle: SpillHandle, offset: u64, out: &mut [u8]) -> Result<usize> {
         let bytes = self.read_spill(handle, offset, out.len())?;
+        if bytes.len() > out.len() {
+            return Err(SagaxError::Spill(
+                "The spill store returned more bytes than were requested.".to_owned(),
+            ));
+        }
         out[..bytes.len()].copy_from_slice(&bytes);
         Ok(bytes.len())
     }
@@ -637,4 +642,38 @@ pub struct RunStats {
     pub fallback_decodes: u64,
     /// Per-filter predicate selectivity observations `(pred_slot, evaluated, dropped)`.
     pub filter_stats: Vec<(u16, u64, u64)>,
+}
+
+#[cfg(test)]
+mod spill_tests {
+    use super::*;
+
+    struct Overreader(usize);
+
+    impl SpillStore for Overreader {
+        fn create_spill(&self) -> Result<SpillHandle> {
+            Ok(SpillHandle(0))
+        }
+        fn write_spill(&self, _: SpillHandle, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn read_spill(&self, _: SpillHandle, _: u64, _: usize) -> Result<Vec<u8>> {
+            Ok(vec![7; self.0])
+        }
+        fn drop_spill(&self, _: SpillHandle) {}
+    }
+
+    #[test]
+    fn read_spill_into_rejects_a_store_that_returns_too_many_bytes() {
+        let mut out = [0u8; 4];
+        let err = Overreader(5).read_spill_into(SpillHandle(0), 0, &mut out);
+        assert!(matches!(err, Err(SagaxError::Spill(_))));
+        assert_eq!(
+            Overreader(4)
+                .read_spill_into(SpillHandle(0), 0, &mut out)
+                .ok(),
+            Some(4)
+        );
+        assert_eq!(out, [7; 4]);
+    }
 }

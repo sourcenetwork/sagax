@@ -20,13 +20,14 @@ pub(crate) fn eval_single_doc<'a>(
     entry: &RowEntry<'_>,
 ) -> Result<bool> {
     let record = run_record(engine, record, settled);
+    let rec = record.get();
 
     let fast_res = {
         let scratch = workspace.scratch.get_or_insert_with(Box::default);
-        let pins = record.pins();
+        let pins = rec.pins();
         let fallback: Option<&dyn FallbackDecoder> = engine.fallback.as_deref();
         eval_single_row_filter(
-            &record.program,
+            &rec.program,
             params,
             entry,
             &*pins.dialect,

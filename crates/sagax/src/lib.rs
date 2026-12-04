@@ -16,7 +16,12 @@
 //!   not the indexed one, a cache lookup that stores the indexed record in the handle (one
 //!   reference-count write, once per plan handle, once per thread when several make that first
 //!   start at the same time, and again for each clone; runs borrow the stored record after
-//!   that). [`PreparedPlan::keep`] makes an owned [`KeptPlan`] for a plan a host holds beyond that
+//!   that). A start whose record is in the index, or settled in the handle, writes nothing shared
+//!   for the record it runs. A handle whose settled record a memory trim removed looks the plan up
+//!   on each start and runs the shared record it finds through an owned reference (a
+//!   reference-count write for the record and one handle clone per environment part, per start) until it is
+//!   prepared again; it queues its own record when the index holds none.
+//!   [`PreparedPlan::keep`] makes an owned [`KeptPlan`] for a plan a host holds beyond that
 //!   borrow (a subscription), which may move between threads.
 //! - Each [`Workspace`] counts its own plan lookups ([`Workspace::metrics`]); [`Engine::metrics`]
 //!   reports what background jobs see.

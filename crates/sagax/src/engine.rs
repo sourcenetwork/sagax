@@ -22,7 +22,7 @@ use sagax_simd::SimdTable;
 use sagax_vm::state::{ExecutionKnobs, NativeHooks};
 use sagax_vm::{BytecodeProgram, DriverEnv, DriverScratch, PipelineDriver, PlanLowerer};
 
-use crate::run::{QueryRun, ShadowRecorder};
+use crate::run::{QueryRun, RunRecord, ShadowRecorder};
 use crate::settled::SetOnce;
 
 /// The methods a prepared and a kept plan share; each type supplies `parts` (its engine and
@@ -603,6 +603,10 @@ impl Default for Workspace {
 /// Reusable handle to a lowered and (optionally) natively compiled plan. It borrows the
 /// [`Engine`] that prepared it, so starting a run clones no engine handle; [`PreparedPlan::keep`]
 /// makes an owned [`KeptPlan`] for a plan a host holds beyond that borrow.
+///
+/// A start costs nothing shared while the plan's record is in the index or the handle has settled
+/// on one. A handle whose settled record was trimmed looks the plan up on each start and runs the
+/// shared record through an owned reference until it is prepared again.
 #[derive(Clone)]
 pub struct PreparedPlan<'e> {
     pub(super) engine: &'e Engine,
@@ -613,7 +617,8 @@ pub struct PreparedPlan<'e> {
 }
 
 /// A plan a host keeps, for example a subscription: it owns its engine handle, so it outlives the
-/// borrow that prepared it and may move to another thread. It runs like a [`PreparedPlan`].
+/// borrow that prepared it and may move to another thread. A start costs what it does on a
+/// [`PreparedPlan`], in each state.
 #[derive(Clone)]
 pub struct KeptPlan {
     pub(super) engine: Engine,
@@ -647,34 +652,36 @@ impl KeptPlan {
     plan_handle_api!();
 }
 
-/// The record a run reads: the plan's, or the indexed one that replaced it for a plan prepared
-/// before its record entered the index. The first start that finds the indexed record stores it
-/// in `settled`, and every later start borrows it; a record queued for the index stays the plan's.
-/// A settled record that memory trim removed from the index is not run: that start runs the plan's
-/// own record and queues it again when the index holds none.
+/// The record a run reads, chosen once per start. A record in the index, the plan's or the
+/// settled one, is lent from the handle: nothing is cloned or counted. A handle whose settled
+/// record memory trim removed looks the key up on each start and runs the record it finds through
+/// an owned reference, and queues its own record again when the index holds none; a handle with
+/// no settled record stores the first indexed record it finds, and a start that loses that race
+/// owns the record it found for this run only.
 pub(crate) fn run_record<'p>(
     engine: &EngineInner,
     record: &'p Arc<PlanRecord>,
     settled: &'p SetOnce<PlanRecord>,
-) -> &'p PlanRecord {
+) -> RunRecord<'p> {
     if record.in_index.load(Ordering::Acquire) {
-        return record;
+        return RunRecord::Held(record);
     }
-    match settled.get() {
-        Some(indexed) if indexed.in_index.load(Ordering::Acquire) => return indexed,
-        Some(_) => {
-            if engine.cache.lookup(record.key.as_bytes()).is_none() {
-                engine.cache.submit_add(Arc::clone(record));
-            }
-            return record;
+    let trimmed = match settled.get() {
+        Some(indexed) if indexed.in_index.load(Ordering::Acquire) => {
+            return RunRecord::Held(indexed);
         }
-        None => {}
-    }
+        Some(_) => true,
+        None => false,
+    };
     match engine.cache.lookup(record.key.as_bytes()) {
-        Some(indexed) => settled.set(indexed),
+        Some(found) if trimmed => RunRecord::Owned(found),
+        Some(found) => match settled.set(found) {
+            Ok(stored) => RunRecord::Held(stored),
+            Err(found) => RunRecord::Owned(found),
+        },
         None => {
             engine.cache.submit_add(Arc::clone(record));
-            record
+            RunRecord::Held(record)
         }
     }
 }
@@ -708,12 +715,12 @@ pub(crate) fn take_shadow_sample(seq: &Cell<u64>, every: u64) -> bool {
 /// A run's start on a settled record.
 pub(crate) fn begin_run<'p>(
     engine: &'p EngineInner,
-    record: &'p PlanRecord,
+    record: RunRecord<'p>,
     params: &'p [ParamValue<'p>],
     scratch: Box<DriverScratch<'static>>,
     shadow_seq: &Cell<u64>,
 ) -> Result<QueryRun<'p>> {
-    let (native_hooks, held_kernel) = load_native_hooks(engine, record);
+    let (native_hooks, held_kernel) = load_native_hooks(engine, record.get());
 
     let mut shadow_rec = None;
     if let Some(shadow) = engine.shadow
@@ -731,7 +738,7 @@ pub(crate) fn begin_run<'p>(
         });
     }
 
-    let env = run_env(engine, record);
+    let env = run_env_of(engine, &record);
     let driver = PipelineDriver::with_env(
         env,
         params,
@@ -752,18 +759,35 @@ pub(crate) fn begin_run<'p>(
     })
 }
 
-/// The program and plugs a run reads: the record's and the engine's own handles, not clones.
-pub(crate) fn run_env<'e>(engine: &'e EngineInner, record: &'e PlanRecord) -> DriverEnv<'e> {
-    let pins = record.pins();
-    DriverEnv::borrowed(
-        &record.program,
-        &pins.dialect,
-        &pins.layouts,
-        engine.fallback.as_ref(),
-        engine.key_bounds.as_ref(),
-        &engine.ledger,
-        &engine.spill,
-    )
+/// The program and plugs a run reads: the held record's and the engine's own handles, not
+/// clones, or one handle of its own to each for an owned record.
+pub(crate) fn run_env_of<'e>(engine: &'e EngineInner, record: &RunRecord<'e>) -> DriverEnv<'e> {
+    match *record {
+        RunRecord::Held(held) => {
+            let pins = held.pins();
+            DriverEnv::borrowed(
+                &held.program,
+                &pins.dialect,
+                &pins.layouts,
+                engine.fallback.as_ref(),
+                engine.key_bounds.as_ref(),
+                &engine.ledger,
+                &engine.spill,
+            )
+        }
+        RunRecord::Owned(ref owned) => {
+            let pins = owned.pins();
+            DriverEnv::owned(
+                Arc::clone(&owned.program),
+                Arc::clone(&pins.dialect),
+                Arc::clone(&pins.layouts),
+                engine.fallback.clone(),
+                engine.key_bounds.clone(),
+                Arc::clone(&engine.ledger),
+                Arc::clone(&engine.spill),
+            )
+        }
+    }
 }
 
 fn load_native_hooks(

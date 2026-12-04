@@ -336,3 +336,142 @@ fn a_settled_record_the_index_trimmed_is_queued_again_by_the_plan() {
     );
     assert!(Arc::ptr_eq(&again.record, &prep.record));
 }
+
+struct Rows(Vec<Vec<crate::ScalarValue>>);
+
+impl crate::ReferenceHost for Rows {
+    fn scan_collection(
+        &self,
+        _: CollectionId,
+        _: &[FieldId],
+        _: bool,
+        _: bool,
+    ) -> crate::Result<Vec<Vec<crate::ScalarValue>>> {
+        Ok(self.0.clone())
+    }
+    fn scan_index(
+        &self,
+        _: CollectionId,
+        _: crate::IndexId,
+        _: &[FieldId],
+        _: bool,
+        _: Option<(&crate::ScalarValue, &crate::ScalarValue)>,
+        _: bool,
+    ) -> crate::Result<Vec<Vec<crate::ScalarValue>>> {
+        Ok(Vec::new())
+    }
+    fn lookup_keys(
+        &self,
+        _: CollectionId,
+        _: &[crate::ScalarValue],
+        _: &[FieldId],
+    ) -> crate::Result<Vec<(crate::ScalarValue, Vec<crate::ScalarValue>)>> {
+        Ok(Vec::new())
+    }
+    fn host_source(&self, _: crate::SourceId) -> crate::Result<Vec<Vec<crate::ScalarValue>>> {
+        Ok(Vec::new())
+    }
+    fn host_step(
+        &self,
+        _: crate::HostStepId,
+        _: &[Vec<crate::ScalarValue>],
+    ) -> crate::Result<Vec<Vec<crate::ScalarValue>>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Start `prep` once, feed it `rows` as the whole input and return what it emits.
+fn run_rows(
+    prep: &crate::PreparedPlan<'_>,
+    ws: &mut Workspace,
+    rows: &[Vec<crate::ScalarValue>],
+) -> Vec<Vec<crate::ScalarValue>> {
+    let mut run = prep.start_in_workspace(ws, &[]).unwrap();
+    let mut sink = MemoryRowSink::default();
+    assert!(matches!(
+        run.resume(None, 64, &mut sink).unwrap(),
+        Step::NeedPage(_)
+    ));
+    let input = ResumeInput::DecodedRows {
+        rows: rows.to_vec(),
+        eof: true,
+    };
+    assert!(matches!(
+        run.resume(Some(input), 64, &mut sink).unwrap(),
+        Step::Done
+    ));
+    run.recycle_into(ws);
+    sink.rows
+}
+
+#[test]
+fn a_handle_whose_settled_record_was_trimmed_takes_the_shared_record_again() {
+    let probe = engine(1 << 20);
+    let mut pws = probe.workspace();
+    for f in 0..2 {
+        let bytes = plan(&mut pws, f);
+        let _ = probe.prepare(&mut pws, &bytes).unwrap();
+    }
+    let cap = probe.metrics().cache.memory_bytes + 8;
+
+    let engine = engine(cap);
+    let mut ws = engine.workspace();
+    let bytes = plan(&mut ws, 0);
+    let (prep, indexed) = plan_with_a_replaced_record(&engine, &mut ws, &bytes);
+    while engine.run_job() {}
+    prep.start_in_workspace(&mut ws, &[])
+        .unwrap()
+        .recycle_into(&mut ws);
+    for field in [1, 2] {
+        let other = plan(&mut ws, field);
+        let _ = engine.prepare(&mut ws, &other).unwrap();
+        while engine.run_job() {}
+        run_once(&engine, &mut ws, &other);
+    }
+    assert!(
+        !indexed.in_index.load(std::sync::atomic::Ordering::Acquire),
+        "memory trim removed the settled record"
+    );
+
+    // Another record of the same key is indexed before the handle starts again.
+    let shared = engine.prepare(&mut ws, &bytes).unwrap();
+    while engine.run_job() {}
+    assert!(
+        shared
+            .record
+            .in_index
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    assert!(!Arc::ptr_eq(&shared.record, &indexed));
+    assert!(!Arc::ptr_eq(&shared.record, &prep.record));
+
+    let uses = shared
+        .record
+        .use_count
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let rows: Vec<Vec<crate::ScalarValue>> =
+        (5..8).map(|v| vec![crate::ScalarValue::Int64(v)]).collect();
+    let got = run_rows(&prep, &mut ws, &rows);
+    let spec = crate::PlanSpec {
+        param_types: Vec::new(),
+        root: PlanNode::Scan {
+            collection: CollectionId(1),
+            projection: vec![FieldId(0)],
+            reverse: false,
+            include_meta: false,
+        },
+    };
+    let dialect = StandardDialect::new();
+    let want = crate::ReferenceEvaluator::new(&dialect, &Rows(rows))
+        .eval(&spec, &[], None)
+        .unwrap();
+    assert_eq!(got, want);
+    assert_eq!(
+        shared
+            .record
+            .use_count
+            .load(std::sync::atomic::Ordering::Relaxed),
+        uses + 1,
+        "the start ran the record another handle indexed"
+    );
+}

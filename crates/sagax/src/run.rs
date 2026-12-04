@@ -12,7 +12,7 @@ use sagax_vm::state::NativeHooks;
 use sagax_vm::{MemoryRowSink, PipelineDriver, ResumeInput, RowSink, SinkStatus, Step};
 
 use crate::dissemination::infer_engine_compile_spec;
-use crate::engine::{EngineInner, Workspace, hooks_for_kernel, run_env};
+use crate::engine::{EngineInner, Workspace, hooks_for_kernel, run_env_of};
 
 #[derive(Clone)]
 pub(crate) enum OwnedShadowInput {
@@ -57,16 +57,28 @@ fn input_ident(inp: &ResumeInput<'_>) -> Option<InputIdent> {
     }
 }
 
-/// An owned reference to a record a run borrows, for the queue pushes that need one (once per
-/// record, never per row).
-fn owned_record(record: &PlanRecord) -> Arc<PlanRecord> {
-    // SAFETY: every `PlanRecord` a run sees is reached through an `Arc<PlanRecord>` (the plan's
-    // own, or one the cache or the settled cell holds), so `record` points into an `Arc`
-    // allocation whose count is at least one for the borrow's life.
-    unsafe {
-        let p: *const PlanRecord = record;
-        Arc::increment_strong_count(p);
-        Arc::from_raw(p)
+/// The record a run reads: lent by the plan handle (nothing cloned or counted), or owned by the
+/// run for the one start that found the shared record while the handle held none it could lend.
+pub(crate) enum RunRecord<'p> {
+    Held(&'p Arc<PlanRecord>),
+    Owned(Arc<PlanRecord>),
+}
+
+impl RunRecord<'_> {
+    /// The record itself; resolved once per call that needs it, never per row.
+    #[inline]
+    pub(crate) fn get(&self) -> &PlanRecord {
+        match self {
+            Self::Held(r) => r,
+            Self::Owned(r) => r,
+        }
+    }
+
+    fn arc(&self) -> &Arc<PlanRecord> {
+        match self {
+            Self::Held(r) => r,
+            Self::Owned(r) => r,
+        }
     }
 }
 
@@ -93,10 +105,11 @@ impl RowSink for ShadowSinkProxy<'_> {
 /// Active query execution state machine driven by `resume`. It borrows the engine and the plan it
 /// runs, and `'p` also bounds the arguments, so starting a run clones no engine, program, dialect,
 /// layout, fallback or key-bound handle. A plan whose own record is not the indexed one stores the
-/// indexed record on the first start that finds it, and runs borrow that record from then on.
+/// indexed record on the first start that finds it, and runs borrow that record from then on; only
+/// a plan whose settled record was trimmed owns the record it runs, one reference per start.
 pub struct QueryRun<'p> {
     pub(crate) engine: &'p EngineInner,
-    pub(crate) record: &'p PlanRecord,
+    pub(crate) record: RunRecord<'p>,
     pub(crate) driver: PipelineDriver<'p>,
     pub(crate) _held_kernel: Option<LoadedKernel>,
     pub(crate) shadow: Option<ShadowRecorder>,
@@ -120,7 +133,7 @@ impl QueryRun<'_> {
         sink: &mut dyn RowSink,
     ) -> Result<Step> {
         // Bidirectional tier switch check at step boundary.
-        match self.record.native_slot.load() {
+        match self.record.get().native_slot.load() {
             Some(guard) => {
                 let entry_changed = self
                     ._held_kernel
@@ -130,7 +143,7 @@ impl QueryRun<'_> {
                     let kernel = (*guard).clone();
                     drop(guard);
                     if let Some(hooks) =
-                        hooks_for_kernel(self.engine, &self.record.program, &kernel)
+                        hooks_for_kernel(self.engine, &self.record.get().program, &kernel)
                     {
                         self.driver.set_native_hooks(hooks);
                         self._held_kernel = Some(kernel);
@@ -200,29 +213,24 @@ impl QueryRun<'_> {
             let rows = stats.total_rows_in.max(1);
             let est_ns = rows.saturating_mul(25).saturating_add(200);
             let tick = self.engine.cache.epoch();
-            self.record.record_run(rows, est_ns, tick);
+            let rec = self.record.get();
+            rec.record_run(rows, est_ns, tick);
 
-            let total_ns = self.record.interp_cost_ns.load(Ordering::Relaxed);
+            let total_ns = rec.interp_cost_ns.load(Ordering::Relaxed);
             if total_ns >= self.engine.compile_threshold_ns
-                && self.record.in_index.load(Ordering::Acquire)
-                && self.record.native_slot.load().is_none()
+                && rec.in_index.load(Ordering::Acquire)
+                && rec.native_slot.load().is_none()
             {
-                if self.record.disk_loc.load().is_some() {
-                    let _ = self
-                        .engine
-                        .cache
-                        .request_verify_disk(&owned_record(self.record));
+                if rec.disk_loc.load().is_some() {
+                    let _ = self.engine.cache.request_verify_disk(self.record.arc());
                 } else if self.engine.cache.load_mode() != LoadMode::InterpreterOnly
-                    && !self.record.compile_requested.load(Ordering::Acquire)
-                    && let Some(spec) = infer_engine_compile_spec(
-                        self.engine,
-                        &self.record.program,
-                        &self.record.pins().layouts,
-                    )
+                    && !rec.compile_requested.load(Ordering::Acquire)
+                    && let Some(spec) =
+                        infer_engine_compile_spec(self.engine, &rec.program, &rec.pins().layouts)
                 {
                     self.engine
                         .cache
-                        .request_compile(owned_record(self.record), spec);
+                        .request_compile(Arc::clone(self.record.arc()), spec);
                 }
             }
         }
@@ -235,7 +243,7 @@ impl QueryRun<'_> {
         };
         let borrowed: Vec<ParamValue<'_>> = rec.params.iter().map(scalar_to_param).collect();
         let Ok(mut shadow_drv) = PipelineDriver::with_env(
-            run_env(self.engine, self.record),
+            run_env_of(self.engine, &self.record),
             &borrowed,
             self.engine.simd,
             self.engine.knobs,
@@ -326,7 +334,7 @@ impl QueryRun<'_> {
 
     /// Report a shadow comparison mismatch detected by the host, disabling native code on this plan.
     pub fn report_shadow_mismatch(&self) {
-        self.record.native_slot.store_none();
+        self.record.get().native_slot.store_none();
         self.engine
             .shadow_mismatches
             .fetch_add(1, Ordering::Relaxed);

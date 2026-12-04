@@ -218,7 +218,7 @@ fn alternating_scan_and_single_doc_allocates_nothing_after_first_pair() {
         .collect();
 
     let mut ws = engine.workspace();
-    let mut prepared = engine.prepare(&mut ws, &bytes).unwrap();
+    let prepared = engine.prepare(&mut ws, &bytes).unwrap();
     let mut sink = ChunkSink {
         rows: Vec::with_capacity(entries.len()),
     };

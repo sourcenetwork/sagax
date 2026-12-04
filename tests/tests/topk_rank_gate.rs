@@ -326,7 +326,7 @@ fn run(
     let eng = engine(kind, nullable, dialect);
     let mut ws = eng.workspace();
     let bytes = common::encode_spec(spec);
-    let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
+    let prep = eng.prepare(&mut ws, &bytes).unwrap();
     let mut run = prep.start_in_workspace(&mut ws, params).unwrap();
     let mut sent = 0;
     let mut input = None;

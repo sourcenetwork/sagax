@@ -130,7 +130,7 @@ fn warm_1row_hot_hit_allocates_zero_heap_bytes() {
     for _ in 0..20 {
         let pb = ws.plan_builder(&[DataType::Int64]).unwrap();
         let _ = pb.finish_node(&plan_root).unwrap();
-        let mut prepared = engine.prepare_workspace(&mut ws).unwrap();
+        let prepared = engine.prepare_workspace(&mut ws).unwrap();
         let mut run = prepared.start_in_workspace(&mut ws, &params).unwrap();
         let mut inp = Some(ResumeInput::Batch(ColumnBatch {
             columns: &cols,
@@ -158,7 +158,7 @@ fn warm_1row_hot_hit_allocates_zero_heap_bytes() {
     for _ in 0..200 {
         let pb = ws.plan_builder(&[DataType::Int64]).unwrap();
         let _ = pb.finish_node(&plan_root).unwrap();
-        let mut prepared = engine.prepare_workspace(&mut ws).unwrap();
+        let prepared = engine.prepare_workspace(&mut ws).unwrap();
         let mut run = prepared.start_in_workspace(&mut ws, &params).unwrap();
         let mut inp = Some(ResumeInput::Batch(ColumnBatch {
             columns: &cols,

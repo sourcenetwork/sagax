@@ -38,7 +38,7 @@ fn drive_rows_map(
     left_rows: &[Vec<ScalarValue>],
     right_rows: &[Vec<ScalarValue>],
 ) -> u64 {
-    let mut prep = eng.prepare(ws, plan_bytes).expect("prepare");
+    let prep = eng.prepare(ws, plan_bytes).expect("prepare");
     let mut run = prep.start_in_workspace(ws, params).expect("start");
     let mut sink = CountingSink::default();
     let mut pending: Option<(usize, usize, bool)> = None;
@@ -312,7 +312,7 @@ fn main() {
     run_bench("e2e_warm_workspace_1row_hot_hit", 1, 200, 100, 200, || {
         let pb = ws.plan_builder(&[DataType::Int64]).expect("pb");
         let _ = pb.finish_node(&hot_root).expect("finish");
-        let mut prep = engine.prepare_workspace(&mut ws).expect("prep");
+        let prep = engine.prepare_workspace(&mut ws).expect("prep");
         let mut run = prep.start_in_workspace(&mut ws, &p_hot).expect("start");
         let mut inp = Some(ResumeInput::Batch(ColumnBatch {
             columns: &cols,

@@ -264,7 +264,7 @@ fn starting_and_running_with_borrowed_arguments_does_not_allocate_per_argument_s
         |params: &[ParamValue<'_>], count: bool, collect: bool| -> (u64, Vec<Vec<ScalarValue>>) {
             let pb = ws.plan_builder(&spec.param_types).unwrap();
             let _ = pb.finish_node(&spec.root).unwrap();
-            let mut prepared = engine.prepare_workspace(&mut ws).unwrap();
+            let prepared = engine.prepare_workspace(&mut ws).unwrap();
             let sink: &mut dyn RowSink = if collect {
                 &mut mem_sink
             } else {
@@ -408,7 +408,7 @@ fn dialect_paths_equal_the_reference_and_copy_an_argument_once_per_run() {
         |chunks: usize, rows: usize, params: &[ParamValue<'_>]| -> (Vec<Vec<ScalarValue>>, u64) {
             let pb = ws.plan_builder(&spec.param_types).unwrap();
             let _ = pb.finish_node(&spec.root).unwrap();
-            let mut prepared = engine.prepare_workspace(&mut ws).unwrap();
+            let prepared = engine.prepare_workspace(&mut ws).unwrap();
             let mut run = prepared.start_in_workspace(&mut ws, params).unwrap();
             let mut sink = MemoryRowSink::default();
             let mut fed = 0usize;
@@ -480,7 +480,7 @@ fn an_argument_only_comparison_matches_the_reference_and_copies_each_argument_on
     ] {
         let pb = ws.plan_builder(&spec.param_types).unwrap();
         let _ = pb.finish_node(&spec.root).unwrap();
-        let mut prepared = engine.prepare_workspace(&mut ws).unwrap();
+        let prepared = engine.prepare_workspace(&mut ws).unwrap();
         let mut run = prepared.start_in_workspace(&mut ws, &params).unwrap();
         let mut sink = MemoryRowSink::default();
         let mut fed = false;

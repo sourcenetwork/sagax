@@ -22,7 +22,7 @@ fn drive_engine_sample(
     host: &SampleHost,
 ) -> sagax::Result<Vec<Vec<ScalarValue>>> {
     let mut ws = eng.workspace();
-    let mut prep = eng.prepare(&mut ws, plan_bytes)?;
+    let prep = eng.prepare(&mut ws, plan_bytes)?;
     let mut run = prep.start_in_workspace(&mut ws, params)?;
     let mut sink = MemoryRowSink::new();
     let entries: Vec<RowEntry<'_>> = host

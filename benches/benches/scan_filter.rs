@@ -123,7 +123,7 @@ fn main() {
     let _ = engine.prepare(&mut ws, &doc_plan).expect("prepare doc");
     while engine.run_job() {}
     // Refresh after background add so `start` uses the shared cached record.
-    let mut prepared_doc = engine.prepare(&mut ws, &doc_plan).expect("re-prepare doc");
+    let prepared_doc = engine.prepare(&mut ws, &doc_plan).expect("re-prepare doc");
 
     // Mixed Int64 + Float64 + String selectivity sweeps over DFV rows vs lent ColumnBatch:
     // ~1% selectivity: age >= 90 AND score >= 500 AND country == "US"
@@ -175,7 +175,7 @@ fn main() {
         .build()
         .expect("interp engine");
     let mut iws = interp_engine.workspace();
-    let mut interp_prep = interp_engine.prepare(&mut iws, &i64_plan).expect("prep");
+    let interp_prep = interp_engine.prepare(&mut iws, &i64_plan).expect("prep");
     while interp_engine.run_job() {}
     let i64_params = [
         ParamValue::Int64(30),
@@ -229,7 +229,7 @@ fn main() {
     let full_plan = build_full_pass_plan();
     let _ = engine.prepare(&mut ws, &full_plan).expect("prepare full pass");
     while engine.run_job() {}
-    let mut full_prep = engine
+    let full_prep = engine
         .prepare(&mut ws, &full_plan)
         .expect("re-prepare full pass");
     let full_params = [ParamValue::Int64(18)];

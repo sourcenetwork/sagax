@@ -202,7 +202,7 @@ fn run_spec(
     keep: &mut Vec<PageRequest>,
 ) -> sagax::Result<(Vec<Vec<ScalarValue>>, u64)> {
     let bytes = common::encode_spec(spec);
-    let mut prepared = engine.prepare(ws, &bytes)?;
+    let prepared = engine.prepare(ws, &bytes)?;
     let mut run = prepared.start_in_workspace(ws, params)?;
     let mut sink = MemoryRowSink::default();
     let mut inp = None;
@@ -473,7 +473,7 @@ fn abandoned_run_does_not_leak_its_range() {
     let bytes = common::encode_spec(&plan());
     let first = [ParamValue::Bytes(b"aa"), ParamValue::Bytes(b"bb")];
     {
-        let mut prepared = engine.prepare(&mut ws, &bytes).unwrap();
+        let prepared = engine.prepare(&mut ws, &bytes).unwrap();
         let mut run = prepared.start_in_workspace(&mut ws, &first).unwrap();
         let mut sink = MemoryRowSink::default();
         match run.resume(None, 1 << 20, &mut sink).unwrap() {

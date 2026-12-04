@@ -113,11 +113,11 @@ fn plan_reuse_across_values_and_row_vs_column_parity() {
     let plan_bytes = ws.plan_bytes().to_vec();
 
     // First prepare misses and queues AddRecord; run_job inserts it.
-    let mut p1 = engine.prepare(&mut ws, &plan_bytes).unwrap();
+    let p1 = engine.prepare(&mut ws, &plan_bytes).unwrap();
     while engine.run_job() {}
 
     // Second prepare hits the exact same shared record!
-    let mut p2 = engine.prepare(&mut ws, &plan_bytes).unwrap();
+    let p2 = engine.prepare(&mut ws, &plan_bytes).unwrap();
     assert_eq!(ws.metrics().hits, 1);
 
     let mut r0 = Vec::new();
@@ -288,7 +288,7 @@ fn multi_worker_concurrent_prepare_and_job_execution() {
         workers.push(thread::spawn(move || {
             let mut w = eng.workspace();
             for _ in 0..50 {
-                let mut prep = eng.prepare(&mut w, &pb).unwrap();
+                let prep = eng.prepare(&mut w, &pb).unwrap();
                 let mut run = prep.start(&w, &[]).unwrap();
                 let mut sink = MemoryRowSink::new();
                 let _ = run.resume(None, 100, &mut sink).unwrap();

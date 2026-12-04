@@ -319,8 +319,8 @@ proptest! {
         sagax::encode_plan(&fallback_plan, &mut fb_bytes).unwrap();
 
         let mut ws = eng.workspace();
-        let mut prep_fast = eng.prepare(&mut ws, &fast_bytes).unwrap();
-        let mut prep_fb = eng.prepare(&mut ws, &fb_bytes).unwrap();
+        let prep_fast = eng.prepare(&mut ws, &fast_bytes).unwrap();
+        let prep_fb = eng.prepare(&mut ws, &fb_bytes).unwrap();
 
         for (i, (age, name)) in rows.into_iter().enumerate() {
             let mut raw = Vec::new();

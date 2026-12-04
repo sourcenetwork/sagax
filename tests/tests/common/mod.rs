@@ -550,7 +550,7 @@ pub fn drive_engine(
     fx: &TestFixture,
     page_size: usize,
 ) -> Vec<Vec<ScalarValue>> {
-    let mut prep = eng.prepare(ws, plan_bytes).unwrap();
+    let prep = eng.prepare(ws, plan_bytes).unwrap();
     let run = prep.start_in_workspace(ws, params).unwrap();
     drive_run(run, ws, fx, page_size)
 }
@@ -698,7 +698,7 @@ pub fn drive_col_batch_simple(
     params: &[ParamValue<'_>],
 ) -> Vec<Vec<ScalarValue>> {
     let bytes = encode_spec(spec);
-    let mut prep = eng.prepare(ws, &bytes).unwrap();
+    let prep = eng.prepare(ws, &bytes).unwrap();
     let mut run = prep.start_in_workspace(ws, params).unwrap();
     let mut sink = MemoryRowSink::default();
     let mut sent = false;

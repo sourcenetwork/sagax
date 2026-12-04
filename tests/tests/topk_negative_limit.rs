@@ -110,7 +110,7 @@ fn run_spec(eng: &Engine, sp: &PlanSpec, rows: &Rows, params: &[ParamValue<'_>])
     let mut yields = 0;
     let mut ws = eng.workspace();
     let bytes = common::encode_spec(sp);
-    let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
+    let prep = eng.prepare(&mut ws, &bytes).unwrap();
     let mut run = prep.start_in_workspace(&mut ws, params).unwrap();
     let mut sink = MemoryRowSink::default();
     let mut input = None;

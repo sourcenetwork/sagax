@@ -121,7 +121,7 @@ fn main() {
         }
         // Populate native kernels and persist `.sgax` segments once.
         for p in &plans {
-            let mut prep = eng.prepare(&mut ws, p).expect("prep run");
+            let prep = eng.prepare(&mut ws, p).expect("prep run");
             let mut run = prep
                 .start(
                     &ws,

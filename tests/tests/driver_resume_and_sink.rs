@@ -112,7 +112,7 @@ fn run_batch(spec: &PlanSpec, params: &[ParamValue<'_>], budget: usize, sink: &m
     let eng = engine();
     let mut ws = eng.workspace();
     let bytes = common::encode_spec(spec);
-    let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
+    let prep = eng.prepare(&mut ws, &bytes).unwrap();
     let mut run = prep.start_in_workspace(&mut ws, params).unwrap();
     let mut sent = false;
     // The batch stays with the host and is passed on every call until the next request.

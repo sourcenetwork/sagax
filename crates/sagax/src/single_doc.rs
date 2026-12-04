@@ -7,17 +7,17 @@ use sagax_core::{ParamValue, Result, ScalarValue};
 use sagax_data::{DataChunk, FallbackDecoder, RowEntry, RowPage};
 use sagax_vm::{ResumeInput, RowSink, SinkStatus, Step, eval_single_row_filter};
 
-use crate::engine::{EngineInner, Workspace, settle_record, start_run};
+use crate::engine::{EngineInner, Workspace, begin_run, run_record};
 
 /// The body of `eval_single_doc` for the plan's engine and record.
 pub(crate) fn eval_single_doc<'a>(
     engine: &'a EngineInner,
-    record: &'a mut Arc<PlanRecord>,
+    record: &'a Arc<PlanRecord>,
     workspace: &mut Workspace,
     params: &'a [ParamValue<'a>],
     entry: &RowEntry<'_>,
 ) -> Result<bool> {
-    settle_record(engine, record);
+    let record = run_record(engine, record);
 
     let fast_res = {
         let scratch = workspace.scratch.get_or_insert_with(Box::default);
@@ -59,7 +59,7 @@ pub(crate) fn eval_single_doc<'a>(
 
     let mut sink = AnyMatchSink { matched: false };
     let scratch = workspace.scratch.take().unwrap_or_default();
-    let mut run = start_run(engine, record, params, scratch)?;
+    let mut run = begin_run(engine, record, params, scratch, &workspace.shadow_seq)?;
     let mut pages = 0u64;
     let exec_res = (|| -> Result<()> {
         // The page stays with the host until the next request, and is passed on every call.

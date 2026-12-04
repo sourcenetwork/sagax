@@ -191,7 +191,7 @@ fn run_batch_cols(
     let eng = engine();
     let mut ws = eng.workspace();
     let bytes = common::encode_spec(spec);
-    let mut prep = eng.prepare(&mut ws, &bytes)?;
+    let prep = eng.prepare(&mut ws, &bytes)?;
     let mut run = prep.start_in_workspace(&mut ws, params)?;
     let mut sink = MemoryRowSink::default();
     let mut sent = false;
@@ -233,7 +233,7 @@ fn run_rows_with(
     let eng = engine();
     let mut ws = eng.workspace();
     let bytes = common::encode_spec(spec);
-    let mut prep = eng.prepare(&mut ws, &bytes)?;
+    let prep = eng.prepare(&mut ws, &bytes)?;
     let mut run = prep.start_in_workspace(&mut ws, params)?;
     let mut sink = MemoryRowSink::default();
     let mut input = None;

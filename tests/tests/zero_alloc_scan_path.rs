@@ -449,7 +449,7 @@ fn run_pages(
 ) -> u64 {
     let pb = ws.plan_builder(&[DataType::Int64]).unwrap();
     let _ = pb.finish_node(plan_root).unwrap();
-    let mut prepared = engine.prepare_workspace(ws).unwrap();
+    let prepared = engine.prepare_workspace(ws).unwrap();
     let mut run = prepared.start_in_workspace(ws, params).unwrap();
     let mut fed = 0usize;
     let mut batch: Option<ColumnBatch<'_>> = None;

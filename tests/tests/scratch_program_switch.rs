@@ -53,7 +53,7 @@ fn plan(exprs: Vec<Expr>) -> PlanNode {
 fn run(engine: &Engine, ws: &mut Workspace, root: &PlanNode) -> Vec<Vec<ScalarValue>> {
     let pb = ws.plan_builder(&[]).unwrap();
     let _ = pb.finish_node(root).unwrap();
-    let mut prepared = engine.prepare_workspace(ws).unwrap();
+    let prepared = engine.prepare_workspace(ws).unwrap();
     let mut run = prepared.start_in_workspace(ws, &[]).unwrap();
     let rows = vec![
         vec![ScalarValue::Int64(1), ScalarValue::String("a".to_owned())],

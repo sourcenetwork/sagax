@@ -272,7 +272,7 @@ fn warm_filter_and_computed_project_allocation_count_does_not_grow_with_pages() 
         |pages: usize, count: bool, lent: bool, collect: bool| -> (u64, Vec<Vec<ScalarValue>>) {
             let pb = ws.plan_builder(&param_types()).unwrap();
             let _ = pb.finish_node(&plan_root).unwrap();
-            let mut prepared = engine.prepare_workspace(&mut ws).unwrap();
+            let prepared = engine.prepare_workspace(&mut ws).unwrap();
             let mut run = prepared.start_in_workspace(&mut ws, &params).unwrap();
             let sink: &mut dyn RowSink = if collect {
                 &mut mem_sink
@@ -453,7 +453,7 @@ fn warm_in_and_like_allocation_count_does_not_grow_with_pages() {
         |pages: usize, count: bool, collect: bool| -> (u64, u64, Vec<Vec<ScalarValue>>) {
             let pb = ws.plan_builder(&types).unwrap();
             let _ = pb.finish_node(&plan_root).unwrap();
-            let mut prepared = engine.prepare_workspace(&mut ws).unwrap();
+            let prepared = engine.prepare_workspace(&mut ws).unwrap();
             let mut run = prepared.start_in_workspace(&mut ws, &params).unwrap();
             let sink: &mut dyn RowSink = if collect {
                 &mut mem_sink
@@ -760,7 +760,7 @@ fn check_nested(plan_root: PlanNode, types: Vec<DataType>, params: &[ParamValue<
         |pages: usize, count: bool, lent: bool, collect: bool| -> (u64, Vec<Vec<ScalarValue>>) {
             let pb = ws.plan_builder(&types).unwrap();
             let _ = pb.finish_node(&plan_root).unwrap();
-            let mut prepared = engine.prepare_workspace(&mut ws).unwrap();
+            let prepared = engine.prepare_workspace(&mut ws).unwrap();
             let mut run = prepared.start_in_workspace(&mut ws, params).unwrap();
             let sink: &mut dyn RowSink = if collect {
                 &mut mem_sink

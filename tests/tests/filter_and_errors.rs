@@ -94,7 +94,7 @@ fn engine_run(spec: &PlanSpec) -> sagax::Result<Vec<Vec<ScalarValue>>> {
         .compile_threshold_ns(u64::MAX)
         .build()?;
     let mut ws = eng.workspace();
-    let mut prep = eng.prepare(&mut ws, &common::encode_spec(spec))?;
+    let prep = eng.prepare(&mut ws, &common::encode_spec(spec))?;
     let mut run = prep.start_in_workspace(&mut ws, &[ParamValue::Int64(0)])?;
     let mut sink = MemoryRowSink::default();
     let mut sent = false;

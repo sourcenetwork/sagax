@@ -77,12 +77,30 @@ impl RowSink for ShadowSinkProxy<'_> {
     }
 }
 
+/// The record a run reads: the plan's own, borrowed, or the indexed one that replaced it when the
+/// plan was prepared before its record entered the index.
+pub(crate) enum RunRecord<'p> {
+    Held(&'p Arc<PlanRecord>),
+    Settled(Arc<PlanRecord>),
+}
+
+impl core::ops::Deref for RunRecord<'_> {
+    type Target = Arc<PlanRecord>;
+
+    fn deref(&self) -> &Arc<PlanRecord> {
+        match self {
+            Self::Held(record) => record,
+            Self::Settled(record) => record,
+        }
+    }
+}
+
 /// Active query execution state machine driven by `resume`. It borrows the engine and the plan it
 /// runs, and `'p` also bounds the arguments, so starting a run clones no engine, program, dialect,
 /// layout, fallback or key-bound handle.
 pub struct QueryRun<'p> {
     pub(crate) engine: &'p EngineInner,
-    pub(crate) record: &'p Arc<PlanRecord>,
+    pub(crate) record: RunRecord<'p>,
     pub(crate) driver: PipelineDriver<'p>,
     pub(crate) _held_kernel: Option<LoadedKernel>,
     pub(crate) shadow: Option<ShadowRecorder>,
@@ -191,7 +209,7 @@ impl QueryRun<'_> {
                 && self.record.native_slot.load().is_none()
             {
                 if self.record.disk_loc.load().is_some() {
-                    let _ = self.engine.cache.request_verify_disk(self.record);
+                    let _ = self.engine.cache.request_verify_disk(&self.record);
                 } else if self.engine.cache.load_mode() != LoadMode::InterpreterOnly
                     && !self.record.compile_requested.load(Ordering::Acquire)
                     && let Some(spec) = infer_engine_compile_spec(
@@ -202,7 +220,7 @@ impl QueryRun<'_> {
                 {
                     self.engine
                         .cache
-                        .request_compile(Arc::clone(self.record), spec);
+                        .request_compile(Arc::clone(&self.record), spec);
                 }
             }
         }
@@ -215,7 +233,7 @@ impl QueryRun<'_> {
         };
         let borrowed: Vec<ParamValue<'_>> = rec.params.iter().map(scalar_to_param).collect();
         let Ok(mut shadow_drv) = PipelineDriver::with_env(
-            run_env(self.engine, self.record),
+            run_env(self.engine, &self.record),
             &borrowed,
             self.engine.simd,
             self.engine.knobs,

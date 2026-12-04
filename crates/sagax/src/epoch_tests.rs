@@ -52,7 +52,7 @@ fn plan(ws: &mut Workspace, field: u32) -> Vec<u8> {
 
 /// Prepare `bytes` and run it over an empty input to its end.
 fn run_once(engine: &Engine, ws: &mut Workspace, bytes: &[u8]) {
-    let mut prep = engine.prepare(ws, bytes).unwrap();
+    let prep = engine.prepare(ws, bytes).unwrap();
     let mut run = prep.start_in_workspace(ws, &[]).unwrap();
     let mut sink = MemoryRowSink::default();
     assert!(matches!(
@@ -154,7 +154,7 @@ fn a_miss_that_coalesces_onto_a_recovered_record_runs_on_it() {
     let recovered = engine.inner.cache.register_or_get(recovered);
 
     let cat = engine.inner.catalog.load();
-    let mut prep = engine
+    let prep = engine
         .prepare_miss(
             &bytes,
             made.record.key.as_bytes(),
@@ -214,4 +214,17 @@ fn a_plan_a_handle_holds_stays_when_the_dialect_changes() {
     while engine.run_job() {}
     assert_eq!(engine.metrics().cache.index_len, 1, "a held plan is kept");
     drop(held);
+}
+
+#[test]
+fn one_plan_handle_starts_two_runs_at_once() {
+    let engine = engine(1 << 20);
+    let mut ws = engine.workspace();
+    let mut other = engine.workspace();
+    let bytes = plan(&mut ws, 0);
+    let prep = engine.prepare(&mut ws, &bytes).unwrap();
+    let first = prep.start_in_workspace(&mut ws, &[]).unwrap();
+    let second = prep.start_in_workspace(&mut other, &[]).unwrap();
+    first.recycle_into(&mut ws);
+    second.recycle_into(&mut other);
 }

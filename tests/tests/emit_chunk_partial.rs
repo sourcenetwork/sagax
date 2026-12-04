@@ -79,7 +79,7 @@ fn run(take: usize) -> Vec<Vec<ScalarValue>> {
     };
     let mut ws = eng.workspace();
     let bytes = common::encode_spec(&spec);
-    let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
+    let prep = eng.prepare(&mut ws, &bytes).unwrap();
     let mut run = prep.start_in_workspace(&mut ws, &[]).unwrap();
     let mut sink = PartialChunkSink {
         take,

@@ -53,7 +53,7 @@ fn kept_plan_runs_after_its_borrow_ended_and_from_another_thread() {
     drop(engine);
 
     let rows = std::thread::spawn(move || {
-        let mut kept = kept;
+        let kept = kept;
         let mut ws = Workspace::new();
         let params = [ParamValue::Int64(5)];
         let first = {

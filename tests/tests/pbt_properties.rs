@@ -406,7 +406,7 @@ proptest! {
 
         let mut pb = Vec::new();
         sagax::encode_plan(&grouped_plan, &mut pb).unwrap();
-        let mut prep = engine.prepare(&mut ws, &pb).unwrap();
+        let prep = engine.prepare(&mut ws, &pb).unwrap();
         let mut run = prep.start_in_workspace(&mut ws, &params).unwrap();
         let mut sink = ChunkCollector { rows: Vec::new() };
         let mut current: Option<RowPage<'_>> = None;

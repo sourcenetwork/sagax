@@ -173,7 +173,7 @@ fn run(spec: &PlanSpec, params: &[ParamValue<'_>], feeds: &[(CollectionId, Feed<
     let eng = engine();
     let mut ws = eng.workspace();
     let bytes = common::encode_spec(spec);
-    let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
+    let prep = eng.prepare(&mut ws, &bytes).unwrap();
     let mut run = prep.start_in_workspace(&mut ws, params).unwrap();
     let mut sink = MemoryRowSink::default();
     let mut step = run.resume(None, 256, &mut sink).unwrap();

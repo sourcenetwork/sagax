@@ -634,7 +634,7 @@ fn prop_single_row_filter_follows_changing_arguments() {
             .build()
             .map_err(|e| e.to_string())?;
         let mut ws = engine.workspace();
-        let mut prep = engine.prepare(&mut ws, &bytes).map_err(|e| e.to_string())?;
+        let prep = engine.prepare(&mut ws, &bytes).map_err(|e| e.to_string())?;
 
         // Arguments unchanged over the sequence, then rewritten in place, twice.
         for phase in 0..3 {
@@ -719,8 +719,8 @@ fn single_doc_switching_programs_uses_each_programs_list() {
     let (mut bytes_a, mut bytes_b) = (Vec::new(), Vec::new());
     sagax::encode_plan(&spec(false), &mut bytes_a).unwrap();
     sagax::encode_plan(&spec(true), &mut bytes_b).unwrap();
-    let mut prep_a = engine.prepare(&mut ws, &bytes_a).unwrap();
-    let mut prep_b = engine.prepare(&mut ws, &bytes_b).unwrap();
+    let prep_a = engine.prepare(&mut ws, &bytes_a).unwrap();
+    let prep_b = engine.prepare(&mut ws, &bytes_b).unwrap();
     let list_a = vec![ScalarValue::List(vec![ScalarValue::String(
         "d1".to_owned(),
     )])];

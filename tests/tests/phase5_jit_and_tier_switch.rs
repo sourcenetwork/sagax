@@ -94,7 +94,7 @@ fn mid_query_bidirectional_tier_switch_and_shadow_mismatch_disable() {
     while eng.run_job() {}
 
     // First run warms interpreter stats and schedules compile.
-    let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
+    let prep = eng.prepare(&mut ws, &bytes).unwrap();
     let mut run1 = prep.start_in_workspace(&mut ws, &params).unwrap();
     let mut sink1 = MemoryRowSink::default();
 
@@ -163,7 +163,7 @@ fn mid_query_bidirectional_tier_switch_and_shadow_mismatch_disable() {
 
     // Start a run with native active -> check ShadowConfig runs without mismatch -> then trigger
     // mid-query downgrade cleanly via `report_shadow_mismatch` on second page.
-    let mut prep2 = eng.prepare(&mut ws, &bytes).unwrap();
+    let prep2 = eng.prepare(&mut ws, &bytes).unwrap();
     let mut run2 = prep2.start_in_workspace(&mut ws, &params).unwrap();
     let mut sink2 = MemoryRowSink::default();
     assert!(matches!(
@@ -262,7 +262,7 @@ fn tier_switch_between_calls_with_a_chunk_held() {
         })
         .collect();
     // A first run warms the interpreter stats so the native tier compiles in the background.
-    let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
+    let prep = eng.prepare(&mut ws, &bytes).unwrap();
     let mut warm = prep.start_in_workspace(&mut ws, &params).unwrap();
     let mut warm_sink = MemoryRowSink::default();
     assert!(matches!(
@@ -370,7 +370,7 @@ fn host_protocol_error_is_not_a_shadow_mismatch() {
             version: 1,
         })
         .collect();
-    let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
+    let prep = eng.prepare(&mut ws, &bytes).unwrap();
     let mut warm = prep.start_in_workspace(&mut ws, &params).unwrap();
     let mut warm_sink = MemoryRowSink::default();
     assert!(matches!(
@@ -484,7 +484,7 @@ fn native_layout_decode_fallback_increments_fallback_decodes() {
     let _ = common::drive_engine(&eng, &mut ws, &bytes, &[], &fx, 10);
     while eng.run_job() {}
 
-    let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
+    let prep = eng.prepare(&mut ws, &bytes).unwrap();
     let mut run = prep.start_in_workspace(&mut ws, &[]).unwrap();
     let mut sink = MemoryRowSink::default();
     // Feed one valid row + one truncated row (triggers guard code 1 -> FallbackDecoder fallback).

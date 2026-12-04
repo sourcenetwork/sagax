@@ -224,7 +224,7 @@ impl<'a> SagaxSide<'a> {
         feed: &[(CollectionId, &[PageView<'_>])],
         sink: &mut dyn RowSink,
     ) -> Result<(), Error> {
-        let mut plan = plan.clone();
+        let plan = plan.clone();
         let mut run = plan.start_in_workspace(ws, params)?;
         drive(&mut run, feed, sink)?;
         run.recycle_into(ws);

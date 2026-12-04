@@ -116,7 +116,7 @@ fn main() {
     for _ in 0..20 {
         let pb = ws.plan_builder(&[DataType::Int64]).expect("pb");
         let _ = pb.finish_node(&plan_root).expect("finish");
-        let mut prepared = engine.prepare_workspace(&mut ws).expect("prep");
+        let prepared = engine.prepare_workspace(&mut ws).expect("prep");
         let mut run = prepared.start_in_workspace(&mut ws, &p_refs).expect("start");
         let mut inp = Some(ResumeInput::Batch(sagax::ColumnBatch {
             columns: &cols,
@@ -149,7 +149,7 @@ fn main() {
     COUNTING.store(true, Ordering::SeqCst);
     let t_legacy = Instant::now();
     for _ in 0..iters {
-        let mut prepared = engine.prepare(&mut ws, &plan_bytes_copy).expect("prep");
+        let prepared = engine.prepare(&mut ws, &plan_bytes_copy).expect("prep");
         let mut run = prepared.start(&ws, &p_refs).expect("start");
         let mut inp = Some(ResumeInput::Batch(sagax::ColumnBatch {
             columns: &cols,
@@ -198,7 +198,7 @@ fn main() {
     for _ in 0..iters {
         let pb = ws.plan_builder(&[DataType::Int64]).expect("pb");
         let _ = pb.finish_node(&plan_root).expect("finish");
-        let mut prepared = engine.prepare_workspace(&mut ws).expect("prep_ws");
+        let prepared = engine.prepare_workspace(&mut ws).expect("prep_ws");
         let mut run = prepared
             .start_in_workspace(&mut ws, &p_refs)
             .expect("start_ws");
@@ -313,7 +313,7 @@ fn dfv_row_page_shape(n: usize, legacy: bool) {
     let mut run_once = || {
         let pb = ws.plan_builder(&[DataType::Int64]).expect("pb");
         let _ = pb.finish_node(&plan_root).expect("finish");
-        let mut prepared = engine.prepare_workspace(&mut ws).expect("prep");
+        let prepared = engine.prepare_workspace(&mut ws).expect("prep");
         let mut run = prepared.start_in_workspace(&mut ws, &params).expect("start");
         let counts = black_box(drive_dfv_pages(&mut run, &entries, PAGE));
         run.recycle_into(&mut ws);

@@ -94,7 +94,7 @@ fn prop_cache_crash_never_loads_corrupt_record() {
                 .finish_node(&node)
                 .map_err(|e| e.to_string())?;
             let pb = ws.plan_bytes().to_vec();
-            let mut prep = engine.prepare(&mut ws, &pb).map_err(|e| e.to_string())?;
+            let prep = engine.prepare(&mut ws, &pb).map_err(|e| e.to_string())?;
             while engine.run_job() {}
             let mut run = prep.start(&ws, &[]).map_err(|e| e.to_string())?;
             let mut sink = sagax::MemoryRowSink::new();

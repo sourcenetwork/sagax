@@ -81,7 +81,7 @@ fn run(
     // The first execution feeds the compile heuristic; the second one runs the native kernel.
     let mut rows = Vec::new();
     for _ in 0..2 {
-        let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
+        let prep = eng.prepare(&mut ws, &bytes).unwrap();
         let mut run = prep.start_in_workspace(&mut ws, &[]).unwrap();
         let mut sink = MemoryRowSink::default();
         // The page stays with the host and is passed on every call until the next request.

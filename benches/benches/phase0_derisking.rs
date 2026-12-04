@@ -362,7 +362,7 @@ fn run_e3() {
         let p = build_user_filter_plan(0, 1, 2);
         let _ = eng.prepare(&mut ws, &p).expect("prep");
         while eng.run_job() {}
-        let mut prepared = eng.prepare(&mut ws, &p).expect("prep2");
+        let prepared = eng.prepare(&mut ws, &p).expect("prep2");
         let mut run = prepared.start(&ws, &[ParamValue::Int64(10), ParamValue::Float64(1.0), ParamValue::String("US")]).expect("start");
         let mut sink = CountingSink::default();
         let _ = run.resume(Some(ResumeInput::DecodedRows { rows: Vec::new(), eof: true }), 100, &mut sink);
@@ -899,7 +899,7 @@ fn run_e5_and_e0_proxy() {
     let mut ws = engine.workspace();
     let _ = engine.prepare(&mut ws, &e2e_plan).expect("p");
     while engine.run_job() {}
-    let mut prepared = engine.prepare(&mut ws, &e2e_plan).expect("p2");
+    let prepared = engine.prepare(&mut ws, &e2e_plan).expect("p2");
     let e2e_params = [ParamValue::Int64(50), ParamValue::Float64(500.0), ParamValue::String("US")];
 
     run_bench("e0_proxy_dfv_row_pages_100k_10pct", n as u64, 1, 8, 1, || {

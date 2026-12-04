@@ -118,7 +118,7 @@ fn run_once(
         .collect();
     let pb = ws.plan_builder(&spec.param_types).unwrap();
     let _ = pb.finish_node(&spec.root).unwrap();
-    let mut prepared = engine.prepare_workspace(ws).unwrap();
+    let prepared = engine.prepare_workspace(ws).unwrap();
     let mut run = prepared.start_in_workspace(ws, params).unwrap();
     let mut fed = 0usize;
     let mut inp = None;

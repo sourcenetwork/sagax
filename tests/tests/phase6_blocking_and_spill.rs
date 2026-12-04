@@ -126,7 +126,7 @@ fn external_sort_and_aggregate_spill_under_tight_ledger() {
     assert_eq!(got_agg, expected_agg);
 
     // Budget-yielding incremental finalize test.
-    let mut prep = eng.prepare(&mut ws, &sort_bytes).unwrap();
+    let prep = eng.prepare(&mut ws, &sort_bytes).unwrap();
     let mut run = prep.start_in_workspace(&mut ws, &[]).unwrap();
     let mut sink = MemoryRowSink::default();
     let mut inp = None;
@@ -451,7 +451,7 @@ fn prefixed_sort_preserves_order_past_24b_shared_prefix_and_boundary() {
             .unwrap();
         let bytes = common::encode_spec(&spec);
         let mut ws = eng.workspace();
-        let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
+        let prep = eng.prepare(&mut ws, &bytes).unwrap();
         let mut run = prep.start_in_workspace(&mut ws, &[]).unwrap();
         let mut sink = MemoryRowSink::default();
         let mut sent = false;

@@ -103,7 +103,7 @@ fn single_doc_after_a_run_reads_the_new_heap_argument() {
         .collect();
 
     let mut ws = engine.workspace();
-    let mut prepared = engine.prepare(&mut ws, &bytes).unwrap();
+    let prepared = engine.prepare(&mut ws, &bytes).unwrap();
     let run_args = [ParamValue::String("doc-"), ParamValue::String("7")];
     let mut sink = CountSink::default();
     let mut run = prepared.start_in_workspace(&mut ws, &run_args).unwrap();

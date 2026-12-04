@@ -392,7 +392,7 @@ fn main() {
         .prepare(&mut ws, &plan_bytes)
         .expect("prepare lent topk");
     while engine.run_job() {}
-    let mut prepared = engine
+    let prepared = engine
         .prepare(&mut ws, &plan_bytes)
         .expect("re-prepare lent topk");
     let lent_params = [ParamValue::Int64(50), ParamValue::Int64(0)];

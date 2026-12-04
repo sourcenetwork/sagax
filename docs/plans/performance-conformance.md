@@ -294,6 +294,16 @@ Treated as specified, so in scope: a division and remainder primitive (2.12 "ari
 string and IN primitives (2.12 "one primitive per part"), a kernel gate per input form (Phase 5
 gate), ledger grants in blocks (2.9).
 
+Open after the independent review of the specs for phases 4, 6 and 8 (2026-12-04): 31 questions,
+each with its options, the nearest plan text and the steps it blocks, in the section "Open
+questions for the operator" of the spec.
+
+| Spec | Questions | Steps that wait for no answer |
+|---|---:|---|
+| `perf/4-join-and-group.md` | 11 | 1 to 10 (bench lines, Sum, the scalar and SIMD hash, key column hashing, aggregate primitives, the non-copying pack, the join table); 11 to 21 wait |
+| `perf/6-primitives.md` | 10 | 1 and 5a on today's tree; 24 more follow earlier steps of phases 1, 2 and 7, with AVX-512 and NEON bodies built but off |
+| `perf/8-native-tier.md` | 10 | 3 and 4 on today's tree; 1, 2 and 5 to 9 follow steps of phases 1, 4, 6 and 7 |
+
 ## Deferred, named by the master plan
 
 Prefetch probing, racing primitive versions against a timer, execution on dictionary or

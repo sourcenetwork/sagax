@@ -13,7 +13,7 @@ use super::prims::PrimBufs;
 use sagax_data::vector::ColumnData;
 use sagax_data::{ColumnVector, DataChunk, SelectionVector, ValidityBitmap};
 
-use crate::bytecode::{BytecodeProgram, ExprCode, RegId, RegInst, StageOp};
+use crate::bytecode::{BytecodeProgram, ExprCode, PipelineSink, RegId, RegInst, StageOp};
 
 /// Where a register's value lives during one evaluation.
 #[derive(Clone, Copy, Debug)]
@@ -91,8 +91,8 @@ impl<'a> RegFile<'a> {
     }
 }
 
-/// An empty column that owns no storage, left in a pool slot while its register is written.
-pub(super) fn placeholder() -> ColumnVector {
+/// An empty column that owns no storage, left in a pool slot (or a chunk) while its register is written.
+pub fn placeholder() -> ColumnVector {
     ColumnVector {
         data_type: DataType::Null,
         data: ColumnData::Null,
@@ -154,7 +154,8 @@ pub struct ExprScratch {
     pub(super) kinds: Vec<RegKind>,
     pub(super) active: Vec<u64>,
     pub(super) prim: PrimBufs,
-    pub(super) result: ColumnVector,
+    /// The pooled result column; a driver may lend it as an evaluation output and take it back.
+    pub result: ColumnVector,
     pub(super) children: Vec<ExprScratch>,
     /// The items of one list value as a one-column chunk, when this scratch serves a list
     /// predicate's item expression (it keeps that predicate's element type).
@@ -216,6 +217,9 @@ impl ExprScratch {
 #[derive(Debug, Default)]
 pub struct ExprPool {
     ops: Vec<Vec<ExprScratch>>,
+    /// Per pipeline, the scratch of an aggregate sink's expressions: the group keys, then each
+    /// aggregate's input and filter (two slots per aggregate).
+    sinks: Vec<Vec<ExprScratch>>,
 }
 
 impl ExprPool {
@@ -232,8 +236,37 @@ impl ExprPool {
         slots
     }
 
-    /// Size the storage of every Filter and Project expression of `program` once.
+    /// Storage for the `n` expressions of the aggregate sink of pipeline `pipe`, grown on first use.
+    pub fn sink_exprs(&mut self, pipe: usize, n: usize) -> &mut [ExprScratch] {
+        if self.sinks.len() <= pipe {
+            self.sinks.resize_with(pipe + 1, Vec::new);
+        }
+        let slots = &mut self.sinks[pipe];
+        if slots.len() != n {
+            slots.resize_with(n, ExprScratch::default);
+        }
+        slots
+    }
+
+    /// Size the storage of every Filter, Project and aggregate sink expression of `program` once.
     pub fn size_for(&mut self, program: &BytecodeProgram) {
+        for (pipe, p) in program.pipelines.iter().enumerate() {
+            let PipelineSink::Aggregate { group_by, aggs, .. } = &p.sink else {
+                continue;
+            };
+            let g = group_by.len();
+            let slots = self.sink_exprs(pipe, g + 2 * aggs.len());
+            let agg_exprs = aggs
+                .iter()
+                .enumerate()
+                .flat_map(|(j, a)| [(g + 2 * j, &a.expr), (g + 2 * j + 1, &a.filter)]);
+            let keys = group_by.iter().enumerate().map(|(i, e)| (i, Some(e)));
+            for (i, e) in keys.chain(agg_exprs.map(|(i, e)| (i, e.as_ref()))) {
+                if let (Some(slot), Some(e)) = (slots.get_mut(i), e) {
+                    slot.fit_tree(e);
+                }
+            }
+        }
         for stage in program.pipelines.iter().flat_map(|p| &p.stages) {
             let (op_index, exprs) = match stage {
                 StageOp::Filter {

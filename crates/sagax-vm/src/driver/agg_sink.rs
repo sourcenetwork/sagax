@@ -29,7 +29,9 @@ use super::sinks::{chunk_to_rows, plain_column};
 use super::{BlockingSinkState, DriverCore};
 use crate::bytecode::{BytecodeAgg, ExprCode, PipelineSink};
 use crate::group_table::{AggOp, AggSpec, Finalize, GroupCx, SpillTable, SumInput};
-use crate::interpreter::{ParamCache, PreparedParamTables, eval_expr_chunk_with_tables};
+use crate::interpreter::{
+    ExprScratch, ParamCache, PreparedParamTables, eval_expr_into, placeholder,
+};
 
 /// Aggregates one step takes: a spilled row keeps one filter bit per aggregate in a word.
 const MAX_AGGS: usize = 63;
@@ -61,6 +63,8 @@ struct ColSrc {
     col: usize,
     /// Whether the expression is evaluated and appended (else the column is the chunk's own).
     eval: bool,
+    /// The expression's scratch in the run's pool of this sink.
+    slot: usize,
 }
 
 /// The input and the filter of one aggregate.
@@ -134,14 +138,19 @@ fn agg_op(kind: AggregateKind, ty: &DataType) -> AggOp {
 
 /// Place `expr`: its own column when it is a plain column read, else a column appended after the
 /// chunk's own (its type is added to `types`).
-fn place(expr: &ExprCode, types: &mut Vec<DataType>) -> ColSrc {
+fn place(expr: &ExprCode, types: &mut Vec<DataType>, slot: usize) -> ColSrc {
     match plain_column(expr) {
-        Some(col) => ColSrc { col, eval: false },
+        Some(col) => ColSrc {
+            col,
+            eval: false,
+            slot,
+        },
         None => {
             types.push(expr.result_type.clone());
             ColSrc {
                 col: types.len() - 1,
                 eval: true,
+                slot,
             }
         }
     }
@@ -165,13 +174,21 @@ impl GroupSink {
             ));
         }
         let mut types = input.to_vec();
-        let key_srcs: Vec<ColSrc> = group_by.iter().map(|e| place(e, &mut types)).collect();
+        let key_srcs: Vec<ColSrc> = group_by
+            .iter()
+            .enumerate()
+            .map(|(i, e)| place(e, &mut types, i))
+            .collect();
         let mut agg_srcs = Vec::with_capacity(aggs.len());
         let mut specs = Vec::with_capacity(aggs.len());
-        for a in aggs {
+        let g = group_by.len();
+        for (j, a) in aggs.iter().enumerate() {
             let src = AggSrc {
-                input: a.expr.as_ref().map(|e| place(e, &mut types)),
-                filter: a.filter.as_ref().map(|e| place(e, &mut types)),
+                input: a.expr.as_ref().map(|e| place(e, &mut types, g + 2 * j)),
+                filter: a
+                    .filter
+                    .as_ref()
+                    .map(|e| place(e, &mut types, g + 2 * j + 1)),
             };
             let ty = a
                 .expr
@@ -225,6 +242,8 @@ struct Feed<'a> {
     arena: &'a mut ChunkArena,
     mem: &'a mut RunMemory,
     spill: &'a dyn SpillStore,
+    /// The pooled scratch of the sink's expressions, indexed by [`ColSrc::slot`].
+    slots: &'a mut [ExprScratch],
 }
 
 /// Evaluate `expr` into the chunk's next column when `src` says it is not a plain column.
@@ -240,17 +259,31 @@ fn materialize(
     if chunk.columns.len() != src.col {
         return Err(bad("a chunk of another width than its plan"));
     }
-    let col = eval_expr_chunk_with_tables(
+    let slot = env
+        .slots
+        .get_mut(src.slot)
+        .ok_or_else(|| bad("an expression the sink has no scratch for"))?;
+    // The pooled result column is the output, so a warm chunk builds no column.
+    let mut col = core::mem::replace(&mut slot.result, placeholder());
+    let res = eval_expr_into(
         expr,
         chunk,
         env.cache.args(env.params),
         env.dialect,
         env.simd,
+        slot,
+        env.tables,
         env.arena,
         false,
-        env.tables,
-    )?;
-    chunk.columns.push(col);
+        &mut col,
+    );
+    match res {
+        Ok(()) => chunk.columns.push(col),
+        Err(e) => {
+            slot.result = col;
+            return Err(e);
+        }
+    }
     Ok(())
 }
 
@@ -282,6 +315,19 @@ impl GroupSink {
             return Err(bad("a chunk of another width than its plan"));
         }
         let res = self.feed_in(chunk, group_by, aggs, env);
+        // Hand each evaluated column back to its pooled scratch, then drop the placeholders.
+        let srcs = self.key_srcs.iter().copied().chain(
+            self.agg_srcs
+                .iter()
+                .flat_map(|a| a.input.into_iter().chain(a.filter)),
+        );
+        for src in srcs.filter(|s| s.eval) {
+            if let (Some(col), Some(slot)) =
+                (chunk.columns.get_mut(src.col), env.slots.get_mut(src.slot))
+            {
+                core::mem::swap(col, &mut slot.result);
+            }
+        }
         chunk.columns.truncate(self.n_in);
         res
     }
@@ -360,6 +406,9 @@ impl DriverCore<'_> {
         let spill: &dyn SpillStore = &*self.spill;
         let params = self.params;
         let scratch = &mut *self.scratch;
+        let pipe_idx = scratch.state.pipeline_idx;
+        // The table reads rows by position: it sees indices, never bits.
+        chunk.selection.ensure_indices();
         let Some(BlockingSinkState::Group(mut sink)) = scratch.active_sink.take() else {
             return Err(SagaxError::Execution("missing Aggregate state".to_owned()));
         };
@@ -377,6 +426,10 @@ impl DriverCore<'_> {
                 arena: &mut arena,
                 mem: &mut scratch.group_mem,
                 spill,
+                slots: scratch
+                    .filter_scratch
+                    .pool
+                    .sink_exprs(pipe_idx, group_by.len() + 2 * aggs.len()),
             },
         );
         let back = scratch.mem.reclaim_arena(arena);

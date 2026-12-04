@@ -264,7 +264,7 @@ Pack ==
     /\ Live /\ inCall /\ stage = "Run"
     /\ held # <<>> /\ ~full /\ held[3] = held[1]
     /\ lent = 0 \/ kind = "Page" \/ bound \/ Bug = "NoRebind"
-    /\ (packed = <<>> \/ packed[2] = held[1])
+    /\ (packed = <<>> \/ (packed # <<>> /\ packed[2] = held[1]))
     /\ \E long \in BOOLEAN :
          /\ packPage' = IF long THEN page ELSE packPage
          /\ (~long \/ packPage = 0 \/ packPage = page)

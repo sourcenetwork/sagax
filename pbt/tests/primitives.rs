@@ -157,6 +157,32 @@ fn prop_filter_kernels_equal_reference_loops() {
                 }
             })
             .collect();
+        let bi: Vec<i64> = (0..len)
+            .map(|i| {
+                if g.int(0u8..=2) == 0 {
+                    ai[i]
+                } else {
+                    g.int(-4i64..=4)
+                }
+            })
+            .collect();
+        let bf: Vec<f64> = (0..len)
+            .map(|i| {
+                if g.int(0u8..=2) == 0 {
+                    af[i]
+                } else {
+                    *g.pick(&specials)
+                }
+            })
+            .collect();
+        let want_ci: Vec<u16> = (0..len)
+            .filter(|&i| cmp_i64_op(ai[i], bi[i], op))
+            .map(|i| i as u16)
+            .collect();
+        let want_cf: Vec<u16> = (0..len)
+            .filter(|&i| cmp_f64_op(af[i], bf[i], op))
+            .map(|i| i as u16)
+            .collect();
         let pi = g.int(-4i64..=4);
         let pf = *g.pick(&specials);
         let sel: Vec<u16> = (0..g.int(0usize..=40))
@@ -195,6 +221,14 @@ fn prop_filter_kernels_equal_reference_loops() {
 
         for t in &tables {
             let mut out = vec![9u16; 3];
+            (t.filter_i64_col)(&ai, op, &bi, &mut out);
+            if out != want_ci {
+                return Err(format!("filter_i64_col on {:?}", t.tier));
+            }
+            (t.filter_f64_col)(&af, op, &bf, &mut out);
+            if out != want_cf {
+                return Err(format!("filter_f64_col on {:?}", t.tier));
+            }
             (t.filter_i64_param)(&ai, op, pi, &mut out);
             if out != want_i {
                 return Err(format!("filter_i64_param on {:?}", t.tier));

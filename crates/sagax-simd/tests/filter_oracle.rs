@@ -275,3 +275,40 @@ fn all_match_and_none_match_runs() {
         }
     }
 }
+
+#[test]
+fn col_kernels_with_equal_edge_values_on_both_sides() {
+    const F: [f64; 7] = [f64::NAN, -0.0, 0.0, f64::INFINITY, f64::MIN, f64::MAX, 1.5];
+    const I: [i64; 4] = [i64::MIN, i64::MAX, 0, -1];
+    for t in tables() {
+        for len in [1usize, 7, 8, 9, 19, 64, 70] {
+            for op in OPS {
+                for (e, &fv) in F.iter().enumerate() {
+                    // Same edge on both sides everywhere, except one lane that differs.
+                    let a = vec![fv; len];
+                    for odd in [0, len / 2, len - 1] {
+                        let mut b = a.clone();
+                        b[odd] = 1.0;
+                        let want = ref_idx(&a, &b, op, cmp_f64_op);
+                        let mut out = vec![7u16; 2];
+                        (t.filter_f64_col)(&a, op, &b, &mut out);
+                        assert_eq!(
+                            out, want,
+                            "f64 col {:?} {op:?} len {len} e {e} odd {odd}",
+                            t.tier
+                        );
+                    }
+                }
+                for (e, &iv) in I.iter().enumerate() {
+                    let a = vec![iv; len];
+                    let mut b = a.clone();
+                    b[len / 2] = 1;
+                    let want = ref_idx(&a, &b, op, cmp_i64_op);
+                    let mut out = vec![7u16; 2];
+                    (t.filter_i64_col)(&a, op, &b, &mut out);
+                    assert_eq!(out, want, "i64 col {:?} {op:?} len {len} e {e}", t.tier);
+                }
+            }
+        }
+    }
+}

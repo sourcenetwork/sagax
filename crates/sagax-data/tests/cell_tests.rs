@@ -1,26 +1,22 @@
 //! Borrowed cell and row access: values, selections, backing memory and allocation.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sagax_core::{DataType, JsonValue, ScalarValue};
 use sagax_data::{CellRef, ChunkArena, ColumnData, DataChunk, StringView};
 
 struct Counting;
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-// Set only around the measured loop; every test holds SERIAL so no other thread allocates then.
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
-}
+// Per thread, set only around the measured loop, so another thread's allocations are never counted.
+// A const-initialised Cell needs no allocation and has no destructor, so reading it here is safe.
+thread_local! { static COUNTING: Cell<bool> = const { Cell::new(false) }; }
 
 // SAFETY: forwards every call to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::SeqCst) {
+        if COUNTING.with(Cell::get) {
             ALLOCS.fetch_add(1, Ordering::SeqCst);
         }
         unsafe { System.alloc(l) }
@@ -29,7 +25,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        if COUNTING.load(Ordering::SeqCst) {
+        if COUNTING.with(Cell::get) {
             ALLOCS.fetch_add(1, Ordering::SeqCst);
         }
         unsafe { System.realloc(p, l, n) }
@@ -134,7 +130,6 @@ fn borrowed_rows(c: &DataChunk) -> Vec<Vec<ScalarValue>> {
 
 #[test]
 fn every_type_and_null_match_owned_rows() {
-    let _serial = serial();
     let mut c = chunk(6);
     for col in c.columns.iter_mut().skip(1) {
         col.validity.set(3, false);
@@ -150,7 +145,6 @@ fn every_type_and_null_match_owned_rows() {
 
 #[test]
 fn selection_flat_indexed_and_empty() {
-    let _serial = serial();
     let mut c = chunk(8);
     assert_eq!(unsafe { c.rows() }.len(), 8);
     let mut it = unsafe { c.rows() };
@@ -175,7 +169,6 @@ fn selection_flat_indexed_and_empty() {
 
 #[test]
 fn inline_long_page_and_arena_strings() {
-    let _serial = serial();
     let page = format!("{LONG}-in-a-page").into_bytes();
     let mut c = DataChunk::with_schema(&[DataType::String, DataType::Bytes], 4);
     let mut arena = ChunkArena::default();
@@ -204,7 +197,6 @@ fn inline_long_page_and_arena_strings() {
 
 #[test]
 fn bad_input_is_an_error() {
-    let _serial = serial();
     let mut c = chunk(2);
     let r = unsafe { c.rows() }.next().unwrap();
     assert!(r.cell(99).is_err());
@@ -220,10 +212,9 @@ fn bad_input_is_an_error() {
 
 #[test]
 fn iterating_rows_and_reading_cells_allocates_nothing() {
-    let _serial = serial();
     let c = chunk(32);
     let before = ALLOCS.load(Ordering::SeqCst);
-    COUNTING.store(true, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(true));
     let mut sum = 0i64;
     for r in unsafe { c.rows() } {
         for i in 0..r.width() {
@@ -242,7 +233,7 @@ fn iterating_rows_and_reading_cells_allocates_nothing() {
             }
         }
     }
-    COUNTING.store(false, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(false));
     let after = ALLOCS.load(Ordering::SeqCst);
     assert!(sum > 0);
     assert_eq!(after, before);

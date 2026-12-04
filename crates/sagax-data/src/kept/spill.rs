@@ -66,7 +66,8 @@ impl KeptStore {
 
     /// Write page `page` to the spill store and free its memory. Large values of the page that
     /// are in memory are written once (to the store's large value slot) and freed too; one that
-    /// was read back keeps its earlier copy and writes nothing. The page keeps its number.
+    /// was read back keeps its earlier copy and writes nothing. The page keeps its number. The
+    /// memory is freed at once: the caller holds no chunk gathered from this page.
     pub fn spill_page(
         &mut self,
         page: usize,

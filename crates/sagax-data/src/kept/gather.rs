@@ -2,8 +2,9 @@
 //!
 //! Fixed values are copied; a string longer than 12 bytes becomes a [`StringView`] over the page
 //! heap or the large value, so no value byte is copied. The views are valid while the page and
-//! large value stay in memory, which the store's fence guarantees for a held chunk. The column
-//! type is matched once per column; each address is resolved to its page once per column.
+//! large value stay in memory: a released page stays until the store's fence, but a page that is
+//! spilled frees its memory at once, so the caller must not hold a chunk gathered from a page
+//! when it spills that page. The column type is matched once per column.
 
 use sagax_core::{Result, SagaxError, ScalarValue};
 

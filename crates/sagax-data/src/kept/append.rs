@@ -140,7 +140,8 @@ impl KeptStore {
     ///
     /// # Safety
     /// Every non-inline string or bytes view in the chunk's kept and key columns must still have
-    /// live backing memory.
+    /// live backing memory, and every valid value of a `String` column must be UTF-8:
+    /// [`KeptStore::cell`] hands the stored bytes out as `&str` without a second check.
     pub unsafe fn append_selected(
         &mut self,
         src: &AppendSrc<'_>,

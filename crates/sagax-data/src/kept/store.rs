@@ -357,8 +357,9 @@ impl KeptStore {
             }
             Kind::Str => {
                 let b = self.slot_bytes(p, kc, slot)?;
-                // SAFETY: page strings come from input checked as UTF-8 and are never written
-                // again, or were checked when the page was read back.
+                // SAFETY: `append_selected` requires every valid String value to be UTF-8, the
+                // page is never written again, and a page or large value read back from spill is
+                // checked before it is used.
                 CellRef::Str(unsafe { core::str::from_utf8_unchecked(b) })
             }
             Kind::Bytes => CellRef::Bytes(self.slot_bytes(p, kc, slot)?),

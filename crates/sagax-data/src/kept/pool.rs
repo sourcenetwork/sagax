@@ -19,11 +19,16 @@ pub const PAGE_MIN: usize = 4 * 1024;
 pub const PAGE_MAX: usize = 1024 * 1024;
 
 /// An 8-byte aligned buffer that never moves or reallocates once created. Its bytes start
-/// uninitialized and are only ever exposed through [`PageBuf::write_at`], by raw pointer, so a
-/// view of an earlier write is never invalidated by a later one.
+/// uninitialized. [`PageBuf::write_at`] and [`PageBuf::fill_exact`] write by raw pointer;
+/// [`PageBuf::region`] and [`PageBuf::region_mut`] hand out slices only after the whole buffer is
+/// initialized ([`PageBuf::zero`] or [`PageBuf::fill_exact`]), each covering one checked range. A
+/// slice stays valid while no `region_mut` or write overlaps its range, which `&mut self` enforces
+/// for a live shared borrow and the caller for a view kept past the borrow (a string view over
+/// the heap is only ever over bytes that are never written again).
 #[derive(Debug)]
 pub struct PageBuf {
-    /// Holds the allocation only; its length stays 0 so no `&mut` over the page is ever formed.
+    /// Holds the allocation only; its length stays 0, so a slice over the page is only ever one of
+    /// the checked ranges above.
     words: Vec<u64>,
     bytes: usize,
     pooled: bool,

@@ -7,18 +7,18 @@ use std::sync::Arc;
 
 use kovan::Atom;
 use sagax_cache::{
-    CacheConfig, CacheMetrics, EntryRef, JobStatus, FileOps, FnPlanCallback, LoadedKernel, PlanDisseminationCallback,
-    PlanEvent, PlanRecord, QueryCache, RecordPins, measured_entries,
+    CacheConfig, CacheMetrics, EntryRef, FileOps, FnPlanCallback, JobStatus, LoadedKernel,
+    PlanDisseminationCallback, PlanEvent, PlanRecord, QueryCache, RecordPins, measured_entries,
 };
 use sagax_core::{
     Catalog, DataType, Dialect, JobNotifier, KeyBounds, Ledger, MemorySpillStore, NoopNotifier,
     ParamValue, Result, SagaxError, ScalarValue, SimdTier, SpillStore, UnlimitedLedger,
 };
+use sagax_data::native::{NativePlan, NativeStageFn};
 use sagax_data::{FallbackDecoder, LayoutRegistry};
 use sagax_jit::{HelperTable, JitCompiler, KernelClass, LoadMode};
 use sagax_plan::{PlanBuilder, PlanKey, PlanSpec, TypeChecker, decode_plan};
 use sagax_simd::SimdTable;
-use sagax_data::native::{NativePlan, NativeStageFn};
 use sagax_vm::state::{
     ExecutionKnobs, MultiFilterFn, NativeHooks, StageEntry, StageFn, StageTable, TaggedDecodeFn,
 };
@@ -881,7 +881,11 @@ pub(crate) fn load_kernel(
     driver: &mut PipelineDriver<'_>,
     kernel: &LoadedKernel,
 ) -> Result<()> {
-    driver.load_native(&engine.ledger, engine.helpers.native_ctx(), stage_entries(kernel))
+    driver.load_native(
+        &engine.ledger,
+        engine.helpers.native_ctx(),
+        stage_entries(kernel),
+    )
 }
 
 /// Fill `table` for one single-document call: the rows of the record's plan, and the entries of
@@ -894,7 +898,11 @@ pub(crate) fn fill_single_stages(
 ) -> Result<()> {
     table.set_plan(&engine.ledger, plan.map_or(&[], |p| &p.entries))?;
     match kernel {
-        Some(k) => table.load(&engine.ledger, engine.helpers.native_ctx(), stage_entries(k)),
+        Some(k) => table.load(
+            &engine.ledger,
+            engine.helpers.native_ctx(),
+            stage_entries(k),
+        ),
         None => {
             table.unload();
             Ok(())

@@ -17,9 +17,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use sagax_core::{
-    Digest32, Result, SGAX_FORMAT_VERSION, SGAX_OLDEST_FORMAT_VERSION, SagaxError,
-};
+use sagax_core::{Digest32, Result, SGAX_FORMAT_VERSION, SGAX_OLDEST_FORMAT_VERSION, SagaxError};
 use sagax_data::native::{FramingKind, InputForm};
 use sagax_jit::{CodeTag, KernelClass};
 use sagax_plan::PlanKey;

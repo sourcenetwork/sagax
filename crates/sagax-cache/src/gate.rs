@@ -385,7 +385,12 @@ pub fn select_native(
             && pipe_walk_shape(pipe, layouts).is_some()
             && let Some(e) = gate.entry(KernelClass::LayoutWalk, form)
         {
-            stages.push(native_stage(decode_op(pipe), KernelClass::LayoutWalk, form, e.min_rows));
+            stages.push(native_stage(
+                decode_op(pipe),
+                KernelClass::LayoutWalk,
+                form,
+                e.min_rows,
+            ));
         }
         if let Some(e) = gate.entry(KernelClass::FilterLoop, form) {
             let schema = pipe.source.schema();
@@ -410,7 +415,12 @@ pub fn select_native(
                     && keys_eligible(left_keys)
                     && build_keys_eligible(program, *table_id)
                 {
-                    stages.push(native_stage(*op_index, KernelClass::KeyLoop, form, e.min_rows));
+                    stages.push(native_stage(
+                        *op_index,
+                        KernelClass::KeyLoop,
+                        form,
+                        e.min_rows,
+                    ));
                 }
             }
         }
@@ -584,22 +594,22 @@ pub fn stage_inputs(
         .iter()
         .map(|stage| {
             let input = match stage.class {
-            KernelClass::MultiFilter => infer_multi_filter_terms(program)
-                .filter(|(op, _)| *op == stage.op_index)
-                .map(|(_, terms)| StageInput::MultiFilter(terms)),
-            KernelClass::LayoutDecode => {
-                infer_tagged_decode(program, layouts).map(StageInput::LayoutDecode)
-            }
-            KernelClass::FilterLoop => {
-                filter_shape(program, stage.op_index).map(StageInput::FilterLoop)
-            }
-            KernelClass::KeyLoop => key_shape(program, stage.op_index).map(StageInput::KeyLoop),
-            KernelClass::LayoutWalk => program
-                .pipelines
-                .iter()
-                .find(|p| decode_op(p) == stage.op_index && !p.stages.is_empty())
-                .and_then(|p| pipe_walk_shape(p, layouts))
-                .map(StageInput::LayoutWalk),
+                KernelClass::MultiFilter => infer_multi_filter_terms(program)
+                    .filter(|(op, _)| *op == stage.op_index)
+                    .map(|(_, terms)| StageInput::MultiFilter(terms)),
+                KernelClass::LayoutDecode => {
+                    infer_tagged_decode(program, layouts).map(StageInput::LayoutDecode)
+                }
+                KernelClass::FilterLoop => {
+                    filter_shape(program, stage.op_index).map(StageInput::FilterLoop)
+                }
+                KernelClass::KeyLoop => key_shape(program, stage.op_index).map(StageInput::KeyLoop),
+                KernelClass::LayoutWalk => program
+                    .pipelines
+                    .iter()
+                    .find(|p| decode_op(p) == stage.op_index && !p.stages.is_empty())
+                    .and_then(|p| pipe_walk_shape(p, layouts))
+                    .map(StageInput::LayoutWalk),
             };
             input.ok_or_else(|| missing(stage.class))
         })

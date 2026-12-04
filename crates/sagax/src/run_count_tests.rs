@@ -175,7 +175,10 @@ fn a_single_document_request_adds_one_kernel_call() {
         let sampled = counts.sampled_calls.load(Ordering::Relaxed);
         assert!(sampled <= n);
         if !sagax_vm::gate::SAMPLING {
-            assert_eq!(sampled, 0, "a target without a native tier counts no sample");
+            assert_eq!(
+                sampled, 0,
+                "a target without a native tier counts no sample"
+            );
         }
     }
     if sagax_vm::gate::SAMPLING {
@@ -236,25 +239,42 @@ fn a_chunk_of_one_row_is_wide_only_for_a_plan_with_an_entry_that_needs_no_more()
     assert!(!crate::run::one_row_is_wide(None), "no plan selected");
     assert!(!crate::run::one_row_is_wide(Some(&NativePlan::default())));
     assert!(crate::run::one_row_is_wide(Some(&plan(1))));
-    assert!(!crate::run::one_row_is_wide(Some(&plan(256))), "a floor above one row");
+    assert!(
+        !crate::run::one_row_is_wide(Some(&plan(256))),
+        "a floor above one row"
+    );
 }
 
 #[test]
 fn measure_native_selects_a_walk_stage_with_the_gate_empty() {
-    let (engine, bytes, _) = setup_with(false, crate::CompilePolicy::Averages, &[crate::KernelClass::LayoutWalk]);
+    let (engine, bytes, _) = setup_with(
+        false,
+        crate::CompilePolicy::Averages,
+        &[crate::KernelClass::LayoutWalk],
+    );
     let mut ws = engine.workspace();
     let prep = indexed(&engine, &mut ws, &bytes);
-    let plan = prep.record.native_plan().expect("the add job selected a plan");
+    let plan = prep
+        .record
+        .native_plan()
+        .expect("the add job selected a plan");
     assert!(
-        plan.entries.iter().any(|s| s.class == crate::KernelClass::LayoutWalk),
+        plan.entries
+            .iter()
+            .any(|s| s.class == crate::KernelClass::LayoutWalk),
         "{plan:?}"
     );
     let (plain, bytes, _) = setup(false);
     let mut ws = plain.workspace();
     let prep = indexed(&plain, &mut ws, &bytes);
-    let plan = prep.record.native_plan().expect("the add job selected a plan");
+    let plan = prep
+        .record
+        .native_plan()
+        .expect("the add job selected a plan");
     assert!(
-        plan.entries.iter().all(|s| s.class != crate::KernelClass::LayoutWalk),
+        plan.entries
+            .iter()
+            .all(|s| s.class != crate::KernelClass::LayoutWalk),
         "the tables are empty, so no walk stage without measure_native: {plan:?}"
     );
 }
@@ -303,12 +323,22 @@ fn a_single_document_request_of_a_plan_with_code_makes_native_calls() {
     let mut ws = engine.workspace();
     let prep = indexed(&engine, &mut ws, &bytes);
     let params = [ParamValue::Int64(2)];
-    let interpreted = prep.eval_single_doc(&mut ws, &params, &entry(&raw)).unwrap();
+    let interpreted = prep
+        .eval_single_doc(&mut ws, &params, &entry(&raw))
+        .unwrap();
     assert_eq!(ws.scratch.as_ref().map(|s| s.native_calls()), Some(0));
     while engine.run_job() {}
-    assert!(prep.has_native_code(), "the first run asked and the job compiled the walk");
-    let native = prep.eval_single_doc(&mut ws, &params, &entry(&raw)).unwrap();
-    assert_eq!(native, interpreted, "the generated walk answers as the interpreter does");
+    assert!(
+        prep.has_native_code(),
+        "the first run asked and the job compiled the walk"
+    );
+    let native = prep
+        .eval_single_doc(&mut ws, &params, &entry(&raw))
+        .unwrap();
+    assert_eq!(
+        native, interpreted,
+        "the generated walk answers as the interpreter does"
+    );
     let calls = ws.scratch.as_ref().map(|s| s.native_calls());
     assert!(calls.is_some_and(|c| c >= 1), "native calls: {calls:?}");
     // A row the predicate rejects is rejected the same way through the walk.

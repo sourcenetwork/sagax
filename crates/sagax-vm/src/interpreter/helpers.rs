@@ -148,7 +148,8 @@ pub(super) fn try_eval_native_multi_filter(
     native: &StageTable,
     scratch: &mut FilterScratch,
 ) -> bool {
-    let Some(StageFn::MultiFilter(f)) = native.callable(op_index, KernelClass::MultiFilter, chunk.row_count)
+    let Some(StageFn::MultiFilter(f)) =
+        native.callable(op_index, KernelClass::MultiFilter, chunk.row_count)
     else {
         return false;
     };

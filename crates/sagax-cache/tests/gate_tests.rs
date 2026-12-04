@@ -73,7 +73,12 @@ fn lowered(types: &[DataType], op: BinaryOp, terms: usize) -> (PlanSpec, Arc<Byt
     (plan, Arc::new(prog))
 }
 
-fn classes(program: &BytecodeProgram, layouts: &LayoutRegistry, tier: SimdTier, force: bool) -> Vec<KernelClass> {
+fn classes(
+    program: &BytecodeProgram,
+    layouts: &LayoutRegistry,
+    tier: SimdTier,
+    force: bool,
+) -> Vec<KernelClass> {
     let gate = Gate::for_tier(tier, force);
     select_native(program, layouts, tier, &gate)
         .entries
@@ -107,7 +112,11 @@ fn the_old_ship_rule_selects_the_class_that_is_compiled_today() {
     );
     // A part over any other column type ships on AVX-512.
     for ty in [DataType::Float64, DataType::Bool, DataType::String] {
-        let op = if ty == DataType::Bool { BinaryOp::Eq } else { BinaryOp::Gt };
+        let op = if ty == DataType::Bool {
+            BinaryOp::Eq
+        } else {
+            BinaryOp::Gt
+        };
         let (_, prog) = lowered(&[ty.clone(), DataType::Int64], op, 1);
         assert_eq!(
             classes(&prog, &layouts, SimdTier::Avx512, false),
@@ -213,11 +222,24 @@ fn measure_native_selects_a_walk_stage_with_the_gate_empty() {
         },
     };
     let program = PlanLowerer::lower(&plan, &cat, &*dialect()).unwrap();
-    let empty = select_native(&program, &layouts, SimdTier::Avx2, &Gate::for_tier(SimdTier::Avx2, false));
-    assert!(empty.entries.iter().all(|s| s.class != KernelClass::LayoutWalk));
+    let empty = select_native(
+        &program,
+        &layouts,
+        SimdTier::Avx2,
+        &Gate::for_tier(SimdTier::Avx2, false),
+    );
+    assert!(
+        empty
+            .entries
+            .iter()
+            .all(|s| s.class != KernelClass::LayoutWalk)
+    );
 
     let table = measured_entries(&[KernelClass::LayoutWalk]);
-    let gate = Gate { entries: table, force_multi_filter: false };
+    let gate = Gate {
+        entries: table,
+        force_multi_filter: false,
+    };
     let plan = select_native(&program, &layouts, SimdTier::Avx2, &gate);
     let walk: Vec<_> = plan
         .entries
@@ -282,7 +304,11 @@ fn no_table_turns_a_generated_class_on_and_a_test_gate_turns_exactly_its_entries
         force_multi_filter: false,
     };
     let plan = select_native(&strings, &layouts, SimdTier::Avx512, &gate);
-    assert!(plan.entries.iter().all(|s| s.class != KernelClass::FilterLoop));
+    assert!(
+        plan.entries
+            .iter()
+            .all(|s| s.class != KernelClass::FilterLoop)
+    );
 
     // A fixed-width plan has no variable-length part for the filter loop.
     let (_, ints) = lowered(&[DataType::Int64, DataType::Int64], BinaryOp::Gt, 2);
@@ -345,12 +371,18 @@ fn a_plan_with_an_empty_native_plan_never_pushes_a_request() {
     let (plan, program) = lowered(&[DataType::Int64, DataType::Int64], BinaryOp::Gt, 1);
     let cache = cache(SimdTier::Avx512);
     let rec = record(&plan, &program);
-    assert!(rec.native_plan().is_none(), "not selected before the cache has seen it");
+    assert!(
+        rec.native_plan().is_none(),
+        "not selected before the cache has seen it"
+    );
     assert!(cache.submit_add(Arc::clone(&rec)));
     drain(&cache);
     assert!(rec.native_plan().is_some_and(|p| p.entries.is_empty()));
     assert!(!cache.request_compile(Arc::clone(&rec)));
-    assert!(!rec.compile_requested.load(std::sync::atomic::Ordering::Acquire));
+    assert!(
+        !rec.compile_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
     assert!(
         !cache.run_job(None, 1, &dialect(), &Arc::new(LayoutRegistry::new())),
         "no request was queued"

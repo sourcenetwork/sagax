@@ -797,7 +797,12 @@ fn warm_scan_with_the_layout_walk_loaded_allocates_nothing_per_page() {
         .catalog(Arc::new(catalog))
         .dialect(Arc::new(StandardDialect::new()))
         .layouts(Arc::new(layouts))
-        .cache(CacheConfig::memory().max_memory(4 * 1024 * 1024).build().unwrap())
+        .cache(
+            CacheConfig::memory()
+                .max_memory(4 * 1024 * 1024)
+                .build()
+                .unwrap(),
+        )
         .compile_policy(sagax::CompilePolicy::FirstRun)
         .measure_native(&[sagax::KernelClass::LayoutWalk])
         .build()
@@ -843,7 +848,16 @@ fn warm_scan_with_the_layout_walk_loaded_allocates_nothing_per_page() {
     let run = |ws: &mut Workspace, pages, count| {
         let mut sink = ChunkSink::default();
         let allocs = run_pages(
-            &engine, ws, &plan_root, &params, &entries, pages, None, &mut sink, count, 1 << 20,
+            &engine,
+            ws,
+            &plan_root,
+            &params,
+            &entries,
+            pages,
+            None,
+            &mut sink,
+            count,
+            1 << 20,
         );
         (allocs, sink.rows)
     };
@@ -853,6 +867,10 @@ fn warm_scan_with_the_layout_walk_loaded_allocates_nothing_per_page() {
     let _ = run(&mut ws, 4, false);
     let (few, few_rows) = run(&mut ws, 4, true);
     let (many, many_rows) = run(&mut ws, 32, true);
-    assert_eq!(few_rows * 8, many_rows, "the walk keeps the rows the filter keeps");
+    assert_eq!(
+        few_rows * 8,
+        many_rows,
+        "the walk keeps the rows the filter keeps"
+    );
     assert_eq!(few, many, "allocations per run must not grow with pages");
 }

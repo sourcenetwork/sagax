@@ -5,9 +5,7 @@ use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use sagax_cache::PlanRecord;
-use sagax_core::{
-    DataType, ParamValue, Result, RunStats, SagaxError, SampleCounts, ScalarValue,
-};
+use sagax_core::{DataType, ParamValue, Result, RunStats, SagaxError, SampleCounts, ScalarValue};
 use sagax_data::native::NativePlan;
 use sagax_data::{RowEntry, RowPage};
 use sagax_jit::LoadMode;

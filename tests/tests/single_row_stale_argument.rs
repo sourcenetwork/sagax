@@ -55,7 +55,13 @@ fn single_doc_after_a_run_reads_the_new_heap_argument() {
         .catalog(Arc::new(catalog))
         .dialect(Arc::new(StandardDialect::new()))
         .layouts(Arc::new(layouts))
-        .cache(CacheConfig::memory().max_memory(4 << 20).load_mode(sagax::LoadMode::InterpreterOnly).build().unwrap())
+        .cache(
+            CacheConfig::memory()
+                .max_memory(4 << 20)
+                .load_mode(sagax::LoadMode::InterpreterOnly)
+                .build()
+                .unwrap(),
+        )
         .build()
         .unwrap();
     let spec = PlanSpec {

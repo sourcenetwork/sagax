@@ -81,7 +81,9 @@ impl HelperTable {
 
 /// Stable digest identifying [`HelperTable`]'s layout and helper contract.
 pub fn helper_table_digest() -> Digest32 {
-    Digest32::of(b"sagax-helper-table-v5:div:rem:sveq:svcmp:cmpf64:hashview:uvarint:uvarintex:utf8:byteseq")
+    Digest32::of(
+        b"sagax-helper-table-v5:div:rem:sveq:svcmp:cmpf64:hashview:uvarint:uvarintex:utf8:byteseq",
+    )
 }
 
 extern "C" fn helper_checked_div_i64(a: i64, b: i64, out: *mut i64) -> i32 {

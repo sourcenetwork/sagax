@@ -68,7 +68,10 @@ impl DriverCore<'_> {
                     // speed up: the run may ask for one (a compare per stage call).
                     let wide = chunk.row_count;
                     for class in [KernelClass::FilterLoop, KernelClass::MultiFilter] {
-                        self.scratch.state.native.note_interpreted(*op_index, class, wide);
+                        self.scratch
+                            .state
+                            .native
+                            .note_interpreted(*op_index, class, wide);
                     }
                     eval_filter_stage_with_scratch(
                         *op_index,

@@ -111,9 +111,15 @@ mod tests {
         let timed = (0..n).filter(|_| s.due()).count() as u32;
         if SAMPLING {
             let expect = n / SAMPLE_PERIOD;
-            assert!(timed > expect * 9 / 10 && timed < expect * 11 / 10, "{timed}");
+            assert!(
+                timed > expect * 9 / 10 && timed < expect * 11 / 10,
+                "{timed}"
+            );
         } else {
-            assert_eq!(timed, 0, "a target without a native tier compiles no countdown");
+            assert_eq!(
+                timed, 0,
+                "a target without a native tier compiles no countdown"
+            );
         }
     }
 

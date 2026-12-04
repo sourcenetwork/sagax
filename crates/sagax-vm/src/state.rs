@@ -137,7 +137,10 @@ impl core::fmt::Debug for StageTable {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("StageTable")
             .field("rows", &self.rows.len())
-            .field("loaded", &self.rows.iter().filter(|r| r.func.is_some()).count())
+            .field(
+                "loaded",
+                &self.rows.iter().filter(|r| r.func.is_some()).count(),
+            )
             .field("wide", &self.wide)
             .finish()
     }
@@ -271,7 +274,10 @@ impl StageTable {
     /// at least as wide as the stage needs, and with the context it is called with.
     #[inline]
     pub fn walk(&self, op_index: u16, rows: usize) -> Option<NativeWalk<'_>> {
-        match (self.callable(op_index, KernelClass::LayoutWalk, rows)?, self.ctx.as_ref()) {
+        match (
+            self.callable(op_index, KernelClass::LayoutWalk, rows)?,
+            self.ctx.as_ref(),
+        ) {
             (StageFn::Stage(entry), Some(ctx)) => Some(NativeWalk { ctx, entry }),
             _ => None,
         }
@@ -280,7 +286,10 @@ impl StageTable {
     /// The entry of `class` anywhere in the plan, for the class that has one per plan.
     #[inline]
     pub fn any_of(&self, class: KernelClass) -> Option<StageFn> {
-        self.rows.iter().find(|r| r.class == class).and_then(|r| r.func)
+        self.rows
+            .iter()
+            .find(|r| r.class == class)
+            .and_then(|r| r.func)
     }
 
     /// Note an interpreted stage call of `class` at `op_index` over `rows` rows: a chunk at least
@@ -576,14 +585,30 @@ mod stage_table_tests {
         let ledger: Arc<dyn Ledger> = Arc::new(UnlimitedLedger::new());
         let mut t = StageTable::default();
         t.set_plan(&ledger, &plan(64)).unwrap();
-        assert!(t.callable(2, KernelClass::FilterLoop, 1000).is_none(), "no code yet");
-        t.load(&ledger, ctx(), [entry(2, KernelClass::FilterLoop)].into_iter())
-            .unwrap();
-        assert!(t.callable(2, KernelClass::FilterLoop, 63).is_none(), "below min_rows");
+        assert!(
+            t.callable(2, KernelClass::FilterLoop, 1000).is_none(),
+            "no code yet"
+        );
+        t.load(
+            &ledger,
+            ctx(),
+            [entry(2, KernelClass::FilterLoop)].into_iter(),
+        )
+        .unwrap();
+        assert!(
+            t.callable(2, KernelClass::FilterLoop, 63).is_none(),
+            "below min_rows"
+        );
         assert!(t.callable(2, KernelClass::FilterLoop, 64).is_some());
-        assert!(t.callable(3, KernelClass::FilterLoop, 64).is_none(), "other operator");
+        assert!(
+            t.callable(3, KernelClass::FilterLoop, 64).is_none(),
+            "other operator"
+        );
         t.unload();
-        assert!(t.callable(2, KernelClass::FilterLoop, 64).is_none(), "unloaded");
+        assert!(
+            t.callable(2, KernelClass::FilterLoop, 64).is_none(),
+            "unloaded"
+        );
         assert!(t.ctx().is_none());
     }
 
@@ -600,10 +625,19 @@ mod stage_table_tests {
             [entry(2, KernelClass::FilterLoop), second].into_iter(),
         )
         .unwrap();
-        assert!(t.find(2, KernelClass::FilterLoop, InputForm::LentBatch).is_some());
-        assert!(t.find(2, KernelClass::FilterLoop, page).is_none(), "other form");
+        assert!(
+            t.find(2, KernelClass::FilterLoop, InputForm::LentBatch)
+                .is_some()
+        );
+        assert!(
+            t.find(2, KernelClass::FilterLoop, page).is_none(),
+            "other form"
+        );
         assert!(t.find(5, KernelClass::LayoutWalk, page).is_some());
-        assert!(t.find(5, KernelClass::LayoutWalk, InputForm::LentBatch).is_none());
+        assert!(
+            t.find(5, KernelClass::LayoutWalk, InputForm::LentBatch)
+                .is_none()
+        );
     }
 
     #[test]
@@ -614,13 +648,21 @@ mod stage_table_tests {
         let held = ledger.used_bytes();
         assert!(held > 0);
         for _ in 0..4 {
-            t.load(&ledger, ctx(), [entry(2, KernelClass::FilterLoop)].into_iter())
-                .unwrap();
+            t.load(
+                &ledger,
+                ctx(),
+                [entry(2, KernelClass::FilterLoop)].into_iter(),
+            )
+            .unwrap();
             t.unload();
         }
         assert_eq!(ledger.used_bytes(), held, "a warm switch charges nothing");
         drop(t);
-        assert_eq!(ledger.used_bytes(), 0, "the charge is released with the table");
+        assert_eq!(
+            ledger.used_bytes(),
+            0,
+            "the charge is released with the table"
+        );
     }
 
     #[test]
@@ -628,9 +670,14 @@ mod stage_table_tests {
         let ledger: Arc<dyn Ledger> = Arc::new(CappedLedger::new(1));
         let mut t = StageTable::default();
         assert!(t.set_plan(&ledger, &plan(1)).is_err());
-        assert!(t
-            .load(&ledger, ctx(), [entry(2, KernelClass::FilterLoop)].into_iter())
-            .is_err());
+        assert!(
+            t.load(
+                &ledger,
+                ctx(),
+                [entry(2, KernelClass::FilterLoop)].into_iter()
+            )
+            .is_err()
+        );
         assert!(t.callable(2, KernelClass::FilterLoop, 1000).is_none());
     }
 

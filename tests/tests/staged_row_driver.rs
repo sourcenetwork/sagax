@@ -126,7 +126,13 @@ fn engine(dfv: bool, cap: usize, fallback: Option<Arc<TruthFallback>>) -> Engine
             chunk_cap: cap,
             ..ExecutionKnobs::default()
         })
-        .cache(CacheConfig::memory().max_memory(4 << 20).load_mode(sagax::LoadMode::InterpreterOnly).build().unwrap());
+        .cache(
+            CacheConfig::memory()
+                .max_memory(4 << 20)
+                .load_mode(sagax::LoadMode::InterpreterOnly)
+                .build()
+                .unwrap(),
+        );
     if let Some(fb) = fallback {
         b = b.fallback_decoder(fb);
     }

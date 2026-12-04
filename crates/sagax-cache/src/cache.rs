@@ -25,13 +25,13 @@ use crate::dissemination::{
     emit_imported_event, emit_record_event,
 };
 use crate::gate::{COMPILE_NS_SEED, Gate, NativeEntry, StageInput, select_native, stage_inputs};
-use sagax_data::native::NativePlan;
 use crate::record::{
     LoadedKernel, MappingRelease, PlanCode, PlanRecord, RecordPins, SegmentMapping,
     entries_match_plan,
 };
 use crate::sgax_file::{FileOps, OsFileOps};
 use crate::store::{RecoveredRecord, SegmentStore};
+use sagax_data::native::NativePlan;
 
 /// What a host reads to tell whether it runs the cache's jobs: queued work and the count of jobs
 /// run. The cache starts no thread, so nothing runs unless the host calls for it.
@@ -483,7 +483,10 @@ impl QueryCache {
         Some(job)
     }
 
-    fn enqueue_compile(&self, record: Arc<PlanRecord>) -> core::result::Result<(), Arc<PlanRecord>> {
+    fn enqueue_compile(
+        &self,
+        record: Arc<PlanRecord>,
+    ) -> core::result::Result<(), Arc<PlanRecord>> {
         self.compile_requests.push(record)?;
         self.compiles_len.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -908,7 +911,8 @@ impl QueryCache {
         if compiler.is_none() || self.load_mode == LoadMode::InterpreterOnly {
             return;
         }
-        self.unusable_code_recompiles.fetch_add(1, Ordering::Relaxed);
+        self.unusable_code_recompiles
+            .fetch_add(1, Ordering::Relaxed);
         rec.earned.store(true, Ordering::Release);
         if rec.try_claim_compile() {
             self.push_job(CacheJob::RecompileStaleTag(Arc::clone(rec)));
@@ -1530,10 +1534,18 @@ mod tests {
                 NativeStage::new(1, KernelClass::LayoutDecode),
             ]),
         };
-        assert_eq!(cache.expected_compile_ns(&plan), None, "no seed, no compile yet");
+        assert_eq!(
+            cache.expected_compile_ns(&plan),
+            None,
+            "no seed, no compile yet"
+        );
         timed_compile(&cache, KernelClass::MultiFilter, 300);
         timed_compile(&cache, KernelClass::MultiFilter, 100);
-        assert_eq!(cache.expected_compile_ns(&plan), None, "one class still unknown");
+        assert_eq!(
+            cache.expected_compile_ns(&plan),
+            None,
+            "one class still unknown"
+        );
         timed_compile(&cache, KernelClass::LayoutDecode, 50);
         assert_eq!(cache.expected_compile_ns(&plan), Some(200 + 50));
         assert_eq!(cache.expected_compile_ns(&NativePlan::default()), Some(0));
@@ -1550,11 +1562,20 @@ mod tests {
             "first compile of the class in this process: asked without the test"
         );
         timed_compile(&cache, KernelClass::MultiFilter, 1_000);
-        assert!(!cache.earns_compile(&rec), "known compile time, no sampled call");
+        assert!(
+            !cache.earns_compile(&rec),
+            "known compile time, no sampled call"
+        );
         spent(&cache, &rec, 999);
-        assert!(!cache.earns_compile(&rec), "999 ns spent against a 1000 ns compile");
+        assert!(
+            !cache.earns_compile(&rec),
+            "999 ns spent against a 1000 ns compile"
+        );
         spent(&cache, &rec, 1_000);
-        assert!(cache.earns_compile(&rec), "the estimate passes the expected time");
+        assert!(
+            cache.earns_compile(&rec),
+            "the estimate passes the expected time"
+        );
     }
 
     #[test]
@@ -1590,7 +1611,8 @@ mod tests {
     }
 
     #[test]
-    fn a_push_back_into_a_full_queue_releases_the_claim_counts_the_drop_and_a_later_run_asks_again() {
+    fn a_push_back_into_a_full_queue_releases_the_claim_counts_the_drop_and_a_later_run_asks_again()
+    {
         let cache = small_cache();
         let first = requested(&cache, b"first", 10, 0);
         let second = requested(&cache, b"second", 20, 0);
@@ -1627,7 +1649,11 @@ mod tests {
         let st = cache.job_status();
         assert_eq!((st.queued, st.compiles_waiting, st.jobs_run), (0, 0, 2));
         assert!(!cache.run_job(None, 1, &d, &l));
-        assert_eq!(cache.job_status().jobs_run, 2, "no job ran, so the count stays");
+        assert_eq!(
+            cache.job_status().jobs_run,
+            2,
+            "no job ran, so the count stays"
+        );
     }
 
     #[test]

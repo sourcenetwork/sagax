@@ -482,7 +482,15 @@ impl SegmentStore {
         let mut padded_code = vec![0u8; code_aligned as usize];
         padded_code[..kernel.code.len()].copy_from_slice(&kernel.code);
 
-        let real_rec = segment_record(rec, bc_bytes, seg_id, rec_offset, kernel, code_offset, code_digest);
+        let real_rec = segment_record(
+            rec,
+            bc_bytes,
+            seg_id,
+            rec_offset,
+            kernel,
+            code_offset,
+            code_digest,
+        );
         let rec_bytes = real_rec.encode(
             self.config.integrity_key.as_ref(),
             self.config.plan_encryption_key.as_ref(),

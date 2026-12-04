@@ -452,7 +452,8 @@ fn code_stored_under_the_old_epoch_is_refused_not_loaded() {
     let Ok(comp) = JitCompiler::new() else {
         return;
     };
-    let (current, loaded) = reopen_with_stored_tag("epoch_current", &comp, comp.tag().clone(), true);
+    let (current, loaded) =
+        reopen_with_stored_tag("epoch_current", &comp, comp.tag().clone(), true);
     assert_eq!(loaded, Some(true));
     assert_eq!(current.stale_tag_recompiles, 0);
     assert_eq!(current.disk_verifications, 1);
@@ -799,7 +800,9 @@ fn a_format_1_segment_opens_with_every_bytecode_and_no_code_and_its_records_ask_
     std::fs::create_dir_all(&dir).unwrap();
     let (dialect, layouts) = plugs();
     let tag = sagax_jit::CodeTag::current("", "", "");
-    let recs: Vec<_> = (0..3).map(|i| stale_variant(i, &dialect, &layouts)).collect();
+    let recs: Vec<_> = (0..3)
+        .map(|i| stale_variant(i, &dialect, &layouts))
+        .collect();
     write_v1_segment(&dir, 1, &recs, &tag);
 
     let mut store = sagax_cache::SegmentStore::open(
@@ -812,10 +815,15 @@ fn a_format_1_segment_opens_with_every_bytecode_and_no_code_and_its_records_ask_
     .unwrap();
     // The segment is kept, not deleted, and its records come newest first.
     for want in recs.iter().rev() {
-        let got = store.next_recovered().expect("a format 1 record is recovered");
+        let got = store
+            .next_recovered()
+            .expect("a format 1 record is recovered");
         assert_eq!(got.record.plan_key.as_bytes(), want.key.as_bytes());
         assert!(got.record.code_dropped);
-        assert!(got.disk_loc.is_none(), "the code of a format 1 record is dropped");
+        assert!(
+            got.disk_loc.is_none(),
+            "the code of a format 1 record is dropped"
+        );
         assert!(!got.record.bytecode_bytes.is_empty());
     }
     assert!(store.next_recovered().is_none());
@@ -831,7 +839,9 @@ fn a_format_1_segment_opens_with_every_bytecode_and_no_code_and_its_records_ask_
     }
     assert_eq!(cache.metrics().unusable_code_recompiles, 3);
     for rec in &recs {
-        let live = cache.lookup(rec.key.as_bytes()).expect("the record keeps its bytecode");
+        let live = cache
+            .lookup(rec.key.as_bytes())
+            .expect("the record keeps its bytecode");
         assert!(live.native_slot.load().is_none());
         assert!(live.earned.load(Ordering::Acquire), "it is owed a compile");
     }
@@ -854,7 +864,9 @@ fn an_unknown_class_id_drops_the_code_and_keeps_the_record() {
 
     let cache = open_dir_cache(&dir);
     while cache.run_job(Some(&comp), 1, &dialect, &layouts) {}
-    let live = cache.lookup(recs[0].key.as_bytes()).expect("the record is kept");
+    let live = cache
+        .lookup(recs[0].key.as_bytes())
+        .expect("the record is kept");
     assert!(live.native_slot.load().is_none());
     assert!(live.disk_loc.load().is_none());
     let metrics = cache.metrics();
@@ -930,7 +942,12 @@ static FILTER_LOOP_ON: [NativeEntry; 1] = [NativeEntry {
     cite: "test gate",
 }];
 
-fn drain_jobs(cache: &QueryCache, comp: &JitCompiler, dialect: &Arc<dyn Dialect>, layouts: &Arc<LayoutRegistry>) {
+fn drain_jobs(
+    cache: &QueryCache,
+    comp: &JitCompiler,
+    dialect: &Arc<dyn Dialect>,
+    layouts: &Arc<LayoutRegistry>,
+) {
     while cache.run_job(Some(comp), 1, dialect, layouts) {}
 }
 
@@ -1009,11 +1026,19 @@ fn code_written_under_one_gate_is_compiled_again_under_another_and_never_runs() 
         .with_native_tier(SimdTier::Avx512, false)
         .with_gate_entries(&FILTER_LOOP_ON);
     drain_jobs(&second, &comp, &dialect, &layouts);
-    let live = second.lookup(rec.key.as_bytes()).expect("the record is recovered");
+    let live = second
+        .lookup(rec.key.as_bytes())
+        .expect("the record is recovered");
     let metrics = second.metrics();
     assert_eq!(metrics.unusable_code_recompiles, 1);
-    assert_eq!(metrics.disk_verifications, 0, "the old code is never loaded");
-    let kernel = live.native_slot.load().expect("the record is compiled again");
+    assert_eq!(
+        metrics.disk_verifications, 0,
+        "the old code is never loaded"
+    );
+    let kernel = live
+        .native_slot
+        .load()
+        .expect("the record is compiled again");
     assert_eq!(kernel.entries.len(), 2);
     assert_eq!(kernel.entries[0].class, KernelClass::FilterLoop);
     drop(kernel);
@@ -1092,11 +1117,20 @@ fn a_compile_holds_the_working_memory_of_its_classes_in_the_ledger_while_it_runs
     assert!(hit.native_slot.load().is_some());
 
     let log = ledger.log.lock().unwrap().clone();
-    let reserve = log.iter().position(|e| *e == (true, WORKING)).expect("reserved");
-    let release = log.iter().position(|e| *e == (false, WORKING)).expect("released");
+    let reserve = log
+        .iter()
+        .position(|e| *e == (true, WORKING))
+        .expect("reserved");
+    let release = log
+        .iter()
+        .position(|e| *e == (false, WORKING))
+        .expect("released");
     // The code mapping is reserved after the compile and before the job ends: the working memory
     // was held across both.
-    let mapping = log.iter().position(|(r, n)| *r && *n != WORKING).expect("mapped");
+    let mapping = log
+        .iter()
+        .position(|(r, n)| *r && *n != WORKING)
+        .expect("mapped");
     assert!(reserve < mapping && mapping < release, "{log:?}");
 }
 

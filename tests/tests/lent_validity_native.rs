@@ -11,9 +11,9 @@ use sagax::{CollectionId, Expr, FieldId, PlanNode, PlanSpec, ReferenceEvaluator,
 use sagax::jit::{NativeFilterTerm, NativeTermKind};
 use sagax::{BinaryOp, ExecutableMapping, HelperTable, JitCompiler, NativeHooks, SimdTable};
 use sagax_core::{CostClass, DataType, ParamValue, SimdTier, StandardDialect};
+use sagax_data::native::{InputForm, KernelClass, NativeCtx};
 use sagax_data::vector::ColumnData;
 use sagax_data::{ColumnVector, DataChunk, ValidityBitmap};
-use sagax_data::native::{InputForm, KernelClass, NativeCtx};
 use sagax_vm::state::{ExecutionKnobs, StageEntry, StageFn};
 use sagax_vm::{ExprCode, PipelineState, RegId, RegInst};
 
@@ -133,7 +133,11 @@ fn expected_row(cols: &[(Vec<i64>, &[u8], usize)], r: usize) -> Vec<ScalarValue>
 unsafe extern "C" fn no_convert(_: *mut core::ffi::c_void, _: u32) {}
 
 /// Run the filter; `native` is the helper table the loaded kernel is called with, or none.
-fn run(chunk_cols: &[(Vec<i64>, &[u8], usize)], n: usize, native: Option<&HelperTable>) -> Vec<u16> {
+fn run(
+    chunk_cols: &[(Vec<i64>, &[u8], usize)],
+    n: usize,
+    native: Option<&HelperTable>,
+) -> Vec<u16> {
     let mut chunk = DataChunk::empty();
     for (vals, bytes, first) in chunk_cols {
         let mut validity = ValidityBitmap::new_all_valid(0);
@@ -160,7 +164,8 @@ fn run(chunk_cols: &[(Vec<i64>, &[u8], usize)], n: usize, native: Option<&Helper
     ];
     let mut state = PipelineState::new(1, ExecutionKnobs::default(), NativeHooks::none());
     if let Some(helpers) = native {
-        let ledger: std::sync::Arc<dyn sagax_core::Ledger> = std::sync::Arc::new(sagax_core::UnlimitedLedger::default());
+        let ledger: std::sync::Arc<dyn sagax_core::Ledger> =
+            std::sync::Arc::new(sagax_core::UnlimitedLedger::default());
         let ctx = NativeCtx {
             helpers: (helpers as *const HelperTable).cast(),
             convert_slot: no_convert,
@@ -173,7 +178,10 @@ fn run(chunk_cols: &[(Vec<i64>, &[u8], usize)], n: usize, native: Option<&Helper
             form: InputForm::LentBatch,
             func: StageFn::MultiFilter(f),
         };
-        state.native.load(&ledger, ctx, [entry].into_iter()).unwrap();
+        state
+            .native
+            .load(&ledger, ctx, [entry].into_iter())
+            .unwrap();
     }
     sagax_vm::interpreter::eval_filter_stage(
         0,

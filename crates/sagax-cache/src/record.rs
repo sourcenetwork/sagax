@@ -386,7 +386,9 @@ impl PlanRecord {
     /// Whether the selected plan has at least one stage, the only plans that ask for a compile.
     #[inline]
     pub fn has_native_plan(&self) -> bool {
-        self.native_plan.get().is_some_and(|p| !p.entries.is_empty())
+        self.native_plan
+            .get()
+            .is_some_and(|p| !p.entries.is_empty())
     }
 
     /// Keep `plan` as this record's native plan. Returns `false`, and keeps the first, when one is

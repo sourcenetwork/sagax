@@ -44,15 +44,14 @@ mod tier_switch_tests;
 
 pub use engine::{
     CompilePolicy, Engine, Engine as SagaxEngine, EngineBuilder, EngineMetricsSnapshot, KeptPlan,
-    PreparedPlan,
-    ShadowConfig, Workspace, WorkspaceMetrics,
+    PreparedPlan, ShadowConfig, Workspace, WorkspaceMetrics,
 };
 pub use run::QueryRun;
 
 // Re-export core public APIs so host crates depend only on `sagax`.
 pub use sagax_cache as cache;
 pub use sagax_cache::{
-    ArtifactOrigin, CacheConfig, CacheMetrics, JobStatus, FileOps, FnPlanCallback, OsFileOps,
+    ArtifactOrigin, CacheConfig, CacheMetrics, FileOps, FnPlanCallback, JobStatus, OsFileOps,
     PLAN_ARTIFACT_MAGIC, PLAN_ARTIFACT_VERSION, PlanArtifact, PlanDisseminationCallback, PlanEvent,
     PlanEventKind, PlanRecord, SegmentHeader, SegmentRecord,
 };
@@ -82,8 +81,7 @@ pub use sagax_data::{
 pub use sagax_jit as jit;
 pub use sagax_jit::{
     CodeTag, ExecutableMapping, HelperTable, JitCompiler, KernelClass, LoadMode, NativeFilterTerm,
-    NativeTermKind, SegmentReservation, TaggedDecodeSpec,
-    probe_load_mode_with_reason,
+    NativeTermKind, SegmentReservation, TaggedDecodeSpec, probe_load_mode_with_reason,
 };
 pub use sagax_plan::{
     AggSpec, BinaryOp, CanonicalPlanRef, DistanceMetric, Expr, JoinKind, ListPredKind, PlanBuilder,

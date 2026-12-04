@@ -108,12 +108,8 @@ pub(super) fn build_key_loop(
         let nt = MemFlagsData::new().with_notrap();
         macro_rules! arg {
             ($ty:expr, $field:ident) => {
-                b.ins().load(
-                    $ty,
-                    nt,
-                    args,
-                    core::mem::offset_of!(KeyArgs, $field) as i32,
-                )
+                b.ins()
+                    .load($ty, nt, args, core::mem::offset_of!(KeyArgs, $field) as i32)
             };
         }
         let mode = arg!(I32, mode);

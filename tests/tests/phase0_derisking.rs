@@ -5,8 +5,8 @@ use std::sync::Arc;
 use sagax::jit::CompiledKernel;
 use sagax::{
     BinaryOp, CodeTag, CollectionId, DEFAULT_CHUNK_CAP, DataType, ExecutionKnobs, Expr, FieldId,
-    JitCompiler, LoadMode, NativeFilterTerm, NativeTermKind, PlanNode, PlanSpec,
-    TaggedDecodeSpec, probe_load_mode_with_reason,
+    JitCompiler, LoadMode, NativeFilterTerm, NativeTermKind, PlanNode, PlanSpec, TaggedDecodeSpec,
+    probe_load_mode_with_reason,
 };
 
 #[test]

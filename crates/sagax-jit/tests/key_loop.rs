@@ -5,7 +5,7 @@
 use rapidhash::v3::{RapidSecrets, rapidhash_v3_nano_inline};
 use sagax_core::hash::{HASH_SECRETS, HASH_START, NULL_WORD};
 use sagax_data::native::{
-    FORM_FLAT, KEY_MODE_HASH, KeyArgs, KeyKind, KeyShape, KernelClass, NativePlan, NativeStage,
+    FORM_FLAT, KEY_MODE_HASH, KernelClass, KeyArgs, KeyKind, KeyShape, NativePlan, NativeStage,
     NativeStageFn,
 };
 use sagax_jit::{ExecutableMapping, HelperTable, JitCompiler, StageShape};

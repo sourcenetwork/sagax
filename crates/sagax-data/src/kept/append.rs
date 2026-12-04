@@ -429,7 +429,14 @@ impl KeptStore {
                 let Some((bytes, prefix)) = found else {
                     continue;
                 };
-                let Some(idx) = self.place_large(bytes, pi, mem, spill)? else {
+                // Spilling cannot free what the open page and this row's own values hold when
+                // the page has no rows yet, so a store holding only those never stalls.
+                let floor = if i == 0 && r0 == 0 {
+                    self.mem_page(pi)?.buf.len_bytes() + self.larges_held_since(mark)
+                } else {
+                    0
+                };
+                let Some(idx) = self.place_large(bytes, pi, floor, mem, spill)? else {
                     self.rollback_larges(mark, pi, mem)?;
                     return Ok((i, true));
                 };
@@ -450,6 +457,17 @@ impl KeptStore {
         }
     }
 
+    /// Bytes of in-memory large values placed after table length `from`.
+    fn larges_held_since(&self, from: usize) -> usize {
+        self.larges
+            .as_slice()
+            .get(from..)
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.mem.as_ref().map(PageBuf::len_bytes))
+            .sum()
+    }
+
     /// Drop the large values placed after table length `to`, freeing the memory they hold.
     fn rollback_larges(&mut self, to: usize, pi: usize, mem: &mut RunMemory) -> Result<()> {
         while self.larges.len() > to {
@@ -467,11 +485,14 @@ impl KeptStore {
     }
 
     /// Store one value out of line and return its table index, or `None` to stall: the store is at
-    /// its budget, or the ledger refused, and it holds something to spill.
+    /// its budget, or the ledger refused, and it holds more than `floor` bytes, which is what
+    /// spilling cannot free. With nothing more held the value is taken (a budget overrun of at
+    /// most one value) or, when the ledger refuses it, written straight to spill.
     fn place_large(
         &mut self,
         bytes: &[u8],
         pi: usize,
+        floor: usize,
         mem: &mut RunMemory,
         spill: &dyn SpillStore,
     ) -> Result<Option<u32>> {
@@ -485,7 +506,7 @@ impl KeptStore {
         if !self.larges.has_room()
             && let Err(e) = mem.reserve_vec(&mut self.larges, grow)
         {
-            return if is_refusal(&e) && self.held > 0 {
+            return if is_refusal(&e) && self.held > floor {
                 Ok(None)
             } else {
                 Err(e)
@@ -498,7 +519,7 @@ impl KeptStore {
         };
         let mut direct = bytes.len() > self.budget;
         if !direct {
-            if self.held > 0 && self.held + ((bytes.len() + 7) & !7) > self.budget {
+            if self.held > floor && self.held + ((bytes.len() + 7) & !7) > self.budget {
                 return Ok(None);
             }
             match mem.take_exact(bytes.len()) {
@@ -511,7 +532,7 @@ impl KeptStore {
                     slot.mem = Some(buf);
                 }
                 Err(e) if is_refusal(&e) => {
-                    if self.held > 0 {
+                    if self.held > floor {
                         return Ok(None);
                     }
                     direct = true;

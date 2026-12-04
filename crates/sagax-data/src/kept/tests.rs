@@ -800,3 +800,76 @@ fn ledger_calls_follow_pages_not_rows() {
         );
     }
 }
+
+#[test]
+fn rows_appended_after_releasing_the_open_page_survive_the_fence() {
+    let schema = [DataType::Int64];
+    let one = |i| build(&schema, &[vec![ScalarValue::Int64(i)]]);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(8, 1 << 30)).unwrap();
+    let a0 = append_all(&mut s, &one(1), &mut mem, &sp);
+    s.release_page(a0[0].page(), &mut mem).unwrap();
+    let a1 = append_all(&mut s, &one(2), &mut mem, &sp);
+    assert_ne!(
+        a1[0].page(),
+        a0[0].page(),
+        "a retired page takes no more rows"
+    );
+    s.fence(&mut mem, &sp).unwrap();
+    assert_eq!(gather(&s, &a1), vec![vec![ScalarValue::Int64(2)]]);
+}
+
+/// Append `c` to `s`, spilling a resident page whenever the store stalls, and return the rounds
+/// it took (a stall that never ends is the failure).
+fn append_with_spills(
+    s: &mut KeptStore,
+    c: &DataChunk,
+    mem: &mut RunMemory,
+    sp: &Spy,
+) -> (usize, Vec<RowAddr>) {
+    let n = c.selection.len();
+    let (mut from, mut all) = (0, Vec::new());
+    for round in 0..20 {
+        let (k, addrs) = append_from(s, c, from, mem, sp);
+        all.extend(addrs);
+        from += k;
+        if from == n {
+            return (round, all);
+        }
+        if let Some(p) = (0..s.page_count()).find(|&p| s.is_resident(p)) {
+            s.spill_page(p, mem, sp).unwrap();
+        }
+    }
+    (usize::MAX, all)
+}
+
+#[test]
+fn a_value_that_fits_the_budget_alone_is_appended() {
+    let schema = [DataType::String];
+    let n = LARGE_MIN + 8;
+    let rows = vec![vec![ScalarValue::String(big(n, 'z'))]];
+    let c = build(&schema, &rows);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(8, n + 1000)).unwrap();
+    let (rounds, addrs) = append_with_spills(&mut s, &c, &mut mem, &sp);
+    assert!(rounds < 20, "the store stalled for good");
+    assert_eq!(gather(&s, &addrs), rows);
+}
+
+#[test]
+fn a_ledger_refusal_of_a_large_value_with_nothing_to_spill_writes_it_direct() {
+    let schema = [DataType::String];
+    let n = LARGE_MIN + 8;
+    let rows = vec![vec![ScalarValue::String(big(n, 'z'))]];
+    let c = build(&schema, &rows);
+    let mut mem = RunMemory::default();
+    mem.bind(&(Arc::new(CappedLedger::new(n + 2048)) as Arc<dyn Ledger>))
+        .unwrap();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(8, 1 << 30)).unwrap();
+    let (rounds, addrs) = append_with_spills(&mut s, &c, &mut mem, &sp);
+    assert!(rounds < 20, "the store stalled for good");
+    assert_eq!(addrs.len(), 1);
+}

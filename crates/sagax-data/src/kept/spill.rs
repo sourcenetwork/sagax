@@ -270,6 +270,9 @@ impl KeptStore {
             return Err(released());
         }
         e.retired = true;
+        if self.open == Some(page) {
+            self.open = None;
+        }
         push_charged(&mut self.retired, mem, page)
     }
 

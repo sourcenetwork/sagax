@@ -151,13 +151,17 @@ fn warm_run_cost(rows: usize, computed: bool, retained: Option<usize>) -> (usize
         let mut run = prepared
             .start_in_workspace(ws, &[] as &[ParamValue<'_>])
             .unwrap();
-        let mut inp = Some(ResumeInput::Batch(ColumnBatch {
+        // A continued batch is passed again on every resume until the run asks for the next page.
+        let mut batch = Some(ColumnBatch {
             columns: &cols,
             len: rows,
-        }));
+        });
+        let mut inp = None;
         loop {
-            match run.resume(inp.take(), 64, &mut sink).unwrap() {
+            let input = inp.take().or_else(|| batch.map(ResumeInput::Batch));
+            match run.resume(input, 64, &mut sink).unwrap() {
                 Step::NeedPage(_) => {
+                    batch = None;
                     inp = Some(ResumeInput::DecodedRows {
                         rows: Vec::new(),
                         eof: true,

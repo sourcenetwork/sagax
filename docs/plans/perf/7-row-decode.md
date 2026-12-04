@@ -294,6 +294,44 @@ allocations per run; `phase0_derisking` E5 `LayoutDecoder::decode_stage` line. M
 `benches/datafusion` (columnar only). DefraDB end to end is measured in defradb.rs after PR 3850.
 No number is predicted.
 
+### Before, at 386a29b
+
+Recorded 2026-12-04 on the Xeon W-2295, one pinned core, 3 rounds, median of the per-round
+minimum. Microseconds per run of 16 pages of 256 documents (4,096 documents), production decoder,
+stable field order, no legacy rows; each cell is the normal build, then the build with branches
+kept off 32-byte boundaries. The two builds differ by up to 25% on the same code, so a step is read
+against both. The whole matrix (384 lines with shuffled order, legacy rows and the reference
+decoder) comes from `cargo bench --bench row_decode` at that commit.
+
+| Layout | Fields | Wanted | Decode only | 1% kept | 10% kept | 100% kept |
+|---|---:|---:|---:|---:|---:|---:|
+| DFV1 | 3 | 1 | 192 / 178 | 189 / 158 | 209 / 174 | 380 / 310 |
+| DFV1 | 3 | 3 | 412 / 368 | 204 / 172 | 245 / 208 | 599 / 512 |
+| DFV1 | 10 | 1 | 445 / 399 | 320 / 310 | 367 / 351 | 748 / 685 |
+| DFV1 | 10 | 3 | 859 / 720 | 339 / 326 | 430 / 401 | 1270 / 1010 |
+| DFV1 | 10 | 10 | 1940 / 1680 | 396 / 384 | 595 / 556 | 2260 / 1950 |
+| DFV1 | 20 | 1 | 708 / 609 | 584 / 547 | 646 / 610 | 1230 / 1110 |
+| DFV1 | 20 | 3 | 1430 / 1190 | 579 / 567 | 708 / 669 | 1990 / 1700 |
+| DFV1 | 20 | 20 | 5630 / 4760 | 742 / 727 | 1230 / 1130 | 6180 / 5230 |
+| Tagged | 3 | 1 | 154 / 127 | 186 / 155 | 202 / 168 | 334 / 275 |
+| Tagged | 3 | 3 | 319 / 269 | 202 / 170 | 234 / 199 | 496 / 423 |
+| Tagged | 10 | 1 | 358 / 276 | 334 / 256 | 373 / 286 | 677 / 519 |
+| Tagged | 10 | 3 | 507 / 410 | 348 / 270 | 402 / 317 | 830 / 664 |
+| Tagged | 10 | 10 | 1260 / 983 | 401 / 323 | 532 / 431 | 1500 / 1240 |
+| Tagged | 20 | 1 | 544 / 405 | 562 / 428 | 611 / 464 | 1090 / 807 |
+| Tagged | 20 | 3 | 788 / 634 | 582 / 446 | 653 / 503 | 1340 / 1050 |
+| Tagged | 20 | 20 | 2860 / 2280 | 721 / 584 | 967 / 784 | 3390 / 2680 |
+| Fixed | 3 | 1 | 170 / 171 | 137 / 128 | 152 / 145 | 298 / 289 |
+| Fixed | 3 | 3 | 311 / 303 | 151 / 143 | 182 / 175 | 440 / 429 |
+| Fixed | 10 | 1 | 458 / 458 | 142 / 135 | 191 / 184 | 583 / 579 |
+| Fixed | 10 | 3 | 553 / 547 | 155 / 148 | 212 / 207 | 681 / 673 |
+| Fixed | 10 | 10 | 1070 / 1020 | 207 / 199 | 322 / 311 | 1200 / 1150 |
+| Fixed | 20 | 1 | 722 / 726 | 143 / 135 | 205 / 197 | 848 / 836 |
+| Fixed | 20 | 3 | 851 / 858 | 160 / 153 | 234 / 227 | 973 / 971 |
+| Fixed | 20 | 20 | 2060 / 1940 | 289 / 283 | 470 / 457 | 2190 / 2070 |
+
+DFV1, 10 fields, 3 wanted, 10% kept, by field order and legacy share: stable, legacy0: 430 / 401; shuffled, legacy0: 500 / 437; stable, legacy1: 434 / 407; shuffled, legacy1: 510 / 445.
+
 ## Open questions for the operator
 
 1. Lenient tail: stop framing at the last wanted field (DFV1, Tagged). Rows with a malformed tail

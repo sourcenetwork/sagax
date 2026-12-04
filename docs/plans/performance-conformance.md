@@ -77,7 +77,7 @@ another; specs are written ahead.
 | 4 | spec written and decided | | |
 | 5 | spec written (with 4) and decided | | |
 | 6 | spec written and decided | | |
-| 7 | step 1 done except its before-numbers (bench, reference decoder behind a feature, record framing proof); 2 and 3 in work | 20c285b to 08902b0 | not measured yet |
+| 7 | step 1 done (bench, reference decoder behind a feature, record framing proof); 2 and 3 in work | 20c285b to 08902b0 | before-numbers at 386a29b in the spec, "Before"; no after-numbers yet |
 | 8 | spec written | | |
 
 ### Phase 1, steps 1 to 5

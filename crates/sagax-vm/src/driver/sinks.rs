@@ -503,8 +503,11 @@ impl DriverCore<'_> {
 
 /// Buffers a hash join probe reuses from one chunk to the next, so a probe allocates only the
 /// rows it produces.
-// vertexia: the worker keeps the largest candidate pair count one chunk produced, uncharged to
-// the ledger; charge the pair scratch to the ledger when the join moves onto the partitioned table.
+// vertexia: the worker keeps the largest candidate pair count one chunk produced, and the arena
+// keeps its first block (the larger of 64 KiB and the first string a chunk wrote), both uncharged
+// to the ledger; a filter that writes more than one block still reallocates the rest on every
+// chunk. Charge the pair scratch and the arena to the ledger, and keep every block up to that
+// charge, when the join moves onto the partitioned table.
 #[derive(Debug, Default)]
 pub(super) struct JoinScratch {
     cand_pairs: Vec<(usize, usize, Vec<ScalarValue>)>,

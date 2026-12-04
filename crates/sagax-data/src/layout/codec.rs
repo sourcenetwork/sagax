@@ -2,7 +2,7 @@
 
 use sagax_core::{FieldId, JsonValue, Result, SagaxError, ScalarValue};
 
-use super::miss::{DecodeMiss, Miss, push_value, put_miss, ty_name};
+use super::miss::{DecodeMiss, Miss, push_value, put_miss};
 use super::{
     FieldEncoding, LayoutEncoding, LayoutSpec, decode_cbor_scalar_into, encode_defra_dfv1,
     encoding_tag,
@@ -304,7 +304,8 @@ pub(super) fn decode_field_value_raw(
                     payload,
                     &mut pos,
                 )?;
-                decode_self_describing_scalar(&payload[s..e], child, None, arena)?;
+                decode_self_describing_scalar(&payload[s..e], child, None, arena)
+                    .map_err(DecodeMiss::in_list_element)?;
             }
             if pos != payload.len() {
                 return Err(DecodeMiss::Msg("trailing bytes in List field"));
@@ -319,10 +320,7 @@ pub(super) fn decode_field_value_raw(
             decode_cbor_scalar_into(payload, col, at, arena)?;
         }
         _ => {
-            return Err(DecodeMiss::Incompatible {
-                enc,
-                ty: ty_name(&col.data_type),
-            });
+            return Err(DecodeMiss::Incompatible { enc, col: 0 });
         }
     }
     Ok(())

@@ -49,6 +49,42 @@ pub enum ColumnData {
     },
 }
 
+/// Text of the error for a decode row that lies outside its chunk.
+pub(crate) const OUTSIDE_CHUNK: &str = "decode row is outside its chunk";
+
+/// A write at a row the column does not have.
+pub(crate) struct OutsideChunk;
+
+/// Why a flat column refused a scalar; `Copy`-sized, so a refusal builds no message.
+pub(crate) enum FlatMiss {
+    /// The scalar does not fit the column type.
+    Mismatch,
+    /// The row is outside the chunk.
+    OutsideChunk,
+}
+
+/// [`put_at`] without an error message: the one way it fails is a row outside its chunk.
+#[inline(always)]
+pub(crate) fn try_put_at<T>(
+    vals: &mut Vec<T>,
+    validity: &mut ValidityBitmap,
+    at: Option<usize>,
+    x: T,
+) -> core::result::Result<(), OutsideChunk> {
+    match at {
+        None => {
+            vals.push(x);
+            validity.push(true);
+        }
+        Some(i) => {
+            let slot = vals.get_mut(i).ok_or(OutsideChunk)?;
+            *slot = x;
+            validity.set(i, true);
+        }
+    }
+    Ok(())
+}
+
 /// Store a valid row: appended when `at` is `None`, else written at row `at` of a column already
 /// sized to its chunk width.
 #[inline(always)]
@@ -58,20 +94,7 @@ pub(crate) fn put_at<T>(
     at: Option<usize>,
     x: T,
 ) -> Result<()> {
-    match at {
-        None => {
-            vals.push(x);
-            validity.push(true);
-        }
-        Some(i) => {
-            let slot = vals
-                .get_mut(i)
-                .ok_or_else(|| SagaxError::Layout("decode row is outside its chunk".to_owned()))?;
-            *slot = x;
-            validity.set(i, true);
-        }
-    }
-    Ok(())
+    try_put_at(vals, validity, at, x).map_err(|_| SagaxError::Layout(OUTSIDE_CHUNK.to_owned()))
 }
 
 /// Typed column vector paired with a [`ValidityBitmap`].
@@ -268,17 +291,18 @@ impl ColumnVector {
         self.put_scalar(at, val, arena)
     }
 
-    /// The one scalar-to-column coercion table. A flat column appends when `at` is `None`, else
-    /// writes row `at`; every other column appends. Inlined into both callers so the append path
-    /// carries no `at` test.
+    /// The one scalar-to-column coercion table for flat columns: append when `at` is `None`,
+    /// else write row `at`. A refusal is a plain value; [`Self::put_scalar`] words it. Inlined
+    /// into its callers so the append path carries no `at` test.
     #[inline(always)]
-    fn put_scalar(
+    pub(crate) fn try_put_flat_scalar(
         &mut self,
         at: Option<usize>,
         val: &ScalarValue,
         arena: &mut ChunkArena,
-    ) -> Result<()> {
+    ) -> core::result::Result<(), FlatMiss> {
         let validity = &mut self.validity;
+        let put = |r: core::result::Result<(), OutsideChunk>| r.map_err(|_| FlatMiss::OutsideChunk);
         match (&mut self.data, val) {
             (ColumnData::Null, _) => {
                 if at.is_none() {
@@ -286,17 +310,55 @@ impl ColumnVector {
                 }
                 Ok(())
             }
-            (ColumnData::Bool(v), ScalarValue::Bool(b)) => put_at(v, validity, at, u8::from(*b)),
-            (ColumnData::Int64(v), ScalarValue::Int64(i)) => put_at(v, validity, at, *i),
-            (ColumnData::Float64(v), ScalarValue::Float64(f)) => put_at(v, validity, at, *f),
-            (ColumnData::Float64(v), ScalarValue::Int64(i)) => put_at(v, validity, at, *i as f64),
-            (ColumnData::Timestamp(v), ScalarValue::Timestamp(t)) => put_at(v, validity, at, *t),
-            (ColumnData::String(v), ScalarValue::String(s)) => {
-                put_at(v, validity, at, StringView::from_arena(s.as_bytes(), arena))
+            (ColumnData::Bool(v), ScalarValue::Bool(b)) => {
+                put(try_put_at(v, validity, at, u8::from(*b)))
             }
-            (ColumnData::Bytes(v), ScalarValue::Bytes(b)) => {
-                put_at(v, validity, at, StringView::from_arena(b, arena))
+            (ColumnData::Int64(v), ScalarValue::Int64(i)) => put(try_put_at(v, validity, at, *i)),
+            (ColumnData::Float64(v), ScalarValue::Float64(f)) => {
+                put(try_put_at(v, validity, at, *f))
             }
+            (ColumnData::Float64(v), ScalarValue::Int64(i)) => {
+                put(try_put_at(v, validity, at, *i as f64))
+            }
+            (ColumnData::Timestamp(v), ScalarValue::Timestamp(t)) => {
+                put(try_put_at(v, validity, at, *t))
+            }
+            (ColumnData::String(v), ScalarValue::String(s)) => put(try_put_at(
+                v,
+                validity,
+                at,
+                StringView::from_arena(s.as_bytes(), arena),
+            )),
+            (ColumnData::Bytes(v), ScalarValue::Bytes(b)) => put(try_put_at(
+                v,
+                validity,
+                at,
+                StringView::from_arena(b, arena),
+            )),
+            _ => Err(FlatMiss::Mismatch),
+        }
+    }
+
+    /// Store a non-null scalar: a flat column through [`Self::try_put_flat_scalar`], every
+    /// other column by appending. Inlined into both callers.
+    #[inline(always)]
+    fn put_scalar(
+        &mut self,
+        at: Option<usize>,
+        val: &ScalarValue,
+        arena: &mut ChunkArena,
+    ) -> Result<()> {
+        match self.try_put_flat_scalar(at, val, arena) {
+            Ok(()) => Ok(()),
+            Err(FlatMiss::OutsideChunk) => Err(SagaxError::Layout(OUTSIDE_CHUNK.to_owned())),
+            Err(FlatMiss::Mismatch) => self.append_nested_scalar(val, arena),
+        }
+    }
+
+    /// Append a scalar to a column that is not flat, or report that the value does not fit.
+    fn append_nested_scalar(&mut self, val: &ScalarValue, arena: &mut ChunkArena) -> Result<()> {
+        let validity = &mut self.validity;
+        match (&mut self.data, val) {
             (ColumnData::Json(v), ScalarValue::Json(j)) => {
                 v.push(j.clone());
                 validity.push(true);

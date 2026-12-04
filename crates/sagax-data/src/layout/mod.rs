@@ -559,7 +559,7 @@ impl LayoutDecoder {
             Ok(()) => Ok(()),
             Err(miss) => {
                 let Some(fb) = fallback else {
-                    return Err(miss.into());
+                    return Err(miss.into_error(dst));
                 };
                 scratch.fallback_set.clear();
                 scratch.fallback_set.resize(dst.len(), false);
@@ -679,7 +679,8 @@ impl LayoutDecoder {
             match *slot {
                 None => dst[i].push_null_at(at),
                 Some((enc, start, end)) => {
-                    decode_field_payload(enc, &raw[start..end], &mut dst[i], at, arena)?;
+                    decode_field_payload(enc, &raw[start..end], &mut dst[i], at, arena)
+                        .map_err(|m| m.in_column(i))?;
                 }
             }
         }
@@ -725,7 +726,8 @@ impl LayoutDecoder {
             match scratch.slices[field_idx] {
                 None => dst[i].push_null_at(at),
                 Some((enc, s, e)) => {
-                    decode_field_value_raw(enc, &raw[s..e], &mut dst[i], at, arena)?;
+                    decode_field_value_raw(enc, &raw[s..e], &mut dst[i], at, arena)
+                        .map_err(|m| m.in_column(i))?;
                 }
             }
         }
@@ -758,7 +760,8 @@ impl LayoutDecoder {
         for (i, &field_idx) in scratch.wanted_indices.iter().enumerate() {
             let (enc, s, e) =
                 scratch.slices[field_idx].ok_or(DecodeMiss::Msg("wanted key field missing"))?;
-            decode_field_value_raw(enc, &raw[s..e], &mut dst[i], at, arena)?;
+            decode_field_value_raw(enc, &raw[s..e], &mut dst[i], at, arena)
+                .map_err(|m| m.in_column(i))?;
         }
         Ok(())
     }

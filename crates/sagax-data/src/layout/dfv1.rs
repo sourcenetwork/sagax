@@ -2,7 +2,7 @@
 
 use sagax_core::{DataType, Result, SagaxError, ScalarValue};
 
-use super::miss::{DecodeMiss, Miss, put_miss, ty_name};
+use super::miss::{DecodeMiss, Miss, put_miss};
 use super::{DecodeScratch, LayoutSpec};
 use crate::vector::{ColumnData, ColumnVector};
 use crate::{ChunkArena, StringView};
@@ -104,7 +104,7 @@ pub(super) fn decode_cbor_scalar_into(
                 _ => {
                     return Err(DecodeMiss::CborIncompatible {
                         item: "uint",
-                        ty: ty_name(&col.data_type),
+                        col: 0,
                     });
                 }
             }
@@ -131,7 +131,7 @@ pub(super) fn decode_cbor_scalar_into(
                 _ => {
                     return Err(DecodeMiss::CborIncompatible {
                         item: "nint",
-                        ty: ty_name(&col.data_type),
+                        col: 0,
                     });
                 }
             }
@@ -151,7 +151,7 @@ pub(super) fn decode_cbor_scalar_into(
             let ColumnData::Bytes(dst) = &mut col.data else {
                 return Err(DecodeMiss::CborIncompatible {
                     item: "bytes",
-                    ty: ty_name(&col.data_type),
+                    col: 0,
                 });
             };
             put_miss(
@@ -176,7 +176,7 @@ pub(super) fn decode_cbor_scalar_into(
             let ColumnData::String(dst) = &mut col.data else {
                 return Err(DecodeMiss::CborIncompatible {
                     item: "text",
-                    ty: ty_name(&col.data_type),
+                    col: 0,
                 });
             };
             let _ = core::str::from_utf8(slice)
@@ -196,7 +196,7 @@ pub(super) fn decode_cbor_scalar_into(
                 let ColumnData::Bool(dst) = &mut col.data else {
                     return Err(DecodeMiss::CborIncompatible {
                         item: "bool",
-                        ty: ty_name(&col.data_type),
+                        col: 0,
                     });
                 };
                 put_miss(dst, &mut col.validity, at, u8::from(info == 21))?;
@@ -218,7 +218,7 @@ pub(super) fn decode_cbor_scalar_into(
                 let ColumnData::Float64(dst) = &mut col.data else {
                     return Err(DecodeMiss::CborIncompatible {
                         item: "f32",
-                        ty: ty_name(&col.data_type),
+                        col: 0,
                     });
                 };
                 put_miss(
@@ -239,7 +239,7 @@ pub(super) fn decode_cbor_scalar_into(
                 let ColumnData::Float64(dst) = &mut col.data else {
                     return Err(DecodeMiss::CborIncompatible {
                         item: "f64",
-                        ty: ty_name(&col.data_type),
+                        col: 0,
                     });
                 };
                 put_miss(
@@ -367,7 +367,8 @@ pub(super) fn decode_defra_dfv1(
         };
         let payload = &raw[s..e];
         match kind {
-            KIND_LWW => decode_cbor_scalar_into(payload, &mut dst[i], at, arena)?,
+            KIND_LWW => decode_cbor_scalar_into(payload, &mut dst[i], at, arena)
+                .map_err(|m| m.in_column(i))?,
             KIND_INT64 => {
                 let v = if payload.is_empty() {
                     0i64

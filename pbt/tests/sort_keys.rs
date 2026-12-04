@@ -4,7 +4,10 @@
 use core::cmp::Ordering;
 
 use ephyra::{Config, Source};
-use sagax::{Dialect, NullOrder, ScalarValue, SortDir, SortKeyEncoder, StandardDialect};
+use sagax::{
+    Dialect, KeyRanker, NullOrder, ScalarValue, SortDir, SortKeyEncoder, StandardDialect,
+    f64_order_word, i64_order_word,
+};
 use sagax_pbt::check_source;
 
 fn gen_comparable_pair(g: &mut Source) -> (ScalarValue, ScalarValue) {
@@ -119,6 +122,59 @@ fn prop_sort_keys_match_dialect_total_order() {
         if byte_ord != expected {
             return Err(format!(
                 "sort key order mismatch for {a:?} vs {b:?} ({dir:?}, {nulls:?}): {byte_ord:?} vs {expected:?}"
+            ));
+        }
+        Ok(())
+    })
+    .assert_passed();
+}
+
+/// A fixed-width key's rank orders and equates exactly as its encoded bytes do.
+#[test]
+fn prop_key_rank_matches_key_bytes() {
+    check_source(&Config::default().tests(2000), |g: &mut Source| {
+        let kind = g.index(3);
+        let dir = if g.bool() {
+            SortDir::Asc
+        } else {
+            SortDir::Desc
+        };
+        let nulls = if g.bool() {
+            NullOrder::NullsFirst
+        } else {
+            NullOrder::NullsLast
+        };
+        let ranker = KeyRanker::new(dir, nulls);
+        let draw = |g: &mut Source| -> (ScalarValue, u128) {
+            if g.bool_with(0.1) {
+                return (ScalarValue::Null, ranker.null());
+            }
+            let bits = g.int::<u64>(..);
+            match kind {
+                0 => (
+                    ScalarValue::Int64(bits as i64),
+                    ranker.of_word(i64_order_word(bits as i64)),
+                ),
+                1 => (
+                    ScalarValue::Timestamp(bits as i64),
+                    ranker.of_word(i64_order_word(bits as i64)),
+                ),
+                _ => {
+                    let f = f64::from_bits(bits);
+                    (ScalarValue::Float64(f), ranker.of_word(f64_order_word(f)))
+                }
+            }
+        };
+        let (a, ra) = draw(g);
+        let (b, rb) = draw(g);
+        let (mut ka, mut kb) = (Vec::new(), Vec::new());
+        SortKeyEncoder::encode_one(&a, dir, nulls, &mut ka);
+        SortKeyEncoder::encode_one(&b, dir, nulls, &mut kb);
+        if ra.cmp(&rb) != ka.cmp(&kb) {
+            return Err(format!(
+                "rank order mismatch for {a:?} vs {b:?} ({dir:?}, {nulls:?}): {:?} vs {:?}",
+                ra.cmp(&rb),
+                ka.cmp(&kb)
             ));
         }
         Ok(())

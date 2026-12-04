@@ -10,7 +10,7 @@
 use core::cmp::Ordering;
 
 use super::dialect::Dialect;
-use crate::types::{JsonValue, NullOrder, ParamValue, ScalarValue, SortDir};
+use crate::types::{DataType, JsonValue, NullOrder, ParamValue, ScalarValue, SortDir};
 
 /// Writer into a fixed slice that bounds the encoded bytes of one key column.
 ///
@@ -364,17 +364,92 @@ fn encode_non_null<S: KeySink>(val: ParamValue<'_>, out: &mut S) {
 }
 
 fn encode_i64(v: i64) -> [u8; 8] {
-    ((v as u64) ^ (1u64 << 63)).to_be_bytes()
+    i64_order_word(v).to_be_bytes()
 }
 
 fn encode_canon_f64(v: f64) -> [u8; 8] {
+    f64_order_word(v).to_be_bytes()
+}
+
+/// The `u64` whose numeric order is the order of `v`; its big-endian bytes are the body of the
+/// encoded key of an `Int64` or `Timestamp` (before the descending complement).
+#[inline(always)]
+pub fn i64_order_word(v: i64) -> u64 {
+    (v as u64) ^ (1u64 << 63)
+}
+
+/// The `u64` whose numeric order is the order of `v` with every NaN canonical and `-0.0` equal
+/// to `0.0`; its big-endian bytes are the body of the encoded key of a `Float64` (before the
+/// descending complement).
+#[inline(always)]
+pub fn f64_order_word(v: f64) -> u64 {
     let bits = crate::types::canon_f64_bits(v);
-    let ordered = if (bits >> 63) != 0 {
+    if (bits >> 63) != 0 {
         !bits
     } else {
         bits ^ (1u64 << 63)
-    };
-    ordered.to_be_bytes()
+    }
+}
+
+/// The fixed-width type a [`KeyRanker`] ranks. Words of different kinds are not comparable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RankKind {
+    /// Words from [`i64_order_word`] over `Int64` values.
+    Int64,
+    /// Words from [`f64_order_word`] over `Float64` values.
+    Float64,
+    /// Words from [`i64_order_word`] over `Timestamp` values.
+    Timestamp,
+}
+
+impl RankKind {
+    /// The data type whose values this kind ranks.
+    pub fn data_type(self) -> DataType {
+        match self {
+            Self::Int64 => DataType::Int64,
+            Self::Float64 => DataType::Float64,
+            Self::Timestamp => DataType::Timestamp,
+        }
+    }
+}
+
+/// Turns the order word of one fixed-width sort key into a `u128` rank, for one direction and
+/// null placement.
+///
+/// For two keys of one [`RankKind`], `rank(a) < rank(b)` exactly when the encoded key of `a`
+/// sorts before the encoded key of `b`, and `rank(a) == rank(b)` exactly when the encoded keys
+/// are equal bytes. Bits 64 and up hold the class (0 for a NULL under `NullsFirst`, 1 for a
+/// value, 2 for a NULL under `NullsLast`); bits 0..64 hold the word, complemented for `Desc`.
+/// NULL placement does not depend on the direction, as in the encoder.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyRanker {
+    null: u128,
+    flip: u64,
+}
+
+impl KeyRanker {
+    /// A ranker for one direction and null placement.
+    pub fn new(dir: SortDir, nulls: NullOrder) -> Self {
+        Self {
+            null: match nulls {
+                NullOrder::NullsFirst => 0,
+                NullOrder::NullsLast => 2u128 << 64,
+            },
+            flip: if dir == SortDir::Desc { u64::MAX } else { 0 },
+        }
+    }
+
+    /// The rank of a NULL key.
+    #[inline(always)]
+    pub fn null(&self) -> u128 {
+        self.null
+    }
+
+    /// The rank of a key whose order word is `word`.
+    #[inline(always)]
+    pub fn of_word(&self, word: u64) -> u128 {
+        (1u128 << 64) | u128::from(word ^ self.flip)
+    }
 }
 
 fn encode_canon_f32(v: f32) -> [u8; 4] {
@@ -837,5 +912,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn rank_edge_words<T: Copy>(vals: &[T], key: impl Fn(Option<T>) -> S, word: impl Fn(T) -> u64) {
+        for dir in [SortDir::Asc, SortDir::Desc] {
+            for nulls in [NullOrder::NullsFirst, NullOrder::NullsLast] {
+                let r = KeyRanker::new(dir, nulls);
+                let items: Vec<Option<T>> = core::iter::once(None)
+                    .chain(vals.iter().copied().map(Some))
+                    .collect();
+                let enc = |o: Option<T>| {
+                    let mut k = Vec::new();
+                    encode_sort_key_unbounded(key(o).as_param(), dir, nulls, &mut k);
+                    k
+                };
+                let rank = |o: Option<T>| o.map_or(r.null(), |v| r.of_word(word(v)));
+                for &a in &items {
+                    for &b in &items {
+                        assert_eq!(
+                            rank(a).cmp(&rank(b)),
+                            enc(a).cmp(&enc(b)),
+                            "{dir:?} {nulls:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rank_matches_key_bytes_for_int64_and_timestamp() {
+        let vals = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX];
+        rank_edge_words(&vals, |o| o.map_or(S::Null, S::Int64), i64_order_word);
+        rank_edge_words(&vals, |o| o.map_or(S::Null, S::Timestamp), i64_order_word);
+    }
+
+    #[test]
+    fn rank_matches_key_bytes_for_float64() {
+        let two63 = 9_223_372_036_854_775_808.0f64;
+        let vals = [
+            f64::NAN,
+            -f64::NAN,
+            f64::from_bits(0x7ff0_0000_0000_0001),
+            f64::from_bits(0xfff8_0000_dead_beef),
+            f64::NEG_INFINITY,
+            -f64::MAX,
+            -two63,
+            -two63 - 2048.0,
+            -9_007_199_254_740_994.0,
+            -1.5,
+            -1.0,
+            -0.5,
+            -f64::MIN_POSITIVE,
+            -f64::from_bits(1),
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            0.5,
+            1.0,
+            1.5,
+            9_007_199_254_740_994.0,
+            two63 - 1024.0,
+            two63,
+            two63 + 2048.0,
+            f64::MAX,
+            f64::INFINITY,
+        ];
+        rank_edge_words(&vals, |o| o.map_or(S::Null, S::Float64), f64_order_word);
     }
 }

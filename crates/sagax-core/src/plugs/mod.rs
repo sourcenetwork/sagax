@@ -15,7 +15,10 @@ pub use runtime::{
     CappedLedger, JobNotifier, KeyBounds, Ledger, MemoryGrant, MemorySpillStore, NoopNotifier,
     OpCounters, RunStats, ScanBound, ScanRange, SpillHandle, SpillStore, UnlimitedLedger,
 };
-pub use sort_key::{KeyWriter, default_encode_sort_key, sort_cmp_column, sort_cmp_column_scalar};
+pub use sort_key::{
+    KeyRanker, KeyWriter, RankKind, default_encode_sort_key, f64_order_word, i64_order_word,
+    sort_cmp_column, sort_cmp_column_scalar,
+};
 
 /// Schema metadata for a single field in a collection.
 #[derive(Clone, Debug, PartialEq, Eq)]

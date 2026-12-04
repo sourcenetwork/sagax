@@ -197,18 +197,18 @@ fn warm_run_cost(rows: usize, computed: bool, retained: Option<usize>) -> (usize
 
 #[test]
 fn evaluating_long_string_sort_keys_in_the_arena_adds_no_ledger_calls() {
-    for rows in [2_000, 20_000] {
+    // Measured delta of a computed key per run, exact: 3 allocations per row plus 20 at 2,000
+    // rows and 182 at 20,000 (the remainder grows with the row count, not with the arena). One more
+    // allocation per run or per chunk from the lent arena fails it.
+    for (rows, extra) in [(2_000, 20), (20_000, 182)] {
         let (plain, plain_allocs, _) = warm_run_cost(rows, false, None);
         let (computed, computed_allocs, _) = warm_run_cost(rows, true, None);
         eprintln!(
             "rows {rows}: plain {plain} computed {computed} allocs {plain_allocs} {computed_allocs}"
         );
         assert_eq!(plain, computed, "the key arena called the ledger");
-        // Measured delta of a computed key: 3 allocations per row and 1 per 100 rows plus 22 per
-        // run (22 at 2,000 rows, 202 at 20,000). The bound is that measurement, so one more
-        // allocation per run or per chunk from the lent arena fails it.
         assert!(
-            computed_allocs <= plain_allocs + 3 * rows as u64 + rows as u64 / 100 + 22,
+            computed_allocs <= plain_allocs + 3 * rows as u64 + extra,
             "the key arena allocated per chunk: {computed_allocs} against {plain_allocs}"
         );
     }

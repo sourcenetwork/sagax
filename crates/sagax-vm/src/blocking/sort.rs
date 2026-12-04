@@ -5,7 +5,7 @@ use core::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 
-use sagax_core::{Ledger, Result, ScalarValue, SpillHandle, SpillStore, UnlimitedLedger};
+use sagax_core::{Ledger, RankKind, Result, ScalarValue, SpillHandle, SpillStore, UnlimitedLedger};
 
 use super::{KeyedRow, deserialize_keyed_row, read_u32, row_approx_bytes, serialize_keyed_row};
 
@@ -475,6 +475,22 @@ struct TopKEntry {
     seq: u64,
     approx_bytes: usize,
     row: Vec<ScalarValue>,
+    /// Rank of `sort_key` and its kind, when the entry came through `push_ranked`.
+    rank: u128,
+    kind: Option<RankKind>,
+}
+
+/// What a caller holding the rank of a candidate key may do, from [`BoundedTopK::gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopKGate {
+    /// The heap has room: every row is admitted.
+    Open,
+    /// The heap is full and its worst key carries a rank of the asked kind: a row is admitted
+    /// only when its rank is strictly below this one.
+    Below(u128),
+    /// The heap is full and its worst key has no rank of the asked kind: the caller compares
+    /// encoded keys with [`BoundedTopK::would_accept`].
+    ByKey,
 }
 
 impl PartialEq for TopKEntry {
@@ -548,6 +564,49 @@ impl BoundedTopK {
         tie_key: Vec<u8>,
         row: Vec<ScalarValue>,
     ) -> Result<()> {
+        self.push_entry(None, 0, sort_key, tie_key, row)
+    }
+
+    /// [`BoundedTopK::push_full`] that also records the rank of `sort_key` for `kind`, so
+    /// [`BoundedTopK::gate`] can later admit rows by rank. The rank must order as the key does.
+    pub fn push_ranked(
+        &mut self,
+        kind: RankKind,
+        rank: u128,
+        sort_key: Vec<u8>,
+        tie_key: Vec<u8>,
+        row: Vec<ScalarValue>,
+    ) -> Result<()> {
+        self.push_entry(Some(kind), rank, sort_key, tie_key, row)
+    }
+
+    /// How rows of `kind` are admitted now. With a zero cap nothing is admitted.
+    ///
+    /// Comparing only with the worst entry is enough: the candidate and the worst entry have
+    /// the same kind, so their ranks order as their keys do, and no other entry takes part in
+    /// the admission test.
+    #[inline]
+    pub fn gate(&self, kind: RankKind) -> TopKGate {
+        if self.cap == 0 {
+            return TopKGate::Below(0);
+        }
+        if self.heap.len() < self.cap {
+            return TopKGate::Open;
+        }
+        match self.heap.peek() {
+            Some(worst) if worst.kind == Some(kind) => TopKGate::Below(worst.rank),
+            _ => TopKGate::ByKey,
+        }
+    }
+
+    fn push_entry(
+        &mut self,
+        kind: Option<RankKind>,
+        rank: u128,
+        sort_key: Vec<u8>,
+        tie_key: Vec<u8>,
+        row: Vec<ScalarValue>,
+    ) -> Result<()> {
         if self.cap == 0 {
             return Ok(());
         }
@@ -566,6 +625,8 @@ impl BoundedTopK {
                 seq,
                 approx_bytes,
                 row,
+                rank,
+                kind,
             });
         } else if let Some(worst) = self.heap.peek()
             && (sort_key.as_slice(), tie_key.as_slice())
@@ -589,6 +650,8 @@ impl BoundedTopK {
                 seq,
                 approx_bytes,
                 row,
+                rank,
+                kind,
             });
         }
         Ok(())
@@ -615,5 +678,77 @@ impl Drop for BoundedTopK {
             self.ledger.release(self.held_bytes);
             self.held_bytes = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod topk_gate_tests {
+    use super::*;
+
+    fn push(t: &mut BoundedTopK, kind: RankKind, rank: u64) {
+        let row = vec![ScalarValue::Int64(rank as i64)];
+        t.push_ranked(
+            kind,
+            u128::from(rank),
+            rank.to_be_bytes().to_vec(),
+            Vec::new(),
+            row,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn gate_is_open_until_limit_plus_offset_rows_are_in() {
+        let mut t = BoundedTopK::new(2, 1);
+        for r in [5, 3] {
+            assert_eq!(t.gate(RankKind::Int64), TopKGate::Open);
+            push(&mut t, RankKind::Int64, r);
+        }
+        assert_eq!(t.gate(RankKind::Int64), TopKGate::Open);
+        push(&mut t, RankKind::Int64, 4);
+        assert_eq!(t.gate(RankKind::Int64), TopKGate::Below(5));
+    }
+
+    #[test]
+    fn worst_rank_follows_evictions() {
+        let mut t = BoundedTopK::new(2, 0);
+        push(&mut t, RankKind::Int64, 9);
+        push(&mut t, RankKind::Int64, 7);
+        assert_eq!(t.gate(RankKind::Int64), TopKGate::Below(9));
+        push(&mut t, RankKind::Int64, 1);
+        assert_eq!(t.gate(RankKind::Int64), TopKGate::Below(7));
+        push(&mut t, RankKind::Int64, 2);
+        assert_eq!(t.gate(RankKind::Int64), TopKGate::Below(2));
+    }
+
+    #[test]
+    fn gate_is_by_key_without_a_rank_of_the_asked_kind() {
+        let mut t = BoundedTopK::new(1, 0);
+        t.push_full(vec![1], Vec::new(), vec![ScalarValue::Null])
+            .unwrap();
+        assert_eq!(t.gate(RankKind::Int64), TopKGate::ByKey);
+        let mut t = BoundedTopK::new(1, 0);
+        push(&mut t, RankKind::Float64, 1);
+        assert_eq!(t.gate(RankKind::Int64), TopKGate::ByKey);
+        assert_eq!(t.gate(RankKind::Float64), TopKGate::Below(1));
+    }
+
+    #[test]
+    fn zero_cap_admits_nothing() {
+        let t = BoundedTopK::new(0, 0);
+        assert_eq!(t.gate(RankKind::Timestamp), TopKGate::Below(0));
+        assert!(!t.would_accept(&[0], &[]));
+    }
+
+    #[test]
+    fn equal_rank_is_rejected_so_the_later_row_loses_a_tie() {
+        let mut t = BoundedTopK::new(1, 0);
+        push(&mut t, RankKind::Int64, 4);
+        let TopKGate::Below(w) = t.gate(RankKind::Int64) else {
+            panic!("expected a rank gate");
+        };
+        assert!(!(u128::from(4u64) < w));
+        assert!(!t.would_accept(&4u64.to_be_bytes(), &[]));
+        assert!(t.would_accept(&3u64.to_be_bytes(), &[]));
     }
 }

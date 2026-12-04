@@ -14,7 +14,7 @@ mod sort;
 
 pub use group::{ExternalHashGroupBy, GroupFinalizeCursor};
 pub use join::{DistinctState, HashJoinTable, NestJoinState, RankFusionState, SetOpState};
-pub use sort::{BoundedTopK, ExternalSort, SortMergeCursor};
+pub use sort::{BoundedTopK, ExternalSort, SortMergeCursor, TopKGate};
 
 use core::cmp::Ordering;
 

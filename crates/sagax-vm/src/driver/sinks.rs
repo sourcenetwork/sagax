@@ -9,7 +9,7 @@ use sagax_data::{ChunkArena, ColumnVector, DataChunk, SortKeyEncoder};
 use sagax_plan::{JoinKind, UnnestMode};
 use sagax_simd::SimdTable;
 
-use super::{BlockingSinkState, DriverCore};
+use super::{BlockingSinkState, DriverCore, topk_rank};
 use crate::blocking::{
     HashJoinTable, HashableKey, encode_composite_sort_key, encode_prefixed_sort_key,
 };
@@ -106,9 +106,9 @@ impl DriverCore<'_> {
             }
             PipelineSink::TopK { keys, .. } => {
                 let mut eval_arena = ChunkArena::default();
-                let mut key_cols = Vec::with_capacity(keys.len());
-                for k in keys {
-                    key_cols.push(borrow_or_eval_col(
+                // A lone key is held on its own so the ranked path builds no per-chunk list.
+                let single = match keys.as_slice() {
+                    [k] => Some(borrow_or_eval_col(
                         &k.expr,
                         chunk,
                         self.scratch.param_cache.args(self.params),
@@ -116,8 +116,9 @@ impl DriverCore<'_> {
                         &self.simd,
                         &mut eval_arena,
                         &mut self.scratch.param_tables,
-                    )?);
-                }
+                    )?),
+                    _ => None,
+                };
                 let (mut topk, mut unlimited) = (None, None);
                 let specs = match &mut self.active_sink {
                     Some(BlockingSinkState::TopK(t, specs)) => {
@@ -133,6 +134,30 @@ impl DriverCore<'_> {
                 let key_buf = &mut self.scratch.sort_key_buf;
                 let tie_buf = &mut self.scratch.sort_tie_buf;
                 let kvals = &mut self.scratch.sort_kvals;
+                if let Some(topk) = topk.as_deref_mut()
+                    && let Some(col) = &single
+                    && let Some(kind) = topk_rank::rank_kind(&col.data)
+                    && self.dialect.engine_order(&kind.data_type())
+                    && let Some(&spec) = specs.first()
+                {
+                    return topk_rank::feed_ranked(topk, chunk, col, kind, spec, key_buf);
+                }
+                let mut key_cols = Vec::with_capacity(keys.len());
+                if let Some(col) = single {
+                    key_cols.push(col);
+                } else {
+                    for k in keys {
+                        key_cols.push(borrow_or_eval_col(
+                            &k.expr,
+                            chunk,
+                            self.scratch.param_cache.args(self.params),
+                            &*self.dialect,
+                            &self.simd,
+                            &mut eval_arena,
+                            &mut self.scratch.param_tables,
+                        )?);
+                    }
+                }
                 let single_scalar_fast = key_cols.len() == 1
                     && matches!(
                         &key_cols[0].data,

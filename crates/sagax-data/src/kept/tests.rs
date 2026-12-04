@@ -973,3 +973,21 @@ fn a_large_string_that_is_not_utf8_is_refused_when_it_is_read_back() {
     s.load_large(addrs[0], 0, &mut mem, &sp).unwrap();
     assert_eq!(gather(&s, &addrs), rows);
 }
+
+#[test]
+fn a_refused_page_is_retried_after_idle_pool_buffers_are_released() {
+    let schema = [DataType::String];
+    let rows: Vec<_> = [3000, 3000, 3000, 6000]
+        .iter()
+        .map(|&n| vec![ScalarValue::String(big(n, 'p'))])
+        .collect();
+    let c = build(&schema, &rows);
+    let mut mem = RunMemory::default();
+    mem.bind(&(Arc::new(CappedLedger::new(8816)) as Arc<dyn Ledger>))
+        .unwrap();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(1, 1 << 30)).unwrap();
+    let (rounds, addrs) = append_with_spills(&mut s, &c, &mut mem, &sp);
+    assert!(rounds < 20, "the store stalled for good");
+    assert_eq!(addrs.len(), 4);
+}

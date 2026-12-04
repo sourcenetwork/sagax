@@ -3,8 +3,8 @@
 //! Invariant P1: a pool's `charged` equals the bytes of every buffer it created and has not
 //! freed, whether the buffer is idle in the pool or out with the run. Invariant P2: the ledger is
 //! written only on a pool miss, for an exact buffer, when idle buffers beyond the retention are
-//! released at the end of a run, when a pool changes ledger, and at drop. No lock is taken and no
-//! thread is started.
+//! released at the end of a run or after a ledger refusal, when a pool changes ledger, and at
+//! drop. No lock is taken and no thread is started.
 
 use std::mem::size_of;
 use std::sync::Arc;
@@ -213,6 +213,18 @@ impl PagePool {
         }
     }
 
+    /// Reserve `bytes`; when the ledger refuses while buffers sit idle in the pool, free them and
+    /// ask once more, since idle buffers are the pool's own and nothing else can use them.
+    fn reserve_or_trim(&mut self, bytes: usize) -> Result<()> {
+        match self.reserve(bytes) {
+            Err(SagaxError::MemoryBudgetExceeded { .. }) if self.idle > 0 => {
+                self.release_excess(0);
+                self.reserve(bytes)
+            }
+            r => r,
+        }
+    }
+
     fn release(&self, bytes: usize) {
         if bytes > 0
             && let Some(l) = &self.ledger
@@ -230,7 +242,7 @@ impl PagePool {
     }
 
     fn allocate(&mut self, bytes: usize, pooled: bool) -> Result<PageBuf> {
-        self.reserve(bytes)?;
+        self.reserve_or_trim(bytes)?;
         let mut words = Vec::new();
         if words.try_reserve_exact(bytes / 8).is_err() {
             self.release(bytes);
@@ -511,7 +523,7 @@ impl RunMemory {
             .checked_mul(size_of::<T>())
             .ok_or_else(too_large)?;
         let pool = self.pool_mut()?;
-        pool.reserve(delta)?;
+        pool.reserve_or_trim(delta)?;
         if v.v.try_reserve_exact(need - v.v.len()).is_err() {
             pool.release(delta);
             return Err(alloc_failed(delta));

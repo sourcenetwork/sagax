@@ -51,7 +51,6 @@ use dir::Directory;
 use keys::{eq_rows, eq_store};
 
 pub(crate) use aggs::{AggOp, AggSpec, SumInput};
-#[allow(unused_imports)]
 pub(crate) use spill::SpillTable;
 use aggs::{AggPlan, Ctx};
 
@@ -460,6 +459,7 @@ impl GroupTable {
     }
 
     /// Groups created so far.
+    #[cfg(test)]
     pub(crate) fn groups(&self) -> u64 {
         self.groups
     }

@@ -468,8 +468,8 @@ impl DriverCore<'_> {
         slot: Slot,
         pipe_sink: &PipelineSink,
     ) -> Result<()> {
-        let chunk = core::mem::take(self.scratch.pools.chunk(pipe_idx, slot));
-        let res = self.feed_blocking_sink_inner(&chunk, pipe_sink);
+        let mut chunk = core::mem::take(self.scratch.pools.chunk(pipe_idx, slot));
+        let res = self.feed_blocking_sink_inner(&mut chunk, pipe_sink);
         *self.scratch.pools.chunk(pipe_idx, slot) = chunk;
         res
     }

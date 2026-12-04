@@ -30,6 +30,9 @@ pub const DEFAULT_WORKSPACE_RETAINED_BYTES: usize = 1024 * 1024;
 pub struct DriverScratch<'p> {
     /// Run-owned pages, charged to the engine ledger and kept across runs.
     pub(super) mem: RunMemory,
+    /// The aggregate sink's pages, directories and scratch, charged to the same ledger as `mem`
+    /// and kept apart from it because the run's arena is lent out while the sink reads it.
+    pub(super) group_mem: RunMemory,
     /// Idle pooled bytes kept at the end of a run; the rest is freed and released to the ledger.
     pub(super) retained_bytes: usize,
     pub(super) chunk: DataChunk,
@@ -110,6 +113,7 @@ impl Default for DriverScratch<'_> {
     fn default() -> Self {
         Self {
             mem: RunMemory::default(),
+            group_mem: RunMemory::default(),
             retained_bytes: DEFAULT_WORKSPACE_RETAINED_BYTES,
             chunk: DataChunk::empty(),
             pools: ChunkPools::default(),
@@ -200,6 +204,7 @@ impl<'p> DriverScratch<'p> {
         self.release_lent();
         let Self {
             mem: _,
+            group_mem: _,
             retained_bytes: _,
             chunk: _,
             join_on_chunk: _,
@@ -260,6 +265,7 @@ impl<'p> DriverScratch<'p> {
     pub(super) fn into_idle(mut self: Box<Self>) -> Box<DriverScratch<'static>> {
         self.clear_run();
         self.mem.end_run(self.retained_bytes);
+        self.group_mem.end_run(self.retained_bytes);
         // SAFETY: only the lifetime parameter changes, so the layout is identical; every field typed
         // by `'p` was just cleared, so nothing in the box refers to data of `'p`. The exhaustive destructure
         // in `clear_run` is what keeps the list of run fields complete.

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use sagax_core::{NullOrder, ParamValue, Result, SagaxError, ScalarValue, SortDir};
 use sagax_plan::JoinKind;
 
+use super::agg_sink::GroupSink;
 use super::pools::Slot;
 use super::sinks::eval_hash_join_over_table;
 use super::{BlockingSinkState, DriverCore, PipeStageWait, RowSink, SpilledPartition, Step};
@@ -99,6 +100,30 @@ impl DriverCore<'_> {
                 aggs,
                 keep_group_members,
                 ..
+            } if !keep_group_members => {
+                let pipe_idx = self.scratch.state.pipeline_idx;
+                let input = self
+                    .scratch
+                    .stage_schema
+                    .get(pipe_idx)
+                    .and_then(|s| s.get(prog.pipelines[pipe_idx].stages.len()))
+                    .ok_or_else(|| {
+                        SagaxError::Execution("the aggregate has no input schema".to_owned())
+                    })?;
+                Some(BlockingSinkState::Group(Box::new(GroupSink::new(
+                    &group_by,
+                    &aggs,
+                    input,
+                    self.soft_spill_budget,
+                    &*self.dialect,
+                    &mut self.scratch.group_mem,
+                )?)))
+            }
+            PipelineSink::Aggregate {
+                aggs,
+                group_by,
+                keep_group_members,
+                ..
             } => {
                 let kinds = aggs.iter().map(|a| a.kind).collect();
                 Some(BlockingSinkState::Aggregate(ExternalHashGroupBy::new(
@@ -188,6 +213,10 @@ impl DriverCore<'_> {
             (PipelineSink::Aggregate { buf_id, .. }, Some(BlockingSinkState::Aggregate(agg))) => {
                 let cursor = agg.into_cursor()?;
                 self.scratch.wait = PipeStageWait::FinalizingAggregate { buf_id, cursor };
+                return Ok(None);
+            }
+            (PipelineSink::Aggregate { buf_id, .. }, Some(BlockingSinkState::Group(sink))) => {
+                self.scratch.wait = PipeStageWait::FinalizingGroup { buf_id, sink };
                 return Ok(None);
             }
             (

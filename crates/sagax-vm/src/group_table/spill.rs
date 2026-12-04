@@ -278,6 +278,7 @@ impl SpillTable {
     }
 
     /// Groups created so far (before the settle).
+    #[cfg(test)]
     pub(crate) fn groups(&self) -> u64 {
         self.g0.iter().map(GroupTable::groups).sum::<u64>()
             + self

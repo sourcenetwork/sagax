@@ -1,5 +1,6 @@
 //! Resumable bounded-budget pipeline driver with zero-alloc [`DriverScratch`] reuse.
 
+mod agg_sink;
 mod cursor;
 mod decode;
 mod exec;
@@ -87,6 +88,11 @@ pub(super) enum PipeStageWait<'p> {
         buf_id: u16,
         cursor: GroupFinalizeCursor<'p>,
     },
+    /// The aggregate sink on the group table emits its groups into buffer `buf_id`.
+    FinalizingGroup {
+        buf_id: u16,
+        sink: Box<agg_sink::GroupSink>,
+    },
 }
 
 /// A spilled Grace join partition read back: its build table, its probe rows and how many of
@@ -103,7 +109,10 @@ pub(super) enum BlockingSinkState<'p> {
     /// A `TopK` without a limit: a spilling sort, `offset` rows dropped at the merge, and a
     /// running arrival number appended to the tie key so equal keys keep input order.
     TopKUnlimited(ExternalSort<'p>, Vec<(SortDir, NullOrder)>, usize, u64),
+    /// An aggregate that keeps group members.
     Aggregate(ExternalHashGroupBy<'p>),
+    /// Every other aggregate, on the group table.
+    Group(Box<agg_sink::GroupSink>),
     HashBuild(HashJoinTable<'p>),
     NestChild(NestJoinState<'p>, bool, Option<usize>, usize),
     Distinct(DistinctState<'p>),
@@ -462,6 +471,18 @@ impl DriverCore<'_> {
                     self.scratch.state.record_spill(cursor.spill_bytes());
                     self.advance_pipeline();
                     continue;
+                }
+                PipeStageWait::FinalizingGroup { buf_id, sink } => {
+                    match self.finalize_group(buf_id, sink, &mut budget_left)? {
+                        Some(sink) => {
+                            self.scratch.wait = PipeStageWait::FinalizingGroup { buf_id, sink };
+                            return Ok(Step::Yield);
+                        }
+                        None => {
+                            self.advance_pipeline();
+                            continue;
+                        }
+                    }
                 }
                 PipeStageWait::DrainingEmit {
                     pending_rows,

@@ -32,6 +32,14 @@ impl Deref for ColRef<'_> {
     }
 }
 
+/// The input column an expression reads and returns as it is, when it does nothing else.
+pub(super) fn plain_column(expr: &ExprCode) -> Option<usize> {
+    match expr.insts.as_slice() {
+        [RegInst::LoadCol { dst, col }] if *dst == expr.result_reg => Some(usize::from(*col)),
+        _ => None,
+    }
+}
+
 fn borrow_or_eval_col<'a>(
     expr: &ExprCode,
     chunk: &'a DataChunk,
@@ -41,10 +49,8 @@ fn borrow_or_eval_col<'a>(
     arena: &mut ChunkArena,
     tables: &mut PreparedParamTables,
 ) -> Result<ColRef<'a>> {
-    if let [RegInst::LoadCol { dst, col }] = expr.insts.as_slice()
-        && *dst == expr.result_reg
-    {
-        return Ok(ColRef::Borrowed(&chunk.columns[*col as usize]));
+    if let Some(col) = plain_column(expr) {
+        return Ok(ColRef::Borrowed(&chunk.columns[col]));
     }
     Ok(ColRef::Owned(eval_expr_chunk_with_tables(
         expr, chunk, params, dialect, simd, arena, false, tables,
@@ -57,9 +63,17 @@ impl DriverCore<'_> {
     /// its capacity, so a warm chunk allocates and charges nothing.
     pub(super) fn feed_blocking_sink_inner(
         &mut self,
-        chunk: &DataChunk,
+        chunk: &mut DataChunk,
         pipe_sink: &PipelineSink,
     ) -> Result<()> {
+        // An aggregate that keeps no members runs on the group table, which lends the arena itself.
+        if let PipelineSink::Aggregate {
+            keep_group_members: false,
+            ..
+        } = pipe_sink
+        {
+            return self.feed_group_sink(chunk, pipe_sink);
+        }
         let mut arena = self.scratch.mem.lend_arena()?;
         let res = self.feed_blocking_sink_in(chunk, pipe_sink, &mut arena);
         let back = self.scratch.mem.reclaim_arena(arena);
@@ -296,50 +310,7 @@ impl DriverCore<'_> {
                     return Err(SagaxError::Execution("missing Aggregate state".to_owned()));
                 };
 
-                if gcols.is_empty() && !*keep_group_members {
-                    let borrowed: Vec<(Option<&ColumnVector>, Option<&ColumnVector>)> = acols
-                        .iter()
-                        .map(|(e, f)| (e.as_deref(), f.as_deref()))
-                        .collect();
-                    return agg_state.push_ungrouped_chunk(
-                        chunk,
-                        &borrowed,
-                        dialect,
-                        &self.scratch.simd,
-                    );
-                }
-
                 let agg_inputs = &mut self.scratch.agg_inputs;
-                if gcols.len() == 1 && !*keep_group_members {
-                    let gcol = &gcols[0];
-                    if let ColumnData::String(views) = &gcol.data {
-                        for pos in 0..chunk.selection.len() {
-                            let phys = chunk.selection.get(pos) as usize;
-                            fill_agg_inputs(&acols, phys, agg_inputs);
-                            let key = if gcol.validity.is_valid(phys) {
-                                let bytes = unsafe { views[phys].as_bytes() };
-                                Some(core::str::from_utf8(bytes).map_err(|_| {
-                                    SagaxError::Execution("invalid UTF-8 group key".to_owned())
-                                })?)
-                            } else {
-                                None
-                            };
-                            agg_state.push_str_key_fast(key, agg_inputs, dialect)?;
-                        }
-                        return Ok(());
-                    }
-                    if let ColumnData::Int64(vals) | ColumnData::Timestamp(vals) = &gcol.data {
-                        let is_ts = matches!(&gcol.data, ColumnData::Timestamp(_));
-                        for pos in 0..chunk.selection.len() {
-                            let phys = chunk.selection.get(pos) as usize;
-                            fill_agg_inputs(&acols, phys, agg_inputs);
-                            let key = gcol.validity.is_valid(phys).then(|| vals[phys]);
-                            agg_state.push_i64_key_fast(key, is_ts, agg_inputs, dialect)?;
-                        }
-                        return Ok(());
-                    }
-                }
-
                 let full_rows = if *keep_group_members {
                     Some(chunk_to_rows(chunk))
                 } else {

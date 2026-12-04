@@ -43,7 +43,6 @@ fn raw_views(views: &[StringView]) -> &[RawView] {
 ///
 /// Every column must hold at least `h.len()` rows, and every long string or bytes view must point
 /// at live memory (the page or arena it came from is still held), as for any read of the column.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn hash_key_columns(
     simd: &SimdTable,
     cols: &[&ColumnVector],

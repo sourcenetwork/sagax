@@ -7,7 +7,6 @@
 
 mod acc;
 mod group;
-mod group_fast;
 mod join;
 mod join_spill;
 mod sort;

@@ -106,6 +106,7 @@ impl<'p> PipelineDriver<'p> {
             SagaxError::Execution("the driver environment has no ledger handle".to_owned())
         })?;
         scratch.mem.bind(ledger_arc)?;
+        scratch.group_mem.bind(ledger_arc)?;
 
         let join_tables = (0..program.num_join_tables).map(|_| None).collect();
         let nest_states = (0..program.num_nest_states).map(|_| None).collect();

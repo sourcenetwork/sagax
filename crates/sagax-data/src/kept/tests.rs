@@ -1121,3 +1121,116 @@ fn a_nested_value_past_4_gib_is_an_error_without_being_copied() {
     let e = unsafe { s.append_selected(&src, &mut mem, &sp, &mut addrs) }.unwrap_err();
     assert!(e.to_string().contains("4 GiB"), "{e}");
 }
+
+/// The keys `append_selected` stores for `rows` equal the dialect's own encoding of the full
+/// values, byte for byte and cut for cut, for every key column type, across page boundaries.
+#[test]
+fn keys_of_every_type_equal_the_dialect_encoding_of_the_full_values() {
+    let schema = [
+        DataType::Bool,
+        DataType::Int64,
+        DataType::Float64,
+        DataType::Timestamp,
+        DataType::String,
+        DataType::Bytes,
+        DataType::FixedVector(2),
+        DataType::Json,
+        DataType::List(Box::new(DataType::Int64)),
+        DataType::Tuple(vec![DataType::Int64]),
+        DataType::Null,
+    ];
+    let multi = |n: usize| "aé€😀".chars().cycle().take(n).collect::<String>();
+    let rows: Vec<Vec<ScalarValue>> = (0..13)
+        .map(|i| {
+            if i % 4 == 3 {
+                return vec![ScalarValue::Null; schema.len()];
+            }
+            vec![
+                ScalarValue::Bool(i % 2 == 0),
+                ScalarValue::Int64(i - 6),
+                ScalarValue::Float64(i as f64 / 4.0),
+                ScalarValue::Timestamp(i * 7),
+                ScalarValue::String(multi(i as usize * 3)),
+                ScalarValue::Bytes(vec![i as u8; i as usize * 2]),
+                ScalarValue::FixedVector(vec![i as f32, 0.5]),
+                ScalarValue::Json(JsonValue::Int(i)),
+                ScalarValue::List(vec![ScalarValue::Int64(i)]),
+                ScalarValue::List(vec![ScalarValue::Int64(i)]),
+                ScalarValue::Null,
+            ]
+        })
+        .collect();
+    let c = build(&schema, &rows);
+    let d = StandardDialect::new();
+    for width in [3usize, 6, 16] {
+        // One key column at a time, then all of them, so a cut in one column hides the rest.
+        let mut sets: Vec<Vec<usize>> = (0..schema.len()).map(|c| vec![c]).collect();
+        sets.push((0..schema.len()).collect());
+        for set in sets {
+            let key_cols: Vec<KeyCol> = set
+                .iter()
+                .map(|&col| KeyCol {
+                    col,
+                    dir: if col % 2 == 0 {
+                        SortDir::Asc
+                    } else {
+                        SortDir::Desc
+                    },
+                    nulls: NullOrder::NullsLast,
+                })
+                .collect();
+            let keys = KeySpec {
+                dialect: &d,
+                cols: &key_cols,
+                width,
+            };
+            let (_l, mut mem) = ledger();
+            let sp = Spy::default();
+            let mut s = KeptStore::new(
+                &schema,
+                KeptConfig {
+                    key_bound: keys.bound(),
+                    ..cfg(5, 1 << 30)
+                },
+            )
+            .unwrap();
+            let cols: Vec<usize> = (0..schema.len()).collect();
+            let src = AppendSrc {
+                chunk: &c,
+                from: 0,
+                cols: &cols,
+                keys: Some(&keys),
+            };
+            let mut addrs = vec![RowAddr::new(0, 0); rows.len()];
+            // SAFETY: the chunk is alive.
+            let k = unsafe { s.append_selected(&src, &mut mem, &sp, &mut addrs).unwrap() };
+            assert_eq!(k, rows.len());
+            for (i, row) in rows.iter().enumerate() {
+                let mut buf = vec![0u8; keys.bound()];
+                let mut w = KeyWriter::new(&mut buf);
+                let mut cut = None;
+                for (n, kc) in key_cols.iter().enumerate() {
+                    w.begin_segment(keys.width);
+                    sagax_core::Dialect::encode_sort_key(
+                        &d,
+                        row[kc.col].as_param(),
+                        kc.dir,
+                        kc.nulls,
+                        &mut w,
+                    );
+                    if w.cut() {
+                        cut = Some(n as u16);
+                        break;
+                    }
+                }
+                let (got, got_cut) = s.key(addrs[i]).unwrap();
+                assert_eq!(
+                    got,
+                    w.written(),
+                    "key of row {i}, width {width}, cols {set:?}"
+                );
+                assert_eq!(got_cut, cut, "cut of row {i}, width {width}, cols {set:?}");
+            }
+        }
+    }
+}

@@ -16,7 +16,6 @@ use super::sink::Probe;
 use super::spill::put_header;
 use super::store::{KeptStore, Page, PageEntry, PageSlot, is_refusal, push_charged, value_len};
 use crate::bitmap::SelectionVector;
-use crate::cell::CellRef;
 use crate::string_view::StringView;
 use crate::vector::{ColumnData, ColumnVector, DataChunk};
 
@@ -82,22 +81,6 @@ pub(super) fn mismatch() -> SagaxError {
 
 pub(super) fn outside() -> SagaxError {
     SagaxError::Execution("a row is outside its chunk".to_owned())
-}
-
-fn param_of<'a>(c: &'a CellRef<'a>) -> Option<ParamValue<'a>> {
-    Some(match c {
-        CellRef::Null => ParamValue::Null,
-        CellRef::Bool(b) => ParamValue::Bool(*b),
-        CellRef::Int64(i) => ParamValue::Int64(*i),
-        CellRef::Float64(f) => ParamValue::Float64(*f),
-        CellRef::Timestamp(t) => ParamValue::Timestamp(*t),
-        CellRef::Str(s) => ParamValue::String(s),
-        CellRef::Bytes(b) => ParamValue::Bytes(b),
-        CellRef::Json(j) => ParamValue::Json(j),
-        CellRef::FixedVector(v) => ParamValue::FixedVector(v),
-        CellRef::Tuple(t) => ParamValue::List(t),
-        CellRef::List { .. } => return None,
-    })
 }
 
 pub(super) fn view_data(col: &ColumnVector) -> Result<&[StringView]> {
@@ -601,44 +584,42 @@ impl KeptStore {
             }
         }
         if let (Some(keys), Some(ko)) = (src.keys, layout.key_off) {
-            for i in 0..count {
-                let phys = sel.get(pos + i) as usize;
-                let mut w = sagax_core::KeyWriter::new(buf.region_mut(top, *key_bound)?);
-                let mut cut = NO_CUT;
+            // One region for the window's keys, each row in its own `key_bound` bytes: every key
+            // column is encoded for all rows in one loop, then the keys are packed together.
+            let kb = *key_bound;
+            let state = offs.as_mut_slice().get_mut(..count).ok_or_else(outside)?;
+            state.fill(u32::from(NO_CUT) << 16);
+            {
+                let region = buf.region_mut(top, count * kb)?;
                 for (c, kcol) in keys.cols.iter().enumerate() {
-                    w.begin_segment(keys.width);
                     let col = src.chunk.columns.get(kcol.col).ok_or_else(mismatch)?;
+                    let mut ctx = KeyCtx {
+                        keys,
+                        kcol,
+                        c,
+                        kb,
+                        region: &mut *region,
+                        state: &mut *state,
+                    };
                     // SAFETY: forwarded from the caller's contract.
-                    let cell = unsafe { col.cell(phys)? };
-                    match param_of(&cell) {
-                        Some(p) => keys
-                            .dialect
-                            .encode_sort_key(p, kcol.dir, kcol.nulls, &mut w),
-                        None => {
-                            // vertexia: a List typed key builds an owned value per row; a
-                            // borrowed list form would remove the allocation.
-                            // SAFETY: as above.
-                            let owned = unsafe { col.get_scalar(phys) };
-                            keys.dialect.encode_sort_key(
-                                owned.as_param(),
-                                kcol.dir,
-                                kcol.nulls,
-                                &mut w,
-                            );
-                        }
-                    }
-                    if w.cut() {
-                        cut = c as u16;
-                        break;
-                    }
+                    unsafe { ctx.column(col, sel, pos)? };
                 }
-                let len = w.len();
+            }
+            let mut cur = top;
+            for (i, st) in state.iter().enumerate() {
+                let (len, cut) = ((st & 0xffff) as usize, (st >> 16) as u16);
+                let from = top + i * kb;
+                if from != cur {
+                    let moved = buf.region_mut(cur, from + len - cur)?;
+                    moved.copy_within(from - cur.., 0);
+                }
                 let slot = buf.region_mut(ko as usize + (r0 + i) * 8, 8)?;
-                put(slot, 0, &(top as u32).to_le_bytes())?;
+                put(slot, 0, &(cur as u32).to_le_bytes())?;
                 put(slot, 4, &(len as u16).to_le_bytes())?;
                 put(slot, 6, &cut.to_le_bytes())?;
-                top += len;
+                cur += len;
             }
+            top = cur;
         }
         page.rows += count as u16;
         page.heap_top = top as u32;
@@ -674,4 +655,168 @@ fn write_valid(
         }
     }
     Ok(())
+}
+
+/// One key column being encoded for every row of a window.
+struct KeyCtx<'a, 'r> {
+    keys: &'a KeySpec<'a>,
+    kcol: &'a KeyCol,
+    /// Index of the column in the key.
+    c: usize,
+    /// Bytes reserved per row.
+    kb: usize,
+    region: &'r mut [u8],
+    /// Per row: the bytes of key written so far (low 16 bits) and the key column that was cut,
+    /// or [`NO_CUT`] (high 16 bits).
+    state: &'r mut [u32],
+}
+
+impl KeyCtx<'_, '_> {
+    /// Whether an earlier key column already cut row `i`'s key, so this one adds nothing.
+    fn cut_before(&self, i: usize) -> bool {
+        self.state
+            .get(i)
+            .is_some_and(|s| s >> 16 != u32::from(NO_CUT))
+    }
+
+    /// Encode one value of the column for row `i`, then record how far its key reached.
+    /// `forced` says the value was handed over cut short, so the key is cut however it ends.
+    fn row(&mut self, i: usize, p: ParamValue<'_>, forced: bool) -> Result<()> {
+        let st = *self.state.get(i).ok_or_else(outside)?;
+        let len = (st & 0xffff) as usize;
+        let room = self
+            .region
+            .get_mut(i * self.kb + len..(i + 1) * self.kb)
+            .ok_or_else(outside)?;
+        let mut w = sagax_core::KeyWriter::new(room);
+        w.begin_segment(self.keys.width);
+        self.keys
+            .dialect
+            .encode_sort_key(p, self.kcol.dir, self.kcol.nulls, &mut w);
+        let cut = w.cut() || forced;
+        let end = (len + w.len()) as u32;
+        let slot = self.state.get_mut(i).ok_or_else(outside)?;
+        *slot = end
+            | (if cut {
+                self.c as u32
+            } else {
+                u32::from(NO_CUT)
+            }) << 16;
+        Ok(())
+    }
+
+    /// Encode this column for every row of the window. The column type is matched once; each arm
+    /// is one loop over the typed values. A row whose key an earlier column cut is skipped.
+    ///
+    /// # Safety
+    /// As for [`KeptStore::append_selected`].
+    unsafe fn column(
+        &mut self,
+        col: &ColumnVector,
+        sel: &SelectionVector,
+        pos: usize,
+    ) -> Result<()> {
+        let count = self.state.len();
+        // The most bytes of a value that can matter: past the width plus a character the cut
+        // can fall inside, the rest of a value never reaches the key.
+        let keep = self.keys.width + 4;
+        macro_rules! rows {
+            (|$phys:ident| $val:expr) => {
+                for i in 0..count {
+                    if self
+                        .state
+                        .get(i)
+                        .is_some_and(|s| s >> 16 != u32::from(NO_CUT))
+                    {
+                        continue;
+                    }
+                    let $phys = sel.get(pos + i) as usize;
+                    if !col.validity.is_valid($phys) {
+                        self.row(i, ParamValue::Null, false)?;
+                        continue;
+                    }
+                    let (p, forced): (ParamValue<'_>, bool) = $val;
+                    self.row(i, p, forced)?;
+                }
+            };
+        }
+        match &col.data {
+            ColumnData::Null => rows!(|_p| (ParamValue::Null, false)),
+            ColumnData::Bool(v) => {
+                rows!(|p| (ParamValue::Bool(*v.get(p).ok_or_else(outside)? != 0), false))
+            }
+            ColumnData::Int64(v) => {
+                rows!(|p| (ParamValue::Int64(*v.get(p).ok_or_else(outside)?), false))
+            }
+            ColumnData::Timestamp(v) => {
+                rows!(|p| (ParamValue::Timestamp(*v.get(p).ok_or_else(outside)?), false))
+            }
+            ColumnData::Float64(v) => {
+                rows!(|p| (ParamValue::Float64(*v.get(p).ok_or_else(outside)?), false))
+            }
+            ColumnData::String(v) => rows!(|p| {
+                let view = v.get(p).ok_or_else(outside)?;
+                // SAFETY: forwarded from the caller's contract.
+                let b = unsafe { view.as_bytes() };
+                let n = char_cut(b, keep);
+                // SAFETY: a valid String value is UTF-8 (the caller's contract) and `n` is a
+                // character boundary, so the prefix is UTF-8.
+                let s = unsafe { core::str::from_utf8_unchecked(&b[..n]) };
+                (ParamValue::String(s), n < b.len())
+            }),
+            ColumnData::Bytes(v) => rows!(|p| {
+                let view = v.get(p).ok_or_else(outside)?;
+                // SAFETY: forwarded from the caller's contract.
+                let b = unsafe { view.as_bytes() };
+                let n = b.len().min(self.keys.width + 1);
+                (ParamValue::Bytes(&b[..n]), n < b.len())
+            }),
+            ColumnData::Json(v) => {
+                rows!(|p| (ParamValue::Json(v.get(p).ok_or_else(outside)?), false))
+            }
+            ColumnData::FixedVector { dim, data } => rows!(|p| {
+                let d = *dim as usize;
+                let at = p.checked_mul(d).ok_or_else(outside)?;
+                (
+                    ParamValue::FixedVector(data.get(at..at + d).ok_or_else(outside)?),
+                    false,
+                )
+            }),
+            ColumnData::Tuple { rows: t, .. } => rows!(|p| (
+                ParamValue::List(t.get(p).ok_or_else(outside)?.as_slice()),
+                false
+            )),
+            ColumnData::List { .. } => {
+                for i in 0..count {
+                    if self.cut_before(i) {
+                        continue;
+                    }
+                    let p = sel.get(pos + i) as usize;
+                    if !col.validity.is_valid(p) {
+                        self.row(i, ParamValue::Null, false)?;
+                        continue;
+                    }
+                    // vertexia: a List typed key builds an owned value per row; a borrowed list
+                    // form would remove the allocation.
+                    // SAFETY: forwarded from the caller's contract.
+                    let owned = unsafe { col.get_scalar(p) };
+                    self.row(i, owned.as_param(), false)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How many leading bytes of `b` to hand an encoder that keeps `keep - 4` bytes at most: all of
+/// it when short, else `keep` bytes backed up to a character boundary of UTF-8 text.
+fn char_cut(b: &[u8], keep: usize) -> usize {
+    if b.len() <= keep {
+        return b.len();
+    }
+    let mut n = keep;
+    while n > 0 && b.get(n).is_some_and(|&x| x & 0xC0 == 0x80) {
+        n -= 1;
+    }
+    n
 }

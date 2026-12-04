@@ -1,35 +1,111 @@
 //! Public engine, worker workspace, prepared plan handle, shadow verifier, and query run driver.
 
+use core::cell::Cell;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use kovan::{Atom, AtomOption};
-use sagax_cache::cache::infer_multi_filter_terms;
+use kovan::Atom;
 use sagax_cache::{
-    CacheConfig, CacheMetrics, FileOps, FnPlanCallback, LoadedKernel, PlanDisseminationCallback,
-    PlanEvent, PlanRecord, QueryCache,
+    CacheConfig, CacheMetrics, EntryRef, FileOps, FnPlanCallback, JobStatus, LoadedKernel,
+    PlanDisseminationCallback, PlanEvent, PlanRecord, QueryCache, RecordPins, measured_entries,
 };
 use sagax_core::{
     Catalog, DataType, Dialect, JobNotifier, KeyBounds, Ledger, MemorySpillStore, NoopNotifier,
-    ParamValue, Result, RunStats, SagaxError, ScalarValue, SimdTier, SpillStore, UnlimitedLedger,
+    ParamValue, Result, SagaxError, ScalarValue, SimdTier, SpillStore, UnlimitedLedger,
 };
-use sagax_data::{FallbackDecoder, LayoutRegistry, RowEntry, RowPage};
+use sagax_data::native::{NativePlan, NativeStageFn};
+use sagax_data::{FallbackDecoder, LayoutRegistry};
 use sagax_jit::{HelperTable, JitCompiler, KernelClass, LoadMode};
 use sagax_plan::{PlanBuilder, PlanKey, PlanSpec, TypeChecker, decode_plan};
 use sagax_simd::SimdTable;
-use sagax_vm::state::{ExecutionKnobs, NativeHooks};
+use sagax_vm::state::{
+    ExecutionKnobs, MultiFilterFn, NativeHooks, StageEntry, StageFn, StageTable, TaggedDecodeFn,
+};
 use sagax_vm::{
-    BytecodeProgram, DriverScratch, MemoryRowSink, PipelineDriver, PlanLowerer, ResumeInput,
-    RowSink, SinkStatus, Step,
+    BytecodeProgram, DEFAULT_WORKSPACE_RETAINED_BYTES, DriverEnv, DriverScratch, PipelineDriver,
+    PlanLowerer,
 };
 
-use crate::dissemination::infer_engine_compile_spec;
+use crate::run::{QueryRun, RunRecord, ShadowRecorder};
+use crate::settled::SetOnce;
+
+/// The methods a prepared and a kept plan share; each type supplies `parts` (its engine and
+/// record).
+macro_rules! plan_handle_api {
+    () => {
+        /// Returns `true` when this plan already has native machine code loaded in its slot.
+        pub fn has_native_code(&self) -> bool {
+            self.record.native_slot.load().is_some()
+        }
+
+        /// Access the underlying bytecode program.
+        pub fn program(&self) -> &Arc<BytecodeProgram> {
+            &self.record.program
+        }
+
+        /// Begin executing this plan with borrowed `params` and worker-owned `workspace` scratch
+        /// buffers, enabling zero-allocation warm 1-row hot hits when paired with
+        /// [`QueryRun::recycle_into`]. The run borrows this plan and its engine, so it clones none of their handles.
+        pub fn start_in_workspace<'p>(
+            &'p self,
+            workspace: &mut Workspace,
+            params: &'p [ParamValue<'p>],
+        ) -> Result<QueryRun<'p>> {
+            let scratch = workspace.scratch.take().unwrap_or_default();
+            let (engine, record, settled) = self.parts();
+            start_run(
+                engine,
+                record,
+                settled,
+                params,
+                scratch,
+                &workspace.shadow_seq,
+            )
+        }
+
+        /// Begin executing this plan with borrowed `params` (never copied); they must outlive the
+        /// run, and so must this plan.
+        pub fn start<'p>(
+            &'p self,
+            workspace: &Workspace,
+            params: &'p [ParamValue<'p>],
+        ) -> Result<QueryRun<'p>> {
+            let (engine, record, settled) = self.parts();
+            start_run(
+                engine,
+                record,
+                settled,
+                params,
+                Box::default(),
+                &workspace.shadow_seq,
+            )
+        }
+
+        /// Evaluate this prepared plan against a single [`sagax_data::RowEntry`] and return `true` if at least
+        /// one output row is produced.
+        ///
+        /// Uses a zero-allocation worker-scratch fast path for `Scan -> Filter* -> Project* ->
+        /// Emit` plans (reusing [`Workspace`] buffers without constructing a [`crate::QueryRun`])
+        /// and falls back cleanly to a full run for complex or multi-pipeline plans.
+        pub fn eval_single_doc(
+            &self,
+            workspace: &mut Workspace,
+            params: &[ParamValue<'_>],
+            entry: &sagax_data::RowEntry<'_>,
+        ) -> Result<bool> {
+            let (engine, record, settled) = self.parts();
+            crate::single_doc::eval_single_doc(engine, record, settled, workspace, params, entry)
+        }
+    };
+}
 
 /// Optional production shadow mode sampling native outputs against the interpreter.
 #[derive(Clone, Copy, Debug)]
 pub struct ShadowConfig {
-    /// Sample 1 out of every `sample_every` native queries (`1` = check every query).
+    /// Sample 1 out of every `sample_every` native queries (`1` = check every query). Each
+    /// [`Workspace`] counts its own native runs, and a fresh workspace samples its first native
+    /// run, so a host that makes short-lived workspaces shadows more than 1 in `sample_every`.
     pub sample_every: u64,
 }
 
@@ -44,33 +120,49 @@ pub struct EngineMetricsSnapshot {
     pub load_mode: LoadMode,
     /// Total shadow-mode mismatches detected (each disables that kernel's native slot).
     pub shadow_mismatches: u64,
+    /// The cache's job queues and the jobs run.
+    pub jobs: JobStatus,
 }
 
-pub(super) struct EngineInner {
+pub(crate) struct EngineInner {
     pub(super) catalog: Atom<Arc<dyn Catalog>>,
     pub(super) dialect: Atom<Arc<dyn Dialect>>,
     pub(super) layouts: Atom<Arc<LayoutRegistry>>,
-    pub(super) fallback: AtomOption<Arc<dyn FallbackDecoder>>,
-    key_bounds: AtomOption<Arc<dyn KeyBounds>>,
-    ledger: Arc<dyn Ledger>,
-    spill: Arc<dyn SpillStore>,
+    pub(super) fallback: Option<Arc<dyn FallbackDecoder>>,
+    pub(crate) key_bounds: Option<Arc<dyn KeyBounds>>,
+    pub(crate) ledger: Arc<dyn Ledger>,
+    pub(crate) spill: Arc<dyn SpillStore>,
     pub(super) cache: QueryCache,
     pub(super) simd: SimdTable,
     compiler: Option<JitCompiler>,
     helpers: Box<HelperTable>,
     pub(super) knobs: ExecutionKnobs,
-    soft_spill_budget: usize,
-    compile_threshold_ns: u64,
-    pub(super) force_jit_multi_filter: bool,
+    pub(crate) soft_spill_budget: usize,
+    workspace_retained_bytes: usize,
+    pub(crate) compile_policy: CompilePolicy,
     shadow: Option<ShadowConfig>,
-    shadow_mismatches: AtomicU64,
-    shadow_counter: AtomicU64,
+    pub(crate) shadow_mismatches: AtomicU64,
 }
 
 /// Thread-safe (`Send + Sync`) query compilation and execution engine (one per database).
 #[derive(Clone)]
 pub struct Engine {
     pub(super) inner: Arc<EngineInner>,
+}
+
+/// When a plan asks for native code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompilePolicy {
+    /// A plan asks at the end of the first run in which the interpreter has spent at least the
+    /// expected compile time of the plan (the running average of the compiles of its classes) on
+    /// it, estimated from the calls the interpreter timed, and that met a chunk wide enough for
+    /// one of its entries. A plan whose expected time is not known yet asks at its first such
+    /// run end.
+    #[default]
+    Averages,
+    /// A plan with a native entry asks at the end of its first run, whatever the estimate. For
+    /// tests and benches that need native code at once; a host does not use it.
+    FirstRun,
 }
 
 /// Builder configuring [`Engine`] plugs, cache bounds, SIMD cap, and compilation thresholds.
@@ -88,7 +180,9 @@ pub struct EngineBuilder {
     max_simd: SimdTier,
     knobs: ExecutionKnobs,
     soft_spill_budget: usize,
-    compile_threshold_ns: u64,
+    workspace_retained_bytes: usize,
+    compile_policy: CompilePolicy,
+    measured: Vec<KernelClass>,
     force_jit_multi_filter: bool,
     shadow: Option<ShadowConfig>,
     dissemination: Option<Arc<dyn PlanDisseminationCallback>>,
@@ -117,7 +211,9 @@ impl EngineBuilder {
             max_simd: SimdTier::Avx512,
             knobs: ExecutionKnobs::default(),
             soft_spill_budget: 64 * 1024 * 1024,
-            compile_threshold_ns: 50_000,
+            workspace_retained_bytes: DEFAULT_WORKSPACE_RETAINED_BYTES,
+            compile_policy: CompilePolicy::default(),
+            measured: Vec::new(),
             force_jit_multi_filter: false,
             shadow: None,
             dissemination: None,
@@ -202,9 +298,25 @@ impl EngineBuilder {
         self
     }
 
-    /// Cumulative estimated interpreter nanoseconds threshold triggering background native compile.
-    pub fn compile_threshold_ns(mut self, ns: u64) -> Self {
-        self.compile_threshold_ns = ns;
+    /// Idle pooled memory bytes each workspace keeps, charged to the ledger, between runs
+    /// (default 1 MiB). A run's memory above this is freed and released when the run ends.
+    pub fn workspace_retained_bytes(mut self, bytes: usize) -> Self {
+        self.workspace_retained_bytes = bytes;
+        self
+    }
+
+    /// Choose when a plan asks for native code (see [`CompilePolicy`]). The default is
+    /// [`CompilePolicy::Averages`]; the other is for tests and benches.
+    pub fn compile_policy(mut self, policy: CompilePolicy) -> Self {
+        self.compile_policy = policy;
+        self
+    }
+
+    /// Treat `classes` as measured faster than the interpreter on every input form, with no chunk
+    /// floor, and select them for the plans they fit with the gate tables empty. For measurement
+    /// and tests only: no measurement stands behind these entries, so a host never calls it.
+    pub fn measure_native(mut self, classes: &[KernelClass]) -> Self {
+        self.measured = classes.to_vec();
         self
     }
 
@@ -261,47 +373,44 @@ impl EngineBuilder {
             .cache
             .ok_or_else(|| SagaxError::InvalidCacheConfig("cache config is required".to_owned()))?;
 
+        let simd = SimdTable::detect(self.max_simd);
         let cache = QueryCache::open_with_callback(
             cache_cfg,
             Arc::clone(&ledger),
             jobs,
             self.file_ops,
             self.dissemination,
-        )?;
+        )?
+        .with_native_tier(simd.tier, self.force_jit_multi_filter);
+        let cache = if self.measured.is_empty() {
+            cache
+        } else {
+            cache.with_gate_entries(measured_entries(&self.measured))
+        };
         let compiler = if cache.load_mode() != LoadMode::InterpreterOnly {
             JitCompiler::new().ok()
         } else {
             None
         };
-        let fallback_opt = match self.fallback {
-            Some(fb) => AtomOption::some(fb),
-            None => AtomOption::none(),
-        };
-        let kb_opt = match self.key_bounds {
-            Some(kb) => AtomOption::some(kb),
-            None => AtomOption::none(),
-        };
-
         Ok(Engine {
             inner: Arc::new(EngineInner {
                 catalog: Atom::new(catalog),
                 dialect: Atom::new(dialect),
                 layouts: Atom::new(layouts),
-                fallback: fallback_opt,
-                key_bounds: kb_opt,
+                fallback: self.fallback,
+                key_bounds: self.key_bounds,
                 ledger,
                 spill,
                 cache,
-                simd: SimdTable::detect(self.max_simd),
+                simd,
                 compiler,
                 helpers: Box::new(HelperTable::new()),
                 knobs: self.knobs,
                 soft_spill_budget: self.soft_spill_budget,
-                compile_threshold_ns: self.compile_threshold_ns,
-                force_jit_multi_filter: self.force_jit_multi_filter,
+                workspace_retained_bytes: self.workspace_retained_bytes,
+                compile_policy: self.compile_policy,
                 shadow: self.shadow,
                 shadow_mismatches: AtomicU64::new(0),
-                shadow_counter: AtomicU64::new(0),
             }),
         })
     }
@@ -318,7 +427,10 @@ impl Engine {
         Workspace {
             plan_scratch: Vec::with_capacity(1024),
             key_scratch: Vec::with_capacity(1024),
-            scratch: Some(DriverScratch::default()),
+            scratch: Some(Box::default()),
+            hits: 0,
+            misses: 0,
+            shadow_seq: Cell::new(0),
             _not_send: PhantomData,
         }
     }
@@ -329,18 +441,26 @@ impl Engine {
     }
 
     /// Atomically replace the active [`LayoutRegistry`] snapshot.
+    ///
+    /// Plans prepared under the old snapshot are dropped from the cache by a background job, so
+    /// the old snapshot is released once no handle holds one.
     pub fn update_layouts(&self, layouts: Arc<LayoutRegistry>) {
         self.inner.layouts.store(layouts);
+        self.inner.cache.submit_evict_stale();
     }
 
     /// Atomically replace the active [`Dialect`] snapshot.
+    ///
+    /// Plans prepared under the old snapshot are dropped from the cache by a background job, so
+    /// the old snapshot is released once no handle holds one.
     pub fn update_dialect(&self, dialect: Arc<dyn Dialect>) {
         self.inner.dialect.store(dialect);
+        self.inner.cache.submit_evict_stale();
     }
 
     /// Prepare the canonical plan currently stored inside `workspace.plan_bytes()` with zero
-    /// temporary heap allocations on warm cache hits.
-    pub fn prepare_workspace(&self, workspace: &mut Workspace) -> Result<PreparedPlan> {
+    /// temporary heap allocations on warm cache hits. The handle borrows this engine.
+    pub fn prepare_workspace(&self, workspace: &mut Workspace) -> Result<PreparedPlan<'_>> {
         let cat = self.inner.catalog.load();
         let lay = self.inner.layouts.load();
         let dia = self.inner.dialect.load();
@@ -354,22 +474,31 @@ impl Engine {
         );
 
         if let Some(rec) = self.inner.cache.lookup(&workspace.key_scratch) {
+            workspace.hits += 1;
             return Ok(PreparedPlan {
-                engine: Arc::clone(&self.inner),
+                engine: self,
                 record: rec,
+                settled: SetOnce::new(),
             });
         }
 
+        workspace.misses += 1;
         self.prepare_miss(
             &workspace.plan_scratch,
             &workspace.key_scratch,
             &**cat,
-            &**dia,
+            &dia,
+            &lay,
         )
     }
 
-    /// Prepare a query plan from external canonical `plan_bytes`.
-    pub fn prepare(&self, workspace: &mut Workspace, plan_bytes: &[u8]) -> Result<PreparedPlan> {
+    /// Prepare a query plan from external canonical `plan_bytes`. The handle borrows this engine;
+    /// [`PreparedPlan::keep`] makes an owned one.
+    pub fn prepare(
+        &self,
+        workspace: &mut Workspace,
+        plan_bytes: &[u8],
+    ) -> Result<PreparedPlan<'_>> {
         let cat = self.inner.catalog.load();
         let lay = self.inner.layouts.load();
         let dia = self.inner.dialect.load();
@@ -383,25 +512,29 @@ impl Engine {
         );
 
         if let Some(rec) = self.inner.cache.lookup(&workspace.key_scratch) {
+            workspace.hits += 1;
             return Ok(PreparedPlan {
-                engine: Arc::clone(&self.inner),
+                engine: self,
                 record: rec,
+                settled: SetOnce::new(),
             });
         }
 
-        self.prepare_miss(plan_bytes, &workspace.key_scratch, &**cat, &**dia)
+        workspace.misses += 1;
+        self.prepare_miss(plan_bytes, &workspace.key_scratch, &**cat, &dia, &lay)
     }
 
-    fn prepare_miss(
+    pub(crate) fn prepare_miss(
         &self,
         plan_bytes: &[u8],
         key_bytes: &[u8],
         cat: &dyn Catalog,
-        dia: &dyn Dialect,
-    ) -> Result<PreparedPlan> {
+        dialect: &Arc<dyn Dialect>,
+        layouts: &Arc<LayoutRegistry>,
+    ) -> Result<PreparedPlan<'_>> {
         let spec: PlanSpec = decode_plan(plan_bytes)?;
-        let _typed = TypeChecker::check(&spec, cat, dia)?;
-        let prog = Arc::new(PlanLowerer::lower(&spec, cat, dia)?);
+        let _typed = TypeChecker::check(&spec, cat, &**dialect)?;
+        let prog = Arc::new(PlanLowerer::lower(&spec, cat, &**dialect)?);
         let mut bc_buf = Vec::new();
         prog.encode(&mut bc_buf)?;
 
@@ -411,12 +544,17 @@ impl Engine {
             plan_bytes.to_vec().into_boxed_slice(),
             prog,
             bc_buf.len(),
+            RecordPins {
+                dialect: Arc::clone(dialect),
+                layouts: Arc::clone(layouts),
+            },
         ));
         let rec = self.inner.cache.register_or_get(rec);
 
         Ok(PreparedPlan {
-            engine: Arc::clone(&self.inner),
+            engine: self,
             record: rec,
+            settled: SetOnce::new(),
         })
     }
 
@@ -424,11 +562,11 @@ impl Engine {
     /// Returns `true` if a job ran.
     pub fn run_job(&self) -> bool {
         let cat_ver = self.inner.catalog.load().version();
-        let lay_dig = self.inner.layouts.load().digest();
-        let dia_dig = self.inner.dialect.load().digest();
+        let lay = self.inner.layouts.load();
+        let dia = self.inner.dialect.load();
         self.inner
             .cache
-            .run_job(self.inner.compiler.as_ref(), cat_ver, lay_dig, dia_dig)
+            .run_job(self.inner.compiler.as_ref(), cat_ver, &dia, &lay)
     }
 
     /// Return a live metrics snapshot.
@@ -438,7 +576,15 @@ impl Engine {
             simd_tier: self.inner.simd.tier,
             load_mode: self.inner.cache.load_mode(),
             shadow_mismatches: self.inner.shadow_mismatches.load(Ordering::Relaxed),
+            jobs: self.inner.cache.job_status(),
         }
+    }
+
+    /// The cache's queue lengths, the jobs run and the requests dropped, as read-only loads. A host
+    /// that sees work queued while `jobs_run` does not move is not running jobs: sagax starts no
+    /// thread, timer or callback, and [`JobNotifier::nudge`] stays its only call to the host.
+    pub fn job_status(&self) -> JobStatus {
+        self.inner.cache.job_status()
     }
 
     /// Human-readable reason describing how the active executable [`LoadMode`] was chosen.
@@ -447,11 +593,25 @@ impl Engine {
     }
 }
 
+/// Plan lookups one [`Workspace`] made through `prepare`, counted on its worker so no shared
+/// counter is written per query.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceMetrics {
+    /// `prepare` calls that found their plan in the cache.
+    pub hits: u64,
+    /// `prepare` calls that lowered their plan because the cache had none.
+    pub misses: u64,
+}
+
 /// Worker-local scratch workspace (`!Send + !Sync`) reused across queries with zero sharing.
 pub struct Workspace {
     plan_scratch: Vec<u8>,
     key_scratch: Vec<u8>,
-    pub(super) scratch: Option<DriverScratch>,
+    pub(super) scratch: Option<Box<DriverScratch<'static>>>,
+    hits: u64,
+    misses: u64,
+    /// Native runs this worker started, so shadow sampling writes no shared counter.
+    pub(super) shadow_seq: Cell<u64>,
     _not_send: PhantomData<*mut ()>,
 }
 
@@ -462,7 +622,10 @@ impl Workspace {
         Self {
             plan_scratch: Vec::with_capacity(1024),
             key_scratch: Vec::with_capacity(1024),
-            scratch: Some(DriverScratch::default()),
+            scratch: Some(Box::default()),
+            hits: 0,
+            misses: 0,
+            shadow_seq: Cell::new(0),
             _not_send: PhantomData,
         }
     }
@@ -477,6 +640,15 @@ impl Workspace {
     pub fn plan_bytes(&self) -> &[u8] {
         &self.plan_scratch
     }
+
+    /// Plan lookups this workspace made since it was created. [`Engine::metrics`] does not count
+    /// them: a host adds up its workspaces.
+    pub fn metrics(&self) -> WorkspaceMetrics {
+        WorkspaceMetrics {
+            hits: self.hits,
+            misses: self.misses,
+        }
+    }
 }
 
 impl Default for Workspace {
@@ -485,501 +657,296 @@ impl Default for Workspace {
     }
 }
 
-/// Reusable handle to a lowered and (optionally) natively compiled plan.
+/// Reusable handle to a lowered and (optionally) natively compiled plan. It borrows the
+/// [`Engine`] that prepared it, so starting a run clones no engine handle; [`PreparedPlan::keep`]
+/// makes an owned [`KeptPlan`] for a plan a host holds beyond that borrow.
+///
+/// A start costs nothing shared while the plan's record is in the index or the handle has settled
+/// on one. A handle whose settled record was trimmed looks the plan up on each start and runs the
+/// shared record through an owned reference on each start, or runs and queues its own record
+/// when the index holds none; preparing the plan again gives a handle that borrows the shared record.
 #[derive(Clone)]
-pub struct PreparedPlan {
-    pub(super) engine: Arc<EngineInner>,
+pub struct PreparedPlan<'e> {
+    pub(super) engine: &'e Engine,
     pub(super) record: Arc<PlanRecord>,
+    /// The indexed record of an equal key that replaced `record`, set by the first start that
+    /// finds one.
+    pub(super) settled: SetOnce<PlanRecord>,
 }
 
-impl PreparedPlan {
-    /// Returns `true` when this plan already has native machine code loaded in its slot.
-    pub fn has_native_code(&self) -> bool {
-        self.record.native_slot.load().is_some()
-    }
-
-    /// Access the underlying bytecode program.
-    pub fn program(&self) -> &Arc<BytecodeProgram> {
-        &self.record.program
-    }
-
-    /// Begin executing this plan with borrowed `params` and worker-owned `workspace` scratch buffers,
-    /// enabling zero-allocation warm 1-row hot hits when paired with [`QueryRun::recycle_into`].
-    pub fn start_in_workspace(
-        &mut self,
-        workspace: &mut Workspace,
-        params: &[ParamValue<'_>],
-    ) -> Result<QueryRun> {
-        let scratch = workspace.scratch.take().unwrap_or_default();
-        self.start_with_scratch(params, scratch)
-    }
-
-    /// Begin executing this plan with borrowed `params` (never copied).
-    pub fn start(&mut self, workspace: &Workspace, params: &[ParamValue<'_>]) -> Result<QueryRun> {
-        let _ = workspace;
-        self.start_with_scratch(params, DriverScratch::default())
-    }
-
-    fn start_with_scratch(
-        &mut self,
-        params: &[ParamValue<'_>],
-        scratch: DriverScratch,
-    ) -> Result<QueryRun> {
-        if !self.record.in_index.load(Ordering::Acquire) {
-            if let Some(shared) = self.engine.cache.lookup(self.record.key.as_bytes()) {
-                self.record = shared;
-            } else {
-                self.engine.cache.submit_add(Arc::clone(&self.record));
-            }
-        }
-
-        let (native_hooks, held_kernel) = self.load_native_hooks();
-        let dia = Arc::clone(&*self.engine.dialect.load());
-        let lay = Arc::clone(&*self.engine.layouts.load());
-        let fb = self.engine.fallback.load().map(|g| Arc::clone(&*g));
-        let kb = self.engine.key_bounds.load().map(|g| Arc::clone(&*g));
-
-        let mut shadow_rec = None;
-        if let Some(shadow) = self.engine.shadow
-            && shadow.sample_every > 0
-            && held_kernel.is_some()
-        {
-            let seq = self.engine.shadow_counter.fetch_add(1, Ordering::Relaxed);
-            if seq.is_multiple_of(shadow.sample_every) {
-                let owned_params: Vec<ScalarValue> = params.iter().map(|p| p.to_owned()).collect();
-                shadow_rec = Some(ShadowRecorder {
-                    params: owned_params,
-                    inputs: Vec::new(),
-                    native_rows: Vec::new(),
-                });
-            }
-        }
-
-        let driver = PipelineDriver::new_with_scratch(
-            Arc::clone(&self.record.program),
-            params,
-            dia,
-            lay,
-            fb,
-            kb,
-            Arc::clone(&self.engine.ledger),
-            Arc::clone(&self.engine.spill),
-            self.engine.simd,
-            self.engine.knobs,
-            native_hooks,
-            self.engine.soft_spill_budget,
-            scratch,
-        )?;
-
-        Ok(QueryRun {
-            engine: Arc::clone(&self.engine),
-            record: Arc::clone(&self.record),
-            driver,
-            _held_kernel: held_kernel,
-            shadow: shadow_rec,
-            finished: false,
-        })
-    }
-
-    fn load_native_hooks(&self) -> (NativeHooks, Option<LoadedKernel>) {
-        let Some(guard) = self.record.native_slot.load() else {
-            return (NativeHooks::default(), None);
-        };
-        let kernel = (*guard).clone();
-        drop(guard);
-        match hooks_for_kernel(&self.engine, &self.record.program, &kernel) {
-            Some(hooks) => (hooks, Some(kernel)),
-            None => (NativeHooks::default(), None),
-        }
-    }
+/// A plan a host keeps, for example a subscription: it owns its engine handle, so it outlives the
+/// borrow that prepared it and may move to another thread. A start costs what it does on a
+/// [`PreparedPlan`], in each state.
+#[derive(Clone)]
+pub struct KeptPlan {
+    pub(super) engine: Engine,
+    pub(super) record: Arc<PlanRecord>,
+    pub(super) settled: SetOnce<PlanRecord>,
 }
 
-fn hooks_for_kernel(
+impl<'e> PreparedPlan<'e> {
+    /// Turn this handle into an owned [`KeptPlan`] (one more reference to the engine, once).
+    pub fn keep(self) -> KeptPlan {
+        KeptPlan {
+            engine: self.engine.clone(),
+            record: self.record,
+            settled: self.settled,
+        }
+    }
+
+    /// The engine and record to run against.
+    pub(super) fn parts(&self) -> (&EngineInner, &Arc<PlanRecord>, &SetOnce<PlanRecord>) {
+        (&self.engine.inner, &self.record, &self.settled)
+    }
+
+    plan_handle_api!();
+}
+
+impl KeptPlan {
+    pub(super) fn parts(&self) -> (&EngineInner, &Arc<PlanRecord>, &SetOnce<PlanRecord>) {
+        (&self.engine.inner, &self.record, &self.settled)
+    }
+
+    plan_handle_api!();
+}
+
+/// The record a run reads, chosen once per start. A record in the index, the plan's or the
+/// settled one, is lent from the handle: nothing is cloned or counted. A handle whose settled
+/// record memory trim removed looks the key up on each start and runs the record it finds through
+/// an owned reference, and queues its own record again when the index holds none; a handle with
+/// no settled record stores the first indexed record it finds, and a start that finds another start
+/// storing it owns the record it found for this run only, and one that finds it already stored
+/// borrows the stored one.
+pub(crate) fn run_record<'p>(
     engine: &EngineInner,
-    program: &BytecodeProgram,
-    kernel: &LoadedKernel,
-) -> Option<NativeHooks> {
-    if let Some(comp) = &engine.compiler
-        && !kernel.tag.matches(comp.tag())
-    {
-        return None;
+    record: &'p Arc<PlanRecord>,
+    settled: &'p SetOnce<PlanRecord>,
+) -> RunRecord<'p> {
+    if record.in_index.load(Ordering::Acquire) {
+        return RunRecord::Held(record);
     }
-    let helpers_ptr = (&*engine.helpers as *const HelperTable).cast();
-    let mut hooks = NativeHooks {
-        helpers_ptr,
-        ..NativeHooks::default()
+    let trimmed = match settled.get() {
+        Some(indexed) if indexed.in_index.load(Ordering::Acquire) => {
+            return RunRecord::Held(indexed);
+        }
+        Some(_) => true,
+        None => false,
     };
-    let ptr = kernel.entry_ptr();
+    match engine.cache.lookup(record.key.as_bytes()) {
+        Some(found) if trimmed => RunRecord::Owned(found),
+        Some(found) => match settled.set(found) {
+            Ok(stored) => RunRecord::Held(stored),
+            Err(found) => RunRecord::Owned(found),
+        },
+        None => {
+            engine.cache.submit_add(Arc::clone(record));
+            RunRecord::Held(record)
+        }
+    }
+}
+
+/// A run's start on the plan's record, settled first.
+pub(crate) fn start_run<'p>(
+    engine: &'p EngineInner,
+    record: &'p Arc<PlanRecord>,
+    settled: &'p SetOnce<PlanRecord>,
+    params: &'p [ParamValue<'p>],
+    scratch: Box<DriverScratch<'static>>,
+    shadow_seq: &Cell<u64>,
+) -> Result<QueryRun<'p>> {
+    begin_run(
+        engine,
+        run_record(engine, record, settled),
+        params,
+        scratch,
+        shadow_seq,
+    )
+}
+
+/// Count one native run in `seq` and say whether it is sampled: runs 0, `every`, 2 * `every`, and
+/// so on of the counting [`Workspace`], so a fresh workspace samples its first native run.
+pub(crate) fn take_shadow_sample(seq: &Cell<u64>, every: u64) -> bool {
+    let n = seq.get();
+    seq.set(n.wrapping_add(1));
+    n.is_multiple_of(every)
+}
+
+/// A run's start on a settled record.
+pub(crate) fn begin_run<'p>(
+    engine: &'p EngineInner,
+    record: RunRecord<'p>,
+    params: &'p [ParamValue<'p>],
+    mut scratch: Box<DriverScratch<'static>>,
+    shadow_seq: &Cell<u64>,
+) -> Result<QueryRun<'p>> {
+    scratch.set_retained_bytes(engine.workspace_retained_bytes);
+    // The slot is read under a guard held to the end of the start: the run keeps the generation
+    // its stage table was filled from, never the kernel.
+    let guard = record.get().native_slot.load();
+    let generation = guard.as_ref().map_or(0, |k| k.generation);
+
+    let mut shadow_rec = None;
+    if let Some(shadow) = engine.shadow
+        && shadow.sample_every > 0
+        && generation != 0
+        && take_shadow_sample(shadow_seq, shadow.sample_every)
+    {
+        let owned_params: Vec<ScalarValue> = params.iter().map(|p| p.to_owned()).collect();
+        shadow_rec = Some(ShadowRecorder {
+            params: owned_params,
+            inputs: Vec::new(),
+            native_rows: Vec::new(),
+            expect_new: true,
+            last_id: None,
+        });
+    }
+
+    let env = run_env_of(engine, &record);
+    let mut driver = PipelineDriver::with_env(
+        env,
+        params,
+        engine.simd,
+        engine.knobs,
+        NativeHooks::none(),
+        engine.soft_spill_budget,
+        scratch,
+    )?;
+    // A refusal of the ledger leaves the run interpreted: it is counted, not an error, and the
+    // generation read above is the one the run keeps, so it does not retry at every resume.
+    let planned = match record.get().native_plan() {
+        Some(plan) => driver.set_native_plan(&engine.ledger, &plan.entries),
+        None => Ok(()),
+    };
+    let loaded = match (planned, guard.as_ref()) {
+        (Ok(()), Some(kernel)) => load_kernel(engine, &mut driver, kernel),
+        (planned, _) => planned,
+    };
+    if loaded.is_err() {
+        driver.unload_native();
+        engine.cache.note_native_refusal();
+    }
+    drop(guard);
+
+    Ok(QueryRun {
+        engine,
+        record,
+        driver,
+        generation,
+        shadow: shadow_rec,
+        finished: false,
+    })
+}
+
+/// The program and plugs a run reads: the held record's and the engine's own handles, not
+/// clones, or one handle of its own to each for an owned record.
+pub(crate) fn run_env_of<'e>(engine: &'e EngineInner, record: &RunRecord<'e>) -> DriverEnv<'e> {
+    match *record {
+        RunRecord::Held(held) => {
+            let pins = held.pins();
+            DriverEnv::borrowed(
+                &held.program,
+                &pins.dialect,
+                &pins.layouts,
+                engine.fallback.as_ref(),
+                engine.key_bounds.as_ref(),
+                &engine.ledger,
+                &engine.spill,
+            )
+        }
+        RunRecord::Owned(ref owned) => {
+            let pins = owned.pins();
+            // vertexia: also clones the engine's fallback, key bounds, ledger and spill, one count
+            // up and down per part per start in this state; a DriverEnv that owns only the
+            // record's parts and borrows the engine's removes it.
+            DriverEnv::owned(
+                Arc::clone(&owned.program),
+                Arc::clone(&pins.dialect),
+                Arc::clone(&pins.layouts),
+                engine.fallback.clone(),
+                engine.key_bounds.clone(),
+                Arc::clone(&engine.ledger),
+                Arc::clone(&engine.spill),
+            )
+        }
+    }
+}
+
+/// The stage entries of `kernel`, each with its entry point typed by the signature of its class.
+fn stage_entries(kernel: &LoadedKernel) -> impl ExactSizeIterator<Item = StageEntry> + '_ {
+    kernel.entries.iter().map(|entry| StageEntry {
+        op_index: entry.op_index,
+        class: entry.class,
+        form: entry.form,
+        func: stage_fn(kernel, entry),
+    })
+}
+
+/// Load the entries of `kernel` into the stage table of `driver`, with the context of the engine's
+/// helper table. The kernel is read under the caller's guard and not kept: only entry points are
+/// copied, into rows the ledger already holds, so a warm tier switch allocates nothing.
+pub(crate) fn load_kernel(
+    engine: &EngineInner,
+    driver: &mut PipelineDriver<'_>,
+    kernel: &LoadedKernel,
+) -> Result<()> {
+    driver.load_native(
+        &engine.ledger,
+        engine.helpers.native_ctx(),
+        stage_entries(kernel),
+    )
+}
+
+/// Fill `table` for one single-document call: the rows of the record's plan, and the entries of
+/// its code when `kernel` is loaded. The table keeps nothing from an earlier call, and a table
+/// still holding the rows and entries of this kernel (one generation, one number per publish) is
+/// left as it is. A refusal of the ledger leaves the call interpreted and is counted.
+pub(crate) fn fill_single_stages(
+    engine: &EngineInner,
+    table: &mut StageTable,
+    plan: Option<&NativePlan>,
+    kernel: Option<&LoadedKernel>,
+) {
+    let generation = kernel.map_or(0, |k| k.generation);
+    if generation != 0 && table.filled_for() == generation {
+        return;
+    }
+    let filled = table
+        .set_plan(&engine.ledger, plan.map_or(&[], |p| &p.entries))
+        .and_then(|()| match kernel {
+            Some(k) => table.load(
+                &engine.ledger,
+                engine.helpers.native_ctx(),
+                stage_entries(k),
+            ),
+            None => {
+                table.unload();
+                Ok(())
+            }
+        });
+    match filled {
+        Ok(()) => table.mark_filled(generation),
+        Err(_) => {
+            table.unload();
+            engine.cache.note_native_refusal();
+        }
+    }
+}
+
+/// The entry point of `entry`, typed by the signature of its class.
+fn stage_fn(kernel: &LoadedKernel, entry: &EntryRef) -> StageFn {
+    let ptr = kernel.entry_ptr(entry);
+    // SAFETY: the entry's class names the signature the compiler gave the function at `ptr`.
     unsafe {
-        match kernel.class {
+        match entry.class {
             KernelClass::MultiFilter => {
-                hooks.multi_filter_op = infer_multi_filter_terms(program).map(|(op_idx, _)| op_idx);
-                hooks.multi_filter = Some(core::mem::transmute::<
-                    *const u8,
-                    unsafe extern "C" fn(
-                        *const core::ffi::c_void,
-                        *const *const u8,
-                        *const *const u64,
-                        usize,
-                        *const u64,
-                        *mut u8,
-                    ) -> i32,
-                >(ptr));
+                StageFn::MultiFilter(core::mem::transmute::<*const u8, MultiFilterFn>(ptr))
             }
             KernelClass::LayoutDecode => {
-                hooks.layout_decode = Some(core::mem::transmute::<
-                    *const u8,
-                    unsafe extern "C" fn(
-                        *const core::ffi::c_void,
-                        *const u8,
-                        usize,
-                        *mut i64,
-                        *mut u8,
-                    ) -> i32,
-                >(ptr));
+                StageFn::TaggedDecode(core::mem::transmute::<*const u8, TaggedDecodeFn>(ptr))
             }
-            KernelClass::KeyHash => {
-                hooks.key_hash = Some(core::mem::transmute::<
-                    *const u8,
-                    unsafe extern "C" fn(
-                        *const core::ffi::c_void,
-                        *const *const u8,
-                        *const *const u64,
-                        usize,
-                        *mut u64,
-                    ) -> i32,
-                >(ptr));
+            KernelClass::LayoutWalk | KernelClass::FilterLoop | KernelClass::KeyLoop => {
+                StageFn::Stage(core::mem::transmute::<*const u8, NativeStageFn>(ptr))
             }
         }
-    }
-    Some(hooks)
-}
-
-#[derive(Clone)]
-enum OwnedShadowInput {
-    Page {
-        page_id: u64,
-        entries: Vec<(Vec<u8>, Vec<u8>)>,
-    },
-    DecodedRows {
-        rows: Vec<Vec<ScalarValue>>,
-        eof: bool,
-    },
-    Keys(Vec<(ScalarValue, Vec<ScalarValue>)>),
-    HostColumns(Vec<Vec<ScalarValue>>),
-}
-
-struct ShadowRecorder {
-    params: Vec<ScalarValue>,
-    inputs: Vec<(Option<OwnedShadowInput>, usize)>,
-    native_rows: Vec<Vec<ScalarValue>>,
-}
-
-struct ShadowSinkProxy<'a> {
-    inner: &'a mut dyn RowSink,
-    captured: &'a mut Vec<Vec<ScalarValue>>,
-}
-
-impl RowSink for ShadowSinkProxy<'_> {
-    fn open_list(&mut self) -> Result<()> {
-        self.inner.open_list()
-    }
-
-    fn emit_row(&mut self, row: &[ScalarValue]) -> Result<SinkStatus> {
-        self.captured.push(row.to_vec());
-        self.inner.emit_row(row)
-    }
-
-    fn close_list(&mut self) -> Result<()> {
-        self.inner.close_list()
-    }
-}
-
-/// Active query execution state machine driven by `resume`.
-pub struct QueryRun {
-    engine: Arc<EngineInner>,
-    record: Arc<PlanRecord>,
-    driver: PipelineDriver,
-    _held_kernel: Option<LoadedKernel>,
-    shadow: Option<ShadowRecorder>,
-    finished: bool,
-}
-
-impl QueryRun {
-    /// Run one bounded step (`<= budget_rows`) over `input`, writing output to `sink`.
-    ///
-    /// Checks `record.native_slot` at every step boundary so running queries both upgrade
-    /// to newly compiled native code and downgrade safely to Interpreter if disabled or evicted.
-    pub fn resume(
-        &mut self,
-        input: Option<ResumeInput<'_>>,
-        budget_rows: usize,
-        sink: &mut dyn RowSink,
-    ) -> Result<Step> {
-        // Bidirectional tier switch check at step boundary.
-        match self.record.native_slot.load() {
-            Some(guard) => {
-                let entry_changed = self
-                    ._held_kernel
-                    .as_ref()
-                    .is_none_or(|h| h.entry_ptr() != guard.entry_ptr());
-                if entry_changed {
-                    let kernel = (*guard).clone();
-                    drop(guard);
-                    if let Some(hooks) =
-                        hooks_for_kernel(&self.engine, &self.record.program, &kernel)
-                    {
-                        self.driver.set_native_hooks(hooks);
-                        self._held_kernel = Some(kernel);
-                    }
-                }
-            }
-            None => {
-                if self._held_kernel.is_some() {
-                    self.driver.set_native_hooks(NativeHooks::default());
-                    self._held_kernel = None;
-                }
-            }
-        }
-
-        if let Some(rec) = &mut self.shadow {
-            let owned_inp = input.as_ref().map(snapshot_resume_input);
-            rec.inputs.push((owned_inp, budget_rows));
-        }
-
-        let res = if let Some(rec) = &mut self.shadow {
-            let mut proxy = ShadowSinkProxy {
-                inner: sink,
-                captured: &mut rec.native_rows,
-            };
-            self.driver.resume(input, budget_rows, &mut proxy)
-        } else {
-            self.driver.resume(input, budget_rows, sink)
-        };
-
-        let step = match res {
-            Ok(s) => s,
-            Err(e) => {
-                if self.shadow.is_some() {
-                    self.verify_shadow_result(true);
-                }
-                return Err(e);
-            }
-        };
-
-        if matches!(step, Step::Done) && !self.finished {
-            self.finished = true;
-            if self.shadow.is_some() {
-                self.verify_shadow_result(false);
-            }
-            let stats = self.driver.stats();
-            let rows = stats.total_rows_in.max(1);
-            let est_ns = rows.saturating_mul(25).saturating_add(200);
-            let tick = self.engine.cache.next_tick();
-            self.record.record_run(rows, est_ns, tick);
-
-            let total_ns = self.record.interp_cost_ns.load(Ordering::Relaxed);
-            if total_ns >= self.engine.compile_threshold_ns
-                && self.record.in_index.load(Ordering::Acquire)
-                && self.record.native_slot.load().is_none()
-            {
-                if self.record.disk_loc.load().is_some() {
-                    let _ = self
-                        .engine
-                        .cache
-                        .request_verify_disk(Arc::clone(&self.record));
-                } else if let Some(spec) =
-                    infer_engine_compile_spec(&self.engine, &self.record.program)
-                {
-                    self.engine
-                        .cache
-                        .request_compile(Arc::clone(&self.record), spec);
-                }
-            }
-        }
-        Ok(step)
-    }
-
-    fn verify_shadow_result(&mut self, native_errored: bool) {
-        let Some(rec) = self.shadow.take() else {
-            return;
-        };
-        let borrowed: Vec<ParamValue<'_>> = rec.params.iter().map(scalar_to_param).collect();
-        let dia = Arc::clone(&*self.engine.dialect.load());
-        let lay = Arc::clone(&*self.engine.layouts.load());
-        let fb = self.engine.fallback.load().map(|g| Arc::clone(&*g));
-        let kb = self.engine.key_bounds.load().map(|g| Arc::clone(&*g));
-        let Ok(mut shadow_drv) = PipelineDriver::new_with_scratch(
-            Arc::clone(&self.record.program),
-            &borrowed,
-            dia,
-            lay,
-            fb,
-            kb,
-            Arc::clone(&self.engine.ledger),
-            Arc::clone(&self.engine.spill),
-            self.engine.simd,
-            self.engine.knobs,
-            NativeHooks::default(),
-            self.engine.soft_spill_budget,
-            DriverScratch::default(),
-        ) else {
-            return;
-        };
-
-        let mut shadow_sink = MemoryRowSink::default();
-        let mut shadow_errored = false;
-        let mut idx = 0usize;
-        let mut guard_steps = 0usize;
-        while guard_steps < rec.inputs.len().saturating_add(16) {
-            guard_steps += 1;
-            let (next_inp_owned, b) = if idx < rec.inputs.len() {
-                idx += 1;
-                (rec.inputs[idx - 1].0.clone(), rec.inputs[idx - 1].1)
-            } else {
-                (None, usize::MAX)
-            };
-            let res = match &next_inp_owned {
-                None => shadow_drv.resume(None, b, &mut shadow_sink),
-                Some(OwnedShadowInput::Page { page_id, entries }) => {
-                    let borrowed_entries: Vec<RowEntry<'_>> = entries
-                        .iter()
-                        .map(|(k, v)| RowEntry {
-                            key: k.as_slice(),
-                            value: v.as_slice(),
-                            doc_id: Some(k.as_slice()),
-                            deleted: false,
-                            version: 1,
-                        })
-                        .collect();
-                    shadow_drv.resume(
-                        Some(ResumeInput::Page(RowPage {
-                            page_id: *page_id,
-                            entries: &borrowed_entries,
-                        })),
-                        b,
-                        &mut shadow_sink,
-                    )
-                }
-                Some(OwnedShadowInput::DecodedRows { rows, eof }) => shadow_drv.resume(
-                    Some(ResumeInput::DecodedRows {
-                        rows: rows.clone(),
-                        eof: *eof,
-                    }),
-                    b,
-                    &mut shadow_sink,
-                ),
-                Some(OwnedShadowInput::Keys(k)) => {
-                    shadow_drv.resume(Some(ResumeInput::Keys(k.clone())), b, &mut shadow_sink)
-                }
-                Some(OwnedShadowInput::HostColumns(hc)) => shadow_drv.resume(
-                    Some(ResumeInput::HostColumns(hc.clone())),
-                    b,
-                    &mut shadow_sink,
-                ),
-            };
-            match res {
-                Ok(Step::Done) => break,
-                Ok(_) => {}
-                Err(_) => {
-                    shadow_errored = true;
-                    break;
-                }
-            }
-        }
-        if native_errored != shadow_errored
-            || (!native_errored && rec.native_rows != shadow_sink.rows)
-        {
-            self.report_shadow_mismatch();
-        }
-    }
-
-    /// Return this run's internal [`DriverScratch`] into `workspace` for zero-alloc reuse on the
-    /// next warm hit.
-    pub fn recycle_into(self, workspace: &mut Workspace) {
-        workspace.scratch = Some(self.driver.into_scratch());
-    }
-
-    /// Report a shadow comparison mismatch detected by the host, disabling native code on this plan.
-    pub fn report_shadow_mismatch(&self) {
-        self.record.native_slot.store_none();
-        self.engine
-            .shadow_mismatches
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Access per-operator counters and run statistics.
-    pub fn stats(&self) -> &RunStats {
-        self.driver.stats()
-    }
-}
-
-fn snapshot_resume_input(inp: &ResumeInput<'_>) -> OwnedShadowInput {
-    match inp {
-        ResumeInput::Page(p) => OwnedShadowInput::Page {
-            page_id: p.page_id,
-            entries: p
-                .entries
-                .iter()
-                .map(|e| (e.key.to_vec(), e.value.to_vec()))
-                .collect(),
-        },
-        ResumeInput::Batch(b) => {
-            let fids: Vec<sagax_core::FieldId> = b.columns.iter().map(|(id, _)| *id).collect();
-            let col_types: Vec<DataType> = b
-                .columns
-                .iter()
-                .map(|(_, buf)| match buf {
-                    sagax_data::ColumnBufferRef::Bool { .. } => DataType::Bool,
-                    sagax_data::ColumnBufferRef::Int64 { .. } => DataType::Int64,
-                    sagax_data::ColumnBufferRef::Float64 { .. } => DataType::Float64,
-                    sagax_data::ColumnBufferRef::Timestamp { .. } => DataType::Timestamp,
-                    sagax_data::ColumnBufferRef::Utf8 { .. } => DataType::String,
-                    sagax_data::ColumnBufferRef::Binary { .. } => DataType::Bytes,
-                    sagax_data::ColumnBufferRef::FixedVector { dim, .. } => {
-                        DataType::FixedVector(*dim)
-                    }
-                    sagax_data::ColumnBufferRef::Json { .. } => DataType::Json,
-                    sagax_data::ColumnBufferRef::Null { .. } => DataType::Null,
-                    sagax_data::ColumnBufferRef::List { .. } => {
-                        DataType::List(Box::new(DataType::Null))
-                    }
-                })
-                .collect();
-            let mut chunk = sagax_data::DataChunk::with_schema(&col_types, b.len);
-            let ok = unsafe { b.load_chunk_range(&fids, 0, b.len, true, &mut chunk) }.is_ok();
-            let mut rows = Vec::new();
-            if ok {
-                for ri in 0..b.len {
-                    let mut row = Vec::with_capacity(chunk.columns.len());
-                    for col in &chunk.columns {
-                        row.push(unsafe { col.get_scalar(ri) });
-                    }
-                    rows.push(row);
-                }
-            }
-            OwnedShadowInput::DecodedRows { rows, eof: false }
-        }
-        ResumeInput::DecodedRows { rows, eof } => OwnedShadowInput::DecodedRows {
-            rows: rows.clone(),
-            eof: *eof,
-        },
-        ResumeInput::Keys(k) => OwnedShadowInput::Keys(k.clone()),
-        ResumeInput::HostColumns(hc) => OwnedShadowInput::HostColumns(hc.clone()),
-    }
-}
-
-fn scalar_to_param(s: &ScalarValue) -> ParamValue<'_> {
-    match s {
-        ScalarValue::Null => ParamValue::Null,
-        ScalarValue::Bool(b) => ParamValue::Bool(*b),
-        ScalarValue::Int64(i) => ParamValue::Int64(*i),
-        ScalarValue::Float64(f) => ParamValue::Float64(*f),
-        ScalarValue::Timestamp(t) => ParamValue::Timestamp(*t),
-        ScalarValue::String(v) => ParamValue::String(v.as_str()),
-        ScalarValue::Bytes(v) => ParamValue::Bytes(v.as_slice()),
-        ScalarValue::Json(v) => ParamValue::Json(v),
-        ScalarValue::List(v) => ParamValue::List(v.as_slice()),
-        ScalarValue::FixedVector(v) => ParamValue::FixedVector(v.as_slice()),
     }
 }

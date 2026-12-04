@@ -1,6 +1,8 @@
 //! Shared statistical harness, zero-alloc output sink, and real-life document/analytical
 //! datasets for `sagax-benches`.
 
+pub mod row_shapes;
+
 use core::hint::black_box;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -464,25 +466,31 @@ pub fn drive_dfv_pages(
     page_size: usize,
 ) -> (u64, u64) {
     let mut sink = CountingSink::default();
-    let mut input: Option<sagax::ResumeInput<'_>> = None;
+    // The page stays with the host and is passed on every call until the next request.
+    let mut current: Option<RowPage<'_>> = None;
+    let mut answer: Option<sagax::ResumeInput<'_>> = None;
     loop {
+        let input = answer
+            .take()
+            .or_else(|| current.map(sagax::ResumeInput::Page));
         match run
-            .resume(input.take(), 1_000_000, &mut sink)
+            .resume(input, 1_000_000, &mut sink)
             .expect("resume row run")
         {
             Step::NeedPage(req) => {
                 let start = (req.cursor as usize) * page_size;
                 if start >= entries.len() {
-                    input = Some(sagax::ResumeInput::DecodedRows {
+                    current = None;
+                    answer = Some(sagax::ResumeInput::DecodedRows {
                         rows: Vec::new(),
                         eof: true,
                     });
                 } else {
                     let end = (start + page_size).min(entries.len());
-                    input = Some(sagax::ResumeInput::Page(RowPage {
+                    current = Some(RowPage {
                         page_id: req.cursor + 1,
                         entries: &entries[start..end],
-                    }));
+                    });
                 }
             }
             Step::Yield => {}
@@ -499,6 +507,41 @@ pub fn drive_column_batch(
     len: usize,
 ) -> (u64, u64) {
     let mut sink = CountingSink::default();
+    let mut current: Option<sagax::ColumnBatch<'_>> = None;
+    let mut answer: Option<sagax::ResumeInput<'_>> = None;
+    loop {
+        let input = answer
+            .take()
+            .or_else(|| current.map(sagax::ResumeInput::Batch));
+        match run
+            .resume(input, 1_000_000, &mut sink)
+            .expect("resume column run")
+        {
+            Step::NeedPage(req) => {
+                if req.cursor == 0 && len > 0 {
+                    current = Some(sagax::ColumnBatch { columns: cols, len });
+                } else {
+                    current = None;
+                    answer = Some(sagax::ResumeInput::DecodedRows {
+                        rows: Vec::new(),
+                        eof: true,
+                    });
+                }
+            }
+            Step::Yield => {}
+            Step::Done => return (sink.count, sink.checksum),
+            other => panic!("unexpected step in bench column driver: {other:?}"),
+        }
+    }
+}
+
+/// Execute a `QueryRun` over lent zero-copy `ColumnBatch` pages: page `req.cursor` of `pages`
+/// (columns, row count) is lent when it exists, otherwise the empty end-of-input is sent.
+pub fn drive_column_batches(
+    run: &mut sagax::QueryRun,
+    pages: &[(&[(FieldId, ColumnBufferRef<'_>)], usize)],
+) -> (u64, u64) {
+    let mut sink = CountingSink::default();
     let mut input: Option<sagax::ResumeInput<'_>> = None;
     loop {
         match run
@@ -506,17 +549,17 @@ pub fn drive_column_batch(
             .expect("resume column run")
         {
             Step::NeedPage(req) => {
-                if req.cursor == 0 && len > 0 {
-                    input = Some(sagax::ResumeInput::Batch(sagax::ColumnBatch {
-                        columns: cols,
-                        len,
-                    }));
-                } else {
-                    input = Some(sagax::ResumeInput::DecodedRows {
-                        rows: Vec::new(),
-                        eof: true,
-                    });
-                }
+                input = Some(
+                    match usize::try_from(req.cursor).ok().and_then(|i| pages.get(i)) {
+                        Some(&(columns, len)) if len > 0 => {
+                            sagax::ResumeInput::Batch(sagax::ColumnBatch { columns, len })
+                        }
+                        _ => sagax::ResumeInput::DecodedRows {
+                            rows: Vec::new(),
+                            eof: true,
+                        },
+                    },
+                );
             }
             Step::Yield => {}
             Step::Done => return (sink.count, sink.checksum),

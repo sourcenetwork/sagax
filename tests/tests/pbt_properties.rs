@@ -406,19 +406,25 @@ proptest! {
 
         let mut pb = Vec::new();
         sagax::encode_plan(&grouped_plan, &mut pb).unwrap();
-        let mut prep = engine.prepare(&mut ws, &pb).unwrap();
+        let prep = engine.prepare(&mut ws, &pb).unwrap();
         let mut run = prep.start_in_workspace(&mut ws, &params).unwrap();
         let mut sink = ChunkCollector { rows: Vec::new() };
-        let mut input: Option<sagax::ResumeInput<'_>> = None;
+        let mut current: Option<RowPage<'_>> = None;
+        let mut answer: Option<sagax::ResumeInput<'_>> = None;
         let mut sent = false;
         loop {
-            match run.resume(input.take(), 4096, &mut sink).unwrap() {
+            let input = answer.take().or_else(|| current.map(sagax::ResumeInput::Page));
+            match run.resume(input, 4096, &mut sink).unwrap() {
                 Step::NeedPage(_) => {
                     if !sent {
                         sent = true;
-                        input = Some(ResumeInput_page(&entries));
+                        current = Some(RowPage {
+                            page_id: 0,
+                            entries: &entries,
+                        });
                     } else {
-                        input = Some(sagax::ResumeInput::DecodedRows {
+                        current = None;
+                        answer = Some(sagax::ResumeInput::DecodedRows {
                             rows: Vec::new(),
                             eof: true,
                         });
@@ -461,12 +467,4 @@ proptest! {
             prop_assert!(tampered.verify(Some(&key_bytes)).is_err());
         }
     }
-}
-
-#[allow(non_snake_case)]
-fn ResumeInput_page<'a>(entries: &'a [RowEntry<'a>]) -> sagax::ResumeInput<'a> {
-    sagax::ResumeInput::Page(RowPage {
-        page_id: 0,
-        entries,
-    })
 }

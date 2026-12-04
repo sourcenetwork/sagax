@@ -8,8 +8,8 @@ use sagax::{
     CacheConfig, CollectionId, CollectionSchema, DataType, Digest32, Engine, FieldEncoding,
     FieldId, FieldSchema, HostStepId, IndexId, IndexSchema, LayoutEncoder, LayoutEncoding,
     LayoutField, LayoutId, LayoutRegistry, LayoutSpec, MemoryCatalog, MemoryRowSink, ParamValue,
-    PlanSpec, ReferenceEvaluator, ReferenceHost, ResumeInput, RowEntry, RowPage, ScalarValue,
-    SimdTier, SourceId, StandardDialect, Step, TaggedPartHeader,
+    PlanSpec, QueryRun, ReferenceEvaluator, ReferenceHost, ResumeInput, RowEntry, RowPage,
+    ScalarValue, SimdTier, SourceId, StandardDialect, Step, TaggedPartHeader,
 };
 use sagax_data::{ColumnBatch, ColumnBufferRef};
 
@@ -507,18 +507,17 @@ impl TestFixture {
         params: &[ParamValue<'_>],
         force_native: bool,
     ) -> Vec<Vec<ScalarValue>> {
+        let mut cache = CacheConfig::memory().max_memory(8 * 1024 * 1024);
+        if !force_native {
+            cache = cache.load_mode(sagax::LoadMode::InterpreterOnly);
+        }
         let eng = Engine::builder()
             .catalog(Arc::clone(&self.catalog) as Arc<dyn sagax::Catalog>)
             .dialect(Arc::clone(&self.dialect) as Arc<dyn sagax::Dialect>)
             .layouts(Arc::clone(&self.layouts))
-            .cache(
-                CacheConfig::memory()
-                    .max_memory(8 * 1024 * 1024)
-                    .build()
-                    .unwrap(),
-            )
+            .cache(cache.build().unwrap())
             .max_simd(SimdTier::Avx512)
-            .compile_threshold_ns(if force_native { 1 } else { u64::MAX })
+            .compile_policy(sagax::CompilePolicy::FirstRun)
             .force_jit_multi_filter(force_native)
             .build()
             .unwrap();
@@ -537,11 +536,6 @@ impl TestFixture {
 enum PendingStep {
     None,
     Decoded(Vec<Vec<ScalarValue>>, bool),
-    DfvPage {
-        start: usize,
-        end: usize,
-        page_id: u64,
-    },
     Keys(Vec<(ScalarValue, Vec<ScalarValue>)>),
     HostCols(Vec<Vec<ScalarValue>>),
 }
@@ -555,15 +549,38 @@ pub fn drive_engine(
     fx: &TestFixture,
     page_size: usize,
 ) -> Vec<Vec<ScalarValue>> {
-    let mut prep = eng.prepare(ws, plan_bytes).unwrap();
-    let mut run = prep.start_in_workspace(ws, params).unwrap();
+    let prep = eng.prepare(ws, plan_bytes).unwrap();
+    let run = prep.start_in_workspace(ws, params).unwrap();
+    drive_run(run, ws, fx, page_size)
+}
+
+/// Drive a started `QueryRun` to its end with `TestFixture` data and return its rows.
+pub fn drive_run(
+    mut run: QueryRun<'_>,
+    ws: &mut sagax::Workspace,
+    fx: &TestFixture,
+    page_size: usize,
+) -> Vec<Vec<ScalarValue>> {
     let mut sink = MemoryRowSink::default();
     let host = fx.host();
     let mut pending = PendingStep::None;
     let mut scratch_entries: Vec<RowEntry<'_>> = Vec::new();
+    // The page the host holds: passed again on every call until the next request.
+    let mut current_page: Option<u64> = None;
     loop {
         let step = match std::mem::replace(&mut pending, PendingStep::None) {
-            PendingStep::None => run.resume(None, 256, &mut sink).unwrap(),
+            PendingStep::None => run
+                .resume(
+                    current_page.map(|page_id| {
+                        ResumeInput::Page(RowPage {
+                            page_id,
+                            entries: &scratch_entries,
+                        })
+                    }),
+                    256,
+                    &mut sink,
+                )
+                .unwrap(),
             PendingStep::Decoded(rows, eof) => run
                 .resume(Some(ResumeInput::DecodedRows { rows, eof }), 256, &mut sink)
                 .unwrap(),
@@ -573,34 +590,10 @@ pub fn drive_engine(
             PendingStep::HostCols(cols) => run
                 .resume(Some(ResumeInput::HostColumns(cols)), 256, &mut sink)
                 .unwrap(),
-            PendingStep::DfvPage {
-                start,
-                end,
-                page_id,
-            } => {
-                scratch_entries.clear();
-                scratch_entries.extend(fx.dfv_user_blobs[start..end].iter().enumerate().map(
-                    |(off, b)| RowEntry {
-                        key: b"k",
-                        value: b.as_slice(),
-                        doc_id: Some(b"d"),
-                        deleted: false,
-                        version: (start + off + 1) as u64,
-                    },
-                ));
-                run.resume(
-                    Some(ResumeInput::Page(RowPage {
-                        page_id,
-                        entries: &scratch_entries,
-                    })),
-                    256,
-                    &mut sink,
-                )
-                .unwrap()
-            }
         };
         match step {
             Step::NeedPage(req) => {
+                current_page = None;
                 let start = (req.cursor as usize) * page_size;
                 match req.collection {
                     Some(CollectionId(1)) if !req.range.reverse && req.index.is_none() => {
@@ -608,11 +601,20 @@ pub fn drive_engine(
                             pending = PendingStep::Decoded(Vec::new(), true);
                         } else {
                             let end = (start + page_size).min(fx.dfv_user_blobs.len());
-                            pending = PendingStep::DfvPage {
-                                start,
-                                end,
-                                page_id: req.cursor + 1,
-                            };
+                            scratch_entries.clear();
+                            scratch_entries.extend(
+                                fx.dfv_user_blobs[start..end]
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(off, b)| RowEntry {
+                                        key: b"k",
+                                        value: b.as_slice(),
+                                        doc_id: Some(b"d"),
+                                        deleted: false,
+                                        version: (start + off + 1) as u64,
+                                    }),
+                            );
+                            current_page = Some(req.cursor + 1);
                         }
                     }
                     Some(cid) => {
@@ -695,32 +697,34 @@ pub fn drive_col_batch_simple(
     params: &[ParamValue<'_>],
 ) -> Vec<Vec<ScalarValue>> {
     let bytes = encode_spec(spec);
-    let mut prep = eng.prepare(ws, &bytes).unwrap();
+    let prep = eng.prepare(ws, &bytes).unwrap();
     let mut run = prep.start_in_workspace(ws, params).unwrap();
     let mut sink = MemoryRowSink::default();
     let mut sent = false;
+    let mut current: Option<ColumnBatch<'_>> = None;
+    let mut answer: Option<ResumeInput<'_>> = None;
     loop {
-        let step = if !sent && len > 0 {
-            sent = true;
-            run.resume(
-                Some(ResumeInput::Batch(ColumnBatch { columns: cols, len })),
+        let step = run
+            .resume(
+                answer.take().or_else(|| current.map(ResumeInput::Batch)),
                 256,
                 &mut sink,
             )
-            .unwrap()
-        } else {
-            run.resume(
-                Some(ResumeInput::DecodedRows {
-                    rows: Vec::new(),
-                    eof: true,
-                }),
-                256,
-                &mut sink,
-            )
-            .unwrap()
-        };
+            .unwrap();
         match step {
-            Step::NeedPage(_) | Step::Yield => {}
+            Step::NeedPage(_) => {
+                if !sent && len > 0 {
+                    sent = true;
+                    current = Some(ColumnBatch { columns: cols, len });
+                } else {
+                    current = None;
+                    answer = Some(ResumeInput::DecodedRows {
+                        rows: Vec::new(),
+                        eof: true,
+                    });
+                }
+            }
+            Step::Yield => {}
             Step::Done => {
                 run.recycle_into(ws);
                 return sink.rows;

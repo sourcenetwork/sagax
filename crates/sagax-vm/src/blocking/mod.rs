@@ -2,19 +2,19 @@
 //! - [`ExternalSort`] on normalized byte sort keys with k-way run merging.
 //! - [`BoundedTopK`] heap bounded by `limit + offset`.
 //! - [`ExternalHashGroupBy`] with open addressing, page+offset row references, and arrival order.
-//! - [`HashJoinTable`] built-once store with 1-byte fingerprint slot tags.
+//! - `JoinTable` (crate-private): the hash join over a kept store, spilling by partitions.
 //! - [`NestJoinState`], [`DistinctState`], [`SetOpState`], and [`RankFusionState`].
 
 mod acc;
 mod group;
-mod group_fast;
 mod join;
-mod join_spill;
+mod join_table;
 mod sort;
 
 pub use group::{ExternalHashGroupBy, GroupFinalizeCursor};
-pub use join::{DistinctState, HashJoinTable, NestJoinState, RankFusionState, SetOpState};
-pub use sort::{BoundedTopK, ExternalSort, SortMergeCursor};
+pub use join::{DistinctState, NestJoinState, RankFusionState, SetOpState};
+pub(crate) use join_table::{DrainCursor, JoinConfig, JoinTable, OnFilter, ProbeCursor, Probed};
+pub use sort::{BoundedTopK, ExternalSort, SortMergeCursor, TopKGate};
 
 use core::cmp::Ordering;
 

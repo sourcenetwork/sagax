@@ -1,5 +1,10 @@
 //! `.sgax` segment file format, backward crash-safe record framing, and file abstraction.
 //!
+//! Format 2 stores, per record, the entry table of the plan's code blob (one `(operator, class,
+//! input form, offset)` per stage). Format 1 stored one class per record: a version 1 record is
+//! read, its native reference parsed and dropped, so it keeps its bytecode and loses its code. A
+//! class or form byte this build does not know drops the record's code the same way.
+//!
 //! Layout of a fixed-size `<id>.sgax` segment:
 //! - Page 0: `SegmentHeader` (`magic: b"SGAX"`, format version, endianness, segment_id,
 //!   page_size, segment_size, header digest).
@@ -12,9 +17,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use sagax_core::{Digest32, Result, SGAX_FORMAT_VERSION, SagaxError};
+use sagax_core::{Digest32, Result, SGAX_FORMAT_VERSION, SGAX_OLDEST_FORMAT_VERSION, SagaxError};
+use sagax_data::native::{FramingKind, InputForm};
 use sagax_jit::{CodeTag, KernelClass};
 use sagax_plan::PlanKey;
+
+use crate::record::EntryRef;
 
 /// 4-byte segment magic.
 pub const SGAX_MAGIC: [u8; 4] = *b"SGAX";
@@ -28,7 +36,7 @@ pub const RECORD_TRAILER_BYTES: usize = 36;
 /// Header written on page 0 of every `.sgax` segment file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SegmentHeader {
-    /// Format version (`SGAX_FORMAT_VERSION`).
+    /// Format version: `SGAX_OLDEST_FORMAT_VERSION` up to `SGAX_FORMAT_VERSION`.
     pub format_version: u32,
     /// `0` = little-endian.
     pub endianness: u8,
@@ -72,7 +80,7 @@ impl SegmentHeader {
             ));
         }
         let format_version = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-        if format_version != SGAX_FORMAT_VERSION {
+        if !(SGAX_OLDEST_FORMAT_VERSION..=SGAX_FORMAT_VERSION).contains(&format_version) {
             return Err(SagaxError::CacheCorrupt(format!(
                 "unsupported .sgax format version {format_version}"
             )));
@@ -118,8 +126,12 @@ pub struct SegmentRecord {
     pub plan_bytes: Vec<u8>,
     /// Serialized `BytecodeProgram` bytes.
     pub bytecode_bytes: Vec<u8>,
-    /// Optional native code tag + range + digest.
+    /// Optional native code tag + range + digest + entry table.
     pub native: Option<SegmentNativeRef>,
+    /// Set by decoding when the record held code this build cannot use (written by format 1, or
+    /// naming a class or form this build does not know): `native` is then `None` and the record
+    /// is owed a compile. Always `false` when writing.
+    pub code_dropped: bool,
 }
 
 /// Native code metadata inside a [`SegmentRecord`].
@@ -127,8 +139,8 @@ pub struct SegmentRecord {
 pub struct SegmentNativeRef {
     /// Code tag.
     pub tag: CodeTag,
-    /// Kernel class.
-    pub class: KernelClass,
+    /// The entry table of the blob: one entry per stage, in plan order.
+    pub entries: Vec<EntryRef>,
     /// File offset where machine code pages begin.
     pub code_offset: u64,
     /// Length of machine code bytes.
@@ -159,10 +171,18 @@ impl SegmentRecord {
             Some(n) => {
                 body.push(1);
                 n.tag.encode(&mut body);
-                body.push(n.class as u8);
                 body.extend_from_slice(&n.code_offset.to_le_bytes());
                 body.extend_from_slice(&n.code_len.to_le_bytes());
                 body.extend_from_slice(n.code_digest.as_bytes());
+                let count = u16::try_from(n.entries.len())
+                    .map_err(|_| SagaxError::CacheIo("entry table exceeds u16::MAX".to_owned()))?;
+                body.extend_from_slice(&count.to_le_bytes());
+                for e in &n.entries {
+                    body.extend_from_slice(&e.op_index.to_le_bytes());
+                    body.push(e.class as u8);
+                    body.push(form_to_byte(e.form));
+                    body.extend_from_slice(&e.offset.to_le_bytes());
+                }
             }
             None => body.push(0),
         }
@@ -175,10 +195,30 @@ impl SegmentRecord {
         Ok(body)
     }
 
-    /// Decode and verify a record whose body+trailer slice ends at `record_end`, checking
-    /// `expected_segment_id` and `expected_offset`.
+    /// Decode and verify a record of the current format whose body+trailer slice ends at
+    /// `record_end`, checking `expected_segment_id` and `expected_offset`.
     pub fn decode_at(
         slice: &[u8],
+        expected_segment_id: u64,
+        expected_offset: u64,
+        integrity_key: Option<&[u8; 32]>,
+        plan_enc_key: Option<&[u8; 32]>,
+    ) -> Result<Self> {
+        Self::decode_at_version(
+            slice,
+            SGAX_FORMAT_VERSION,
+            expected_segment_id,
+            expected_offset,
+            integrity_key,
+            plan_enc_key,
+        )
+    }
+
+    /// [`Self::decode_at`] for a record of a segment of `format_version`, which the segment's
+    /// header names: a version 1 record is read and its code dropped.
+    pub fn decode_at_version(
+        slice: &[u8],
+        format_version: u32,
         expected_segment_id: u64,
         expected_offset: u64,
         integrity_key: Option<&[u8; 32]>,
@@ -233,36 +273,66 @@ impl SegmentRecord {
             .get(pos)
             .ok_or_else(|| SagaxError::CacheCorrupt("EOF native flag".to_owned()))?;
         pos += 1;
+        let mut code_dropped = false;
         let native = if has_native == 1 {
             let (tag, consumed) = CodeTag::decode(&body[pos..])?;
             pos += consumed;
-            let class_byte = *body
-                .get(pos)
-                .ok_or_else(|| SagaxError::CacheCorrupt("EOF kernel class".to_owned()))?;
-            pos += 1;
-            let class = match class_byte {
-                0 => KernelClass::LayoutDecode,
-                1 => KernelClass::MultiFilter,
-                2 => KernelClass::KeyHash,
-                other => {
-                    return Err(SagaxError::CacheCorrupt(format!("bad KernelClass {other}")));
+            if format_version < 2 {
+                // Format 1: one class byte, then the range and the digest. Parsed to the last
+                // byte and dropped, so the record keeps its bytecode and earns code again.
+                pos += 1;
+                read_u64(body, &mut pos)?;
+                read_u32(body, &mut pos)?;
+                read_digest(body, &mut pos)?;
+                code_dropped = true;
+                None
+            } else {
+                let code_offset = read_u64(body, &mut pos)?;
+                let code_len = read_u32(body, &mut pos)?;
+                let code_digest = read_digest(body, &mut pos)?;
+                let count = read_u16(body, &mut pos)? as usize;
+                // The count is read against the bytes that remain, so a corrupt one allocates
+                // nothing.
+                if body.len().saturating_sub(pos) < count * ENTRY_BYTES {
+                    return Err(SagaxError::CacheCorrupt("EOF entry table".to_owned()));
                 }
-            };
-            let code_offset = read_u64(body, &mut pos)?;
-            let code_len = read_u32(body, &mut pos)?;
-            let d_slice = body
-                .get(pos..pos + 32)
-                .ok_or_else(|| SagaxError::CacheCorrupt("EOF code digest".to_owned()))?;
-            pos += 32;
-            let mut d = [0u8; 32];
-            d.copy_from_slice(d_slice);
-            Some(SegmentNativeRef {
-                tag,
-                class,
-                code_offset,
-                code_len,
-                code_digest: Digest32(d),
-            })
+                let mut entries = Vec::with_capacity(count);
+                let mut known = true;
+                for _ in 0..count {
+                    let op_index = read_u16(body, &mut pos)?;
+                    let class = KernelClass::from_byte(read_u8(body, &mut pos)?);
+                    let form = form_from_byte(read_u8(body, &mut pos)?);
+                    let offset = read_u32(body, &mut pos)?;
+                    match (class, form) {
+                        // An offset outside the code makes this record's code unusable, not the
+                        // segment: its bytecode and every older record still load.
+                        (Some(_), Some(_)) if offset >= code_len => known = false,
+                        (Some(class), Some(form)) => {
+                            entries.push(EntryRef {
+                                op_index,
+                                class,
+                                form,
+                                offset,
+                            });
+                        }
+                        // A retired class, a class or form of a newer build: the code is unusable
+                        // here, the record is not.
+                        _ => known = false,
+                    }
+                }
+                if known {
+                    Some(SegmentNativeRef {
+                        tag,
+                        entries,
+                        code_offset,
+                        code_len,
+                        code_digest,
+                    })
+                } else {
+                    code_dropped = true;
+                    None
+                }
+            }
         } else {
             None
         };
@@ -279,7 +349,34 @@ impl SegmentRecord {
             plan_bytes,
             bytecode_bytes,
             native,
+            code_dropped,
         })
+    }
+}
+
+/// Bytes of one entry of the stored table: operator (2), class (1), form (1), offset (4).
+const ENTRY_BYTES: usize = 8;
+
+/// The stored byte of an input form: `0` lent batch, `1` to `4` row pages of each framing.
+pub fn form_to_byte(form: InputForm) -> u8 {
+    match form {
+        InputForm::LentBatch => 0,
+        InputForm::RowPage(FramingKind::Dfv1) => 1,
+        InputForm::RowPage(FramingKind::Tagged) => 2,
+        InputForm::RowPage(FramingKind::Fixed) => 3,
+        InputForm::RowPage(FramingKind::Key) => 4,
+    }
+}
+
+/// The input form stored as `byte`, `None` for a byte this build does not know.
+pub fn form_from_byte(byte: u8) -> Option<InputForm> {
+    match byte {
+        0 => Some(InputForm::LentBatch),
+        1 => Some(InputForm::RowPage(FramingKind::Dfv1)),
+        2 => Some(InputForm::RowPage(FramingKind::Tagged)),
+        3 => Some(InputForm::RowPage(FramingKind::Fixed)),
+        4 => Some(InputForm::RowPage(FramingKind::Key)),
+        _ => None,
     }
 }
 
@@ -327,6 +424,32 @@ fn read_u32(bytes: &[u8], pos: &mut usize) -> Result<u32> {
         .ok_or_else(|| SagaxError::CacheCorrupt("EOF u32".to_owned()))?;
     *pos += 4;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn read_u8(bytes: &[u8], pos: &mut usize) -> Result<u8> {
+    let b = *bytes
+        .get(*pos)
+        .ok_or_else(|| SagaxError::CacheCorrupt("EOF u8".to_owned()))?;
+    *pos += 1;
+    Ok(b)
+}
+
+fn read_u16(bytes: &[u8], pos: &mut usize) -> Result<u16> {
+    let s = bytes
+        .get(*pos..*pos + 2)
+        .ok_or_else(|| SagaxError::CacheCorrupt("EOF u16".to_owned()))?;
+    *pos += 2;
+    Ok(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn read_digest(bytes: &[u8], pos: &mut usize) -> Result<Digest32> {
+    let s = bytes
+        .get(*pos..*pos + 32)
+        .ok_or_else(|| SagaxError::CacheCorrupt("EOF code digest".to_owned()))?;
+    *pos += 32;
+    let mut d = [0u8; 32];
+    d.copy_from_slice(s);
+    Ok(Digest32(d))
 }
 
 fn read_u64(bytes: &[u8], pos: &mut usize) -> Result<u64> {
@@ -514,5 +637,128 @@ impl DirLock {
             }
         }
         Ok(Self { _file: file })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries(n: usize) -> Vec<EntryRef> {
+        (0..n)
+            .map(|i| EntryRef {
+                op_index: i as u16,
+                class: KernelClass::ALL[i % KernelClass::ALL.len()],
+                form: form_from_byte((i % 5) as u8).unwrap(),
+                offset: (i * 16) as u32,
+            })
+            .collect()
+    }
+
+    fn record(entries: Vec<EntryRef>) -> SegmentRecord {
+        SegmentRecord {
+            segment_id: 3,
+            record_offset: 8192,
+            plan_key: PlanKey::from_bytes(b"key"),
+            plan_bytes: b"plan".to_vec(),
+            bytecode_bytes: b"bytecode".to_vec(),
+            native: Some(SegmentNativeRef {
+                tag: CodeTag::current("opt=speed", "x86_64-unknown-linux-gnu", "avx2"),
+                entries,
+                code_offset: 4096,
+                code_len: 4096,
+                code_digest: Digest32::of(b"code"),
+            }),
+            code_dropped: false,
+        }
+    }
+
+    /// Rewrite the byte at `at` from the end of the entry table of an encoded record, and its
+    /// digest (no integrity key). The last entry's class byte is 5 from the end of the body.
+    fn with_last_class_byte(mut enc: Vec<u8>, byte: u8) -> Vec<u8> {
+        // The last entry ends with class (1), form (1), offset (4), then the trailer.
+        let at = enc.len() - RECORD_TRAILER_BYTES - 4 - 1 - 1;
+        enc[at] = byte;
+        let end = enc.len() - 32;
+        let digest = compute_digest(None, &enc[..end]);
+        enc[end..].copy_from_slice(digest.as_bytes());
+        enc
+    }
+
+    #[test]
+    fn an_entry_table_of_any_size_round_trips() {
+        for n in [0usize, 1, 2, 5, 31, 64] {
+            let rec = record(entries(n));
+            let enc = rec.encode(None, None).unwrap();
+            let got = SegmentRecord::decode_at(&enc, 3, 8192, None, None).unwrap();
+            let native = got.native.expect("a known table keeps its code");
+            assert_eq!(native.entries, entries(n));
+            assert_eq!(native.code_offset, 4096);
+            assert!(!got.code_dropped);
+        }
+    }
+
+    #[test]
+    fn an_unknown_class_byte_drops_the_code_and_keeps_the_record() {
+        let enc = record(entries(3)).encode(None, None).unwrap();
+        for byte in [2u8, 6, 200] {
+            let bad = with_last_class_byte(enc.clone(), byte);
+            let got = SegmentRecord::decode_at(&bad, 3, 8192, None, None).unwrap();
+            assert!(got.native.is_none(), "class byte {byte}");
+            assert!(got.code_dropped);
+            assert_eq!(got.bytecode_bytes, b"bytecode");
+            assert_eq!(got.plan_bytes, b"plan");
+        }
+    }
+
+    #[test]
+    fn a_count_larger_than_the_bytes_that_follow_is_corrupt() {
+        let mut enc = record(entries(2)).encode(None, None).unwrap();
+        // The count sits before the two entries of 8 bytes: raise it.
+        let at = enc.len() - RECORD_TRAILER_BYTES - 2 * ENTRY_BYTES - 2;
+        enc[at..at + 2].copy_from_slice(&3u16.to_le_bytes());
+        let end = enc.len() - 32;
+        let digest = compute_digest(None, &enc[..end]);
+        enc[end..].copy_from_slice(digest.as_bytes());
+        assert!(SegmentRecord::decode_at(&enc, 3, 8192, None, None).is_err());
+    }
+
+    #[test]
+    fn a_version_1_native_reference_is_read_to_its_last_byte_and_dropped() {
+        // The format 1 body of a native reference: tag, class, offset, length, digest.
+        let rec = record(Vec::new());
+        let tag = rec.native.as_ref().unwrap().tag.clone();
+        let mut body = Vec::new();
+        body.extend_from_slice(&RECORD_MAGIC);
+        body.extend_from_slice(&3u64.to_le_bytes());
+        body.extend_from_slice(&8192u64.to_le_bytes());
+        write_bytes(&mut body, b"key");
+        write_bytes(&mut body, b"plan");
+        write_bytes(&mut body, b"bytecode");
+        body.push(1);
+        tag.encode(&mut body);
+        body.push(KernelClass::MultiFilter as u8);
+        body.extend_from_slice(&4096u64.to_le_bytes());
+        body.extend_from_slice(&16u32.to_le_bytes());
+        body.extend_from_slice(Digest32::of(b"code").as_bytes());
+        let len = body.len() as u32;
+        body.extend_from_slice(&len.to_le_bytes());
+        let digest = compute_digest(None, &body);
+        body.extend_from_slice(digest.as_bytes());
+
+        let got = SegmentRecord::decode_at_version(&body, 1, 3, 8192, None, None).unwrap();
+        assert!(got.native.is_none());
+        assert!(got.code_dropped);
+        assert_eq!(got.bytecode_bytes, b"bytecode");
+        // The same bytes are not a format 2 record.
+        assert!(SegmentRecord::decode_at(&body, 3, 8192, None, None).is_err());
+    }
+
+    #[test]
+    fn every_form_byte_round_trips_and_an_unknown_one_is_none() {
+        for b in 0..5u8 {
+            assert_eq!(form_to_byte(form_from_byte(b).unwrap()), b);
+        }
+        assert!(form_from_byte(5).is_none());
     }
 }

@@ -12,17 +12,39 @@ use sagax_plan::{
     BinaryOp, Expr, JoinKind, PlanNode, PlanSpec, SinkMode, SortKeySpec, TypeChecker, UnnestMode,
 };
 
-fn flatten_and_conjuncts<'b>(expr: &'b Expr, out: &mut Vec<&'b Expr>) {
+/// Lowers the parts of a top-level AND into `out` and reports whether `expr` can return an error.
+///
+/// An AND evaluates its right side for a NULL left side, while a filter part only sees rows the
+/// parts before it kept. A split is therefore kept only where the right side cannot return an
+/// error, so the same rows fail as in the written predicate. Each part is lowered once; an AND
+/// kept whole is lowered again as a whole. `is_fallible` reads the error flag of a lowered part.
+fn flatten_and_conjuncts<L>(
+    expr: &Expr,
+    lower: &mut dyn FnMut(&Expr) -> Result<L>,
+    is_fallible: &dyn Fn(&L) -> bool,
+    out: &mut Vec<L>,
+) -> Result<bool> {
     match expr {
         Expr::Binary {
             op: BinaryOp::And,
             left,
             right,
         } => {
-            flatten_and_conjuncts(left, out);
-            flatten_and_conjuncts(right, out);
+            let mark = out.len();
+            let left_fallible = flatten_and_conjuncts(left, lower, is_fallible, out)?;
+            let right_fallible = flatten_and_conjuncts(right, lower, is_fallible, out)?;
+            if right_fallible {
+                out.truncate(mark);
+                out.push(lower(expr)?);
+            }
+            Ok(left_fallible || right_fallible)
         }
-        other => out.push(other),
+        leaf => {
+            let lowered = lower(leaf)?;
+            let fallible = is_fallible(&lowered);
+            out.push(lowered);
+            Ok(fallible)
+        }
     }
 }
 
@@ -278,13 +300,10 @@ impl<'a> LowerCtx<'a> {
             }),
             PlanNode::Filter { input, predicates } => {
                 let mut open = self.lower_open(input)?;
-                let mut flat = Vec::with_capacity(predicates.len());
+                let mut lowered = Vec::with_capacity(predicates.len());
+                let mut lower = |e: &Expr| lower_expr(e, &open.schema, self.params, self.dialect);
                 for p in predicates {
-                    flatten_and_conjuncts(p, &mut flat);
-                }
-                let mut lowered = Vec::with_capacity(flat.len());
-                for p in flat {
-                    lowered.push(lower_expr(p, &open.schema, self.params, self.dialect)?);
+                    flatten_and_conjuncts(p, &mut lower, &|c| c.fallible, &mut lowered)?;
                 }
                 if let Some(StageOp::Filter {
                     predicates: prev, ..
@@ -799,5 +818,72 @@ impl<'a> LowerCtx<'a> {
             });
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn col(i: u16) -> Expr {
+        Expr::Column(i)
+    }
+
+    fn and(l: Expr, r: Expr) -> Expr {
+        Expr::Binary {
+            op: BinaryOp::And,
+            left: Box::new(l),
+            right: Box::new(r),
+        }
+    }
+
+    /// Runs the split with `Column(9)` as the only fallible leaf; returns the lowered parts
+    /// (as debug strings) and the number of lowering calls.
+    fn split(expr: &Expr) -> (Vec<String>, usize) {
+        let mut calls = 0;
+        let mut out = Vec::new();
+        flatten_and_conjuncts(
+            expr,
+            &mut |e| {
+                calls += 1;
+                Ok(format!("{e:?}"))
+            },
+            &|s: &String| s.contains("Column(9)"),
+            &mut out,
+        )
+        .unwrap();
+        (out, calls)
+    }
+
+    #[test]
+    fn infallible_and_chain_lowers_each_part_once() {
+        let (out, calls) = split(&and(and(col(1), col(2)), col(3)));
+        assert_eq!(calls, 3);
+        assert_eq!(
+            out,
+            [col(1), col(2), col(3)].map(|e| format!("{e:?}")).to_vec()
+        );
+    }
+
+    #[test]
+    fn fallible_right_keeps_and_whole() {
+        let whole = and(col(1), col(9));
+        let (out, calls) = split(&whole);
+        assert_eq!(calls, 3);
+        assert_eq!(out, vec![format!("{whole:?}")]);
+    }
+
+    #[test]
+    fn fallible_inner_left_and_splits_at_outer() {
+        let inner = and(col(1), col(9));
+        let (out, _) = split(&and(inner.clone(), col(2)));
+        assert_eq!(out, vec![format!("{inner:?}"), format!("{:?}", col(2))]);
+    }
+
+    #[test]
+    fn fallible_inner_right_and_keeps_outer_whole() {
+        let whole = and(col(1), and(col(2), col(9)));
+        let (out, _) = split(&whole);
+        assert_eq!(out, vec![format!("{whole:?}")]);
     }
 }

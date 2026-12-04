@@ -20,8 +20,10 @@ pub enum SinkStatus {
 /// Host output sink receiving produced rows, keys, document ids, or streamed nested lists.
 pub trait RowSink {
     /// Optional vectorized chunk fast path receiving a filtered/projected batch without boxing
-    /// [`ScalarValue`]s. Return `Ok(Some(rows_emitted))` when handled directly, or `Ok(None)` to
-    /// fall back to [`RowSink::emit_row`].
+    /// [`ScalarValue`]s. Return `Ok(Some(n))` when the first `n` active rows (in selection order)
+    /// were taken: if `n` is below the active row count the driver yields and delivers the rest
+    /// through [`RowSink::emit_row`] on later resumes, in order. `n` above the active row count is a
+    /// protocol error. Return `Ok(None)` to fall back to [`RowSink::emit_row`] for the whole chunk.
     fn emit_chunk(&mut self, _chunk: &sagax_data::DataChunk) -> Result<Option<usize>> {
         Ok(None)
     }
@@ -183,7 +185,7 @@ pub struct PageRequest {
     /// Fields needed by the pipeline (shared immutable slice for zero-alloc `NeedPage`).
     pub projection: Arc<[FieldId]>,
     /// Index/scan key range bounds.
-    pub range: ScanRange,
+    pub range: Arc<ScanRange>,
     /// Host pagination cursor / token passed back on next request.
     pub cursor: u64,
 }
@@ -211,24 +213,38 @@ pub struct HostStepRequest {
 /// Control returned from [`crate::driver::PipelineDriver::resume`].
 #[derive(Clone, Debug)]
 pub enum Step {
-    /// Pipeline needs the next page of rows or column batch.
+    /// Pipeline needs the next page of rows or column batch. The host releases the page or batch
+    /// it held and delivers the next one; until this step it passes the current one again on
+    /// every call.
     NeedPage(PageRequest),
     /// Pipeline needs batched key lookups fulfilled.
     NeedKeys(KeysRequest),
     /// Pipeline needs a host step executed over the attached chunk rows.
     Host(HostStepRequest),
-    /// Work budget or sink capacity reached; host should flush/yield and call `resume(None, ...)`.
+    /// Work budget or sink capacity reached; the host flushes its sink and calls `resume` again,
+    /// passing the page or batch it holds again (see [`ResumeInput`]).
     Yield,
     /// Query finished; all rows emitted to sink.
     Done,
 }
 
 /// Input returned by the host in response to the preceding [`Step`].
+///
+/// The host keeps the page or batch it delivered and passes it again on every call until the
+/// driver returns [`Step::NeedPage`] or [`Step::Done`], except on a call that answers
+/// [`Step::NeedKeys`] or [`Step::Host`], which passes the answer. A run that stops inside a page
+/// (a full sink, a spent budget, a lookup) continues in that same page on the next call: passing
+/// a different page, or `None`, while the current one has rows left is a protocol error, and a
+/// page that is already finished is ignored. This is the "valid until the host releases the page"
+/// of the lent-buffer rules, with the release made explicit.
 pub enum ResumeInput<'a> {
     /// Row-store page bytes decoded via declared [`sagax_data::LayoutRegistry`].
     Page(RowPage<'a>),
     /// Column-store lent Arrow-compatible batch.
     Batch(sagax_data::ColumnBatch<'a>),
+    /// A batch the host checked once with [`sagax_data::ColumnBatch::checked`]: the driver makes
+    /// no pass over its buffers. Every other rule is that of [`ResumeInput::Batch`].
+    CheckedBatch(sagax_data::CheckedBatch<'a>),
     /// Pre-decoded rows matching the source projection (for `HostSource`, `KeptInput`, or test hosts).
     DecodedRows {
         /// Rows matching source schema.
@@ -259,5 +275,16 @@ pub(super) fn emit_one_slice(
         SinkMode::DocIds => sink.emit_row(core::slice::from_ref(
             row.first().unwrap_or(&ScalarValue::Null),
         )),
+    }
+}
+
+impl<'a> ResumeInput<'a> {
+    /// The lent batch of a `Batch` or `CheckedBatch` input and whether the host checked it.
+    pub fn lent_batch(&self) -> Option<(&sagax_data::ColumnBatch<'a>, bool)> {
+        match self {
+            Self::Batch(b) => Some((b, false)),
+            Self::CheckedBatch(c) => Some((c.batch(), true)),
+            _ => None,
+        }
     }
 }

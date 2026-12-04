@@ -337,64 +337,51 @@ impl ScalarValue {
     }
 
     /// Deterministic total ordering across all [`ScalarValue`] variants (Null sorts first).
+    #[inline]
     pub fn total_cmp(&self, other: &Self) -> Ordering {
-        fn rank(v: &ScalarValue) -> u8 {
-            match v {
-                ScalarValue::Null => 0,
-                ScalarValue::Bool(_) => 1,
-                ScalarValue::Int64(_) => 2,
-                ScalarValue::Float64(_) => 3,
-                ScalarValue::Timestamp(_) => 4,
-                ScalarValue::String(_) => 5,
-                ScalarValue::Bytes(_) => 6,
-                ScalarValue::Json(_) => 7,
-                ScalarValue::List(_) => 8,
-                ScalarValue::FixedVector(_) => 9,
-            }
+        self.as_param().total_cmp(&other.as_param())
+    }
+
+    /// Borrow this value as a [`ParamValue`] without copying.
+    #[inline]
+    pub fn as_param(&self) -> ParamValue<'_> {
+        match self {
+            Self::Null => ParamValue::Null,
+            Self::Bool(b) => ParamValue::Bool(*b),
+            Self::Int64(i) => ParamValue::Int64(*i),
+            Self::Float64(f) => ParamValue::Float64(*f),
+            Self::Timestamp(t) => ParamValue::Timestamp(*t),
+            Self::String(s) => ParamValue::String(s),
+            Self::Bytes(b) => ParamValue::Bytes(b),
+            Self::Json(j) => ParamValue::Json(j),
+            Self::List(l) => ParamValue::List(l),
+            Self::FixedVector(v) => ParamValue::FixedVector(v),
         }
-        let ra = rank(self);
-        let rb = rank(other);
-        if ra != rb {
-            if matches!(
-                (self, other),
-                (Self::Int64(_), Self::Float64(_)) | (Self::Float64(_), Self::Int64(_))
-            ) {
-                return match (self, other) {
-                    (Self::Int64(a), Self::Float64(b)) => cmp_i64_f64(*a, *b),
-                    (Self::Float64(a), Self::Int64(b)) => cmp_i64_f64(*b, *a).reverse(),
-                    _ => Ordering::Equal,
-                };
+    }
+
+    /// Mix this key cell into the running key hash `h` (the scalar form of the vector hash
+    /// primitives, and their test oracle).
+    ///
+    /// Contract: `total_cmp` equal implies equal result, with no type tag mixed: Int64 3 and
+    /// Float64 3.0 agree, `-0.0` and `0.0` agree, all NaNs agree. Values of other types with equal
+    /// words (Bool false and Int64 0, a String and Bytes of the same bytes) only collide, and the
+    /// key compare rejects them. A NULL mixes [`NULL_WORD`](crate::hash::NULL_WORD).
+    pub fn key_hash(&self, h: u64) -> u64 {
+        use crate::hash::{NULL_WORD, hash_bytes, hash_word};
+        match self {
+            Self::Null => hash_word(h, NULL_WORD),
+            Self::Bool(b) => hash_word(h, u64::from(*b)),
+            Self::Int64(v) | Self::Timestamp(v) => hash_word(h, *v as u64),
+            Self::Float64(v) => hash_word(h, f64_key_word(*v)),
+            Self::String(s) => hash_bytes(h, s.as_bytes()),
+            Self::Bytes(b) => hash_bytes(h, b),
+            Self::Json(_) | Self::List(_) | Self::FixedVector(_) => {
+                // The cell's own byte stream is the existing equality-respecting one.
+                use core::hash::Hasher;
+                let mut st = rapidhash::fast::RapidHasher::default_const();
+                self.hash_into(&mut st);
+                hash_word(h, st.finish())
             }
-            return ra.cmp(&rb);
-        }
-        match (self, other) {
-            (Self::Null, Self::Null) => Ordering::Equal,
-            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
-            (Self::Int64(a), Self::Int64(b)) => a.cmp(b),
-            (Self::Float64(a), Self::Float64(b)) => canon_f64_cmp(*a, *b),
-            (Self::Timestamp(a), Self::Timestamp(b)) => a.cmp(b),
-            (Self::String(a), Self::String(b)) => a.cmp(b),
-            (Self::Bytes(a), Self::Bytes(b)) => a.cmp(b),
-            (Self::Json(a), Self::Json(b)) => a.total_cmp(b),
-            (Self::List(a), Self::List(b)) => {
-                for (x, y) in a.iter().zip(b.iter()) {
-                    let ord = x.total_cmp(y);
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-                a.len().cmp(&b.len())
-            }
-            (Self::FixedVector(a), Self::FixedVector(b)) => {
-                for (x, y) in a.iter().zip(b.iter()) {
-                    let ord = canon_f32_cmp(*x, *y);
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-                a.len().cmp(&b.len())
-            }
-            _ => Ordering::Equal,
         }
     }
 
@@ -552,6 +539,29 @@ impl ParamValue<'_> {
         }
     }
 
+    /// Deterministic total ordering, identical to [`ScalarValue::total_cmp`] on the same values.
+    ///
+    /// Same-variant pairs, the common case, are decided first; mixed variants and the
+    /// nested containers go through out-of-line helpers so the inlined body stays small.
+    #[inline]
+    pub fn total_cmp(&self, other: &ParamValue<'_>) -> Ordering {
+        match (self, other) {
+            (ParamValue::Int64(a), ParamValue::Int64(b)) => a.cmp(b),
+            (ParamValue::Float64(a), ParamValue::Float64(b)) => canon_f64_cmp(*a, *b),
+            (ParamValue::Timestamp(a), ParamValue::Timestamp(b)) => a.cmp(b),
+            (ParamValue::String(a), ParamValue::String(b)) => a.cmp(b),
+            (ParamValue::Bytes(a), ParamValue::Bytes(b)) => a.cmp(b),
+            (ParamValue::Bool(a), ParamValue::Bool(b)) => a.cmp(b),
+            (ParamValue::Null, ParamValue::Null) => Ordering::Equal,
+            _ => param_total_cmp_slow(self, other),
+        }
+    }
+
+    /// Returns `true` if `self` is [`ParamValue::Null`].
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
     /// Returns `true` if `self` matches `expected`.
     pub fn matches_type(&self, expected: &DataType) -> bool {
         match (self, expected) {
@@ -577,6 +587,49 @@ impl ParamValue<'_> {
             (Self::FixedVector(v), DataType::FixedVector(dim)) => v.len() == *dim as usize,
             _ => false,
         }
+    }
+}
+
+/// Mixed-variant and nested-container arm of [`ParamValue::total_cmp`].
+#[inline(never)]
+fn param_total_cmp_slow(a: &ParamValue<'_>, b: &ParamValue<'_>) -> Ordering {
+    fn rank(v: &ParamValue<'_>) -> u8 {
+        match v {
+            ParamValue::Null => 0,
+            ParamValue::Bool(_) => 1,
+            ParamValue::Int64(_) => 2,
+            ParamValue::Float64(_) => 3,
+            ParamValue::Timestamp(_) => 4,
+            ParamValue::String(_) => 5,
+            ParamValue::Bytes(_) => 6,
+            ParamValue::Json(_) => 7,
+            ParamValue::List(_) => 8,
+            ParamValue::FixedVector(_) => 9,
+        }
+    }
+    match (a, b) {
+        (ParamValue::Int64(x), ParamValue::Float64(y)) => cmp_i64_f64(*x, *y),
+        (ParamValue::Float64(x), ParamValue::Int64(y)) => cmp_i64_f64(*y, *x).reverse(),
+        (ParamValue::Json(x), ParamValue::Json(y)) => x.total_cmp(y),
+        (ParamValue::List(x), ParamValue::List(y)) => {
+            for (p, q) in x.iter().zip(y.iter()) {
+                let ord = p.total_cmp(q);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        (ParamValue::FixedVector(x), ParamValue::FixedVector(y)) => {
+            for (p, q) in x.iter().zip(y.iter()) {
+                let ord = canon_f32_cmp(*p, *q);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        _ => rank(a).cmp(&rank(b)),
     }
 }
 
@@ -714,6 +767,16 @@ pub fn exact_f64_as_i64(v: f64) -> Option<i64> {
         return None;
     }
     Some(v as i64)
+}
+
+/// The 64-bit word a Float64 key cell mixes into the hash: an exact `i64` as that integer (so 3.0
+/// and Int64 3 hash alike), `-0.0` as 0 and every NaN as one NaN.
+#[inline]
+pub fn f64_key_word(v: f64) -> u64 {
+    match exact_f64_as_i64(v) {
+        Some(i) => i as u64,
+        None => canon_f64_bits(v),
+    }
 }
 
 /// Exact transitive comparison between `i64` and `f64` (consistent with [`canon_f64_cmp`] and `hash_into`).

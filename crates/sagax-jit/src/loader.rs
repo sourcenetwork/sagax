@@ -150,7 +150,8 @@ impl SegmentReservation {
                 std::io::Error::last_os_error()
             )));
         }
-        synchronize_icache(ptr.cast::<u8>(), code_len);
+        // SAFETY: `ptr` is the live mapping of at least `aligned_len >= code_len` bytes made above.
+        unsafe { synchronize_icache(ptr.cast::<u8>(), code_len) };
         Ok(ExecutableMapping {
             ptr: ptr.cast::<u8>(),
             len: aligned_len,
@@ -238,7 +239,8 @@ impl ExecutableMapping {
                 std::io::Error::last_os_error()
             )));
         }
-        synchronize_icache(ptr as *const u8, code_len);
+        // SAFETY: `ptr` is the live mapping of at least `aligned_len >= code_len` bytes made above.
+        unsafe { synchronize_icache(ptr as *const u8, code_len) };
         Ok(Self {
             ptr: ptr.cast::<u8>(),
             len: aligned_len,
@@ -331,7 +333,8 @@ impl ExecutableMapping {
             )));
         }
 
-        synchronize_icache(ptr.cast::<u8>(), code.len());
+        // SAFETY: `ptr` is the live mapping of at least `aligned_len >= code.len()` bytes made above.
+        unsafe { synchronize_icache(ptr.cast::<u8>(), code.len()) };
         Ok(Self {
             ptr: ptr.cast::<u8>(),
             len: aligned_len,
@@ -399,7 +402,10 @@ impl Drop for ExecutableMapping {
 
 /// Synchronize instruction and data caches and issue cross-core memory barriers where required
 /// (mandatory on `aarch64` before publishing newly loaded code).
-pub fn synchronize_icache(ptr: *const u8, len: usize) {
+///
+/// # Safety
+/// `ptr..ptr+len` must lie within one mapped allocation.
+pub unsafe fn synchronize_icache(ptr: *const u8, len: usize) {
     #[cfg(target_arch = "aarch64")]
     {
         unsafe extern "C" {

@@ -76,12 +76,7 @@ pub(super) fn compile_fixed_decode_impl(
             b.finalize(compiler.isa.frontend_config());
         }
 
-        let code = compiler.compile_and_verify(ctx)?;
-        Ok(CompiledKernel {
-            class: KernelClass::LayoutDecode,
-            tag: compiler.tag().clone(),
-            code,
-        })
+        compiler.compile_and_verify(ctx, KernelClass::LayoutDecode)
     }
     #[cfg(not(feature = "jit"))]
     {
@@ -364,12 +359,7 @@ pub(super) fn compile_tagged_varint_decode_impl(
             b.finalize(compiler.isa.frontend_config());
         }
 
-        let code = compiler.compile_and_verify(ctx)?;
-        Ok(CompiledKernel {
-            class: KernelClass::LayoutDecode,
-            tag: compiler.tag().clone(),
-            code,
-        })
+        compiler.compile_and_verify(ctx, KernelClass::LayoutDecode)
     }
     #[cfg(not(feature = "jit"))]
     {

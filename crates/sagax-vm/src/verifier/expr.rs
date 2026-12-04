@@ -84,6 +84,13 @@ fn def_reg(
         )));
     }
     if let Some(slot) = defined.get_mut(idx) {
+        // The interpreter takes the destination out of its pool while it reads the sources.
+        if *slot {
+            return Err(SagaxError::BytecodeVerify(format!(
+                "register {} defined twice",
+                dst.0
+            )));
+        }
         *slot = true;
     }
     Ok(())
@@ -434,4 +441,64 @@ pub(super) fn verify_expr(expr: &ExprCode, schema: &[DataType], params: &[DataTy
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sagax_core::CostClass;
+
+    fn expr(insts: Vec<RegInst>, num_regs: u16, result: u16) -> ExprCode {
+        ExprCode {
+            num_regs,
+            reg_types: vec![DataType::Int64; num_regs as usize],
+            insts,
+            result_reg: RegId(result),
+            result_type: DataType::Int64,
+            cost: CostClass::Cheap,
+            fallible: false,
+        }
+    }
+
+    #[test]
+    fn single_assignment_registers_verify() {
+        let e = expr(
+            vec![
+                RegInst::LoadCol {
+                    dst: RegId(0),
+                    col: 0,
+                },
+                RegInst::LoadCol {
+                    dst: RegId(1),
+                    col: 0,
+                },
+            ],
+            2,
+            1,
+        );
+        assert!(verify_expr(&e, &[DataType::Int64], &[]).is_ok());
+    }
+
+    #[test]
+    fn register_defined_twice_is_rejected() {
+        let e = expr(
+            vec![
+                RegInst::LoadCol {
+                    dst: RegId(0),
+                    col: 0,
+                },
+                RegInst::LoadCol {
+                    dst: RegId(0),
+                    col: 0,
+                },
+            ],
+            1,
+            0,
+        );
+        let err = verify_expr(&e, &[DataType::Int64], &[]).unwrap_err();
+        assert!(
+            matches!(&err, SagaxError::BytecodeVerify(m) if m.contains("defined twice")),
+            "{err:?}"
+        );
+    }
 }

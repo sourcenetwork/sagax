@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "sagax-vs-datafusion"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "SAGAX: like-for-like benchmark against Apache DataFusion at 100 million rows"
+license = "Apache-2.0"
+authors = ["Theo Mahmut Bulut <theo@source.network>"]
+
+[dependencies]
+sagax = { path = "../../crates/sagax" }
+datafusion = { version = "56.0.0", default-features = false, features = ["sql"] }
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread"] }
+futures = "0.3.34"
+
+[dev-dependencies]
+mimalloc = "0.1.52"
+
+[[bench]]
+name = "vs_datafusion"
+harness = false
+
+[profile.bench]
+lto = true
+codegen-units = 1

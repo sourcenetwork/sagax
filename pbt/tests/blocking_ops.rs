@@ -57,7 +57,7 @@ fn prop_blocking_operators_match_reference_under_spill_budget() {
         let soft_budget = g.int(256usize..=2048);
 
         // 1. TopK
-        let k_limit = g.int(1i64..=8);
+        let k_limit = g.int(-2i64..=8);
         let k_off = g.int(0i64..=3);
         let topk_plan = PlanSpec {
             param_types: vec![DataType::Int64, DataType::Int64],

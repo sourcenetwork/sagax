@@ -29,15 +29,16 @@ pub fn neon_table() -> SimdTable {
         filter_f64_selected: scalar::filter_f64_selected,
         bitmap_and: bitmap_and_neon,
         bitmap_or: bitmap_or_neon,
-        sum_i64: sum_i64_neon,
-        min_i64: min_i64_neon,
-        max_i64: max_i64_neon,
-        sum_f64: sum_f64_neon,
-        min_f64: scalar::min_f64,
-        max_f64: scalar::max_f64,
         dot_f32: dot_f32_neon,
         euclidean_f32: euclidean_f32_neon,
         cosine_f32: cosine_f32_neon,
+        hash_i64: hash_i64_entry,
+        hash_f64: hash_f64_entry,
+        hash_ts: hash_ts_entry,
+        hash_bool: hash_bool_entry,
+        hash_view: hash_view_entry,
+        agg: crate::agg::SCALAR,
+        prims: crate::gate::pick(SimdTier::Neon, prims::table()),
     }
 }
 
@@ -116,7 +117,9 @@ unsafe fn cmp2_i64_mask_neon(va: int64x2_t, vb: int64x2_t, op: CmpKind) -> u64 {
     let cmp = unsafe {
         match op {
             CmpKind::Eq => vceqq_s64(va, vb),
-            CmpKind::Ne => vmvnq_u32(vreinterpretq_u32_u64(vceqq_s64(va, vb))).into(),
+            CmpKind::Ne => {
+                vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_s64(va, vb))))
+            }
             CmpKind::Lt => vcltq_s64(va, vb),
             CmpKind::Le => vcleq_s64(va, vb),
             CmpKind::Gt => vcgtq_s64(va, vb),
@@ -129,6 +132,11 @@ unsafe fn cmp2_i64_mask_neon(va: int64x2_t, vb: int64x2_t, op: CmpKind) -> u64 {
 }
 
 fn filter_i64_param_neon(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Vec<u16>) {
+    dispatch_cmp!(op, filter_i64_param_neon_k(vals, param, out_idx))
+}
+
+fn filter_i64_param_neon_k<const OP: u8>(vals: &[i64], param: i64, out_idx: &mut Vec<u16>) {
+    let op = const { CmpKind::from_u8(OP) };
     out_idx.clear();
     let n = vals.len().min(u16::MAX as usize);
     let vp = unsafe { vdupq_n_s64(param) };
@@ -143,14 +151,17 @@ fn filter_i64_param_neon(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Ve
         }
         i += 2;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        if scalar::cmp_i64_op(v, param, op) {
-            out_idx.push((i + off) as u16);
-        }
+    if i < n {
+        scalar::append_i64_param(&vals[..n], i, op, param, out_idx);
     }
 }
 
 fn filter_i64_param_bitmap_neon(vals: &[i64], op: CmpKind, param: i64, out_words: &mut [u64]) {
+    dispatch_cmp!(op, filter_i64_param_bitmap_neon_k(vals, param, out_words))
+}
+
+fn filter_i64_param_bitmap_neon_k<const OP: u8>(vals: &[i64], param: i64, out_words: &mut [u64]) {
+    let op = const { CmpKind::from_u8(OP) };
     for w in out_words.iter_mut() {
         *w = 0;
     }
@@ -162,19 +173,17 @@ fn filter_i64_param_bitmap_neon(vals: &[i64], op: CmpKind, param: i64, out_words
         out_words[i / 64] |= mask << (i % 64);
         i += 2;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        let idx = i + off;
-        let w = idx / 64;
-        if w >= out_words.len() {
-            break;
-        }
-        if scalar::cmp_i64_op(v, param, op) {
-            out_words[w] |= 1u64 << (idx % 64);
-        }
+    if i < vals.len() {
+        scalar::or_i64_param_bits(vals, i, op, param, out_words);
     }
 }
 
 fn filter_i64_col_neon(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>) {
+    dispatch_cmp!(op, filter_i64_col_neon_k(a, b, out_idx))
+}
+
+fn filter_i64_col_neon_k<const OP: u8>(a: &[i64], b: &[i64], out_idx: &mut Vec<u16>) {
+    let op = const { CmpKind::from_u8(OP) };
     out_idx.clear();
     let n = a.len().min(b.len()).min(u16::MAX as usize);
     let mut i = 0usize;
@@ -194,14 +203,17 @@ fn filter_i64_col_neon(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>
         }
         i += 2;
     }
-    for idx in i..n {
-        if scalar::cmp_i64_op(a[idx], b[idx], op) {
-            out_idx.push(idx as u16);
-        }
+    if i < n {
+        scalar::append_i64_col(&a[..n], &b[..n], i, op, out_idx);
     }
 }
 
 fn filter_f64_param_neon(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Vec<u16>) {
+    dispatch_cmp!(op, filter_f64_param_neon_k(vals, param, out_idx))
+}
+
+fn filter_f64_param_neon_k<const OP: u8>(vals: &[f64], param: f64, out_idx: &mut Vec<u16>) {
+    let op = const { CmpKind::from_u8(OP) };
     if param.is_nan() {
         scalar::filter_f64_param(vals, op, param, out_idx);
         return;
@@ -224,29 +236,22 @@ fn filter_f64_param_neon(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Ve
                 CmpKind::Ge => vcgeq_f64(va, vp),
             }
         };
+        let mut mask = unsafe {
+            u32::from(vgetq_lane_u64(cmp, 0) != 0) | (u32::from(vgetq_lane_u64(cmp, 1) != 0) << 1)
+        };
+        let nan = u32::from(vals[i].is_nan()) | (u32::from(vals[i + 1].is_nan()) << 1);
+        if nan != 0 {
+            mask = scalar::fix_f64_lanes(mask, nan, |l| vals[i + l], |_| param, op);
+        }
         for lane in 0..2 {
-            let v = vals[i + lane];
-            let hit = if v.is_nan() {
-                scalar::cmp_f64_op(v, param, op)
-            } else {
-                unsafe {
-                    if lane == 0 {
-                        vgetq_lane_u64(cmp, 0) != 0
-                    } else {
-                        vgetq_lane_u64(cmp, 1) != 0
-                    }
-                }
-            };
-            if hit {
+            if (mask & (1 << lane)) != 0 {
                 out_idx.push((i + lane) as u16);
             }
         }
         i += 2;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        if scalar::cmp_f64_op(v, param, op) {
-            out_idx.push((i + off) as u16);
-        }
+    if i < n {
+        scalar::append_f64_param(&vals[..n], i, op, param, out_idx);
     }
 }
 
@@ -284,74 +289,6 @@ fn bitmap_or_neon(dst: &mut [u64], src: &[u64]) {
         i += 2;
     }
     scalar::bitmap_or(&mut dst[i..n], &src[i..n]);
-}
-
-fn sum_i64_neon(vals: &[i64]) -> i64 {
-    let mut acc = unsafe { vdupq_n_s64(0) };
-    let mut i = 0;
-    while i + 2 <= vals.len() {
-        unsafe {
-            acc = vaddq_s64(acc, vld1q_s64(vals.as_ptr().add(i)));
-        }
-        i += 2;
-    }
-    let s = unsafe { vaddvq_s64(acc) };
-    s.wrapping_add(scalar::sum_i64(&vals[i..]))
-}
-
-fn min_i64_neon(vals: &[i64]) -> Option<i64> {
-    if vals.len() < 2 {
-        return scalar::min_i64(vals);
-    }
-    let mut acc = unsafe { vld1q_s64(vals.as_ptr()) };
-    let mut i = 2;
-    while i + 2 <= vals.len() {
-        unsafe {
-            let v = vld1q_s64(vals.as_ptr().add(i));
-            let lt = vcltq_s64(v, acc);
-            acc = vbslq_s64(lt, v, acc);
-        }
-        i += 2;
-    }
-    let mut best = unsafe { vgetq_lane_s64(acc, 0).min(vgetq_lane_s64(acc, 1)) };
-    for &v in &vals[i..] {
-        best = best.min(v);
-    }
-    Some(best)
-}
-
-fn max_i64_neon(vals: &[i64]) -> Option<i64> {
-    if vals.len() < 2 {
-        return scalar::max_i64(vals);
-    }
-    let mut acc = unsafe { vld1q_s64(vals.as_ptr()) };
-    let mut i = 2;
-    while i + 2 <= vals.len() {
-        unsafe {
-            let v = vld1q_s64(vals.as_ptr().add(i));
-            let gt = vcgtq_s64(v, acc);
-            acc = vbslq_s64(gt, v, acc);
-        }
-        i += 2;
-    }
-    let mut best = unsafe { vgetq_lane_s64(acc, 0).max(vgetq_lane_s64(acc, 1)) };
-    for &v in &vals[i..] {
-        best = best.max(v);
-    }
-    Some(best)
-}
-
-fn sum_f64_neon(vals: &[f64]) -> f64 {
-    let mut acc = unsafe { vdupq_n_f64(0.0) };
-    let mut i = 0;
-    while i + 2 <= vals.len() {
-        unsafe {
-            acc = vaddq_f64(acc, vld1q_f64(vals.as_ptr().add(i)));
-        }
-        i += 2;
-    }
-    let s = unsafe { vaddvq_f64(acc) };
-    s + scalar::sum_f64(&vals[i..])
 }
 
 fn dot_f32_neon(a: &[f32], b: &[f32]) -> f64 {
@@ -438,3 +375,195 @@ fn cosine_f32_neon(a: &[f32], b: &[f32]) -> f64 {
         1.0 - (s_dot / denom)
     }
 }
+
+crate::hash_drive::hash_entries!(
+    mum_xor_neon,
+    hash_i64_entry,
+    hash_f64_entry,
+    hash_ts_entry,
+    hash_bool_entry,
+    hash_view_entry
+);
+
+/// `a[i] = mum_xor(a[i], b[i])`: the 64x64 to 128 bit product of each pair folded to 64 bits,
+/// from 32x32 to 64 bit partial products.
+///
+/// # Safety
+/// Always safe on aarch64 (NEON is baseline); `unsafe` only to match the shared kernel type.
+unsafe fn mum_xor_neon(a: &mut [u64], b: &[u64]) {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 2 <= n {
+        unsafe {
+            let va = vld1q_u64(a.as_ptr().add(i));
+            let vb = vld1q_u64(b.as_ptr().add(i));
+            let mask = vdupq_n_u64(0xffff_ffff);
+            let (a_lo, a_hi) = (vmovn_u64(va), vshrn_n_u64::<32>(va));
+            let (b_lo, b_hi) = (vmovn_u64(vb), vshrn_n_u64::<32>(vb));
+            let p00 = vmull_u32(a_lo, b_lo);
+            let p01 = vmull_u32(a_lo, b_hi);
+            let p10 = vmull_u32(a_hi, b_lo);
+            let p11 = vmull_u32(a_hi, b_hi);
+            let mid = vaddq_u64(
+                vaddq_u64(vshrq_n_u64::<32>(p00), vandq_u64(p01, mask)),
+                vandq_u64(p10, mask),
+            );
+            let lo = vaddq_u64(p00, vshlq_n_u64::<32>(vaddq_u64(p01, p10)));
+            let hi = vaddq_u64(
+                vaddq_u64(p11, vshrq_n_u64::<32>(p01)),
+                vaddq_u64(vshrq_n_u64::<32>(p10), vshrq_n_u64::<32>(mid)),
+            );
+            vst1q_u64(a.as_mut_ptr().add(i), veorq_u64(lo, hi));
+        }
+        i += 2;
+    }
+    for (x, &y) in a[i..n].iter_mut().zip(&b[i..n]) {
+        *x = sagax_core::hash::mum_xor(*x, y);
+    }
+}
+
+/// The NEON lanes: two `i64` or `f64` per 128-bit register.
+///
+/// SAFETY of every method: NEON is part of the aarch64 baseline; pointers are valid per the trait.
+struct NeonL;
+
+/// A lane mask: all ones in lane `k` where bit `k` of `m` is set.
+#[inline(always)]
+#[allow(unused_unsafe)]
+unsafe fn lane_mask(m: u32) -> uint64x2_t {
+    unsafe {
+        vcombine_u64(
+            vcreate_u64(0u64.wrapping_sub(u64::from(m & 1))),
+            vcreate_u64(0u64.wrapping_sub(u64::from((m >> 1) & 1))),
+        )
+    }
+}
+
+/// The lanes of a comparison result as bits.
+#[inline(always)]
+#[allow(unused_unsafe)]
+unsafe fn lane_bits(m: uint64x2_t) -> u32 {
+    unsafe { ((vgetq_lane_u64::<0>(m) & 1) | ((vgetq_lane_u64::<1>(m) & 1) << 1)) as u32 }
+}
+
+#[allow(unused_unsafe)]
+impl crate::lanes::Lanes for NeonL {
+    const N: usize = 2;
+    type I = int64x2_t;
+    type F = float64x2_t;
+
+    #[inline(always)]
+    unsafe fn load_i(p: *const i64) -> int64x2_t {
+        unsafe { vld1q_s64(p) }
+    }
+    #[inline(always)]
+    unsafe fn store_i(p: *mut i64, v: int64x2_t) {
+        unsafe { vst1q_s64(p, v) }
+    }
+    #[inline(always)]
+    unsafe fn load_f(p: *const f64) -> float64x2_t {
+        unsafe { vld1q_f64(p) }
+    }
+    #[inline(always)]
+    unsafe fn store_f(p: *mut f64, v: float64x2_t) {
+        unsafe { vst1q_f64(p, v) }
+    }
+    #[inline(always)]
+    unsafe fn splat_i(x: i64) -> int64x2_t {
+        unsafe { vdupq_n_s64(x) }
+    }
+    #[inline(always)]
+    unsafe fn splat_f(x: f64) -> float64x2_t {
+        unsafe { vdupq_n_f64(x) }
+    }
+    #[inline(always)]
+    unsafe fn add_i(a: int64x2_t, b: int64x2_t) -> int64x2_t {
+        unsafe { vaddq_s64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn sub_i(a: int64x2_t, b: int64x2_t) -> int64x2_t {
+        unsafe { vsubq_s64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn and_i(a: int64x2_t, b: int64x2_t) -> int64x2_t {
+        unsafe { vandq_s64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn xor_i(a: int64x2_t, b: int64x2_t) -> int64x2_t {
+        unsafe { veorq_s64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn srl_i<const K: i32>(a: int64x2_t) -> int64x2_t {
+        unsafe { vreinterpretq_s64_u64(vshrq_n_u64::<K>(vreinterpretq_u64_s64(a))) }
+    }
+    #[inline(always)]
+    unsafe fn gt_i(a: int64x2_t, b: int64x2_t) -> u32 {
+        unsafe { lane_bits(vcgtq_s64(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn eq_i(a: int64x2_t, b: int64x2_t) -> u32 {
+        unsafe { lane_bits(vceqq_s64(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn sign_i(a: int64x2_t) -> u32 {
+        unsafe { lane_bits(vshrq_n_u64::<63>(vreinterpretq_u64_s64(a))) }
+    }
+    #[inline(always)]
+    unsafe fn sel_i(m: u32, a: int64x2_t, b: int64x2_t) -> int64x2_t {
+        unsafe { vbslq_s64(lane_mask(m), a, b) }
+    }
+    #[inline(always)]
+    unsafe fn sel_f(m: u32, a: float64x2_t, b: float64x2_t) -> float64x2_t {
+        unsafe { vbslq_f64(lane_mask(m), a, b) }
+    }
+    #[inline(always)]
+    unsafe fn add_f(a: float64x2_t, b: float64x2_t) -> float64x2_t {
+        unsafe { vaddq_f64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn sub_f(a: float64x2_t, b: float64x2_t) -> float64x2_t {
+        unsafe { vsubq_f64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn mul_f(a: float64x2_t, b: float64x2_t) -> float64x2_t {
+        unsafe { vmulq_f64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn div_f(a: float64x2_t, b: float64x2_t) -> float64x2_t {
+        unsafe { vdivq_f64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn eq_f(a: float64x2_t, b: float64x2_t) -> u32 {
+        unsafe { lane_bits(vceqq_f64(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn lt_f(a: float64x2_t, b: float64x2_t) -> u32 {
+        unsafe { lane_bits(vcltq_f64(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn nan_f(a: float64x2_t) -> u32 {
+        unsafe { lane_bits(veorq_u64(vceqq_f64(a, a), vdupq_n_u64(u64::MAX))) }
+    }
+    #[inline(always)]
+    unsafe fn i_as_f(a: int64x2_t) -> float64x2_t {
+        unsafe { vreinterpretq_f64_s64(a) }
+    }
+    #[inline(always)]
+    unsafe fn f_as_i(a: float64x2_t) -> int64x2_t {
+        unsafe { vreinterpretq_s64_f64(a) }
+    }
+    #[inline(always)]
+    unsafe fn mul_lo32(a: int64x2_t, b: int64x2_t) -> int64x2_t {
+        unsafe { vmull_s32(vmovn_s64(a), vmovn_s64(b)) }
+    }
+    #[inline(always)]
+    unsafe fn idx_store(out: *mut u16, lut: *const u16, base: u16) {
+        unsafe { vst1q_u16(out, vaddq_u16(vld1q_u16(lut), vdupq_n_u16(base))) }
+    }
+    #[inline(always)]
+    unsafe fn and128(a: *const u8, b: *const u8, out: *mut u8) {
+        unsafe { vst1q_u8(out, vandq_u8(vld1q_u8(a), vld1q_u8(b))) }
+    }
+}
+
+crate::lanes::tier_prims!(prims, "neon", NeonL);

@@ -2,6 +2,7 @@
 
 pub mod dialect;
 pub mod runtime;
+pub mod sort_key;
 
 use core::cmp::Ordering;
 
@@ -9,10 +10,17 @@ use rapidhash::RapidHashMap;
 
 use crate::types::{CollectionId, DataType, FieldId, IndexId, JsonValue, NullOrder, SortDir};
 
-pub use dialect::{CustomScalarFn, Dialect, FuncMeta, StandardDialect, VectorAdapter, std_func};
+pub use dialect::{
+    CustomScalarFn, Dialect, FuncMeta, StandardDialect, VectorAdapter, check_engine_order,
+    engine_equals, eval_columns_via_vector, std_func,
+};
 pub use runtime::{
     CappedLedger, JobNotifier, KeyBounds, Ledger, MemoryGrant, MemorySpillStore, NoopNotifier,
     OpCounters, RunStats, ScanBound, ScanRange, SpillHandle, SpillStore, UnlimitedLedger,
+};
+pub use sort_key::{
+    KeyRanker, KeyWriter, RankKind, default_encode_sort_key, f64_order_word, i64_order_word,
+    sort_cmp_column, sort_cmp_column_scalar,
 };
 
 /// Schema metadata for a single field in a collection.

@@ -6,7 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Per-CPU-tier hand-written SIMD primitives shared by the interpreter and native tier"
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/sagax-simd"
+description = "SAGAX: Per-CPU-tier hand-written SIMD primitives shared by the interpreter and native tier"
 
 [dependencies]
 sagax-core.workspace = true
+rapidhash.workspace = true

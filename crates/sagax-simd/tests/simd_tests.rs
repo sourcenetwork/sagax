@@ -1,4 +1,5 @@
 use sagax_core::SimdTier;
+use sagax_simd::agg::SumInt;
 use sagax_simd::{CmpKind, SimdTable};
 
 #[test]
@@ -35,11 +36,10 @@ fn all_detected_cpu_tiers_match_scalar() {
             (table.mul_i64)(&a_i, &b_i, &mut out_t);
             assert_eq!(out_s, out_t, "mul_i64 mismatch on {tier:?} len {len}");
 
-            assert_eq!(
-                (scalar.sum_i64)(&a_i),
-                (table.sum_i64)(&a_i),
-                "sum_i64 mismatch on {tier:?}"
-            );
+            let (mut sum_s, mut sum_t) = (SumInt::default(), SumInt::default());
+            (scalar.agg.sum_int_reduce)(&a_i, None, None, &mut sum_s);
+            (table.agg.sum_int_reduce)(&a_i, None, None, &mut sum_t);
+            assert_eq!(sum_s, sum_t, "sum_int_reduce mismatch on {tier:?}");
 
             for op in [
                 CmpKind::Eq,

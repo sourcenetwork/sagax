@@ -169,12 +169,10 @@ fn run_e1() {
             NativeFilterTerm { col_idx: 2, op: BinaryOp::Eq, param_idx: 2, kind: sagax::NativeTermKind::Int64 },
         ])
         .expect("mf");
-    let kh = comp.compile_key_hash(&[sagax::NativeKeyKind::Int64]).expect("kh");
     let fd = comp.compile_fixed_decode(6).expect("fd");
     println!(
-        "host x86_64 JitCompiler: mf={}B (0 reloc, 0 trap), kh={}B (0 reloc, 0 trap), fd={}B (0 reloc, 0 trap)",
+        "host x86_64 JitCompiler: mf={}B (0 reloc, 0 trap), fd={}B (0 reloc, 0 trap)",
         mf.code.len(),
-        kh.code.len(),
         fd.code.len()
     );
     for triple in [
@@ -207,10 +205,12 @@ fn run_e2() {
     let mode = probe_load_mode(Some(&dir));
     println!("probe_load_mode({}): {mode:?}", dir.display());
 
-    // 1. Preallocate 64 KiB segment, write compiled KeyHash to page 1, map RO FD RX, test RO mprotect EACCES,
+    // 1. Preallocate 64 KiB segment, write a compiled kernel to page 1, map RO FD RX, test RO mprotect EACCES,
     // and concurrently append dummy records at the back while executing.
     let comp = JitCompiler::new().expect("jit");
-    let kh = comp.compile_key_hash(&[sagax::NativeKeyKind::Int64]).expect("kh");
+    let kh = comp
+        .compile_multi_filter(&[NativeFilterTerm { col_idx: 0, op: BinaryOp::Ge, param_idx: 0, kind: sagax::NativeTermKind::Int64 }])
+        .expect("kernel");
     let page = sagax::jit::loader::os_page_size() as usize;
     let seg_path = dir.join("e2_seg.sgax");
     let seg_size = 64 * 1024usize;
@@ -251,7 +251,7 @@ fn run_e2() {
     }
 
     let helpers = HelperTable::new();
-    let h_fn: unsafe extern "C" fn(*const HelperTable, *const *const u8, *const *const u64, usize, *mut u64) -> i32 =
+    let h_fn: unsafe extern "C" fn(*const HelperTable, *const *const u8, *const [usize; 2], usize, *const u64, *mut u8) -> i32 =
         unsafe { core::mem::transmute(map.as_ptr()) };
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -272,10 +272,11 @@ fn run_e2() {
     let mut exec_calls = 0u64;
     let vals = [11i64, 22, 33];
     let v_cols = [vals.as_ptr().cast::<u8>()];
-    let v_valids = [core::ptr::null::<u64>()];
-    let mut hashes = [0u64; 3];
+    let v_valids = [[0usize, 0usize]];
+    let v_params = [0i64 as u64];
+    let mut mask = [0u8; 3];
     while !stop.load(Ordering::Acquire) || exec_calls < 1_000 {
-        let rc = unsafe { h_fn(&helpers, v_cols.as_ptr(), v_valids.as_ptr(), 3, hashes.as_mut_ptr()) };
+        let rc = unsafe { h_fn(&helpers, v_cols.as_ptr(), v_valids.as_ptr(), 3, v_params.as_ptr(), mask.as_mut_ptr()) };
         assert_eq!(rc, 0);
         exec_calls += 1;
     }
@@ -355,14 +356,14 @@ fn run_e3() {
             .dialect(Arc::clone(&dialect) as Arc<dyn sagax::Dialect>)
             .layouts(Arc::clone(&ds.layouts))
             .cache(cfg.clone())
-            .compile_threshold_ns(1)
+            .compile_policy(sagax::CompilePolicy::FirstRun)
             .build()
             .expect("eng");
         let mut ws = eng.workspace();
         let p = build_user_filter_plan(0, 1, 2);
         let _ = eng.prepare(&mut ws, &p).expect("prep");
         while eng.run_job() {}
-        let mut prepared = eng.prepare(&mut ws, &p).expect("prep2");
+        let prepared = eng.prepare(&mut ws, &p).expect("prep2");
         let mut run = prepared.start(&ws, &[ParamValue::Int64(10), ParamValue::Float64(1.0), ParamValue::String("US")]).expect("start");
         let mut sink = CountingSink::default();
         let _ = run.resume(Some(ResumeInput::DecodedRows { rows: Vec::new(), eof: true }), 100, &mut sink);
@@ -479,7 +480,8 @@ fn run_e3() {
             None,
         )
         .expect("recover");
-        while qc.run_job(None, 0, Digest32::ZERO, Digest32::ZERO) {}
+        let dialect: Arc<dyn sagax::Dialect> = Arc::new(sagax::StandardDialect::new());
+        while qc.run_job(None, 0, &dialect, &Arc::new(sagax::LayoutRegistry::new())) {}
         faults_tested += 1;
         if qc.metrics().index_len != 0 {
             accepted_bad += 1;
@@ -831,7 +833,7 @@ fn run_e5_and_e0_proxy() {
             .collect();
         let kern = comp.compile_multi_filter(&terms).expect("mf compile");
         let map = ExecutableMapping::from_copied_bytes(&kern.code).expect("map");
-        let mf_fn: unsafe extern "C" fn(*const HelperTable, *const *const u8, *const *const u64, usize, *const u64, *mut u8) -> i32 =
+        let mf_fn: unsafe extern "C" fn(*const HelperTable, *const *const u8, *const [usize; 2], usize, *const u64, *mut u8) -> i32 =
             unsafe { core::mem::transmute(map.as_ptr()) };
 
         for &(sel_name, p0) in &[("sel1pct", 99i64), ("sel10pct", 90), ("sel50pct", 50), ("sel90pct", 10)] {
@@ -860,7 +862,7 @@ fn run_e5_and_e0_proxy() {
             run_bench(lbl_jit, n as u64, 3, 15, 1, || {
                 let mut out_mask = [0u8; 1024];
                 let mut total = 0u64;
-                let valid_ptrs = [core::ptr::null::<u64>(); 5];
+                let valid_ptrs = [[0usize; 2]; 5];
                 for chunk_start in (0..n).step_by(1024) {
                     let chunk_len = (chunk_start + 1024).min(n) - chunk_start;
                     let c_ptrs: Vec<*const u8> = col_ptrs_all[..num_preds]
@@ -889,31 +891,33 @@ fn run_e5_and_e0_proxy() {
         .catalog(Arc::clone(&ds.catalog) as Arc<dyn sagax::Catalog>)
         .dialect(Arc::clone(&dialect) as Arc<dyn sagax::Dialect>)
         .layouts(Arc::clone(&ds.layouts))
-        .cache(CacheConfig::memory().max_memory(8 * 1024 * 1024).build().expect("mc"))
+        .cache(CacheConfig::memory().max_memory(8 * 1024 * 1024).load_mode(sagax::LoadMode::InterpreterOnly).build().expect("mc"))
         .max_simd(SimdTier::Avx512)
         .knobs(ExecutionKnobs { chunk_cap: 1024, ..ExecutionKnobs::default() })
-        .compile_threshold_ns(u64::MAX)
         .build()
         .expect("eng");
     let mut ws = engine.workspace();
     let _ = engine.prepare(&mut ws, &e2e_plan).expect("p");
     while engine.run_job() {}
-    let mut prepared = engine.prepare(&mut ws, &e2e_plan).expect("p2");
+    let prepared = engine.prepare(&mut ws, &e2e_plan).expect("p2");
     let e2e_params = [ParamValue::Int64(50), ParamValue::Float64(500.0), ParamValue::String("US")];
 
     run_bench("e0_proxy_dfv_row_pages_100k_10pct", n as u64, 1, 8, 1, || {
         let mut run = prepared.start(&ws, &e2e_params).expect("start");
         let mut sink = CountingSink::default();
-        let mut inp: Option<ResumeInput<'_>> = None;
+        let mut current: Option<RowPage<'_>> = None;
+        let mut answer: Option<ResumeInput<'_>> = None;
         loop {
-            match run.resume(inp.take(), 1_000_000, &mut sink).expect("res") {
+            let input = answer.take().or_else(|| current.map(ResumeInput::Page));
+            match run.resume(input, 1_000_000, &mut sink).expect("res") {
                 Step::NeedPage(req) => {
                     let s = (req.cursor as usize) * 1024;
                     if s >= entries.len() {
-                        inp = Some(ResumeInput::DecodedRows { rows: Vec::new(), eof: true });
+                        current = None;
+                        answer = Some(ResumeInput::DecodedRows { rows: Vec::new(), eof: true });
                     } else {
                         let e = (s + 1024).min(entries.len());
-                        inp = Some(ResumeInput::Page(RowPage { page_id: req.cursor + 1, entries: &entries[s..e] }));
+                        current = Some(RowPage { page_id: req.cursor + 1, entries: &entries[s..e] });
                     }
                 }
                 Step::Yield => {}
@@ -927,14 +931,17 @@ fn run_e5_and_e0_proxy() {
     run_bench("e0_proxy_lent_col_batch_100k_10pct", n as u64, 2, 10, 1, || {
         let mut run = prepared.start(&ws, &e2e_params).expect("start");
         let mut sink = CountingSink::default();
-        let mut inp: Option<ResumeInput<'_>> = None;
+        let mut current: Option<sagax::ColumnBatch<'_>> = None;
+        let mut answer: Option<ResumeInput<'_>> = None;
         loop {
-            match run.resume(inp.take(), 1_000_000, &mut sink).expect("res") {
+            let input = answer.take().or_else(|| current.map(ResumeInput::Batch));
+            match run.resume(input, 1_000_000, &mut sink).expect("res") {
                 Step::NeedPage(req) => {
                     if req.cursor == 0 {
-                        inp = Some(ResumeInput::Batch(sagax::ColumnBatch { columns: &col_refs, len: n }));
+                        current = Some(sagax::ColumnBatch { columns: &col_refs, len: n });
                     } else {
-                        inp = Some(ResumeInput::DecodedRows { rows: Vec::new(), eof: true });
+                        current = None;
+                        answer = Some(ResumeInput::DecodedRows { rows: Vec::new(), eof: true });
                     }
                 }
                 Step::Yield => {}

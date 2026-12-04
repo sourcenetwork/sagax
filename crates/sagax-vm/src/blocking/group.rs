@@ -1,7 +1,7 @@
 //! Open-addressed external hash aggregation with full `Ledger` accounting,
 //! 16-partition hash spill, incremental finalize cursor, and native key hashing.
 
-use std::sync::Arc;
+use crate::handle::Shared;
 
 use sagax_core::{
     AggregateKind, Dialect, Ledger, Result, SagaxError, ScalarValue, SpillHandle, SpillStore,
@@ -11,7 +11,6 @@ use super::acc::Accumulator;
 use super::{
     HashableKey, read_scalar, read_u32, row_approx_bytes, scalar_extra_bytes, write_scalar,
 };
-use crate::state::NativeHooks;
 
 const NUM_PARTITIONS: usize = 16;
 const SPILL_READ_CHUNK: usize = 256 * 1024;
@@ -31,12 +30,12 @@ pub(super) struct GroupSlot {
 }
 
 /// External open-addressed hash aggregation storing paged group keys and member rows.
-pub struct ExternalHashGroupBy {
+pub struct ExternalHashGroupBy<'l> {
     pub(super) agg_kinds: Vec<AggregateKind>,
     pub(super) keep_members: bool,
     is_ungrouped: bool,
-    pub(super) ledger: Arc<dyn Ledger>,
-    spill: Arc<dyn SpillStore>,
+    pub(super) ledger: Shared<'l, dyn Ledger>,
+    spill: Shared<'l, dyn SpillStore>,
     pub(super) held_bytes: usize,
     pub(super) peak_held_bytes: usize,
     spill_bytes: u64,
@@ -48,14 +47,14 @@ pub struct ExternalHashGroupBy {
     partition_spills: Vec<Option<SpillHandle>>,
 }
 
-impl ExternalHashGroupBy {
+impl<'l> ExternalHashGroupBy<'l> {
     /// Construct a new grouped/ungrouped aggregator.
     pub fn new(
         agg_kinds: Vec<AggregateKind>,
         keep_members: bool,
         is_ungrouped: bool,
-        ledger: Arc<dyn Ledger>,
-        spill: Arc<dyn SpillStore>,
+        ledger: Shared<'l, dyn Ledger>,
+        spill: Shared<'l, dyn SpillStore>,
         soft_budget: usize,
     ) -> Self {
         let initial_slot_bytes = 64 * core::mem::size_of::<Option<usize>>();
@@ -80,30 +79,6 @@ impl ExternalHashGroupBy {
             partition_mode: false,
             partition_spills: vec![None; NUM_PARTITIONS],
         }
-    }
-
-    /// Optional batch hash helper calling [`NativeHooks::key_hash`] for single `i64` keys.
-    pub fn hash_i64_batch(vals: &[i64], native: &NativeHooks, out: &mut Vec<u64>) -> bool {
-        let Some(kf) = native.key_hash else {
-            return false;
-        };
-        if vals.is_empty() {
-            out.clear();
-            return true;
-        }
-        let col_ptrs = [vals.as_ptr().cast::<u8>()];
-        let valid_ptrs = [core::ptr::null::<u64>()];
-        out.resize(vals.len(), 0);
-        let rc = unsafe {
-            kf(
-                native.helpers_ptr,
-                col_ptrs.as_ptr(),
-                valid_ptrs.as_ptr(),
-                vals.len(),
-                out.as_mut_ptr(),
-            )
-        };
-        rc == 0
     }
 
     fn hash_key(key: &HashableKey) -> u64 {
@@ -167,7 +142,7 @@ impl ExternalHashGroupBy {
         self.push_with_hash(hk, hash, agg_inputs, full_row, dialect)
     }
 
-    /// Feed one row with precomputed hash (e.g. from [`Self::hash_i64_batch`]).
+    /// Feed one row with a precomputed hash that must come from `hash_key`.
     pub fn push_with_hash(
         &mut self,
         hk: HashableKey,
@@ -398,16 +373,16 @@ impl ExternalHashGroupBy {
     }
 
     /// Convert aggregator into an incremental finalize cursor yielding `budget_rows` groups at a time.
-    pub fn into_cursor(mut self) -> GroupFinalizeCursor {
+    pub fn into_cursor(mut self) -> Result<GroupFinalizeCursor<'l>> {
         if self.partition_mode {
-            let _ = self.spill_all_groups();
+            self.spill_all_groups()?;
         }
-        GroupFinalizeCursor {
+        Ok(GroupFinalizeCursor {
             agg_kinds: core::mem::take(&mut self.agg_kinds),
             keep_members: self.keep_members,
             is_ungrouped: self.is_ungrouped,
-            ledger: Arc::clone(&self.ledger),
-            spill: Arc::clone(&self.spill),
+            ledger: self.ledger.clone(),
+            spill: self.spill.clone(),
             held_bytes: core::mem::take(&mut self.held_bytes),
             spill_bytes: self.spill_bytes,
             peak_held_bytes: self.peak_held_bytes,
@@ -419,19 +394,19 @@ impl ExternalHashGroupBy {
             cur_partition_groups: Vec::new().into_iter(),
             cur_partition_pages: Vec::new(),
             emitted_any: false,
-        }
+        })
     }
 
     /// Finalize all groups at once (preserving arrival order when unspilled).
     pub fn finish(self, dialect: &dyn Dialect) -> Result<Vec<Vec<ScalarValue>>> {
-        let mut cur = self.into_cursor();
+        let mut cur = self.into_cursor()?;
         let mut all = Vec::new();
-        while !cur.next_batch(usize::MAX, dialect, &mut all)? {}
+        while !cur.next_batch(usize::MAX, dialect, &mut all)?.0 {}
         Ok(all)
     }
 }
 
-impl Drop for ExternalHashGroupBy {
+impl Drop for ExternalHashGroupBy<'_> {
     fn drop(&mut self) {
         for h in self.partition_spills.iter_mut().filter_map(Option::take) {
             self.spill.drop_spill(h);
@@ -441,12 +416,12 @@ impl Drop for ExternalHashGroupBy {
 }
 
 /// Incremental finalize cursor emitting finalized group rows partition by partition.
-pub struct GroupFinalizeCursor {
+pub struct GroupFinalizeCursor<'l> {
     agg_kinds: Vec<AggregateKind>,
     keep_members: bool,
     is_ungrouped: bool,
-    ledger: Arc<dyn Ledger>,
-    spill: Arc<dyn SpillStore>,
+    ledger: Shared<'l, dyn Ledger>,
+    spill: Shared<'l, dyn SpillStore>,
     held_bytes: usize,
     spill_bytes: u64,
     peak_held_bytes: usize,
@@ -460,7 +435,7 @@ pub struct GroupFinalizeCursor {
     emitted_any: bool,
 }
 
-impl GroupFinalizeCursor {
+impl<'l> GroupFinalizeCursor<'l> {
     /// Total spill bytes produced during aggregation.
     pub fn spill_bytes(&self) -> u64 {
         self.spill_bytes
@@ -471,28 +446,29 @@ impl GroupFinalizeCursor {
         self.peak_held_bytes
     }
 
-    /// Emit up to `budget_rows` finalized group rows into `out`, returning `true` when finished.
+    /// Emit up to `budget_rows` finalized group rows into `out`. Returns whether the cursor is
+    /// finished and the groups read back.
     pub fn next_batch(
         &mut self,
         budget_rows: usize,
         dialect: &dyn Dialect,
         out: &mut Vec<Vec<ScalarValue>>,
-    ) -> Result<bool> {
+    ) -> Result<(bool, usize)> {
         let mut emitted = 0usize;
         while emitted < budget_rows {
             if !self.partition_mode {
                 if let Some(grp) = self.in_mem_groups.next() {
-                    out.push(finalize_group(grp, &self.pages, self.keep_members));
+                    out.push(finalize_group(grp, &self.pages, self.keep_members)?);
                     emitted += 1;
                     self.emitted_any = true;
                     continue;
                 }
                 if !self.emitted_any && self.is_ungrouped {
-                    out.push(ungrouped_empty_row(&self.agg_kinds, self.keep_members));
+                    out.push(ungrouped_empty_row(&self.agg_kinds, self.keep_members)?);
                     self.emitted_any = true;
                 }
                 self.release_held();
-                return Ok(true);
+                return Ok((true, emitted));
             }
 
             if let Some(grp) = self.cur_partition_groups.next() {
@@ -500,7 +476,7 @@ impl GroupFinalizeCursor {
                     grp,
                     &self.cur_partition_pages,
                     self.keep_members,
-                ));
+                )?);
                 emitted += 1;
                 self.emitted_any = true;
                 continue;
@@ -508,14 +484,14 @@ impl GroupFinalizeCursor {
 
             if !self.load_next_partition(dialect)? {
                 if !self.emitted_any && self.is_ungrouped {
-                    out.push(ungrouped_empty_row(&self.agg_kinds, self.keep_members));
+                    out.push(ungrouped_empty_row(&self.agg_kinds, self.keep_members)?);
                     self.emitted_any = true;
                 }
                 self.release_held();
-                return Ok(true);
+                return Ok((true, emitted));
             }
         }
-        Ok(false)
+        Ok((false, emitted))
     }
 
     fn load_next_partition(&mut self, dialect: &dyn Dialect) -> Result<bool> {
@@ -547,10 +523,11 @@ impl GroupFinalizeCursor {
                     .ok_or_else(|| SagaxError::Spill("EOF part kind".to_owned()))?;
                 pos += 1;
                 let h_bytes = all
-                    .get(pos..pos + 8)
+                    .get(pos..)
+                    .and_then(<[u8]>::first_chunk::<8>)
                     .ok_or_else(|| SagaxError::Spill("EOF part hash".to_owned()))?;
                 pos += 8;
-                let hash = u64::from_le_bytes(h_bytes.try_into().unwrap());
+                let hash = u64::from_le_bytes(*h_bytes);
                 if kind == 2 {
                     let klen = read_u32(&all, &mut pos)? as usize;
                     let mut mkey = Vec::with_capacity(klen);
@@ -686,7 +663,7 @@ impl GroupFinalizeCursor {
     }
 }
 
-impl Drop for GroupFinalizeCursor {
+impl Drop for GroupFinalizeCursor<'_> {
     fn drop(&mut self) {
         for h in self.partition_spills.iter_mut().filter_map(Option::take) {
             self.spill.drop_spill(h);
@@ -713,10 +690,10 @@ fn finalize_group(
     grp: GroupSlot,
     pages: &[Vec<Vec<ScalarValue>>],
     keep_members: bool,
-) -> Vec<ScalarValue> {
+) -> Result<Vec<ScalarValue>> {
     let mut row = grp.key.0;
     for acc in grp.accs {
-        row.push(acc.finalize());
+        row.push(acc.finalize()?);
     }
     if keep_members {
         let members: Vec<ScalarValue> = grp
@@ -728,16 +705,16 @@ fn finalize_group(
             .collect();
         row.push(ScalarValue::List(members));
     }
-    row
+    Ok(row)
 }
 
-fn ungrouped_empty_row(kinds: &[AggregateKind], keep_members: bool) -> Vec<ScalarValue> {
+fn ungrouped_empty_row(kinds: &[AggregateKind], keep_members: bool) -> Result<Vec<ScalarValue>> {
     let mut row = Vec::with_capacity(kinds.len() + usize::from(keep_members));
     for &kind in kinds {
-        row.push(Accumulator::new(kind).finalize());
+        row.push(Accumulator::new(kind).finalize()?);
     }
     if keep_members {
         row.push(ScalarValue::List(Vec::new()));
     }
-    row
+    Ok(row)
 }

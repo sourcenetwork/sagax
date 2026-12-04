@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
 publish = false
+description = "SAGAX: top-level integration test suite for the sagax engine"
 
 [dev-dependencies]
 sagax = { path = "../crates/sagax" }
@@ -15,3 +16,7 @@ sagax-simd = { path = "../crates/sagax-simd" }
 sagax-vm = { path = "../crates/sagax-vm" }
 blake3 = "1.8.9"
 proptest.workspace = true
+
+# Internal test crate: cargo-release must not tag or publish it.
+[package.metadata.release]
+release = false

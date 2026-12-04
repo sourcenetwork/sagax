@@ -8,9 +8,21 @@
 
 mod codec;
 mod dfv1;
-use codec::*;
+mod fallback_row;
+mod gather;
+mod miss;
+mod native_walk;
+mod program;
+#[cfg(feature = "reference-decoder")]
+pub mod reference;
+mod staged;
 pub use codec::{LayoutEncoder, allocate_vectors_for_fields, empty_chunk_for_fields};
-use dfv1::{decode_cbor_scalar_into, decode_defra_dfv1, encode_defra_dfv1};
+use dfv1::{decode_cbor_scalar_into, encode_defra_dfv1};
+pub use fallback_row::FallbackRow;
+pub use miss::{DecodeMiss, walk_miss};
+pub use native_walk::{NativeWalk, native_convert_slot};
+pub use program::{DecodeProgram, RowState, SlotTable};
+pub use staged::Stage;
 
 use rapidhash::RapidHashMap;
 use sagax_core::{
@@ -300,6 +312,31 @@ pub trait FallbackDecoder: Send + Sync {
         entry: &RowEntry<'_>,
         wanted: &[FieldId],
     ) -> Result<Vec<ScalarValue>>;
+
+    /// Decode `wanted` fields from `entry` straight into `row`, one setter call per wanted index.
+    ///
+    /// The default calls [`Self::decode_fallback`] and sets each value. A host that can lend
+    /// strings or bytes from the page overrides it and uses the `set_*_in_page` setters.
+    /// Consistency contract: for any field the layout decodes, the fallback returns the value
+    /// the layout decodes.
+    fn decode_fallback_into<'p>(
+        &self,
+        layout_id: LayoutId,
+        entry: &RowEntry<'p>,
+        wanted: &[FieldId],
+        row: &mut FallbackRow<'_, 'p>,
+    ) -> Result<()> {
+        let vals = self.decode_fallback(layout_id, entry, wanted)?;
+        if vals.len() != row.len() {
+            return Err(SagaxError::Layout(
+                "fallback decoder returned wrong column count".to_owned(),
+            ));
+        }
+        for (i, val) in vals.iter().enumerate() {
+            row.set_scalar(i, val)?;
+        }
+        Ok(())
+    }
 }
 
 /// Default strict fallback decoder returning [`SagaxError::Layout`] on malformed bytes.
@@ -323,10 +360,11 @@ impl FallbackDecoder for NoFallbackDecoder {
 /// Reusable scratch buffers eliminating per-row heap allocations inside [`LayoutDecoder`].
 #[derive(Clone, Debug, Default)]
 pub struct DecodeScratch {
-    wanted_indices: Vec<usize>,
-    slices: Vec<Option<(FieldEncoding, usize, usize)>>,
-    wanted_matched: Vec<Option<(FieldEncoding, usize, usize)>>,
-    pub(super) dfv1_matched: Vec<Option<(u8, usize, usize)>>,
+    program: DecodeProgram,
+    table: SlotTable,
+    fallback_set: Vec<bool>,
+    fallback_rows: u64,
+    gather: gather::Gather,
 }
 
 impl DecodeScratch {
@@ -334,9 +372,34 @@ impl DecodeScratch {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Rows the host fallback decoded successfully through this scratch, over its lifetime.
+    pub fn fallback_rows(&self) -> u64 {
+        self.fallback_rows
+    }
+
+    /// The slot table the last first stage filled.
+    pub fn table(&self) -> &SlotTable {
+        &self.table
+    }
 }
 
-/// Reference and staged row decoder matching the declared [`LayoutSpec`].
+/// Which rows of a page a decode writes, and where each lands in the destination columns.
+#[derive(Clone, Copy, Debug)]
+pub enum DecodeTarget<'a> {
+    /// Every row, in page order.
+    All,
+    /// The selected rows only, packed densely in selection order.
+    Dense(&'a SelectionVector),
+    /// The selected rows only, each at its own physical row of a `row_count`-row chunk; the
+    /// rows between are null padding that no selection reads. The selection must be ascending.
+    AtSelectedRows {
+        selection: &'a SelectionVector,
+        row_count: usize,
+    },
+}
+
+/// Staged row decoder matching the declared [`LayoutSpec`].
 pub struct LayoutDecoder;
 
 impl LayoutDecoder {
@@ -356,7 +419,7 @@ impl LayoutDecoder {
             spec,
             entries,
             wanted,
-            selection,
+            selection.map_or(DecodeTarget::All, DecodeTarget::Dense),
             dst,
             arena,
             fallback,
@@ -364,13 +427,17 @@ impl LayoutDecoder {
         )
     }
 
-    /// Decode ONLY `wanted` fields using caller-supplied reusable `scratch` (zero per-row allocs).
+    /// Decode ONLY `wanted` fields using caller-supplied reusable `scratch` (zero per-row allocs):
+    /// a one-stage [`DecodeProgram`] built into the scratch, then one walk of the page.
+    ///
+    /// Each row decodes atomically: a row the layout cannot decode goes to `fallback`, or, with
+    /// none, the call fails with that row's reason.
     #[allow(clippy::too_many_arguments)]
     pub fn decode_stage_with_scratch(
         spec: &LayoutSpec,
         entries: &[RowEntry<'_>],
         wanted: &[FieldId],
-        selection: Option<&SelectionVector>,
+        target: DecodeTarget<'_>,
         dst: &mut [ColumnVector],
         arena: &mut crate::ChunkArena,
         fallback: Option<&dyn FallbackDecoder>,
@@ -383,263 +450,25 @@ impl LayoutDecoder {
                 wanted.len()
             )));
         }
-        scratch.wanted_indices.clear();
-        for fid in wanted {
-            let pos = spec
-                .fields
-                .iter()
-                .position(|f| f.field_id == *fid)
-                .ok_or_else(|| {
-                    SagaxError::Layout(format!(
-                        "field {:?} is not declared in layout {:?}",
-                        fid, spec.id
-                    ))
-                })?;
-            scratch.wanted_indices.push(pos);
-        }
-
-        for vec in dst.iter_mut() {
-            vec.clear();
-        }
-
-        match selection {
-            None => {
-                for entry in entries {
-                    Self::decode_single_entry(spec, entry, wanted, dst, arena, fallback, scratch)?;
-                }
-            }
-            Some(sel) => {
-                for pos in 0..sel.len() {
-                    let row_idx = sel.get(pos) as usize;
-                    let entry = entries.get(row_idx).ok_or_else(|| {
-                        SagaxError::Layout(format!(
-                            "selection row {row_idx} out of page len {}",
-                            entries.len()
-                        ))
-                    })?;
-                    Self::decode_single_entry(spec, entry, wanted, dst, arena, fallback, scratch)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn decode_single_entry(
-        spec: &LayoutSpec,
-        entry: &RowEntry<'_>,
-        wanted: &[FieldId],
-        dst: &mut [ColumnVector],
-        arena: &mut crate::ChunkArena,
-        fallback: Option<&dyn FallbackDecoder>,
-        scratch: &mut DecodeScratch,
-    ) -> Result<()> {
-        let raw = match spec.id {
-            LayoutId::CollectionValue(_) => entry.value,
-            LayoutId::IndexKey(_) => entry.key,
-        };
-        match Self::try_decode_row_slices(spec, raw, dst, arena, scratch) {
-            Ok(()) => Ok(()),
-            Err(layout_err) => {
-                let Some(fb) = fallback else {
-                    return Err(layout_err);
-                };
-                let vals = fb.decode_fallback(spec.id, entry, wanted)?;
-                if vals.len() != dst.len() {
-                    return Err(SagaxError::Layout(
-                        "fallback decoder returned wrong column count".to_owned(),
-                    ));
-                }
-                for (col, val) in dst.iter_mut().zip(vals.iter()) {
-                    col.push_scalar(val, arena)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// Attempt zero-copy decoding of `raw` into `dst`, appending 1 row to each column on success.
-    fn try_decode_row_slices(
-        spec: &LayoutSpec,
-        raw: &[u8],
-        dst: &mut [ColumnVector],
-        arena: &mut crate::ChunkArena,
-        scratch: &mut DecodeScratch,
-    ) -> Result<()> {
-        let start_len = dst.first().map_or(0, ColumnVector::len);
-        let res = match &spec.encoding {
-            LayoutEncoding::TaggedPartList(hdr) => {
-                Self::decode_tagged_parts(spec, hdr, raw, dst, arena, scratch)
-            }
-            LayoutEncoding::FixedTuple => Self::decode_fixed_tuple(spec, raw, dst, arena, scratch),
-            LayoutEncoding::KeyTuple => Self::decode_key_tuple(spec, raw, dst, arena, scratch),
-            LayoutEncoding::DefraDfv1(names) => {
-                decode_defra_dfv1(spec, names, raw, dst, arena, scratch)
-            }
-        };
-        if res.is_err() {
-            for col in dst.iter_mut() {
-                truncate_vector(col, start_len);
-            }
-        }
+        let mut program = core::mem::take(&mut scratch.program);
+        let mut table = core::mem::take(&mut scratch.table);
+        let res = program
+            .build_into(spec, wanted, wanted.len())
+            .and_then(|()| {
+                Self::decode_staged(
+                    &program,
+                    entries,
+                    Stage::First,
+                    target,
+                    dst,
+                    arena,
+                    fallback,
+                    &mut table,
+                    scratch,
+                )
+            });
+        scratch.program = program;
+        scratch.table = table;
         res
-    }
-
-    fn decode_tagged_parts(
-        spec: &LayoutSpec,
-        hdr: &TaggedPartHeader,
-        raw: &[u8],
-        dst: &mut [ColumnVector],
-        arena: &mut crate::ChunkArena,
-        scratch: &mut DecodeScratch,
-    ) -> Result<()> {
-        let mut pos = 0usize;
-        if !hdr.magic.is_empty() {
-            let end = hdr.magic.len();
-            if raw.len() < end || &raw[..end] != hdr.magic.as_slice() {
-                return Err(SagaxError::Layout("bad TaggedPartList magic".to_owned()));
-            }
-            pos = end;
-        }
-        let part_count = read_uvarint(raw, &mut pos)? as usize;
-        if part_count > 65_536 {
-            return Err(SagaxError::Layout("unreasonable part count".to_owned()));
-        }
-
-        scratch.wanted_matched.clear();
-        scratch
-            .wanted_matched
-            .resize(scratch.wanted_indices.len(), None);
-
-        for _ in 0..part_count {
-            let wire_tag = read_uvarint(raw, &mut pos)? as u32;
-            let _kind = read_byte(raw, &mut pos)?;
-            if hdr.has_priority {
-                let _priority = read_uvarint(raw, &mut pos)?;
-            }
-            if hdr.has_name {
-                let name_len = read_uvarint(raw, &mut pos)? as usize;
-                let name_end = pos
-                    .checked_add(name_len)
-                    .ok_or_else(|| SagaxError::Layout("part name overflow".to_owned()))?;
-                if name_end > raw.len() {
-                    return Err(SagaxError::Layout("truncated part name".to_owned()));
-                }
-                let _name = core::str::from_utf8(&raw[pos..name_end])
-                    .map_err(|_| SagaxError::Layout("invalid UTF-8 part name".to_owned()))?;
-                pos = name_end;
-            }
-            let len = read_uvarint(raw, &mut pos)? as usize;
-            let end = pos
-                .checked_add(len)
-                .ok_or_else(|| SagaxError::Layout("part length overflow".to_owned()))?;
-            if end > raw.len() {
-                return Err(SagaxError::Layout(
-                    "truncated part payload in TaggedPartList".to_owned(),
-                ));
-            }
-            let start = pos;
-            pos = end;
-
-            for (i, &field_idx) in scratch.wanted_indices.iter().enumerate() {
-                let f = &spec.fields[field_idx];
-                if f.wire_tag == wire_tag {
-                    scratch.wanted_matched[i] = Some((f.encoding, start, end));
-                }
-            }
-        }
-        if pos != raw.len() {
-            return Err(SagaxError::Layout(
-                "trailing bytes in TaggedPartList row".to_owned(),
-            ));
-        }
-
-        for (i, slot) in scratch.wanted_matched.iter().enumerate() {
-            match *slot {
-                None => dst[i].push_null(),
-                Some((enc, start, end)) => {
-                    decode_field_payload(enc, &raw[start..end], &mut dst[i], arena)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn decode_fixed_tuple(
-        spec: &LayoutSpec,
-        raw: &[u8],
-        dst: &mut [ColumnVector],
-        arena: &mut crate::ChunkArena,
-        scratch: &mut DecodeScratch,
-    ) -> Result<()> {
-        let bitmap_bytes = spec.fields.len().div_ceil(8);
-        if raw.len() < bitmap_bytes {
-            return Err(SagaxError::Layout(
-                "FixedTuple truncated before presence bitmap".to_owned(),
-            ));
-        }
-        let presence = &raw[..bitmap_bytes];
-        let max_wanted = scratch.wanted_indices.iter().copied().max();
-        let scan_limit = match max_wanted {
-            Some(m) => m + 1,
-            None => return Ok(()),
-        };
-        let mut pos = bitmap_bytes;
-        scratch.slices.clear();
-        scratch.slices.resize(scan_limit, None);
-
-        for (idx, field) in spec.fields.iter().take(scan_limit).enumerate() {
-            let is_present = (presence[idx / 8] >> (idx % 8)) & 1 == 1;
-            if !is_present {
-                continue;
-            }
-            let (s, e) = read_field_range_from_stream(field.encoding, raw, &mut pos)?;
-            scratch.slices[idx] = Some((field.encoding, s, e));
-        }
-        if scan_limit == spec.fields.len() && pos != raw.len() {
-            return Err(SagaxError::Layout(
-                "trailing bytes in FixedTuple row".to_owned(),
-            ));
-        }
-        for (i, &field_idx) in scratch.wanted_indices.iter().enumerate() {
-            match scratch.slices[field_idx] {
-                None => dst[i].push_null(),
-                Some((enc, s, e)) => {
-                    decode_field_value_raw(enc, &raw[s..e], &mut dst[i], arena)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn decode_key_tuple(
-        spec: &LayoutSpec,
-        raw: &[u8],
-        dst: &mut [ColumnVector],
-        arena: &mut crate::ChunkArena,
-        scratch: &mut DecodeScratch,
-    ) -> Result<()> {
-        let max_wanted = scratch.wanted_indices.iter().copied().max();
-        let scan_limit = match max_wanted {
-            Some(m) => m + 1,
-            None => return Ok(()),
-        };
-        let mut pos = 0usize;
-        scratch.slices.clear();
-        scratch.slices.resize(scan_limit, None);
-        for (idx, field) in spec.fields.iter().take(scan_limit).enumerate() {
-            let (s, e) = read_field_range_from_stream(field.encoding, raw, &mut pos)?;
-            scratch.slices[idx] = Some((field.encoding, s, e));
-        }
-        if scan_limit == spec.fields.len() && pos != raw.len() {
-            return Err(SagaxError::Layout(
-                "trailing bytes in KeyTuple row".to_owned(),
-            ));
-        }
-        for (i, &field_idx) in scratch.wanted_indices.iter().enumerate() {
-            let (enc, s, e) = scratch.slices[field_idx]
-                .ok_or_else(|| SagaxError::Layout("wanted key field missing".to_owned()))?;
-            decode_field_value_raw(enc, &raw[s..e], &mut dst[i], arena)?;
-        }
-        Ok(())
     }
 }

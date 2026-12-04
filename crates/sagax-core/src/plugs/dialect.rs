@@ -6,10 +6,13 @@ use std::sync::Arc;
 
 use rapidhash::RapidHashMap;
 
+use super::sort_key::{KeyWriter, default_encode_sort_key};
 use crate::error::{Result, SagaxError};
 use crate::types::{
-    CostClass, DataType, Digest32, FuncId, NullOrder, ScalarValue, SortDir, cmp_i64_f64,
+    CostClass, DataType, Digest32, FuncId, NullOrder, ParamValue, ScalarValue, SortDir,
+    canon_f64_cmp, cmp_i64_f64,
 };
+use crate::vector::{ArgVec, OutVec, ScalarScratch, Sel};
 
 /// Metadata describing a host dialect scalar/vector function.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,50 +88,304 @@ pub trait Dialect: Send + Sync {
         Ok(())
     }
 
-    /// Compare two scalar values according to dialect ordering rules.
-    fn compare(&self, a: &ScalarValue, b: &ScalarValue) -> Ordering {
-        a.total_cmp(b)
+    /// Compare two values according to dialect ordering rules.
+    ///
+    /// Must be a total preorder. A dialect that overrides this or [`Dialect::encode_sort_key`]
+    /// must keep both consistent: the encoding is prefix-free, its byte order equals
+    /// [`sort_cmp_column`](super::sort_key::sort_cmp_column) under any direction and null
+    /// placement, and the encoder stops as soon as the writer is full.
+    fn compare(&self, a: ParamValue<'_>, b: ParamValue<'_>) -> Ordering {
+        a.total_cmp(&b)
+    }
+
+    /// [`Dialect::compare`] over borrowed [`ScalarValue`]s.
+    ///
+    /// Must agree with `compare` on every pair; the default converts both sides. An
+    /// implementation overrides it to compare same-variant values without the conversion.
+    fn compare_scalar(&self, a: &ScalarValue, b: &ScalarValue) -> Ordering {
+        self.compare(a.as_param(), b.as_param())
+    }
+
+    /// Whether this dialect's [`Dialect::compare`] and [`Dialect::equals`] on values of `ty` are
+    /// the engine's own order.
+    ///
+    /// A dialect that overrides compare or equals for one of these types returns `false` for it,
+    /// and the engine then never replaces its compare by a primitive for that type.
+    fn engine_order(&self, ty: &DataType) -> bool {
+        matches!(
+            ty,
+            DataType::Bool
+                | DataType::Int64
+                | DataType::Float64
+                | DataType::Timestamp
+                | DataType::String
+                | DataType::Bytes
+        )
     }
 
     /// Compare two values for equality according to strict or coercing dialect rules.
     fn equals(&self, a: &ScalarValue, b: &ScalarValue, coerce: bool) -> Option<bool> {
-        if a.is_null() || b.is_null() {
-            return None;
-        }
-        if !coerce {
-            return match (a, b) {
-                (ScalarValue::Int64(_), ScalarValue::Float64(_))
-                | (ScalarValue::Float64(_), ScalarValue::Int64(_)) => Some(false),
-                _ => Some(a.total_cmp(b) == Ordering::Equal),
-            };
-        }
-        match (a, b) {
-            (ScalarValue::Int64(x), ScalarValue::Float64(y)) => {
-                Some(cmp_i64_f64(*x, *y) == Ordering::Equal)
-            }
-            (ScalarValue::Float64(x), ScalarValue::Int64(y)) => {
-                Some(cmp_i64_f64(*y, *x) == Ordering::Equal)
-            }
-            _ => Some(a.total_cmp(b) == Ordering::Equal),
-        }
+        engine_equals(a, b, coerce)
     }
 
-    /// Encode a single scalar value into order-preserving key bytes under `(dir, nulls)`.
+    /// [`Dialect::compare`] over two vector arguments, once per chunk: `out[r]` is the order of
+    /// row `r` of `a` against row `r` of `b`, or `None` where the row is not selected or either
+    /// side is NULL. `out` has one slot per row of the chunk and every column argument must
+    /// cover that many rows.
+    ///
+    /// The default calls `compare` on borrowed values per selected row and allocates nothing
+    /// (`scratch` is the pooled buffer of a bits selection); a host overrides it to compare in
+    /// place.
+    fn compare_vec(
+        &self,
+        a: &ArgVec<'_>,
+        b: &ArgVec<'_>,
+        sel: Sel<'_>,
+        scratch: &mut ScalarScratch,
+        out: &mut [Option<Ordering>],
+    ) -> Result<()> {
+        let rows = out.len();
+        if !a.covers(rows) || !b.covers(rows) {
+            return Err(vector_shape_error());
+        }
+        out.fill(None);
+        for &r in scratch.rows_of(sel, rows) {
+            let r = r as usize;
+            if r >= rows {
+                continue;
+            }
+            let (x, y) = (a.param_at(r)?, b.param_at(r)?);
+            if !x.is_null() && !y.is_null() {
+                out[r] = Some(self.compare(x, y));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Dialect::equals`] over two vector arguments, once per chunk: `out[r]` is the answer for
+    /// row `r`, `None` where the row is not selected or `equals` answers NULL. Shapes as in
+    /// [`Dialect::compare_vec`].
+    ///
+    /// `equals` takes owned values, so the default builds one per selected String or Bytes row;
+    /// a host that cares overrides this method to compare in place.
+    fn equals_vec(
+        &self,
+        a: &ArgVec<'_>,
+        b: &ArgVec<'_>,
+        coerce: bool,
+        sel: Sel<'_>,
+        scratch: &mut ScalarScratch,
+        out: &mut [Option<bool>],
+    ) -> Result<()> {
+        let rows = out.len();
+        if !a.covers(rows) || !b.covers(rows) {
+            return Err(vector_shape_error());
+        }
+        out.fill(None);
+        for &r in scratch.rows_of(sel, rows) {
+            let r = r as usize;
+            if r >= rows {
+                continue;
+            }
+            out[r] = self.equals(&a.value_at(r)?, &b.value_at(r)?, coerce);
+        }
+        Ok(())
+    }
+
+    /// Evaluate dialect function `id` over vector arguments, once per chunk: row `r` of `out` is
+    /// the result for the selected row `r`, and stays NULL for a row that is not selected. Every
+    /// column argument must cover the chunk's rows (`out.rows()`).
+    ///
+    /// The default gathers the selected rows into pooled buffers, makes one
+    /// [`Dialect::eval_vector`] call and writes its results to `out`, so a host that has only
+    /// `eval_scalar` or `eval_vector` serves it unchanged (it copies each selected value). A host
+    /// overrides it to read the columns in place and write without building a value per row.
+    fn eval_columns(
+        &self,
+        id: FuncId,
+        args: &[ArgVec<'_>],
+        sel: Sel<'_>,
+        out: &mut OutVec<'_>,
+        scratch: &mut ScalarScratch,
+    ) -> Result<()> {
+        eval_columns_via_vector(self, id, args, sel, out, scratch)
+    }
+
+    /// Encode a single value into order-preserving key bytes under `(dir, nulls)`.
+    ///
+    /// Writes the marker, then the body complemented for `Desc`, into `out`, and stops as
+    /// soon as `out.is_full()`.
     fn encode_sort_key(
         &self,
-        val: &ScalarValue,
+        val: ParamValue<'_>,
         dir: SortDir,
         nulls: NullOrder,
-        max_prefix_len: Option<usize>,
-        out: &mut Vec<u8>,
+        out: &mut KeyWriter<'_>,
     ) {
-        default_encode_sort_key(val, dir, nulls, max_prefix_len, out);
+        default_encode_sort_key(val, dir, nulls, out);
     }
 
     /// Translate an engine execution error into host dialect semantics.
     fn map_error(&self, err: SagaxError) -> SagaxError {
         err
     }
+}
+
+fn vector_shape_error() -> SagaxError {
+    SagaxError::Execution("a vector operation received inputs of different lengths".to_owned())
+}
+
+/// The engine's equality of two non-vector values: NULL on either side is `None`; with `coerce`
+/// an Int64 and a Float64 compare exactly, without it they are never equal. This is the default
+/// [`Dialect::equals`], and the order [`check_engine_order`] holds a dialect to.
+pub fn engine_equals(a: &ScalarValue, b: &ScalarValue, coerce: bool) -> Option<bool> {
+    if a.is_null() || b.is_null() {
+        return None;
+    }
+    if !coerce {
+        return match (a, b) {
+            (ScalarValue::Int64(_), ScalarValue::Float64(_))
+            | (ScalarValue::Float64(_), ScalarValue::Int64(_)) => Some(false),
+            _ => Some(a.total_cmp(b) == Ordering::Equal),
+        };
+    }
+    match (a, b) {
+        (ScalarValue::Int64(x), ScalarValue::Float64(y)) => {
+            Some(cmp_i64_f64(*x, *y) == Ordering::Equal)
+        }
+        (ScalarValue::Float64(x), ScalarValue::Int64(y)) => {
+            Some(cmp_i64_f64(*y, *x) == Ordering::Equal)
+        }
+        _ => Some(a.total_cmp(b) == Ordering::Equal),
+    }
+}
+
+/// Values of `ty` that expose every place a compare can differ: signs of zero, NaN, infinities,
+/// the extremes, empty and prefix strings, and bytes at both ends of the range.
+fn engine_order_edges(ty: &DataType) -> Vec<ScalarValue> {
+    match ty {
+        DataType::Bool => vec![ScalarValue::Bool(false), ScalarValue::Bool(true)],
+        DataType::Int64 => [i64::MIN, -1, 0, 1, i64::MAX]
+            .map(ScalarValue::Int64)
+            .to_vec(),
+        DataType::Timestamp => [i64::MIN, -1, 0, 1, i64::MAX]
+            .map(ScalarValue::Timestamp)
+            .to_vec(),
+        DataType::Float64 => [
+            0.0,
+            -0.0,
+            f64::NAN,
+            -f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1.5,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+        ]
+        .map(ScalarValue::Float64)
+        .to_vec(),
+        DataType::String => [
+            "",
+            "a",
+            "ab",
+            "B",
+            "\u{e9}",
+            "abcdefghijklmn",
+            "abcdefghijklmo",
+        ]
+        .map(|s| ScalarValue::String(s.to_owned()))
+        .to_vec(),
+        _ => {
+            let bytes: [&[u8]; 5] = [&[], &[0], &[0, 1], &[255], &[1; 14]];
+            bytes.map(|b| ScalarValue::Bytes(b.to_vec())).to_vec()
+        }
+    }
+}
+
+/// Check a dialect's [`Dialect::engine_order`] claim on an edge-value set: for every type it
+/// claims, its `compare`, `compare_scalar` and `equals` (strict and coercing) must equal the
+/// engine's on every pair. A host runs this in its own tests; a failure names the pair.
+pub fn check_engine_order(dialect: &dyn Dialect) -> Result<()> {
+    let types = [
+        DataType::Bool,
+        DataType::Int64,
+        DataType::Float64,
+        DataType::Timestamp,
+        DataType::String,
+        DataType::Bytes,
+    ];
+    for ty in types.iter().filter(|t| dialect.engine_order(t)) {
+        let edges = engine_order_edges(ty);
+        for x in &edges {
+            for y in &edges {
+                let wrong = |what: &str| {
+                    SagaxError::Execution(format!(
+                        "the dialect declares the engine's order for {ty:?} but its {what} of {x:?} and {y:?} differs"
+                    ))
+                };
+                if dialect.compare(x.as_param(), y.as_param())
+                    != x.as_param().total_cmp(&y.as_param())
+                {
+                    return Err(wrong("compare"));
+                }
+                if dialect.compare_scalar(x, y) != x.total_cmp(y) {
+                    return Err(wrong("compare_scalar"));
+                }
+                for coerce in [false, true] {
+                    if dialect.equals(x, y, coerce) != engine_equals(x, y, coerce) {
+                        return Err(wrong("equality"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The provided [`Dialect::eval_columns`]: gather the selected rows of `args` into the pooled
+/// buffers of `scratch`, call `eval_vector` once, write the selected results to `out`.
+pub fn eval_columns_via_vector<D: Dialect + ?Sized>(
+    dialect: &D,
+    id: FuncId,
+    args: &[ArgVec<'_>],
+    sel: Sel<'_>,
+    out: &mut OutVec<'_>,
+    scratch: &mut ScalarScratch,
+) -> Result<()> {
+    let rows = out.rows();
+    if args.iter().any(|a| !a.covers(rows)) {
+        return Err(vector_shape_error());
+    }
+    // Taken out so the index list (borrowed from `scratch` by `rows_of`) and the buffers can be
+    // used together; the capacity goes back below.
+    let mut arg_rows = core::mem::take(&mut scratch.arg_rows);
+    let mut results = core::mem::take(&mut scratch.results);
+    arg_rows.resize_with(args.len(), Vec::new);
+    let done = (|| {
+        let idx = scratch.rows_of(sel, rows);
+        for (col, arg) in arg_rows.iter_mut().zip(args) {
+            col.clear();
+            col.resize(rows, ScalarValue::Null);
+            for &r in idx {
+                let r = r as usize;
+                if r < rows {
+                    col[r] = arg.value_at(r)?;
+                }
+            }
+        }
+        let cols: Vec<&[ScalarValue]> = arg_rows.iter().map(Vec::as_slice).collect();
+        dialect.eval_vector(id, &cols, rows, Some(idx), &mut results)?;
+        for &r in idx {
+            let r = r as usize;
+            if r < rows {
+                out.set_scalar(r, results.get(r).unwrap_or(&ScalarValue::Null))?;
+            }
+        }
+        Ok(())
+    })();
+    scratch.arg_rows = arg_rows;
+    scratch.results = results;
+    done
 }
 
 /// Adapter turning any single-row scalar function into a chunk-level vector evaluator.
@@ -179,6 +436,39 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Evaluate over vector arguments for the selected rows of `sel`, writing row `r` of `out`
+    /// (NULL for a row not selected). Each selected row's arguments are copied into one pooled
+    /// buffer, so a function of numbers allocates nothing and one of text copies its text.
+    pub fn eval_columns(
+        &self,
+        args: &[ArgVec<'_>],
+        sel: Sel<'_>,
+        out: &mut OutVec<'_>,
+        scratch: &mut ScalarScratch,
+    ) -> Result<()> {
+        let rows = out.rows();
+        if args.iter().any(|a| !a.covers(rows)) {
+            return Err(vector_shape_error());
+        }
+        let mut row_args = core::mem::take(&mut scratch.row_args);
+        row_args.resize(args.len(), ScalarValue::Null);
+        let done = (|| {
+            for &r in scratch.rows_of(sel, rows) {
+                let r = r as usize;
+                if r >= rows {
+                    continue;
+                }
+                for (slot, arg) in row_args.iter_mut().zip(args) {
+                    *slot = arg.value_at(r)?;
+                }
+                out.set_scalar(r, &(self.func)(&row_args)?)?;
+            }
+            Ok(())
+        })();
+        scratch.row_args = row_args;
+        done
     }
 }
 
@@ -299,6 +589,19 @@ impl Dialect for StandardDialect {
         self.funcs.get(&id)
     }
 
+    fn compare_scalar(&self, a: &ScalarValue, b: &ScalarValue) -> Ordering {
+        match (a, b) {
+            (ScalarValue::Int64(x), ScalarValue::Int64(y)) => x.cmp(y),
+            (ScalarValue::Float64(x), ScalarValue::Float64(y)) => canon_f64_cmp(*x, *y),
+            (ScalarValue::Timestamp(x), ScalarValue::Timestamp(y)) => x.cmp(y),
+            (ScalarValue::String(x), ScalarValue::String(y)) => x.cmp(y),
+            (ScalarValue::Bytes(x), ScalarValue::Bytes(y)) => x.cmp(y),
+            (ScalarValue::Bool(x), ScalarValue::Bool(y)) => x.cmp(y),
+            (ScalarValue::Null, ScalarValue::Null) => Ordering::Equal,
+            _ => a.total_cmp(b),
+        }
+    }
+
     fn eval_scalar(&self, id: FuncId, args: &[ScalarValue]) -> Result<ScalarValue> {
         let meta = self
             .funcs
@@ -319,6 +622,156 @@ impl Dialect for StandardDialect {
             return custom(args);
         }
         eval_builtin_func(self, id, &meta.name, args)
+    }
+
+    fn eval_columns(
+        &self,
+        id: FuncId,
+        args: &[ArgVec<'_>],
+        sel: Sel<'_>,
+        out: &mut OutVec<'_>,
+        scratch: &mut ScalarScratch,
+    ) -> Result<()> {
+        let in_place = matches!(
+            id,
+            std_func::STR_LEN
+                | std_func::STR_LOWER
+                | std_func::STR_UPPER
+                | std_func::STR_CONCAT
+                | std_func::ABS_I64
+                | std_func::ABS_F64
+                | std_func::COALESCE_I64
+                | std_func::CHECKED_DIV_I64
+                | std_func::TIME_BUCKET
+                | std_func::STRICT_EQ_JSON
+        );
+        let arity_ok = self
+            .funcs
+            .get(&id)
+            .is_some_and(|m| m.arg_types.len() == args.len());
+        if !in_place || !arity_ok || self.custom_fns.contains_key(&id) {
+            return eval_columns_via_vector(self, id, args, sel, out, scratch);
+        }
+        let rows = out.rows();
+        if args.iter().any(|a| !a.covers(rows)) {
+            return Err(vector_shape_error());
+        }
+        let strict = self.funcs.get(&id).is_some_and(|m| m.strict_null);
+        let mut text = core::mem::take(&mut scratch.text);
+        let done = (|| {
+            for &r in scratch.rows_of(sel, rows) {
+                let r = r as usize;
+                if r >= rows {
+                    continue;
+                }
+                if strict
+                    && args
+                        .iter()
+                        .any(|a| matches!(a.param_at(r), Ok(ParamValue::Null)))
+                {
+                    out.set_null(r)?;
+                    continue;
+                }
+                if !self.row_in_place(id, args, r, out, &mut text)? {
+                    // An argument of another type, or text that is not UTF-8: the scalar function
+                    // answers (and reports its own error) for the row.
+                    let vals = args
+                        .iter()
+                        .map(|a| a.value_at(r))
+                        .collect::<Result<Vec<_>>>()?;
+                    out.set_scalar(r, &self.eval_scalar(id, &vals)?)?;
+                }
+            }
+            Ok(())
+        })();
+        scratch.text = text;
+        done
+    }
+}
+
+impl StandardDialect {
+    /// One row of a built-in function over borrowed arguments; `false` when the arguments are not
+    /// the declared types (the caller then takes the scalar path).
+    fn row_in_place(
+        &self,
+        id: FuncId,
+        args: &[ArgVec<'_>],
+        r: usize,
+        out: &mut OutVec<'_>,
+        text: &mut Vec<u8>,
+    ) -> Result<bool> {
+        let Ok(a) = args[0].param_at(r) else {
+            return Ok(false);
+        };
+        let b = match args.get(1) {
+            Some(arg) => match arg.param_at(r) {
+                Ok(p) => p,
+                Err(_) => return Ok(false),
+            },
+            None => ParamValue::Null,
+        };
+        match (id, a, b) {
+            (std_func::STR_LEN, ParamValue::String(s), _) => out.set_i64(r, s.len() as i64)?,
+            (std_func::STR_LOWER, ParamValue::String(s), _) => {
+                text.clear();
+                if s.is_ascii() {
+                    text.extend(s.bytes().map(|c| c.to_ascii_lowercase()));
+                } else {
+                    text.extend_from_slice(s.to_lowercase().as_bytes());
+                }
+                out.set_bytes(r, text)?;
+            }
+            (std_func::STR_UPPER, ParamValue::String(s), _) => {
+                text.clear();
+                if s.is_ascii() {
+                    text.extend(s.bytes().map(|c| c.to_ascii_uppercase()));
+                } else {
+                    text.extend_from_slice(s.to_uppercase().as_bytes());
+                }
+                out.set_bytes(r, text)?;
+            }
+            (std_func::STR_CONCAT, ParamValue::String(x), ParamValue::String(y)) => {
+                text.clear();
+                text.extend_from_slice(x.as_bytes());
+                text.extend_from_slice(y.as_bytes());
+                out.set_bytes(r, text)?;
+            }
+            (std_func::ABS_I64, ParamValue::Int64(v), _) => out.set_i64(
+                r,
+                v.checked_abs()
+                    .ok_or_else(|| SagaxError::Execution("abs_i64 overflow".to_owned()))?,
+            )?,
+            (std_func::ABS_F64, ParamValue::Float64(v), _) => out.set_f64(r, v.abs())?,
+            (std_func::COALESCE_I64, ParamValue::Int64(v), _) => out.set_i64(r, v)?,
+            (std_func::COALESCE_I64, ParamValue::Null, ParamValue::Int64(v)) => {
+                out.set_i64(r, v)?
+            }
+            (std_func::COALESCE_I64, ParamValue::Null, ParamValue::Null) => out.set_null(r)?,
+            (std_func::CHECKED_DIV_I64, ParamValue::Int64(x), ParamValue::Int64(y)) => {
+                if y == 0 {
+                    return Err(SagaxError::Execution("division by zero".to_owned()));
+                }
+                out.set_i64(
+                    r,
+                    x.checked_div(y).ok_or_else(|| {
+                        SagaxError::Execution("signed integer division overflow".to_owned())
+                    })?,
+                )?;
+            }
+            (std_func::TIME_BUCKET, ParamValue::Timestamp(ns), ParamValue::Int64(w)) => {
+                if w <= 0 {
+                    return Err(SagaxError::Execution(
+                        "time_bucket width must be positive".to_owned(),
+                    ));
+                }
+                out.set_i64(r, ns.div_euclid(w).saturating_mul(w))?;
+            }
+            (std_func::STRICT_EQ_JSON, ParamValue::Json(x), ParamValue::Json(y)) => {
+                out.set_bool(r, x == y)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 }
 
@@ -606,200 +1059,31 @@ fn standard_func_defs() -> Vec<FuncMeta> {
     ]
 }
 
-/// Default canonical byte-order sort-key encoder matching [`ScalarValue::total_cmp`].
-pub fn default_encode_sort_key(
-    val: &ScalarValue,
-    dir: SortDir,
-    nulls: NullOrder,
-    max_prefix_len: Option<usize>,
-    out: &mut Vec<u8>,
-) {
-    let start = out.len();
-    if val.is_null() {
-        let marker = match nulls {
-            NullOrder::NullsFirst => 0x00u8,
-            NullOrder::NullsLast => 0xFFu8,
-        };
-        out.push(marker);
-        return;
-    }
-    out.push(0x80u8);
-    let body_start = out.len();
-    encode_non_null_scalar(val, max_prefix_len, out);
-    if dir == SortDir::Desc {
-        for b in &mut out[body_start..] {
-            *b = !*b;
-        }
-    }
-    let _ = start;
-}
+#[cfg(test)]
+mod engine_order_tests {
+    use super::*;
 
-fn encode_non_null_scalar(val: &ScalarValue, max_prefix_len: Option<usize>, out: &mut Vec<u8>) {
-    match val {
-        ScalarValue::Null => {}
-        ScalarValue::Bool(b) => {
-            out.push(1);
-            out.push(u8::from(*b));
+    #[test]
+    fn default_engine_order_covers_the_primitive_types_only() {
+        let d = StandardDialect::new();
+        for ty in [
+            DataType::Bool,
+            DataType::Int64,
+            DataType::Float64,
+            DataType::Timestamp,
+            DataType::String,
+            DataType::Bytes,
+        ] {
+            assert!(d.engine_order(&ty), "{ty:?}");
         }
-        ScalarValue::Int64(v) => {
-            out.push(2);
-            let ordered = (*v as u64) ^ (1u64 << 63);
-            out.extend_from_slice(&ordered.to_be_bytes());
-            out.push(0x80);
-        }
-        ScalarValue::Float64(v) => {
-            out.push(2);
-            encode_num_f64_tail(*v, out);
-        }
-        ScalarValue::Timestamp(v) => {
-            out.push(4);
-            let ordered = (*v as u64) ^ (1u64 << 63);
-            out.extend_from_slice(&ordered.to_be_bytes());
-        }
-        ScalarValue::String(s) => {
-            out.push(5);
-            encode_escaped_bytes(s.as_bytes(), max_prefix_len, out);
-        }
-        ScalarValue::Bytes(b) => {
-            out.push(6);
-            encode_escaped_bytes(b, max_prefix_len, out);
-        }
-        ScalarValue::Json(j) => {
-            out.push(7);
-            encode_json_key(j, out);
-        }
-        ScalarValue::List(items) => {
-            out.push(8);
-            for item in items {
-                if item.is_null() {
-                    out.push(0x01);
-                } else {
-                    out.push(0x02);
-                    encode_non_null_scalar(item, max_prefix_len, out);
-                }
-            }
-            out.push(0x00);
-        }
-        ScalarValue::FixedVector(v) => {
-            out.push(9);
-            out.extend_from_slice(&(v.len() as u32).to_be_bytes());
-            for &f in v {
-                out.extend_from_slice(&encode_canon_f32(f));
-            }
-        }
-    }
-}
-
-fn encode_canon_f64(v: f64) -> [u8; 8] {
-    let bits = crate::types::canon_f64_bits(v);
-    let ordered = if (bits >> 63) != 0 {
-        !bits
-    } else {
-        bits ^ (1u64 << 63)
-    };
-    ordered.to_be_bytes()
-}
-
-fn encode_canon_f32(v: f32) -> [u8; 4] {
-    let norm = if v == 0.0 {
-        0.0f32
-    } else if v.is_nan() {
-        f32::NAN
-    } else {
-        v
-    };
-    let bits = norm.to_bits();
-    let ordered = if (bits >> 31) != 0 {
-        !bits
-    } else {
-        bits ^ (1u32 << 31)
-    };
-    ordered.to_be_bytes()
-}
-
-fn encode_escaped_bytes(bytes: &[u8], max_prefix_len: Option<usize>, out: &mut Vec<u8>) {
-    let slice = match max_prefix_len {
-        Some(cap) if cap < bytes.len() => &bytes[..cap],
-        _ => bytes,
-    };
-    for &b in slice {
-        if b == 0 {
-            out.push(0x00);
-            out.push(0x01);
-        } else {
-            out.push(b);
-        }
-    }
-    out.push(0x00);
-    out.push(0x00);
-}
-
-fn encode_num_f64_tail(f: f64, out: &mut Vec<u8>) {
-    if f.is_nan() {
-        out.extend_from_slice(&[0xFF; 9]);
-    } else if f >= 9_223_372_036_854_775_808.0 {
-        out.extend_from_slice(&[0xFF; 8]);
-        out.push(0xFE);
-        out.extend_from_slice(&encode_canon_f64(f));
-    } else if f < -9_223_372_036_854_775_808.0 {
-        out.extend_from_slice(&[0x00; 8]);
-        out.push(0x01);
-        out.extend_from_slice(&encode_canon_f64(f));
-    } else {
-        let t = f.trunc() as i64;
-        let ordered = (t as u64) ^ (1u64 << 63);
-        out.extend_from_slice(&ordered.to_be_bytes());
-        let frac = f.fract();
-        if frac > 0.0 {
-            out.push(0x81);
-            out.extend_from_slice(&encode_canon_f64(frac));
-        } else if frac < 0.0 {
-            out.push(0x7F);
-            out.extend_from_slice(&encode_canon_f64(frac));
-        } else {
-            out.push(0x80);
-        }
-    }
-}
-
-fn encode_json_key(j: &crate::types::JsonValue, out: &mut Vec<u8>) {
-    use crate::types::JsonValue;
-    match j {
-        JsonValue::Null => out.push(0),
-        JsonValue::Bool(b) => {
-            out.push(1);
-            out.push(u8::from(*b));
-        }
-        JsonValue::Int(i) => {
-            out.push(2);
-            let ordered = (*i as u64) ^ (1u64 << 63);
-            out.extend_from_slice(&ordered.to_be_bytes());
-            out.push(0x80);
-        }
-        JsonValue::Float(f) => {
-            out.push(2);
-            encode_num_f64_tail(*f, out);
-        }
-        JsonValue::String(s) => {
-            out.push(3);
-            encode_escaped_bytes(s.as_bytes(), None, out);
-        }
-        JsonValue::Array(items) => {
-            out.push(4);
-            for item in items {
-                out.push(1);
-                encode_json_key(item, out);
-            }
-            out.push(0);
-        }
-        JsonValue::Object(entries) => {
-            out.push(5);
-            for (k, v) in entries {
-                out.push(1);
-                encode_escaped_bytes(k.as_bytes(), None, out);
-                encode_json_key(v, out);
-            }
-            out.push(0);
+        for ty in [
+            DataType::Null,
+            DataType::Json,
+            DataType::List(Box::new(DataType::Int64)),
+            DataType::FixedVector(3),
+            DataType::Tuple(vec![DataType::Int64]),
+        ] {
+            assert!(!d.engine_order(&ty), "{ty:?}");
         }
     }
 }

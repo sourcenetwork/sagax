@@ -6,7 +6,7 @@ use std::sync::Arc;
 use sagax::jit::JitCompiler;
 use sagax::{
     BinaryOp, CacheConfig, CollectionId, DataType, Engine, Expr, FieldId, NativeFilterTerm,
-    NativeKeyKind, NativeTermKind, PlanBuilder, PlanNode, StandardDialect,
+    NativeTermKind, PlanBuilder, PlanNode, StandardDialect,
 };
 use sagax_benches::{DfvUserDataset, run_bench};
 
@@ -40,11 +40,6 @@ fn main() {
     ];
     run_bench("cranelift_compile_multi_filter_3terms", 1, 2, 15, 1, || {
         let k = comp.compile_multi_filter(&terms).expect("compile mf");
-        k.code.len() as u64
-    });
-
-    run_bench("cranelift_compile_key_hash", 1, 2, 15, 1, || {
-        let k = comp.compile_key_hash(&[NativeKeyKind::Int64]).expect("compile kh");
         k.code.len() as u64
     });
 
@@ -108,7 +103,7 @@ fn main() {
             .dialect(Arc::clone(&dialect) as Arc<dyn sagax::Dialect>)
             .layouts(Arc::clone(&ds.layouts))
             .cache(cfg.clone())
-            .compile_threshold_ns(1)
+            .compile_policy(sagax::CompilePolicy::FirstRun)
             .build()
             .expect("write engine");
         let mut ws = eng.workspace();
@@ -121,7 +116,7 @@ fn main() {
         }
         // Populate native kernels and persist `.sgax` segments once.
         for p in &plans {
-            let mut prep = eng.prepare(&mut ws, p).expect("prep run");
+            let prep = eng.prepare(&mut ws, p).expect("prep run");
             let mut run = prep
                 .start(
                     &ws,

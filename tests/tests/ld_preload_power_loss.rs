@@ -93,7 +93,7 @@ fn build_disk_engine(dir: &Path, fx: &common::TestFixture) -> Engine {
         .dialect(Arc::clone(&fx.dialect) as Arc<dyn sagax::Dialect>)
         .layouts(Arc::clone(&fx.layouts))
         .cache(cfg)
-        .compile_threshold_ns(1)
+        .compile_policy(sagax::CompilePolicy::FirstRun)
         .force_jit_multi_filter(true)
         .build()
         .unwrap()

@@ -1,214 +1,56 @@
-//! Source page/batch decoding, `FallbackDecoder` counting, and `IndexScan` key fetching.
+//! Source page/batch decoding, fallback counting, and `IndexScan` key fetching.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
-use sagax_core::{DataType, FieldId, Result, SagaxError, ScalarValue};
+use sagax_core::{DataType, Result, SagaxError, ScalarValue};
 use sagax_data::layout::{LayoutEncoding, NoFallbackDecoder};
 use sagax_data::vector::ColumnData;
-use sagax_data::{
-    ChunkArena, ColumnVector, FallbackDecoder, LayoutDecoder, LayoutId, RowEntry, SelectionVector,
-    StringView,
-};
+use sagax_data::{DataChunk, FallbackDecoder, LayoutId, RowEntry, RowPage};
 
-use super::sinks::{chunk_to_rows, fill_meta_cols, rows_to_chunk};
-use super::{KeysRequest, PipeStageWait, PipelineDriver, ResumeInput, RowSink, Step};
-use crate::bytecode::{PipelineSource, StageOp};
+use super::cursor::{HeldChunk, HeldSource, InputCursor, InputId};
+use super::pools::Slot;
+use super::row_program::{PipeProgram, input_form};
+use super::sinks::{chunk_to_rows, fill_chunk_from_rows, fill_meta_cols};
+use super::stages::emit_shape;
+use super::{DriverCore, KeysRequest, PipeStageWait, ResumeInput, RowSink, Step};
+use crate::bytecode::{BytecodeProgram, PipelineSource, StageOp};
 use crate::interpreter::eval_filter_stage_with_scratch;
+use crate::state::TaggedDecodeFn;
+use sagax_data::native::KernelClass;
 
-struct CountingFallback<'a> {
-    inner: Option<&'a dyn FallbackDecoder>,
-    count: AtomicU64,
+/// Size a pooled source chunk for `rows` rows of `schema`, every row selected.
+fn reset_source_chunk(chunk: &mut DataChunk, schema: &[DataType], rows: usize) {
+    chunk.reset_for_schema(schema, rows);
+    chunk.row_count = rows;
+    chunk.selection.reset_flat(rows);
 }
 
-impl<'a> FallbackDecoder for CountingFallback<'a> {
-    fn decode_fallback(
-        &self,
-        layout_id: LayoutId,
-        entry: &RowEntry<'_>,
-        wanted: &[FieldId],
-    ) -> Result<Vec<ScalarValue>> {
-        let res = match self.inner {
-            Some(fb) => fb.decode_fallback(layout_id, entry, wanted)?,
-            None => NoFallbackDecoder.decode_fallback(layout_id, entry, wanted)?,
-        };
-        self.count.fetch_add(1, Ordering::Relaxed);
-        Ok(res)
-    }
-}
-
-impl PipelineDriver {
+impl DriverCore<'_> {
     pub(super) fn process_source_input(
         &mut self,
+        prog: &BytecodeProgram,
         input: ResumeInput<'_>,
-        _cursor: u64,
+        fresh: bool,
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
-        let prog = std::sync::Arc::clone(&self.program);
         let pipe_idx = self.scratch.state.pipeline_idx;
         let source = &prog.pipelines[pipe_idx].source;
-        let cap = self.scratch.state.knobs.chunk_cap.max(1);
-        let stop_after = self.scan_stop_bound();
+        let stop_after = self.scan_stop_bound(prog);
 
         match input {
             ResumeInput::Page(page) => {
-                if page.entries.is_empty() {
-                    self.source_eof = true;
-                    return Ok(None);
-                }
-                let max_take = stop_after
-                    .map_or(page.entries.len(), |s| {
-                        s.saturating_sub(self.scan_rows_seen)
-                    })
-                    .min(page.entries.len());
-                self.scan_rows_seen += max_take;
-                if let Some(s) = stop_after
-                    && self.scan_rows_seen >= s
-                {
-                    self.source_eof = true;
-                }
-                if let PipelineSource::IndexScan {
-                    fetch_docs: true,
-                    collection,
-                    key_fields,
-                    schema,
-                    ..
-                } = source
-                {
-                    let rows = self.decode_page_as_rows(source, &page.entries[..max_take])?;
-                    self.scratch.state.stats.total_rows_in += rows.len() as u64;
-                    let keys: Vec<ScalarValue> = rows
-                        .iter()
-                        .map(|r| r.first().cloned().unwrap_or(ScalarValue::Null))
-                        .collect();
-                    self.wait = PipeStageWait::WaitingIndexDocs {
-                        schema: schema.clone(),
-                        requested_keys: keys.clone(),
-                    };
-                    self.scratch.state.stats.steps_requested += 1;
-                    return Ok(Some(Step::NeedKeys(KeysRequest {
-                        collection: *collection,
-                        keys,
-                        projection: key_fields.clone(),
-                    })));
-                }
-
-                let slice_entries = &page.entries[..max_take];
-                self.scratch.state.stats.total_rows_in += slice_entries.len() as u64;
-                let mut start = 0usize;
-                while start < slice_entries.len() {
-                    let end = (start + cap).min(slice_entries.len());
-                    let slice = &slice_entries[start..end];
-                    start = end;
-
-                    let next_stage_idx = self.decode_row_chunk_into_scratch(source, slice)?;
-                    let chunk = core::mem::take(&mut self.scratch.chunk);
-                    if let Some(step) =
-                        self.run_chunk_through_stages(chunk, next_stage_idx, budget_left, sink)?
-                    {
-                        while start < slice_entries.len() {
-                            let rem_end = (start + cap).min(slice_entries.len());
-                            let rem_slice = &slice_entries[start..rem_end];
-                            start = rem_end;
-                            let rem_next = self.decode_row_chunk_into_scratch(source, rem_slice)?;
-                            let rem_rows = chunk_to_rows(&self.scratch.chunk);
-                            self.pending_chunks.push_back((rem_rows, rem_next));
-                        }
-                        return Ok(Some(step));
-                    }
-                }
-                Ok(None)
+                self.process_page(prog, page, fresh, stop_after, budget_left, sink)
             }
             ResumeInput::Batch(batch) => {
-                if batch.len == 0 {
-                    self.source_eof = true;
-                    return Ok(None);
-                }
-                let max_take = stop_after
-                    .map_or(batch.len, |s| s.saturating_sub(self.scan_rows_seen))
-                    .min(batch.len);
-                self.scan_rows_seen += max_take;
-                if let Some(s) = stop_after
-                    && self.scan_rows_seen >= s
-                {
-                    self.source_eof = true;
-                }
-                self.scratch.state.stats.total_rows_in += max_take as u64;
-
-                let can_staged = matches!(
-                    source,
-                    PipelineSource::Scan {
-                        out_cols,
-                        pred_cols,
-                        projection,
-                        include_meta: false,
-                        ..
-                    } if !out_cols.is_empty()
-                        && matches!(
-                            prog.pipelines[pipe_idx].stages.first(),
-                            Some(StageOp::Filter { .. })
-                        )
-                        && pred_cols.iter().all(|&c| (c as usize) < projection.len())
-                        && out_cols.iter().all(|&c| (c as usize) < projection.len())
-                );
-                if can_staged {
-                    return self.process_staged_batch(batch, max_take, cap, budget_left, sink);
-                }
-
-                let (projection, schema) = match source {
-                    PipelineSource::Scan {
-                        projection, schema, ..
-                    } => (projection.as_slice(), schema.as_slice()),
-                    PipelineSource::IndexScan {
-                        key_fields, schema, ..
-                    } => (key_fields.as_slice(), schema.as_slice()),
-                    PipelineSource::KeyLookup {
-                        projection, schema, ..
-                    } => (projection.as_slice(), schema.as_slice()),
-                    _ => {
-                        return Err(SagaxError::Protocol(
-                            "ColumnBatch provided for non-columnar source".to_owned(),
-                        ));
-                    }
-                };
-                let mut start = 0usize;
-                while start < max_take {
-                    let end = (start + cap).min(max_take);
-                    self.scratch.chunk.reset_for_schema(schema, end - start);
-                    unsafe {
-                        batch.load_chunk_range(
-                            projection,
-                            start,
-                            end,
-                            false,
-                            &mut self.scratch.chunk,
-                        )?
-                    };
-                    start = end;
-                    let chunk = core::mem::take(&mut self.scratch.chunk);
-                    let res = self.run_chunk_through_stages(chunk, 0, budget_left, sink);
-                    if let Some(step) = res? {
-                        while start < max_take {
-                            let rem_end = (start + cap).min(max_take);
-                            self.scratch.chunk.reset_for_schema(schema, rem_end - start);
-                            unsafe {
-                                batch.load_chunk_range(
-                                    projection,
-                                    start,
-                                    rem_end,
-                                    false,
-                                    &mut self.scratch.chunk,
-                                )?
-                            };
-                            start = rem_end;
-                            let rem_rows = chunk_to_rows(&self.scratch.chunk);
-                            self.pending_chunks.push_back((rem_rows, 0));
-                        }
-                        return Ok(Some(step));
-                    }
-                }
-                Ok(None)
+                self.process_batch(prog, (batch, false), fresh, stop_after, budget_left, sink)
             }
+            ResumeInput::CheckedBatch(checked) => self.process_batch(
+                prog,
+                (*checked.batch(), true),
+                fresh,
+                stop_after,
+                budget_left,
+                sink,
+            ),
             ResumeInput::DecodedRows { rows, eof } => {
                 if eof {
                     self.source_eof = true;
@@ -222,61 +64,40 @@ impl PipelineDriver {
                 {
                     self.source_eof = true;
                 }
-                let rows = &rows[..max_take];
+                let mut rows = rows;
+                rows.truncate(max_take);
                 self.scratch.state.stats.total_rows_in += rows.len() as u64;
                 if let PipelineSource::IndexScan {
                     fetch_docs: true,
                     collection,
                     key_fields,
-                    schema,
                     ..
                 } = source
                 {
-                    let rows: Vec<ScalarValue> = rows
+                    let keys: Vec<ScalarValue> = rows
                         .iter()
                         .map(|r| r.first().cloned().unwrap_or(ScalarValue::Null))
                         .collect();
-                    self.wait = PipeStageWait::WaitingIndexDocs {
-                        schema: schema.clone(),
-                        requested_keys: rows.clone(),
+                    self.scratch.wait = PipeStageWait::WaitingIndexDocs {
+                        requested_keys: keys.clone(),
                     };
                     self.scratch.state.stats.steps_requested += 1;
                     return Ok(Some(Step::NeedKeys(KeysRequest {
                         collection: *collection,
-                        keys: rows,
+                        keys,
                         projection: key_fields.clone(),
                     })));
                 }
                 if rows.is_empty() {
                     return Ok(None);
                 }
-                let schema = source.schema().to_vec();
-                let mut start = 0usize;
-                while start < rows.len() {
-                    let end = (start + cap).min(rows.len());
-                    let chunk = rows_to_chunk(&rows[start..end], &schema)?;
-                    start = end;
-                    if let Some(step) =
-                        self.run_chunk_through_stages(chunk, 0, budget_left, sink)?
-                    {
-                        while start < rows.len() {
-                            let rem_end = (start + cap).min(rows.len());
-                            let rem_rows = rows[start..rem_end].to_vec();
-                            start = rem_end;
-                            self.pending_chunks.push_back((rem_rows, 0));
-                        }
-                        return Ok(Some(step));
-                    }
-                }
-                Ok(None)
+                self.admit_owned_rows(prog, rows, budget_left, sink)
             }
             ResumeInput::Keys(pairs) => {
                 self.source_eof = true;
                 let rows: Vec<Vec<ScalarValue>> = pairs.into_iter().map(|(_, r)| r).collect();
                 self.scratch.state.stats.total_rows_in += rows.len() as u64;
-                let schema = source.schema().to_vec();
-                let chunk = rows_to_chunk(&rows, &schema)?;
-                self.run_chunk_through_stages(chunk, 0, budget_left, sink)
+                self.admit_owned_rows(prog, rows, budget_left, sink)
             }
             ResumeInput::HostColumns(_) => Err(SagaxError::Protocol(
                 "unexpected HostColumns for source input".to_owned(),
@@ -284,16 +105,290 @@ impl PipelineDriver {
         }
     }
 
-    fn process_staged_batch(
+    /// Admit owned rows a chunk at a time while budget is left, charging each chunk once. When the
+    /// budget or the sink stops the run, the rows not yet admitted move to the pending chunks.
+    pub(super) fn admit_owned_rows(
         &mut self,
-        batch: sagax_data::ColumnBatch<'_>,
-        max_take: usize,
-        cap: usize,
+        prog: &BytecodeProgram,
+        rows: Vec<Vec<ScalarValue>>,
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
-        let prog = std::sync::Arc::clone(&self.program);
         let pipe_idx = self.scratch.state.pipeline_idx;
+        let cap = self.scratch.state.knobs.chunk_cap.max(1);
+        let schema = prog.pipelines[pipe_idx].source.schema().to_vec();
+        let mut start = 0usize;
+        let mut stopped = None;
+        while start < rows.len() {
+            if *budget_left == 0 {
+                stopped = Some(Step::Yield);
+                break;
+            }
+            let end = (start + cap).min(rows.len());
+            *budget_left = budget_left.saturating_sub(end - start);
+            fill_chunk_from_rows(
+                self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                &rows[start..end],
+                &schema,
+            )?;
+            start = end;
+            if let Some(step) = self.run_chunk_through_stages(prog, Slot::Source, 0, false, sink)? {
+                stopped = Some(step);
+                break;
+            }
+        }
+        if start < rows.len() {
+            let mut rest = rows.into_iter();
+            rest.by_ref().take(start).for_each(drop);
+            self.pending_chunks.push_back((rest, 0));
+        }
+        Ok(stopped)
+    }
+
+    /// Open the cursor on a delivered page or batch of `len` rows: the rows to admit stop at the
+    /// scan bound, and an empty input ends the source.
+    fn open_cursor(&mut self, id: InputId, len: usize, stop_after: Option<usize>) {
+        if len == 0 || stop_after.is_some_and(|s| self.scan_rows_seen >= s) {
+            self.source_eof = true;
+        }
+        let end = stop_after
+            .map_or(len, |s| s.saturating_sub(self.scan_rows_seen))
+            .min(len);
+        self.scratch.state.stats.total_rows_in += end as u64;
+        self.scratch.cursor = Some(InputCursor {
+            id,
+            end,
+            next_row: 0,
+            held: None,
+        });
+    }
+
+    /// Emit the rest of the chunk a sink stop left in its slot. Returns the step when the sink
+    /// stops again inside it.
+    fn emit_held(
+        &mut self,
+        prog: &BytecodeProgram,
+        sink: &mut dyn RowSink,
+    ) -> Result<Option<Step>> {
+        let Some(held) = self.scratch.cursor.as_mut().and_then(|c| c.held.take()) else {
+            return Ok(None);
+        };
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        let pipe = &prog.pipelines[pipe_idx];
+        if held.next_stage < pipe.stages.len() && held.start < held.end {
+            // A join stopped inside the chunk: the probes continue, deepest stage first.
+            let step = self.resume_join_hold(prog, true, sink)?;
+            if step.is_some()
+                && let Some(p) = self.scratch.pending_hold.take()
+                && let Some(c) = self.scratch.cursor.as_mut()
+            {
+                c.held = Some(HeldChunk {
+                    emit_pos: p.emit_pos,
+                    slot: p.slot,
+                    next_stage: p.stage.unwrap_or(pipe.stages.len()),
+                    ..held
+                });
+            }
+            return Ok(step);
+        }
+        let shape = emit_shape(pipe)
+            .filter(|_| held.next_stage == pipe.stages.len() && held.start < held.end);
+        let Some(shape) = shape else {
+            return Err(SagaxError::Execution(
+                "a held chunk does not belong to the current pipeline".to_owned(),
+            ));
+        };
+        let step = self.emit_rows_from(held.slot, held.emit_pos, shape, true, sink)?;
+        if step.is_some()
+            && let Some(p) = self.scratch.pending_hold.take()
+            && let Some(c) = self.scratch.cursor.as_mut()
+        {
+            c.held = Some(HeldChunk {
+                emit_pos: p.emit_pos,
+                ..held
+            });
+        }
+        Ok(step)
+    }
+
+    fn process_page(
+        &mut self,
+        prog: &BytecodeProgram,
+        page: RowPage<'_>,
+        fresh: bool,
+        stop_after: Option<usize>,
+        budget_left: &mut usize,
+        sink: &mut dyn RowSink,
+    ) -> Result<Option<Step>> {
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        let source = &prog.pipelines[pipe_idx].source;
+        let stages = prog.pipelines[pipe_idx].stages.len();
+        let cap = self.scratch.state.knobs.chunk_cap.max(1);
+        if fresh {
+            self.open_cursor(InputId::page(&page), page.entries.len(), stop_after);
+        }
+        self.scratch.pending_hold = None;
+        if let Some(step) = self.emit_held(prog, sink)? {
+            return Ok(Some(step));
+        }
+        let mismatch = || {
+            SagaxError::Protocol(
+                "resume was given a different page before the current one was finished".to_owned(),
+            )
+        };
+        if let PipelineSource::IndexScan {
+            fetch_docs: true,
+            collection,
+            key_fields,
+            ..
+        } = source
+        {
+            // The documents are fetched for the whole page at once: it is one chunk.
+            let Some((start, end)) = self.admit_chunk(usize::MAX, stop_after, budget_left) else {
+                return Ok(self.yield_if_open());
+            };
+            let entries = page.entries.get(start..end).ok_or_else(mismatch)?;
+            let rows = self.decode_page_as_rows(prog, source, entries)?;
+            let keys: Vec<ScalarValue> = rows
+                .iter()
+                .map(|r| r.first().cloned().unwrap_or(ScalarValue::Null))
+                .collect();
+            self.scratch.wait = PipeStageWait::WaitingIndexDocs {
+                requested_keys: keys.clone(),
+            };
+            self.scratch.state.stats.steps_requested += 1;
+            return Ok(Some(Step::NeedKeys(KeysRequest {
+                collection: *collection,
+                keys,
+                projection: key_fields.clone(),
+            })));
+        }
+
+        while let Some((start, end)) = self.admit_chunk(cap, stop_after, budget_left) {
+            let slice = page.entries.get(start..end).ok_or_else(mismatch)?;
+            let next_stage_idx = self.decode_row_chunk_into_scratch(prog, source, slice)?;
+            if let Some(step) =
+                self.run_chunk_through_stages(prog, Slot::Source, next_stage_idx, true, sink)?
+            {
+                self.hold_stopped_chunk(start, end, stages, HeldSource::Page(slice));
+                return Ok(Some(step));
+            }
+        }
+        Ok(self.yield_if_open())
+    }
+
+    fn process_batch(
+        &mut self,
+        prog: &BytecodeProgram,
+        (batch, checked): (sagax_data::ColumnBatch<'_>, bool),
+        fresh: bool,
+        stop_after: Option<usize>,
+        budget_left: &mut usize,
+        sink: &mut dyn RowSink,
+    ) -> Result<Option<Step>> {
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        let source = &prog.pipelines[pipe_idx].source;
+        let stages = prog.pipelines[pipe_idx].stages.len();
+        let cap = self.scratch.state.knobs.chunk_cap.max(1);
+        let staged = Self::staged_batch(prog, pipe_idx);
+        if staged {
+            self.split_staged_columns(prog, pipe_idx);
+        }
+        if fresh {
+            // Once per batch, before the cursor opens: a batch that fails it opens no cursor, so
+            // passing it again fails again. Later calls are tied to these buffers by the cursor's
+            // buffer identity, and the bind clamps whatever it reads.
+            if !checked {
+                self.scratch.state.stats.batches_checked += 1;
+                if staged {
+                    batch.check_columns(&self.scratch.pred_fids)?;
+                    batch.check_columns(&self.scratch.out_fids)?;
+                } else if let Some(projection) = Self::batch_projection(source) {
+                    batch.check_columns(projection)?;
+                }
+            }
+            self.open_cursor(InputId::batch(&batch), batch.len, stop_after);
+            let words = &mut self.scratch.batch_ident;
+            words.clear();
+            HeldSource::Batch(&batch).words(&mut |w| words.push(w));
+        }
+        self.scratch.pending_hold = None;
+        self.rebind_held(prog, &batch, staged)?;
+        if let Some(step) = self.emit_held(prog, sink)? {
+            return Ok(Some(step));
+        }
+        if staged {
+            return self.process_staged_batch(prog, batch, cap, stop_after, budget_left, sink);
+        }
+
+        let (projection, schema) = match source {
+            PipelineSource::Scan {
+                projection, schema, ..
+            } => (projection.as_slice(), schema.as_slice()),
+            PipelineSource::IndexScan {
+                key_fields, schema, ..
+            } => (key_fields.as_slice(), schema.as_slice()),
+            PipelineSource::KeyLookup {
+                projection, schema, ..
+            } => (projection.as_slice(), schema.as_slice()),
+            _ => {
+                return Err(SagaxError::Protocol(
+                    "ColumnBatch provided for non-columnar source".to_owned(),
+                ));
+            }
+        };
+        while let Some((start, end)) = self.admit_chunk(cap, stop_after, budget_left) {
+            let source_chunk = self.scratch.pools.chunk(pipe_idx, Slot::Source);
+            source_chunk.reset_for_schema(schema, end - start);
+            // SAFETY: `check_columns` passed for this batch when it was opened, and the
+            // cursor's input check (L1) keeps every later call on the same buffers.
+            unsafe { batch.bind_range(projection, start, end, source_chunk)? };
+            if let Some(step) = self.run_chunk_through_stages(prog, Slot::Source, 0, true, sink)? {
+                self.hold_stopped_chunk(start, end, stages, HeldSource::Batch(&batch));
+                return Ok(Some(step));
+            }
+        }
+        let open = self.yield_if_open();
+        if open.is_none() {
+            self.scratch.release_lent();
+        }
+        Ok(open)
+    }
+
+    /// Whether a batch for the pipeline `pipe_idx` takes the staged path: predicate columns are
+    /// bound first and the output columns after the leading filter ran.
+    fn staged_batch(prog: &BytecodeProgram, pipe_idx: usize) -> bool {
+        matches!(
+            &prog.pipelines[pipe_idx].source,
+            PipelineSource::Scan {
+                out_cols,
+                pred_cols,
+                projection,
+                include_meta: false,
+                ..
+            } if !out_cols.is_empty()
+                && matches!(
+                    prog.pipelines[pipe_idx].stages.first(),
+                    Some(StageOp::Filter { .. })
+                )
+                && pred_cols.iter().all(|&c| (c as usize) < projection.len())
+                && out_cols.iter().all(|&c| (c as usize) < projection.len())
+        )
+    }
+
+    /// The fields a batch is bound from for a source that reads batches.
+    fn batch_projection(source: &PipelineSource) -> Option<&[sagax_core::FieldId]> {
+        match source {
+            PipelineSource::Scan { projection, .. } => Some(projection),
+            PipelineSource::IndexScan { key_fields, .. } => Some(key_fields),
+            PipelineSource::KeyLookup { projection, .. } => Some(projection),
+            _ => None,
+        }
+    }
+
+    /// Fill the staged field lists: the predicate fields (bound for every row) and the output
+    /// fields no predicate binds already (bound for the selected rows only), with their types.
+    fn split_staged_columns(&mut self, prog: &BytecodeProgram, pipe_idx: usize) {
         let PipelineSource::Scan {
             projection,
             schema,
@@ -302,132 +397,233 @@ impl PipelineDriver {
             ..
         } = &prog.pipelines[pipe_idx].source
         else {
-            unreachable!();
+            return;
         };
+        let s = &mut self.scratch;
+        s.pred_fids.clear();
+        s.pred_fid_schema.clear();
+        for &c in pred_cols {
+            s.pred_fids.push(projection[c as usize]);
+            s.pred_fid_schema.push(schema[c as usize].clone());
+        }
+        s.out_fids.clear();
+        s.out_fid_schema.clear();
+        for &c in out_cols.iter().filter(|c| !pred_cols.contains(c)) {
+            s.out_fids.push(projection[c as usize]);
+            s.out_fid_schema.push(schema[c as usize].clone());
+        }
+    }
 
-        self.scratch.pred_fids.clear();
-        self.scratch.pred_fids.extend(
-            pred_cols
-                .iter()
-                .filter_map(|&c| projection.get(c as usize).copied()),
-        );
-        self.scratch.pred_fid_schema.clear();
-        self.scratch
-            .pred_fid_schema
-            .extend(pred_cols.iter().map(|&c| schema[c as usize].clone()));
-        self.scratch.out_fids.clear();
-        self.scratch.out_fids.extend(
-            out_cols
-                .iter()
-                .filter_map(|&c| projection.get(c as usize).copied()),
-        );
-        self.scratch.out_fid_schema.clear();
-        self.scratch
-            .out_fid_schema
-            .extend(out_cols.iter().map(|&c| schema[c as usize].clone()));
+    /// Bind the predicate fields of rows `start..end` into the source chunk, whose columns are
+    /// cleared and typed by the caller.
+    fn bind_staged_pred(
+        &mut self,
+        prog: &BytecodeProgram,
+        batch: &sagax_data::ColumnBatch<'_>,
+        start: usize,
+        end: usize,
+    ) -> Result<()> {
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        let PipelineSource::Scan { pred_cols, .. } = &prog.pipelines[pipe_idx].source else {
+            return Ok(());
+        };
+        let s = &mut self.scratch;
+        s.batch_pred_chunk
+            .reset_for_schema(&s.pred_fid_schema, end - start);
+        // SAFETY: the batch was checked when opened and the input is verified on every call.
+        unsafe { batch.bind_range(&s.pred_fids, start, end, &mut s.batch_pred_chunk)? };
+        let chunk = s.pools.chunk(pipe_idx, Slot::Source);
+        for (idx, &ci) in pred_cols.iter().enumerate() {
+            core::mem::swap(
+                &mut chunk.columns[ci as usize],
+                &mut s.batch_pred_chunk.columns[idx],
+            );
+        }
+        Ok(())
+    }
 
+    /// Bind the output-only fields of rows `start..end` into the source chunk for the rows its
+    /// selection keeps: fixed-width values and validity are lent whole, strings get views for
+    /// the selected rows only.
+    fn bind_staged_out(
+        &mut self,
+        prog: &BytecodeProgram,
+        batch: &sagax_data::ColumnBatch<'_>,
+        start: usize,
+        end: usize,
+    ) -> Result<()> {
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        let PipelineSource::Scan {
+            pred_cols,
+            out_cols,
+            ..
+        } = &prog.pipelines[pipe_idx].source
+        else {
+            return Ok(());
+        };
+        let s = &mut self.scratch;
+        if s.out_fids.is_empty() {
+            return Ok(());
+        }
+        let chunk = s.pools.chunk(pipe_idx, Slot::Source);
+        chunk
+            .selection
+            .materialize_into(&mut s.filter_scratch.indices);
+        s.batch_out_chunk
+            .reset_for_schema(&s.out_fid_schema, end - start);
+        s.batch_out_chunk.row_count = end - start;
+        s.batch_out_chunk
+            .selection
+            .set_indices(&s.filter_scratch.indices);
+        // SAFETY: as in `bind_staged_pred`.
+        unsafe { batch.bind_range(&s.out_fids, start, end, &mut s.batch_out_chunk)? };
+        let outs = out_cols.iter().filter(|c| !pred_cols.contains(c));
+        for (idx, &ci) in outs.enumerate() {
+            core::mem::swap(
+                &mut chunk.columns[ci as usize],
+                &mut s.batch_out_chunk.columns[idx],
+            );
+        }
+        Ok(())
+    }
+
+    /// Bind the columns of a held source chunk again from the batch the host passed again (the
+    /// cursor verified it is the one the chunk was bound from), so the lent pointers a held chunk
+    /// reads come from this call's borrow. A held chunk in a stage slot has its own copies and
+    /// views, checked as the held identity.
+    fn rebind_held(
+        &mut self,
+        prog: &BytecodeProgram,
+        batch: &sagax_data::ColumnBatch<'_>,
+        staged: bool,
+    ) -> Result<()> {
+        let Some(h) = self
+            .scratch
+            .cursor
+            .as_ref()
+            .and_then(|c| c.held)
+            .filter(|h| h.slot == Slot::Source)
+        else {
+            return Ok(());
+        };
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        if staged {
+            self.bind_staged_pred(prog, batch, h.start, h.end)?;
+            return self.bind_staged_out(prog, batch, h.start, h.end);
+        }
+        let Some(projection) = Self::batch_projection(&prog.pipelines[pipe_idx].source) else {
+            return Ok(());
+        };
+        let chunk = self.scratch.pools.chunk(pipe_idx, Slot::Source);
+        // SAFETY: as in `bind_staged_pred`. The chunk keeps its selection, so only the selected
+        // rows of string columns are bound again.
+        unsafe { batch.bind_range(projection, h.start, h.end, chunk) }
+    }
+
+    fn process_staged_batch(
+        &mut self,
+        prog: &BytecodeProgram,
+        batch: sagax_data::ColumnBatch<'_>,
+        cap: usize,
+        stop_after: Option<usize>,
+        budget_left: &mut usize,
+        sink: &mut dyn RowSink,
+    ) -> Result<Option<Step>> {
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        let PipelineSource::Scan { schema, .. } = &prog.pipelines[pipe_idx].source else {
+            return Err(SagaxError::Execution(
+                "staged batch requires a Scan source".to_owned(),
+            ));
+        };
+        let stages = prog.pipelines[pipe_idx].stages.len();
         let (op_index, predicates) = match &prog.pipelines[pipe_idx].stages[0] {
             StageOp::Filter {
                 op_index,
                 predicates,
             } => (*op_index, predicates.as_slice()),
-            _ => unreachable!(),
+            _ => {
+                return Err(SagaxError::Execution(
+                    "staged batch requires a leading Filter stage".to_owned(),
+                ));
+            }
         };
 
-        let mut start = 0usize;
-        while start < max_take {
-            let end = (start + cap).min(max_take);
-            self.scratch.chunk.reset_for_schema(schema, end - start);
-            self.scratch.chunk.row_count = end - start;
-            self.scratch.chunk.selection.reset_flat(end - start);
+        while let Some((start, end)) = self.admit_chunk(cap, stop_after, budget_left) {
+            let chunk = self.scratch.pools.chunk(pipe_idx, Slot::Source);
+            chunk.reset_for_schema(schema, end - start);
+            chunk.row_count = end - start;
+            chunk.selection.reset_flat(end - start);
+            self.bind_staged_pred(prog, &batch, start, end)?;
             self.scratch
-                .batch_pred_chunk
-                .reset_for_schema(&self.scratch.pred_fid_schema, end - start);
-            unsafe {
-                batch.load_chunk_range(
-                    &self.scratch.pred_fids,
-                    start,
-                    end,
-                    false,
-                    &mut self.scratch.batch_pred_chunk,
-                )?
-            };
-            for (idx, &ci) in pred_cols.iter().enumerate() {
-                core::mem::swap(
-                    &mut self.scratch.chunk.columns[ci as usize],
-                    &mut self.scratch.batch_pred_chunk.columns[idx],
-                );
-            }
+                .state
+                .native
+                .note_filter_interpreted(op_index, end - start);
+            let chunk = self.scratch.pools.chunk(pipe_idx, Slot::Source);
             eval_filter_stage_with_scratch(
                 op_index,
                 predicates,
-                &mut self.scratch.chunk,
-                &self.scratch.params,
+                chunk,
+                self.scratch.param_cache.args(self.params),
                 &*self.dialect,
-                &self.simd,
+                &self.scratch.simd,
                 &mut self.scratch.state,
                 &mut self.scratch.filter_scratch,
                 &mut self.scratch.param_tables,
             )?;
-
-            if !self.scratch.chunk.selection.is_empty() {
-                self.scratch
-                    .chunk
-                    .selection
-                    .materialize_into(&mut self.scratch.filter_scratch.indices);
-                self.scratch.batch_out_chunk.reset_for_schema(
-                    &self.scratch.out_fid_schema,
-                    self.scratch.filter_scratch.indices.len(),
-                );
-                unsafe {
-                    batch.load_selected_range(
-                        &self.scratch.out_fids,
-                        start,
-                        end,
-                        &self.scratch.filter_scratch.indices,
-                        false,
-                        &mut self.scratch.batch_out_chunk,
-                    )?
-                };
-                for (idx, &ci) in out_cols.iter().enumerate() {
-                    scatter_dense_col_into(
-                        &self.scratch.batch_out_chunk.columns[idx],
-                        &self.scratch.chunk.selection,
-                        end - start,
-                        schema[ci as usize].clone(),
-                        &mut self.scratch.chunk.arena,
-                        &mut self.scratch.chunk.columns[ci as usize],
-                    )?;
-                }
+            if !chunk.selection.is_empty() {
+                self.bind_staged_out(prog, &batch, start, end)?;
             }
-            start = end;
-            let chunk = core::mem::take(&mut self.scratch.chunk);
-            if let Some(step) = self.run_chunk_through_stages(chunk, 1, budget_left, sink)? {
+            if let Some(step) = self.run_chunk_through_stages(prog, Slot::Source, 1, true, sink)? {
+                self.hold_stopped_chunk(start, end, stages, HeldSource::Batch(&batch));
                 return Ok(Some(step));
             }
         }
-        Ok(None)
+        let open = self.yield_if_open();
+        if open.is_none() {
+            self.scratch.release_lent();
+        }
+        Ok(open)
     }
 
     fn decode_page_as_rows(
         &mut self,
+        prog: &BytecodeProgram,
         source: &PipelineSource,
         entries: &[RowEntry<'_>],
     ) -> Result<Vec<Vec<ScalarValue>>> {
-        let _ = self.decode_row_chunk_into_scratch(source, entries)?;
-        Ok(chunk_to_rows(&self.scratch.chunk))
+        let _ = self.decode_row_chunk_into_scratch(prog, source, entries)?;
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        Ok(chunk_to_rows(
+            self.scratch.pools.chunk(pipe_idx, Slot::Source),
+        ))
     }
 
+    /// Decode a chunk of a row page straight into the pooled source chunk through the pipeline's
+    /// decode program, and return the stage index the chunk continues from: `1` when the leading
+    /// filter already ran, `0` otherwise.
     pub(super) fn decode_row_chunk_into_scratch(
         &mut self,
+        prog: &BytecodeProgram,
         source: &PipelineSource,
         entries: &[RowEntry<'_>],
     ) -> Result<usize> {
         let pipe_idx = self.scratch.state.pipeline_idx;
         let has_leading_filter = matches!(
-            self.program.pipelines[pipe_idx].stages.first(),
+            prog.pipelines[pipe_idx].stages.first(),
             Some(StageOp::Filter { .. })
         );
+        // A decode has no operator of its own: its entry carries the key of its pipeline, which
+        // matches no stage, so a decode never runs on another pipeline (`u16::MAX` when the key
+        // does not fit: no entry).
+        let decode_op = prog.decode_key(pipe_idx).unwrap_or(u16::MAX);
+        let form = input_form(source, &self.layouts);
+        for class in [KernelClass::LayoutWalk, KernelClass::LayoutDecode] {
+            self.scratch
+                .state
+                .native
+                .note_interpreted(decode_op, class, entries.len());
+        }
+        let digest = self.layouts.digest();
         match source {
             PipelineSource::Scan {
                 collection,
@@ -442,174 +638,174 @@ impl PipelineDriver {
                 let spec = self.layouts.get(layout_id).ok_or_else(|| {
                     SagaxError::Layout(format!("no layout registered for {:?}", layout_id))
                 })?;
-                self.scratch.chunk.reset_for_schema(schema, entries.len());
-                self.scratch.chunk.row_count = entries.len();
-                self.scratch.chunk.selection.reset_flat(entries.len());
+                reset_source_chunk(
+                    self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                    schema,
+                    entries.len(),
+                );
 
                 let pred_has_meta = pred_cols.iter().any(|&c| (c as usize) >= projection.len());
                 let out_has_fields = out_cols.iter().any(|&c| (c as usize) < projection.len());
+                let fb_before = self.scratch.decode_scratch.fallback_rows();
 
                 if out_has_fields && has_leading_filter {
-                    let fb = CountingFallback {
-                        inner: self.fallback.as_deref(),
-                        count: AtomicU64::new(0),
-                    };
-                    self.scratch.staged_pred_cols.clear();
-                    self.scratch.pred_fids.clear();
-                    self.scratch.pred_fid_schema.clear();
-                    for &c in pred_cols {
-                        if let Some(&fid) = projection.get(c as usize) {
-                            self.scratch.staged_pred_cols.push(c);
-                            self.scratch.pred_fids.push(fid);
-                            self.scratch
-                                .pred_fid_schema
-                                .push(schema[c as usize].clone());
-                        }
-                    }
-
-                    self.scratch
-                        .batch_pred_chunk
-                        .reset_for_schema(&self.scratch.pred_fid_schema, entries.len());
-                    LayoutDecoder::decode_stage_with_scratch(
-                        spec,
-                        entries,
-                        &self.scratch.pred_fids,
-                        None,
-                        &mut self.scratch.batch_pred_chunk.columns,
-                        &mut self.scratch.chunk.arena,
-                        Some(&fb),
-                        &mut self.scratch.decode_scratch,
-                    )?;
-                    for (&ci, vec) in self
-                        .scratch
-                        .staged_pred_cols
-                        .iter()
-                        .zip(self.scratch.batch_pred_chunk.columns.drain(..))
-                    {
-                        self.scratch.chunk.columns[ci as usize] = vec;
-                    }
-                    if *include_meta && pred_has_meta {
-                        fill_meta_cols(&mut self.scratch.chunk, projection.len(), entries)?;
-                    }
-
+                    let fb: &dyn FallbackDecoder =
+                        self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
                     let StageOp::Filter {
                         op_index,
                         predicates,
-                    } = &self.program.pipelines[pipe_idx].stages[0]
+                    } = &prog.pipelines[pipe_idx].stages[0]
                     else {
-                        unreachable!();
+                        return Err(SagaxError::Execution(
+                            "staged decode requires a leading Filter stage".to_owned(),
+                        ));
                     };
+                    {
+                        let s = &mut *self.scratch;
+                        let program = Self::row_program(&mut s.row_programs, pipe_idx)?;
+                        let chunk = s.pools.chunk(pipe_idx, Slot::Source);
+                        program.ensure_scan(
+                            spec,
+                            digest,
+                            projection,
+                            &chunk.columns,
+                            pred_cols,
+                            out_cols,
+                        )?;
+                        let native = s
+                            .state
+                            .native
+                            .walk(decode_op, form, program.main_slots(), entries.len())
+                            .filter(|_| !program.is_split());
+                        s.state.stats.native_calls += u64::from(native.is_some());
+                        program.first_stage(
+                            entries,
+                            chunk,
+                            Some(fb),
+                            &mut s.row_table,
+                            &mut s.decode_scratch,
+                            &mut s.col_perm,
+                            native.as_ref(),
+                        )?;
+                    }
+                    if *include_meta && pred_has_meta {
+                        fill_meta_cols(
+                            self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                            projection.len(),
+                            entries,
+                        )?;
+                    }
+                    self.scratch
+                        .state
+                        .native
+                        .note_filter_interpreted(*op_index, entries.len());
                     eval_filter_stage_with_scratch(
                         *op_index,
                         predicates,
-                        &mut self.scratch.chunk,
-                        &self.scratch.params,
+                        self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                        self.scratch.param_cache.args(self.params),
                         &*self.dialect,
-                        &self.simd,
+                        &self.scratch.simd,
                         &mut self.scratch.state,
                         &mut self.scratch.filter_scratch,
                         &mut self.scratch.param_tables,
                     )?;
-
-                    self.scratch.staged_out_cols.clear();
-                    self.scratch.out_fids.clear();
-                    self.scratch.out_fid_schema.clear();
-                    for &c in out_cols {
-                        if let Some(&fid) = projection.get(c as usize) {
-                            self.scratch.staged_out_cols.push(c);
-                            self.scratch.out_fids.push(fid);
-                            self.scratch.out_fid_schema.push(schema[c as usize].clone());
-                        }
-                    }
-                    if !self.scratch.out_fids.is_empty() && !self.scratch.chunk.selection.is_empty()
                     {
-                        self.scratch.batch_out_chunk.reset_for_schema(
-                            &self.scratch.out_fid_schema,
-                            self.scratch.chunk.selection.len(),
-                        );
-                        LayoutDecoder::decode_stage_with_scratch(
-                            spec,
-                            entries,
-                            &self.scratch.out_fids,
-                            Some(&self.scratch.chunk.selection),
-                            &mut self.scratch.batch_out_chunk.columns,
-                            &mut self.scratch.chunk.arena,
-                            Some(&fb),
-                            &mut self.scratch.decode_scratch,
-                        )?;
-                        for (idx, &ci) in self.scratch.staged_out_cols.iter().enumerate() {
-                            scatter_dense_col_into(
-                                &self.scratch.batch_out_chunk.columns[idx],
-                                &self.scratch.chunk.selection,
-                                entries.len(),
-                                schema[ci as usize].clone(),
-                                &mut self.scratch.chunk.arena,
-                                &mut self.scratch.chunk.columns[ci as usize],
+                        let s = &mut *self.scratch;
+                        let program = Self::row_program(&mut s.row_programs, pipe_idx)?;
+                        let native = s
+                            .state
+                            .native
+                            .walk(decode_op, form, program.main_slots(), entries.len())
+                            .filter(|_| !program.is_split());
+                        let chunk = s.pools.chunk(pipe_idx, Slot::Source);
+                        if program.has_second_stage() && !chunk.selection.is_empty() {
+                            program.second_stage(
+                                entries,
+                                chunk,
+                                Some(fb),
+                                &mut s.row_table,
+                                &mut s.decode_scratch,
+                                &mut s.col_perm,
+                                native.as_ref(),
                             )?;
                         }
                     }
                     if *include_meta && !pred_has_meta {
-                        fill_meta_cols(&mut self.scratch.chunk, projection.len(), entries)?;
+                        fill_meta_cols(
+                            self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                            projection.len(),
+                            entries,
+                        )?;
                     }
                     self.scratch
                         .state
-                        .record_fallback(fb.count.load(Ordering::Relaxed));
+                        .record_fallback(self.scratch.decode_scratch.fallback_rows() - fb_before);
                     return Ok(1);
                 }
 
-                // Native fixed-i64 / tagged-i64 LayoutDecode fast path when available.
-                let can_native = self.scratch.state.native.layout_decode.is_some()
-                    && matches!(
-                        spec.encoding,
-                        LayoutEncoding::FixedTuple | LayoutEncoding::TaggedPartList(_)
-                    )
+                // Native tagged-i64 LayoutDecode fast path when available. FixedTuple rows carry a presence
+                // bitmap the native kernels do not read, so they stay on the interpreter decoder.
+                let tagged =
+                    self.scratch
+                        .state
+                        .native
+                        .tagged_decode(decode_op, form, projection.len());
+                let can_native = tagged.is_some()
+                    && matches!(spec.encoding, LayoutEncoding::TaggedPartList(_))
                     && !projection.is_empty()
                     && schema[..projection.len()]
                         .iter()
                         .all(|t| *t == DataType::Int64);
-                let _ = spec;
-                if let Some(ld_fn) = self.scratch.state.native.layout_decode
+                if let Some(ld_fn) = tagged
                     && can_native
                     && self.try_native_layout_decode(ld_fn, entries, projection.len())
                 {
                     if *include_meta {
-                        fill_meta_cols(&mut self.scratch.chunk, projection.len(), entries)?;
+                        fill_meta_cols(
+                            self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                            projection.len(),
+                            entries,
+                        )?;
                     }
                     return Ok(0);
                 }
 
+                // The native call took `self` mutably, so the layout and the fallback are fetched again.
                 let spec = self.layouts.get(layout_id).ok_or_else(|| {
                     SagaxError::Layout(format!("no layout registered for {:?}", layout_id))
                 })?;
-                let fb = CountingFallback {
-                    inner: self.fallback.as_deref(),
-                    count: AtomicU64::new(0),
-                };
-                self.scratch
-                    .batch_pred_chunk
-                    .reset_for_schema(&schema[..projection.len()], entries.len());
-                LayoutDecoder::decode_stage_with_scratch(
-                    spec,
-                    entries,
-                    projection,
-                    None,
-                    &mut self.scratch.batch_pred_chunk.columns,
-                    &mut self.scratch.chunk.arena,
-                    Some(&fb),
-                    &mut self.scratch.decode_scratch,
-                )?;
-                for i in 0..self.scratch.batch_pred_chunk.columns.len() {
-                    core::mem::swap(
-                        &mut self.scratch.chunk.columns[i],
-                        &mut self.scratch.batch_pred_chunk.columns[i],
-                    );
+                let fb: &dyn FallbackDecoder =
+                    self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
+                {
+                    let s = &mut *self.scratch;
+                    let program = Self::row_program(&mut s.row_programs, pipe_idx)?;
+                    program.ensure_identity(spec, digest, projection)?;
+                    let native =
+                        s.state
+                            .native
+                            .walk(decode_op, form, program.main_slots(), entries.len());
+                    s.state.stats.native_calls += u64::from(native.is_some());
+                    program.first_stage(
+                        entries,
+                        s.pools.chunk(pipe_idx, Slot::Source),
+                        Some(fb),
+                        &mut s.row_table,
+                        &mut s.decode_scratch,
+                        &mut s.col_perm,
+                        native.as_ref(),
+                    )?;
                 }
                 if *include_meta {
-                    fill_meta_cols(&mut self.scratch.chunk, projection.len(), entries)?;
+                    fill_meta_cols(
+                        self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                        projection.len(),
+                        entries,
+                    )?;
                 }
                 self.scratch
                     .state
-                    .record_fallback(fb.count.load(Ordering::Relaxed));
+                    .record_fallback(self.scratch.decode_scratch.fallback_rows() - fb_before);
                 Ok(0)
             }
             PipelineSource::IndexScan {
@@ -622,26 +818,36 @@ impl PipelineDriver {
                 let spec = self.layouts.get(layout_id).ok_or_else(|| {
                     SagaxError::Layout(format!("no layout registered for {:?}", layout_id))
                 })?;
-                self.scratch.chunk.reset_for_schema(schema, entries.len());
-                self.scratch.chunk.row_count = entries.len();
-                self.scratch.chunk.selection.reset_flat(entries.len());
-                let fb = CountingFallback {
-                    inner: self.fallback.as_deref(),
-                    count: AtomicU64::new(0),
-                };
-                LayoutDecoder::decode_stage_with_scratch(
-                    spec,
-                    entries,
-                    key_fields,
-                    None,
-                    &mut self.scratch.chunk.columns,
-                    &mut self.scratch.chunk.arena,
-                    Some(&fb),
-                    &mut self.scratch.decode_scratch,
-                )?;
+                reset_source_chunk(
+                    self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                    schema,
+                    entries.len(),
+                );
+                let fb: &dyn FallbackDecoder =
+                    self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
+                let fb_before = self.scratch.decode_scratch.fallback_rows();
+                {
+                    let s = &mut *self.scratch;
+                    let program = Self::row_program(&mut s.row_programs, pipe_idx)?;
+                    program.ensure_identity(spec, digest, key_fields)?;
+                    let native =
+                        s.state
+                            .native
+                            .walk(decode_op, form, program.main_slots(), entries.len());
+                    s.state.stats.native_calls += u64::from(native.is_some());
+                    program.first_stage(
+                        entries,
+                        s.pools.chunk(pipe_idx, Slot::Source),
+                        Some(fb),
+                        &mut s.row_table,
+                        &mut s.decode_scratch,
+                        &mut s.col_perm,
+                        native.as_ref(),
+                    )?;
+                }
                 self.scratch
                     .state
-                    .record_fallback(fb.count.load(Ordering::Relaxed));
+                    .record_fallback(self.scratch.decode_scratch.fallback_rows() - fb_before);
                 Ok(0)
             }
             _ => Err(SagaxError::Protocol(
@@ -650,44 +856,52 @@ impl PipelineDriver {
         }
     }
 
+    /// The decode program slot of pipeline `pipe_idx`, sized when the run was prepared.
+    fn row_program(programs: &mut [PipeProgram], pipe_idx: usize) -> Result<&mut PipeProgram> {
+        programs.get_mut(pipe_idx).ok_or_else(|| {
+            SagaxError::Execution("the run has no decode program for this pipeline".to_owned())
+        })
+    }
+
     fn try_native_layout_decode(
         &mut self,
-        ld_fn: unsafe extern "C" fn(
-            *const core::ffi::c_void,
-            *const u8,
-            usize,
-            *mut i64,
-            *mut u8,
-        ) -> i32,
+        ld_fn: TaggedDecodeFn,
         entries: &[RowEntry<'_>],
         n_fields: usize,
     ) -> bool {
+        let pipe_idx = self.scratch.state.pipeline_idx;
         self.scratch.native_decode_i64.resize(n_fields, 0);
         self.scratch.native_decode_valid.resize(n_fields, 0);
-        let helpers_ptr = self.scratch.state.native.helpers_ptr;
+        let Some(helpers_ptr) = self.scratch.state.native.ctx().map(|c| c.helpers) else {
+            return false;
+        };
+        let s = &mut *self.scratch;
+        let cols = &mut s.pools.chunk(pipe_idx, Slot::Source).columns[..n_fields];
+        let vals = &mut s.native_decode_i64[..n_fields];
+        let valid = &mut s.native_decode_valid[..n_fields];
         for entry in entries {
-            self.scratch.native_decode_valid.fill(0);
+            valid.fill(0);
             let rc = unsafe {
                 ld_fn(
                     helpers_ptr,
                     entry.value.as_ptr(),
                     entry.value.len(),
-                    self.scratch.native_decode_i64.as_mut_ptr(),
-                    self.scratch.native_decode_valid.as_mut_ptr(),
+                    vals.as_mut_ptr(),
+                    valid.as_mut_ptr(),
                 )
             };
             if rc != 0 {
                 // Reset partially populated columns before falling back to generic LayoutDecoder.
-                for col in &mut self.scratch.chunk.columns[..n_fields] {
+                for col in cols.iter_mut() {
                     col.clear();
                 }
                 return false;
             }
-            for f_idx in 0..n_fields {
-                let col = &mut self.scratch.chunk.columns[f_idx];
-                if self.scratch.native_decode_valid[f_idx] != 0 {
+            for ((col, &ok), &val) in cols.iter_mut().zip(valid.iter()).zip(vals.iter()) {
+                if ok != 0 {
                     if let ColumnData::Int64(v) = &mut col.data {
-                        v.push(self.scratch.native_decode_i64[f_idx]);
+                        // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
+                        unsafe { v.vec_mut() }.push(val);
                     }
                     col.validity.push(true);
                 } else {
@@ -696,118 +910,5 @@ impl PipelineDriver {
             }
         }
         true
-    }
-}
-
-fn scatter_slice<T: Copy>(
-    src: &[T],
-    dense_valid: &sagax_data::ValidityBitmap,
-    selection: &SelectionVector,
-    dst: &mut Vec<T>,
-    full_valid: &mut sagax_data::ValidityBitmap,
-    row_count: usize,
-    fill: T,
-) {
-    dst.clear();
-    dst.resize(row_count, fill);
-    full_valid.clear();
-    full_valid.resize(
-        row_count,
-        dense_valid.is_all_valid() && selection.len() == row_count,
-    );
-    let sel_len = selection.len();
-    for (pos, &val) in src.iter().enumerate().take(sel_len) {
-        let r = selection.get(pos) as usize;
-        if dense_valid.is_valid(pos) {
-            dst[r] = val;
-            full_valid.set(r, true);
-        } else {
-            full_valid.set(r, false);
-        }
-    }
-}
-
-fn scatter_dense_col_into(
-    dense: &ColumnVector,
-    selection: &SelectionVector,
-    row_count: usize,
-    data_type: DataType,
-    arena: &mut ChunkArena,
-    full: &mut ColumnVector,
-) -> Result<()> {
-    if full.data_type != data_type {
-        *full = ColumnVector::with_capacity(data_type, row_count);
-    }
-    let sel_len = selection.len();
-    match (&dense.data, &mut full.data) {
-        (ColumnData::Bool(src), ColumnData::Bool(dst)) => {
-            scatter_slice(
-                src,
-                &dense.validity,
-                selection,
-                dst,
-                &mut full.validity,
-                row_count,
-                0,
-            );
-            Ok(())
-        }
-        (
-            ColumnData::Int64(src) | ColumnData::Timestamp(src),
-            ColumnData::Int64(dst) | ColumnData::Timestamp(dst),
-        ) => {
-            scatter_slice(
-                src,
-                &dense.validity,
-                selection,
-                dst,
-                &mut full.validity,
-                row_count,
-                0,
-            );
-            Ok(())
-        }
-        (ColumnData::Float64(src), ColumnData::Float64(dst)) => {
-            scatter_slice(
-                src,
-                &dense.validity,
-                selection,
-                dst,
-                &mut full.validity,
-                row_count,
-                0.0,
-            );
-            Ok(())
-        }
-        (
-            ColumnData::String(src) | ColumnData::Bytes(src),
-            ColumnData::String(dst) | ColumnData::Bytes(dst),
-        ) => {
-            let empty_view = StringView::default();
-            scatter_slice(
-                src,
-                &dense.validity,
-                selection,
-                dst,
-                &mut full.validity,
-                row_count,
-                empty_view,
-            );
-            Ok(())
-        }
-        _ => {
-            full.clear();
-            let mut sel_pos = 0usize;
-            for r in 0..row_count {
-                if sel_pos < sel_len && selection.get(sel_pos) as usize == r {
-                    let sv = unsafe { dense.get_scalar(sel_pos) };
-                    full.push_scalar(&sv, arena)?;
-                    sel_pos += 1;
-                } else {
-                    full.push_null();
-                }
-            }
-            Ok(())
-        }
     }
 }

@@ -164,4 +164,158 @@ theorem mem_distinctUnion {α : Type} [BEq α] [LawfulBEq α] (x : α) (a b : Li
         · exact Or.inl (Or.inl rfl)
         · exact Or.inr htl
 
+/-! ## Int64 sum: the range check is on the final total (D:37)
+
+The Int64 `Sum` accumulates exactly (an i128 in Rust: fewer than 2^64 values of 64 bits cannot
+overflow it) and checks the total against the Int64 range once, at the end. The check therefore
+answers the same for every order and every split of the values.
+-/
+
+/-- Exact sum of the Int64 values, in list order. -/
+def isum : List Int -> Int
+  | [] => 0
+  | x :: xs => x + isum xs
+
+/-- The Int64 range. -/
+def fitsI64 (n : Int) : Prop := -9223372036854775808 <= n /\ n < 9223372036854775808
+
+theorem isum_perm {l1 l2 : List Int} (h : l1.Perm l2) : isum l1 = isum l2 := by
+  induction h with
+  | nil => rfl
+  | cons x _ ih => simp only [isum, ih]
+  | swap x y l => simp only [isum]; omega
+  | trans _ _ ih1 ih2 => exact ih1.trans ih2
+
+theorem isum_append (xs ys : List Int) : isum (xs ++ ys) = isum xs + isum ys := by
+  induction xs with
+  | nil => simp [isum]
+  | cons x xs ih => simp only [List.cons_append, isum, ih]; omega
+
+/-- Reordering the values never changes whether the total fits Int64. -/
+theorem sum_range_check_order_free {l1 l2 : List Int} (h : l1.Perm l2) :
+    fitsI64 (isum l1) <-> fitsI64 (isum l2) := by
+  rw [isum_perm h]
+
+/-- Splitting the values into runs (partial sums merged by exact addition) never changes it either. -/
+theorem sum_range_check_split (xs ys : List Int) :
+    fitsI64 (isum (xs ++ ys)) <-> fitsI64 (isum xs + isum ys) := by
+  rw [isum_append]
+
+/-! ## Folding rows in pieces equals merging the pieces' folds
+
+An accumulator of a kind that has an identity, an associative `merge` and the one-value state
+`single v` is updated by `update s v = merge s (single v)`. Feeding a list of rows is a fold of
+`update` from the identity, so feeding `xs ++ ys` is the merge of feeding `xs` and feeding `ys`:
+any split of the rows, and any order of merging the pieces that keeps their order, gives the same
+state. This is what lets a chunk's primitive update a state already holding the earlier chunks,
+and lets a worker's partial state be merged into another's. (Float64 Sum and Avg are not covered:
+their addition is not associative; they are tested against the sequential fold.)
+-/
+
+/-- An accumulator kind: identity, associative merge, and the state of one value. -/
+structure Acc (σ : Type) where
+  empty : σ
+  merge : σ -> σ -> σ
+  single : Int -> σ
+  assoc : forall a b c, merge (merge a b) c = merge a (merge b c)
+  empty_left : forall a, merge empty a = a
+  empty_right : forall a, merge a empty = a
+
+/-- The update of a state by one value. -/
+def Acc.step {σ : Type} (A : Acc σ) (s : σ) (v : Int) : σ := A.merge s (A.single v)
+
+/-- The state after feeding the values in order. -/
+def Acc.fold {σ : Type} (A : Acc σ) (xs : List Int) : σ := xs.foldl A.step A.empty
+
+/-- Feeding from a state `s` is the merge of `s` with feeding from the identity. -/
+theorem Acc.foldl_from {σ : Type} (A : Acc σ) (xs : List Int) :
+    forall s : σ, xs.foldl A.step s = A.merge s (A.fold xs) := by
+  induction xs with
+  | nil =>
+    intro s
+    show s = A.merge s A.empty
+    exact (A.empty_right s).symm
+  | cons v xs ih =>
+    intro s
+    have e : A.step A.empty v = A.single v := A.empty_left _
+    have h1 : A.fold (v :: xs) = A.merge (A.single v) (A.fold xs) := by
+      show (v :: xs).foldl A.step A.empty = _
+      rw [List.foldl_cons, e]
+      exact ih (A.single v)
+    rw [List.foldl_cons, ih (A.step s v), h1]
+    show A.merge (A.merge s (A.single v)) (A.fold xs) = A.merge s (A.merge (A.single v) (A.fold xs))
+    exact A.assoc _ _ _
+
+/-- Feeding `xs ++ ys` is the merge of feeding `xs` and feeding `ys`. -/
+theorem fold_append_eq_merge {σ : Type} (A : Acc σ) (xs ys : List Int) :
+    A.fold (xs ++ ys) = A.merge (A.fold xs) (A.fold ys) := by
+  show (xs ++ ys).foldl A.step A.empty = _
+  rw [List.foldl_append]
+  exact A.foldl_from ys (A.fold xs)
+
+/-- `Count`: one value counts 1. -/
+def countAcc : Acc CountState where
+  empty := CountState.empty
+  merge := CountState.merge
+  single := fun _ => ⟨1⟩
+  assoc := count_merge_assoc
+  empty_left := count_merge_empty_left
+  empty_right := count_merge_empty_right
+
+/-- Int `Sum`: one value sums to itself. -/
+def sumAcc : Acc SumState where
+  empty := SumState.empty
+  merge := SumState.merge
+  single := fun v => ⟨v⟩
+  assoc := sum_merge_assoc
+  empty_left := sum_merge_empty_left
+  empty_right := sum_merge_empty_right
+
+/-- `Avg` over an Int sum and a count: one value is its own sum with count 1. -/
+def avgAcc : Acc AvgState where
+  empty := AvgState.empty
+  merge := AvgState.merge
+  single := fun v => ⟨v, 1⟩
+  assoc := avg_merge_assoc
+  empty_left := avg_merge_empty_left
+  empty_right := avg_merge_empty_right
+
+/-- `Min` over the optional extreme. -/
+def minAcc : Acc (Option Int) where
+  empty := none
+  merge := mergeMin
+  single := fun v => some v
+  assoc := mergeMin_assoc
+  empty_left := mergeMin_none_left
+  empty_right := mergeMin_none_right
+
+/-- `Max` over the optional extreme. -/
+def maxAcc : Acc (Option Int) where
+  empty := none
+  merge := mergeMax
+  single := fun v => some v
+  assoc := mergeMax_assoc
+  empty_left := mergeMax_none_left
+  empty_right := mergeMax_none_right
+
+theorem count_fold_append (xs ys : List Int) :
+    countAcc.fold (xs ++ ys) = (countAcc.fold xs).merge (countAcc.fold ys) :=
+  fold_append_eq_merge countAcc xs ys
+
+theorem sum_fold_append (xs ys : List Int) :
+    sumAcc.fold (xs ++ ys) = (sumAcc.fold xs).merge (sumAcc.fold ys) :=
+  fold_append_eq_merge sumAcc xs ys
+
+theorem avg_fold_append (xs ys : List Int) :
+    avgAcc.fold (xs ++ ys) = (avgAcc.fold xs).merge (avgAcc.fold ys) :=
+  fold_append_eq_merge avgAcc xs ys
+
+theorem min_fold_append (xs ys : List Int) :
+    minAcc.fold (xs ++ ys) = mergeMin (minAcc.fold xs) (minAcc.fold ys) :=
+  fold_append_eq_merge minAcc xs ys
+
+theorem max_fold_append (xs ys : List Int) :
+    maxAcc.fold (xs ++ ys) = mergeMax (maxAcc.fold xs) (maxAcc.fold ys) :=
+  fold_append_eq_merge maxAcc xs ys
+
 end SagaxProofs.AccumulatorLaws

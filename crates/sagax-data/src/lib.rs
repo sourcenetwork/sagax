@@ -6,17 +6,24 @@
 //! [`StringView`] values, LSB-first [`ValidityBitmap`]s, and [`SelectionVector`]s.
 
 pub mod bitmap;
+pub mod buf;
+pub mod cell;
 pub mod input;
+pub mod kept;
 pub mod layout;
+pub mod native;
 pub mod sort_key;
 pub mod string_view;
 pub mod vector;
 
 pub use bitmap::{SelectionMode, SelectionVector, ValidityBitmap};
-pub use input::{ColumnBatch, ColumnBufferRef, RowEntry, RowPage};
+pub use buf::Buf;
+pub use cell::{CellRef, RowRef, Rows};
+pub use input::{CheckedBatch, ColumnBatch, ColumnBufferRef, RowEntry, RowPage};
 pub use layout::{
-    DecodeScratch, FallbackDecoder, FieldEncoding, LayoutDecoder, LayoutEncoder, LayoutEncoding,
-    LayoutField, LayoutId, LayoutRegistry, LayoutSpec, TaggedPartHeader,
+    DecodeMiss, DecodeScratch, DecodeTarget, FallbackDecoder, FallbackRow, FieldEncoding,
+    LayoutDecoder, LayoutEncoder, LayoutEncoding, LayoutField, LayoutId, LayoutRegistry,
+    LayoutSpec, NativeWalk, TaggedPartHeader,
 };
 pub use sort_key::SortKeyEncoder;
 pub use string_view::{ChunkArena, StringView};

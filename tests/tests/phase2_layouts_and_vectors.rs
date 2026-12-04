@@ -8,7 +8,7 @@ use sagax::{
     LayoutDecoder, LayoutId, NullOrder, RowEntry, ScalarValue, SelectionMode, SelectionVector,
     SortDir, SortKeyEncoder, StringView, ValidityBitmap,
 };
-use sagax_data::ColumnBatch;
+use sagax_data::{ColumnBatch, DecodeTarget};
 
 struct CountingFallback(AtomicU64);
 
@@ -28,11 +28,13 @@ impl FallbackDecoder for CountingFallback {
 fn string_view_inline_and_arena_semantics() {
     assert_eq!(core::mem::size_of::<StringView>(), 16);
     let mut arena = ChunkArena::default();
-    let short = StringView::from_arena(b"hello_12b", &mut arena);
+    let short = arena.view(b"hello_12b").unwrap();
     assert!(short.is_inline());
     assert_eq!(unsafe { short.as_bytes() }, b"hello_12b");
 
-    let long = StringView::from_arena(b"this_is_longer_than_twelve_bytes_string", &mut arena);
+    let long = arena
+        .view(b"this_is_longer_than_twelve_bytes_string")
+        .unwrap();
     assert!(!long.is_inline());
     assert_eq!(
         unsafe { long.as_bytes() },
@@ -101,7 +103,7 @@ fn staged_dfv_decode_matches_column_batch_and_fallback_handles_corrupt() {
         spec,
         &entries,
         &[FieldId(1), FieldId(2)],
-        None,
+        DecodeTarget::All,
         &mut cols,
         &mut chunk_row.arena,
         None,
@@ -128,7 +130,8 @@ fn staged_dfv_decode_matches_column_batch_and_fallback_handles_corrupt() {
         )],
         len: 8,
     };
-    unsafe { batch.load_chunk_range(&[FieldId(1)], 0, 8, false, &mut chunk_col) }.unwrap();
+    batch.check_columns(&[FieldId(1)]).unwrap();
+    unsafe { batch.bind_range(&[FieldId(1)], 0, 8, &mut chunk_col) }.unwrap();
     for r in 0..8 {
         assert_eq!(unsafe { cols[0].get_scalar(r) }, unsafe {
             chunk_col.columns[0].get_scalar(r)
@@ -150,7 +153,7 @@ fn staged_dfv_decode_matches_column_batch_and_fallback_handles_corrupt() {
         spec,
         &bad,
         &[FieldId(1)],
-        None,
+        DecodeTarget::All,
         &mut bad_cols,
         &mut bad_arena,
         Some(&*fb),

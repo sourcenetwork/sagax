@@ -547,6 +547,7 @@ dependencies = [
  "libc",
  "rapidhash",
  "sagax-core",
+ "sagax-data",
  "sagax-jit",
  "sagax-plan",
  "sagax-vm",
@@ -591,6 +592,7 @@ version = "0.1.0"
 dependencies = [
  "ephyra",
  "sagax",
+ "sagax-data",
 ]
 
 [[package]]
@@ -606,6 +608,7 @@ dependencies = [
 name = "sagax-simd"
 version = "0.1.0"
 dependencies = [
+ "rapidhash",
  "sagax-core",
 ]
 

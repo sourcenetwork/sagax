@@ -322,15 +322,15 @@ impl CoverageHarness {
             .cache(
                 CacheConfig::memory()
                     .max_memory(2 * 1024 * 1024)
+                    .load_mode(sagax::LoadMode::InterpreterOnly)
                     .build()
                     .unwrap(),
             )
-            .compile_threshold_ns(u64::MAX)
             .build()
             .unwrap();
         let mut ws = eng.workspace();
         let bytes = common::encode_spec(&spec);
-        let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
+        let prep = eng.prepare(&mut ws, &bytes).unwrap();
         let mut run = prep.start_in_workspace(&mut ws, params).unwrap();
         let mut sink = MemoryRowSink::default();
         let host = self.host();
@@ -1297,7 +1297,7 @@ fn pinned_worker_latency_isolation_under_background_compile_and_disk_churn() {
                     .build()
                     .unwrap(),
             )
-            .compile_threshold_ns(1)
+            .compile_policy(sagax::CompilePolicy::FirstRun)
             .force_jit_multi_filter(true)
             .build()
             .unwrap(),
@@ -1359,7 +1359,7 @@ fn pinned_worker_latency_isolation_under_background_compile_and_disk_churn() {
                     offset_param: 0,
                 },
             });
-            let mut prep = eng_bg.prepare(&mut ws, &p).unwrap();
+            let prep = eng_bg.prepare(&mut ws, &p).unwrap();
             let mut run = prep
                 .start_in_workspace(&mut ws, &[ParamValue::Int64(1)])
                 .unwrap();
@@ -1438,7 +1438,7 @@ fn multi_worker_scaling_1_4_16_64_threads_exact_parity() {
                         .build()
                         .unwrap(),
                 )
-                .compile_threshold_ns(1)
+                .compile_policy(sagax::CompilePolicy::FirstRun)
                 .force_jit_multi_filter(true)
                 .build()
                 .unwrap(),

@@ -4,6 +4,8 @@
 //! offsets or pointer-sized integers, guaranteeing byte-for-byte identity across
 //! x86_64, aarch64, macOS, iOS, and wasm32.
 
+use std::borrow::Cow;
+
 use sagax_core::{
     AggregateKind, CollectionId, CostClass, DataType, FieldId, FuncId, HostStepId, IndexId,
     NullOrder, Result, SortDir, SourceId,
@@ -451,6 +453,21 @@ pub enum StageOp {
     },
 }
 
+impl StageOp {
+    /// The operator counter of the stage: the index its counters and its native entry go by.
+    pub fn op_index(&self) -> u16 {
+        match self {
+            Self::Filter { op_index, .. }
+            | Self::Project { op_index, .. }
+            | Self::Limit { op_index, .. }
+            | Self::LookupJoin { op_index, .. }
+            | Self::HashJoinProbe { op_index, .. }
+            | Self::Unnest { op_index, .. }
+            | Self::HostStep { op_index, .. } => *op_index,
+        }
+    }
+}
+
 /// Terminal action of a pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PipelineSink {
@@ -592,6 +609,23 @@ pub struct BytecodeProgram {
     pub final_schema: Vec<DataType>,
 }
 
+/// The type an [`StageOp::Unnest`] of `mode` gives the exploded column of type `ty`, or `None`
+/// when the mode does not apply to that type. The one definition of the pairing: the verifier
+/// rejects `None`, the driver's pooled stage schemas keep the input type for it.
+pub(crate) fn unnest_output_type(mode: UnnestMode, ty: &DataType) -> Option<Cow<'_, DataType>> {
+    match (mode, ty) {
+        (UnnestMode::List, DataType::List(inner)) => Some(Cow::Borrowed(&**inner)),
+        (UnnestMode::JsonLeaves, DataType::Json) => Some(Cow::Borrowed(ty)),
+        (UnnestMode::Tokens, DataType::String | DataType::Json) => {
+            Some(Cow::Owned(DataType::String))
+        }
+        (UnnestMode::Tokens, DataType::List(inner)) if **inner == DataType::String => {
+            Some(Cow::Owned(DataType::String))
+        }
+        _ => None,
+    }
+}
+
 mod decode;
 mod encode;
 
@@ -606,5 +640,37 @@ impl BytecodeProgram {
     /// Deserialize a [`BytecodeProgram`] from bytes, checking framing and version bounds.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         decode::decode_program(bytes)
+    }
+
+    /// The key under which the generated decode of pipeline `pipe_idx` is selected, loaded and
+    /// looked up: a decode has no operator of its own, so each pipeline gets a key past every
+    /// operator index (`num_ops + pipe_idx`), which no stage entry uses and no other pipeline
+    /// shares. `None` when the key does not fit, and that pipeline decodes in the interpreter.
+    pub fn decode_key(&self, pipe_idx: usize) -> Option<u16> {
+        u16::try_from(usize::from(self.num_ops).checked_add(pipe_idx)?).ok()
+    }
+}
+
+#[cfg(test)]
+mod unnest_tests {
+    use super::*;
+
+    #[test]
+    fn unnest_output_type_pairs() {
+        let list = DataType::List(Box::new(DataType::Int64));
+        assert_eq!(
+            unnest_output_type(UnnestMode::List, &list).as_deref(),
+            Some(&DataType::Int64)
+        );
+        assert_eq!(
+            unnest_output_type(UnnestMode::JsonLeaves, &DataType::Json).as_deref(),
+            Some(&DataType::Json)
+        );
+        assert_eq!(
+            unnest_output_type(UnnestMode::Tokens, &DataType::Json).as_deref(),
+            Some(&DataType::String)
+        );
+        assert!(unnest_output_type(UnnestMode::JsonLeaves, &list).is_none());
+        assert!(unnest_output_type(UnnestMode::List, &DataType::Int64).is_none());
     }
 }

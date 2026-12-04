@@ -2,7 +2,11 @@
 // identically; a single-edit mangled record never passes its digest check).
 
 use ephyra::{Config, Source};
+use sagax::cache::record::EntryRef;
+use sagax::cache::sgax_file::SegmentNativeRef;
 use sagax::cache::{SegmentHeader, SegmentRecord};
+use sagax::jit::{CodeTag, KernelClass};
+use sagax_data::native::{FramingKind, InputForm};
 use sagax::{
     CollectionId, DataType, Digest32, FieldId, PlanKey, PlanNode, PlanSpec, SGAX_FORMAT_VERSION,
     StandardDialect, encode_plan,
@@ -66,6 +70,7 @@ fn prop_sgax_file_record_roundtrip_and_tamper_rejection() {
             plan_bytes: plan_bytes.clone(),
             bytecode_bytes: bc.clone(),
             native: None,
+            code_dropped: false,
         };
         let encoded = rec
             .encode(mac_key.as_ref(), enc_key.as_ref())
@@ -103,6 +108,58 @@ fn prop_sgax_file_record_roundtrip_and_tamper_rejection() {
             .is_ok()
         {
             return Err("accepted mangled SegmentRecord".to_owned());
+        }
+        Ok(())
+    })
+    .assert_passed();
+}
+
+#[test]
+fn prop_entry_tables_of_any_size_round_trip_and_a_flipped_byte_never_loads() {
+    const FORMS: [InputForm; 5] = [
+        InputForm::LentBatch,
+        InputForm::RowPage(FramingKind::Dfv1),
+        InputForm::RowPage(FramingKind::Tagged),
+        InputForm::RowPage(FramingKind::Fixed),
+        InputForm::RowPage(FramingKind::Key),
+    ];
+    check_source(&Config::default().tests(200), |g: &mut Source| {
+        let n = g.int(0usize..=64);
+        let code_len = g.int(1u32..=1 << 20);
+        let entries: Vec<EntryRef> = (0..n)
+            .map(|_| EntryRef {
+                op_index: g.int(0u16..=u16::MAX),
+                class: *g.pick(&KernelClass::ALL),
+                form: *g.pick(&FORMS),
+                offset: g.int(0u32..=code_len - 1),
+            })
+            .collect();
+        let rec = SegmentRecord {
+            segment_id: 7,
+            record_offset: 4096,
+            plan_key: PlanKey::from_bytes(b"key"),
+            plan_bytes: b"plan".to_vec(),
+            bytecode_bytes: b"bytecode".to_vec(),
+            native: Some(SegmentNativeRef {
+                tag: CodeTag::current("opt=speed", "x86_64-unknown-linux-gnu", "avx2"),
+                entries: entries.clone(),
+                code_offset: 4096,
+                code_len,
+                code_digest: Digest32::of(b"code"),
+            }),
+            code_dropped: false,
+        };
+        let encoded = rec.encode(None, None).map_err(|e| e.to_string())?;
+        let decoded = SegmentRecord::decode_at(&encoded, 7, 4096, None, None)
+            .map_err(|e| e.to_string())?;
+        let native = decoded.native.ok_or("the table was dropped")?;
+        if native.entries != entries || native.code_len != code_len || decoded.code_dropped {
+            return Err("entry table mismatch".to_owned());
+        }
+        let corrupted = mangle(&encoded, g);
+        if corrupted != encoded && SegmentRecord::decode_at(&corrupted, 7, 4096, None, None).is_ok()
+        {
+            return Err("accepted a mangled entry table".to_owned());
         }
         Ok(())
     })

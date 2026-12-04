@@ -7,6 +7,10 @@
 pub mod blocking;
 pub mod bytecode;
 pub mod driver;
+pub mod gate;
+mod group_table;
+pub mod handle;
+mod hash_key;
 pub mod interpreter;
 pub mod lower;
 pub mod state;
@@ -17,9 +21,12 @@ pub use bytecode::{
     RegInst, StageOp,
 };
 pub use driver::{
-    DocIdSink, DriverScratch, HostStepRequest, KeySink, KeysRequest, MemoryRowSink, PageRequest,
-    PipelineDriver, ResumeInput, RowSink, SinkStatus, Step, eval_single_row_filter,
+    DEFAULT_WORKSPACE_RETAINED_BYTES, DocIdSink, DriverEnv, DriverScratch, HostStepRequest,
+    KeySink, KeysRequest, MemoryRowSink, PageRequest, PipelineDriver, ResumeInput, RowSink,
+    SinkStatus, Step, eval_single_row_filter, eval_single_row_filter_with, input_form,
+    walk_shape_of,
 };
+pub use handle::Shared;
 pub use lower::PlanLowerer;
 pub use state::{NativeHooks, PipelineState};
 pub use verifier::BytecodeVerifier;

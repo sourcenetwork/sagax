@@ -5,14 +5,56 @@
 //! `Engine` is built (capped via [`SimdTier::cap_for_arch`]). No CPU feature check
 //! occurs per row or per chunk.
 
+/// Call `$f::<KIND>($args..)` with the const generic fixed per arm, so the comparison kind is
+/// decided once per call and every kernel body is straight-line for its kind.
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+macro_rules! dispatch_cmp {
+    ($op:expr, $f:ident($($arg:expr),* $(,)?)) => {
+        match $op {
+            CmpKind::Eq => $f::<{ CmpKind::Eq as u8 }>($($arg),*),
+            CmpKind::Ne => $f::<{ CmpKind::Ne as u8 }>($($arg),*),
+            CmpKind::Lt => $f::<{ CmpKind::Lt as u8 }>($($arg),*),
+            CmpKind::Le => $f::<{ CmpKind::Le as u8 }>($($arg),*),
+            CmpKind::Gt => $f::<{ CmpKind::Gt as u8 }>($($arg),*),
+            CmpKind::Ge => $f::<{ CmpKind::Ge as u8 }>($($arg),*),
+        }
+    };
+}
+
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
+pub mod agg;
+mod cast;
+pub mod gate;
+pub mod hash;
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+pub(crate) mod hash_drive;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod lanes;
+pub mod mixed;
+pub mod prim;
+mod prim_call;
 pub mod scalar;
+pub mod text;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub mod wasm;
 #[cfg(target_arch = "x86_64")]
-pub mod x86;
+pub(crate) mod x86;
 
+pub use prim::{
+    ArithArgs, ArithKind, ArithOut, CmpArgs, MAX_ROWS, NumArg, OUT_BITS, OUT_BOOL, OUT_IDX, OutArg,
+    PRIM_BAD, PRIM_ERR, PRIM_OK, PrimTable, RawErr, SEL_ALL, SEL_BITS, SEL_IDX, SelArg,
+    decode_kind, encode_kind, error_message,
+};
+pub use prim_call::into_error;
 use sagax_core::{Result, SimdTier};
 
 /// Comparison operator tag passed to SIMD filter primitives.
@@ -33,11 +75,32 @@ pub enum CmpKind {
     Ge = 5,
 }
 
+impl CmpKind {
+    /// The kind whose discriminant is `k` (a compile error in a const context otherwise), for kernels monomorphised per kind (see `dispatch_cmp`).
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    #[inline(always)]
+    pub(crate) const fn from_u8(k: u8) -> Self {
+        match k {
+            0 => Self::Eq,
+            1 => Self::Ne,
+            2 => Self::Lt,
+            3 => Self::Le,
+            4 => Self::Gt,
+            5 => Self::Ge,
+            _ => panic!("not a CmpKind discriminant"),
+        }
+    }
+}
+
 /// Checked integer binary vector primitive function pointer type.
 pub type CheckedBinOpI64 = fn(&[i64], &[i64], &mut [i64]) -> Result<()>;
 
 /// Function pointer table for vector arithmetic, checked ops, comparisons, bitmap ops,
-/// reductions, and vector distance primitives.
+/// aggregates, and vector distance primitives.
 #[derive(Clone, Copy, Debug)]
 pub struct SimdTable {
     /// Active SIMD tier selected for this table.
@@ -80,24 +143,31 @@ pub struct SimdTable {
     pub bitmap_and: fn(&mut [u64], &[u64]),
     /// Bitwise `dst[i] |= src[i]` over packed bitmap words.
     pub bitmap_or: fn(&mut [u64], &[u64]),
-    /// Wrapping sum of `i64` slice.
-    pub sum_i64: fn(&[i64]) -> i64,
-    /// Minimum of non-empty `i64` slice.
-    pub min_i64: fn(&[i64]) -> Option<i64>,
-    /// Maximum of non-empty `i64` slice.
-    pub max_i64: fn(&[i64]) -> Option<i64>,
-    /// Sum of `f64` slice.
-    pub sum_f64: fn(&[f64]) -> f64,
-    /// Minimum of non-empty `f64` slice.
-    pub min_f64: fn(&[f64]) -> Option<f64>,
-    /// Maximum of non-empty `f64` slice.
-    pub max_f64: fn(&[f64]) -> Option<f64>,
     /// `f32` inner product `sum(a[i] * b[i])`.
     pub dot_f32: fn(&[f32], &[f32]) -> f64,
     /// `f32` Euclidean distance `sqrt(sum((a[i] - b[i])^2))`.
     pub euclidean_f32: fn(&[f32], &[f32]) -> f64,
     /// `f32` cosine distance `1.0 - dot / (||a|| * ||b||)`.
     pub cosine_f32: fn(&[f32], &[f32]) -> f64,
+    /// Key hash of an `i64` column: `h[i] = hash_word(h[i], v[i])` for each selected row, a NULL
+    /// row mixing `NULL_WORD`.
+    pub hash_i64: hash::HashFixed<i64>,
+    /// Key hash of a `f64` column: an exact `i64` hashes as that integer, `-0.0` as 0, every NaN
+    /// as one NaN, so values `total_cmp` equal to an `i64` hash equal to it.
+    pub hash_f64: hash::HashFixed<f64>,
+    /// Key hash of a timestamp column (its `i64`).
+    pub hash_ts: hash::HashFixed<i64>,
+    /// Key hash of a Bool column (0 or 1 per byte).
+    pub hash_bool: hash::HashFixed<u8>,
+    /// Key hash of a string or bytes view column, the nano form over the value's bytes at every
+    /// length. Unsafe: the pointer of every selected valid view longer than 12 bytes must be valid.
+    pub hash_view: hash::HashView,
+    /// The aggregate primitives (Count, Sum, Avg, Min, Max; grouped and reduction forms).
+    pub agg: agg::AggPrims,
+    /// The selection-aware primitives of this tier, as C-ABI entries (see [`prim`]). Call them
+    /// through the safe methods `cmp_i64`, `cmp_f64`, `arith_i64`, `arith_f64`, `mask_to_idx` and
+    /// `validity_and`.
+    pub prims: PrimTable,
 }
 
 impl SimdTable {

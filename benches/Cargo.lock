@@ -429,6 +429,7 @@ dependencies = [
  "cranelift-frontend",
  "libc",
  "sagax",
+ "sagax-data",
 ]
 
 [[package]]
@@ -442,6 +443,7 @@ dependencies = [
  "libc",
  "rapidhash",
  "sagax-core",
+ "sagax-data",
  "sagax-jit",
  "sagax-plan",
  "sagax-vm",
@@ -493,6 +495,7 @@ dependencies = [
 name = "sagax-simd"
 version = "0.1.0"
 dependencies = [
+ "rapidhash",
  "sagax-core",
 ]
 

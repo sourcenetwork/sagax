@@ -2,6 +2,7 @@
 
 use sagax_core::{FieldId, JsonValue, Result, SagaxError, ScalarValue};
 
+use super::miss::{DecodeMiss, Miss, push_value, put_miss};
 use super::{
     FieldEncoding, LayoutEncoding, LayoutSpec, decode_cbor_scalar_into, encode_defra_dfv1,
     encoding_tag,
@@ -13,15 +14,27 @@ use crate::vector::{ColumnData, ColumnVector, DataChunk};
 const MAX_JSON_DEPTH: usize = 64;
 const MAX_LIST_ELEMENTS: usize = 65_536;
 
-pub(super) fn read_byte(raw: &[u8], pos: &mut usize) -> Result<u8> {
-    let b = *raw
-        .get(*pos)
-        .ok_or_else(|| SagaxError::Layout("unexpected EOF".to_owned()))?;
+pub(super) fn read_byte(raw: &[u8], pos: &mut usize) -> Miss<u8> {
+    let b = *raw.get(*pos).ok_or(DecodeMiss::Msg("unexpected EOF"))?;
     *pos += 1;
     Ok(b)
 }
 
-pub(super) fn read_uvarint(raw: &[u8], pos: &mut usize) -> Result<u64> {
+/// Read one LEB128 varint. The one-byte case is inlined into the per-part decode loops so a
+/// row's tags and lengths cost no call; longer varints take the out-of-line loop.
+#[inline]
+pub(super) fn read_uvarint(raw: &[u8], pos: &mut usize) -> Miss<u64> {
+    if let Some(&b) = raw.get(*pos)
+        && b < 0x80
+    {
+        *pos += 1;
+        return Ok(u64::from(b));
+    }
+    read_uvarint_multi(raw, pos)
+}
+
+#[inline(never)]
+fn read_uvarint_multi(raw: &[u8], pos: &mut usize) -> Miss<u64> {
     let mut out = 0u64;
     let mut shift = 0u32;
     for _ in 0..10 {
@@ -32,7 +45,7 @@ pub(super) fn read_uvarint(raw: &[u8], pos: &mut usize) -> Result<u64> {
         }
         shift += 7;
     }
-    Err(SagaxError::Layout("varint exceeds 10 bytes".to_owned()))
+    Err(DecodeMiss::Msg("varint exceeds 10 bytes"))
 }
 
 pub(super) fn zigzag_decode(u: u64) -> i64 {
@@ -60,7 +73,7 @@ pub(super) fn read_field_range_from_stream(
     enc: FieldEncoding,
     raw: &[u8],
     pos: &mut usize,
-) -> Result<(usize, usize)> {
+) -> Miss<(usize, usize)> {
     let start = *pos;
     match enc {
         FieldEncoding::BoolByte => {
@@ -73,9 +86,9 @@ pub(super) fn read_field_range_from_stream(
         | FieldEncoding::FixedF64Be => {
             let end = start
                 .checked_add(8)
-                .ok_or_else(|| SagaxError::Layout("offset overflow".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("offset overflow"))?;
             if end > raw.len() {
-                return Err(SagaxError::Layout("truncated 8-byte field".to_owned()));
+                return Err(DecodeMiss::Msg("truncated 8-byte field"));
             }
             *pos = end;
             Ok((start, end))
@@ -93,11 +106,9 @@ pub(super) fn read_field_range_from_stream(
             let body_start = *pos;
             let end = body_start
                 .checked_add(len)
-                .ok_or_else(|| SagaxError::Layout("length overflow".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("length overflow"))?;
             if end > raw.len() {
-                return Err(SagaxError::Layout(
-                    "truncated length-prefixed field".to_owned(),
-                ));
+                return Err(DecodeMiss::Msg("truncated length-prefixed field"));
             }
             *pos = end;
             Ok((body_start, end))
@@ -105,12 +116,12 @@ pub(super) fn read_field_range_from_stream(
         FieldEncoding::FixedFloat32Vec(dim) => {
             let byte_len = (dim as usize)
                 .checked_mul(4)
-                .ok_or_else(|| SagaxError::Layout("vec length overflow".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("vec length overflow"))?;
             let end = start
                 .checked_add(byte_len)
-                .ok_or_else(|| SagaxError::Layout("vec length overflow".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("vec length overflow"))?;
             if end > raw.len() {
-                return Err(SagaxError::Layout("truncated FixedVector field".to_owned()));
+                return Err(DecodeMiss::Msg("truncated FixedVector field"));
             }
             *pos = end;
             Ok((start, end))
@@ -125,28 +136,28 @@ pub(super) fn read_field_range_from_stream(
                 3..=6 => {
                     let end = (*pos)
                         .checked_add(8)
-                        .ok_or_else(|| SagaxError::Layout("scalar offset overflow".to_owned()))?;
+                        .ok_or(DecodeMiss::Msg("scalar offset overflow"))?;
                     if end > raw.len() {
-                        return Err(SagaxError::Layout("truncated scalar".to_owned()));
+                        return Err(DecodeMiss::Msg("truncated scalar"));
                     }
                     *pos = end;
                 }
                 7 | 8 => {
                     let len = read_uvarint(raw, pos)? as usize;
-                    let end = (*pos).checked_add(len).ok_or_else(|| {
-                        SagaxError::Layout("scalar string length overflow".to_owned())
-                    })?;
+                    let end = (*pos)
+                        .checked_add(len)
+                        .ok_or(DecodeMiss::Msg("scalar string length overflow"))?;
                     if end > raw.len() {
-                        return Err(SagaxError::Layout("truncated scalar string".to_owned()));
+                        return Err(DecodeMiss::Msg("truncated scalar string"));
                     }
                     *pos = end;
                 }
-                _ => return Err(SagaxError::Layout(format!("unknown scalar tag {tag}"))),
+                _ => return Err(DecodeMiss::UnknownScalarTag(tag)),
             }
             Ok((start, *pos))
         }
-        FieldEncoding::DefraCborScalar => Err(SagaxError::Layout(
-            "DefraCborScalar is only valid inside DefraDfv1".to_owned(),
+        FieldEncoding::DefraCborScalar => Err(DecodeMiss::Msg(
+            "DefraCborScalar is only valid inside DefraDfv1",
         )),
     }
 }
@@ -156,15 +167,16 @@ pub(super) fn decode_field_payload(
     enc: FieldEncoding,
     payload: &[u8],
     col: &mut ColumnVector,
+    at: Option<usize>,
     arena: &mut crate::ChunkArena,
-) -> Result<()> {
+) -> Miss<()> {
     match enc {
-        FieldEncoding::LengthPrefixedString => decode_string_slice(payload, col, arena),
+        FieldEncoding::LengthPrefixedString => decode_string_slice(payload, col, at, arena),
         FieldEncoding::LengthPrefixedBytes | FieldEncoding::OpaqueHostStep(_) => {
-            decode_bytes_slice(payload, col, arena)
+            decode_bytes_slice(payload, col, at, arena)
         }
         FieldEncoding::JsonBytes => decode_json_slice(payload, col),
-        _ => decode_field_value_raw(enc, payload, col, arena),
+        _ => decode_field_value_raw(enc, payload, col, at, arena),
     }
 }
 
@@ -172,79 +184,108 @@ pub(super) fn decode_field_value_raw(
     enc: FieldEncoding,
     payload: &[u8],
     col: &mut ColumnVector,
+    at: Option<usize>,
     arena: &mut crate::ChunkArena,
-) -> Result<()> {
+) -> Miss<()> {
     match (enc, &mut col.data) {
         (FieldEncoding::BoolByte, ColumnData::Bool(dst)) => {
             if payload.len() != 1 {
-                return Err(SagaxError::Layout("invalid BoolByte len".to_owned()));
+                return Err(DecodeMiss::Msg("invalid BoolByte len"));
             }
-            dst.push(u8::from(payload[0] != 0));
-            col.validity.push(true);
+            put_miss(dst, &mut col.validity, at, u8::from(payload[0] != 0))?;
         }
         (FieldEncoding::FixedI64Le, ColumnData::Int64(dst) | ColumnData::Timestamp(dst)) => {
             if payload.len() != 8 {
-                return Err(SagaxError::Layout("invalid FixedI64Le len".to_owned()));
+                return Err(DecodeMiss::Msg("invalid FixedI64Le len"));
             }
-            dst.push(i64::from_le_bytes(payload.try_into().map_err(|_| {
-                SagaxError::Layout("slice conversion failed".to_owned())
-            })?));
-            col.validity.push(true);
+            put_miss(
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
+                unsafe { dst.vec_mut() },
+                &mut col.validity,
+                at,
+                i64::from_le_bytes(
+                    payload
+                        .try_into()
+                        .map_err(|_| DecodeMiss::Msg("slice conversion failed"))?,
+                ),
+            )?;
         }
         (FieldEncoding::FixedI64Be, ColumnData::Int64(dst) | ColumnData::Timestamp(dst)) => {
             if payload.len() != 8 {
-                return Err(SagaxError::Layout("invalid FixedI64Be len".to_owned()));
+                return Err(DecodeMiss::Msg("invalid FixedI64Be len"));
             }
-            dst.push(i64::from_be_bytes(payload.try_into().map_err(|_| {
-                SagaxError::Layout("slice conversion failed".to_owned())
-            })?));
-            col.validity.push(true);
+            put_miss(
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
+                unsafe { dst.vec_mut() },
+                &mut col.validity,
+                at,
+                i64::from_be_bytes(
+                    payload
+                        .try_into()
+                        .map_err(|_| DecodeMiss::Msg("slice conversion failed"))?,
+                ),
+            )?;
         }
         (FieldEncoding::FixedF64Le, ColumnData::Float64(dst)) => {
             if payload.len() != 8 {
-                return Err(SagaxError::Layout("invalid FixedF64Le len".to_owned()));
+                return Err(DecodeMiss::Msg("invalid FixedF64Le len"));
             }
-            dst.push(f64::from_le_bytes(payload.try_into().map_err(|_| {
-                SagaxError::Layout("slice conversion failed".to_owned())
-            })?));
-            col.validity.push(true);
+            put_miss(
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
+                unsafe { dst.vec_mut() },
+                &mut col.validity,
+                at,
+                f64::from_le_bytes(
+                    payload
+                        .try_into()
+                        .map_err(|_| DecodeMiss::Msg("slice conversion failed"))?,
+                ),
+            )?;
         }
         (FieldEncoding::FixedF64Be, ColumnData::Float64(dst)) => {
             if payload.len() != 8 {
-                return Err(SagaxError::Layout("invalid FixedF64Be len".to_owned()));
+                return Err(DecodeMiss::Msg("invalid FixedF64Be len"));
             }
-            dst.push(f64::from_be_bytes(payload.try_into().map_err(|_| {
-                SagaxError::Layout("slice conversion failed".to_owned())
-            })?));
-            col.validity.push(true);
+            put_miss(
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
+                unsafe { dst.vec_mut() },
+                &mut col.validity,
+                at,
+                f64::from_be_bytes(
+                    payload
+                        .try_into()
+                        .map_err(|_| DecodeMiss::Msg("slice conversion failed"))?,
+                ),
+            )?;
         }
         (FieldEncoding::VarIntUnsigned, ColumnData::Int64(dst) | ColumnData::Timestamp(dst)) => {
             let mut pos = 0usize;
             let v = read_uvarint(payload, &mut pos)?;
             if pos != payload.len() {
-                return Err(SagaxError::Layout(
-                    "trailing bytes in VarIntUnsigned payload".to_owned(),
-                ));
+                return Err(DecodeMiss::Msg("trailing bytes in VarIntUnsigned payload"));
             }
             let i = i64::try_from(v)
-                .map_err(|_| SagaxError::Layout("unsigned varint exceeds i64::MAX".to_owned()))?;
-            dst.push(i);
-            col.validity.push(true);
+                .map_err(|_| DecodeMiss::Msg("unsigned varint exceeds i64::MAX"))?;
+            // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
+            put_miss(unsafe { dst.vec_mut() }, &mut col.validity, at, i)?;
         }
         (FieldEncoding::VarIntSigned, ColumnData::Int64(dst) | ColumnData::Timestamp(dst)) => {
             let mut pos = 0usize;
             let v = read_uvarint(payload, &mut pos)?;
             if pos != payload.len() {
-                return Err(SagaxError::Layout(
-                    "trailing bytes in VarIntSigned payload".to_owned(),
-                ));
+                return Err(DecodeMiss::Msg("trailing bytes in VarIntSigned payload"));
             }
-            dst.push(zigzag_decode(v));
-            col.validity.push(true);
+            // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
+            put_miss(
+                unsafe { dst.vec_mut() },
+                &mut col.validity,
+                at,
+                zigzag_decode(v),
+            )?;
         }
-        (FieldEncoding::LengthPrefixedString, _) => decode_string_slice(payload, col, arena)?,
+        (FieldEncoding::LengthPrefixedString, _) => decode_string_slice(payload, col, at, arena)?,
         (FieldEncoding::LengthPrefixedBytes | FieldEncoding::OpaqueHostStep(_), _) => {
-            decode_bytes_slice(payload, col, arena)?;
+            decode_bytes_slice(payload, col, at, arena)?;
         }
         (FieldEncoding::JsonBytes, _) => decode_json_slice(payload, col)?,
         (FieldEncoding::FixedFloat32Vec(dim), ColumnData::FixedVector { dim: vdim, data })
@@ -252,11 +293,9 @@ pub(super) fn decode_field_value_raw(
         {
             let expected = (dim as usize)
                 .checked_mul(4)
-                .ok_or_else(|| SagaxError::Layout("vector byte len overflow".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("vector byte len overflow"))?;
             if payload.len() != expected {
-                return Err(SagaxError::Layout(
-                    "invalid FixedVector byte len".to_owned(),
-                ));
+                return Err(DecodeMiss::Msg("invalid FixedVector byte len"));
             }
             let (chunks, _) = payload.as_chunks::<4>();
             for chunk in chunks {
@@ -268,9 +307,7 @@ pub(super) fn decode_field_value_raw(
             let mut pos = 0usize;
             let count = read_uvarint(payload, &mut pos)? as usize;
             if count > MAX_LIST_ELEMENTS {
-                return Err(SagaxError::Layout(
-                    "list element count exceeds limit".to_owned(),
-                ));
+                return Err(DecodeMiss::Msg("list element count exceeds limit"));
             }
             for _ in 0..count {
                 let (s, e) = read_field_range_from_stream(
@@ -278,27 +315,23 @@ pub(super) fn decode_field_value_raw(
                     payload,
                     &mut pos,
                 )?;
-                decode_self_describing_scalar(&payload[s..e], child, arena)?;
+                decode_self_describing_scalar(&payload[s..e], child, None, arena)
+                    .map_err(DecodeMiss::in_list_element)?;
             }
             if pos != payload.len() {
-                return Err(SagaxError::Layout(
-                    "trailing bytes in List field".to_owned(),
-                ));
+                return Err(DecodeMiss::Msg("trailing bytes in List field"));
             }
             offsets.push(child.len() as u32);
             col.validity.push(true);
         }
         (FieldEncoding::SelfDescribingScalar, _) => {
-            decode_self_describing_scalar(payload, col, arena)?;
+            decode_self_describing_scalar(payload, col, at, arena)?;
         }
         (FieldEncoding::DefraCborScalar, _) => {
-            decode_cbor_scalar_into(payload, col, arena)?;
+            decode_cbor_scalar_into(payload, col, at)?;
         }
         _ => {
-            return Err(SagaxError::Layout(format!(
-                "encoding {:?} incompatible with column {:?}",
-                enc, col.data_type
-            )));
+            return Err(DecodeMiss::Incompatible { enc, col: 0 });
         }
     }
     Ok(())
@@ -307,95 +340,94 @@ pub(super) fn decode_field_value_raw(
 fn decode_self_describing_scalar(
     payload: &[u8],
     col: &mut ColumnVector,
+    at: Option<usize>,
     arena: &mut crate::ChunkArena,
-) -> Result<()> {
+) -> Miss<()> {
     let mut pos = 0usize;
     let tag = read_byte(payload, &mut pos)?;
     match tag {
-        0 => col.push_null(),
+        0 => col.push_null_at(at),
         1 => {
             let b = read_byte(payload, &mut pos)? != 0;
-            col.push_scalar(&ScalarValue::Bool(b), arena)?;
+            push_value(col, at, &ScalarValue::Bool(b), arena)?;
         }
         2 => {
             let b = read_byte(payload, &mut pos)? as i8;
-            col.push_scalar(&ScalarValue::Int64(i64::from(b)), arena)?;
+            push_value(col, at, &ScalarValue::Int64(i64::from(b)), arena)?;
         }
         3 => {
             let end = pos
                 .checked_add(8)
-                .ok_or_else(|| SagaxError::Layout("i64 offset overflow".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("i64 offset overflow"))?;
             let b = payload
                 .get(pos..end)
-                .ok_or_else(|| SagaxError::Layout("truncated i64".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("truncated i64"))?;
             pos = end;
             let v = i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-            col.push_scalar(&ScalarValue::Int64(v), arena)?;
+            push_value(col, at, &ScalarValue::Int64(v), arena)?;
         }
         4 => {
             let end = pos
                 .checked_add(8)
-                .ok_or_else(|| SagaxError::Layout("f64 offset overflow".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("f64 offset overflow"))?;
             let b = payload
                 .get(pos..end)
-                .ok_or_else(|| SagaxError::Layout("truncated f64".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("truncated f64"))?;
             pos = end;
             let v = f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-            col.push_scalar(&ScalarValue::Float64(v), arena)?;
+            push_value(col, at, &ScalarValue::Float64(v), arena)?;
         }
         5 => {
             let end = pos
                 .checked_add(8)
-                .ok_or_else(|| SagaxError::Layout("timestamp offset overflow".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("timestamp offset overflow"))?;
             let b = payload
                 .get(pos..end)
-                .ok_or_else(|| SagaxError::Layout("truncated timestamp".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("truncated timestamp"))?;
             pos = end;
             let v = i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-            col.push_scalar(&ScalarValue::Timestamp(v), arena)?;
+            push_value(col, at, &ScalarValue::Timestamp(v), arena)?;
         }
         6 => {
             let end = pos
                 .checked_add(8)
-                .ok_or_else(|| SagaxError::Layout("i64be offset overflow".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("i64be offset overflow"))?;
             let b = payload
                 .get(pos..end)
-                .ok_or_else(|| SagaxError::Layout("truncated i64be".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("truncated i64be"))?;
             pos = end;
             let v = i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-            col.push_scalar(&ScalarValue::Int64(v), arena)?;
+            push_value(col, at, &ScalarValue::Int64(v), arena)?;
         }
         7 => {
             let len = read_uvarint(payload, &mut pos)? as usize;
             let end = pos
                 .checked_add(len)
-                .ok_or_else(|| SagaxError::Layout("string length overflow".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("string length overflow"))?;
             let s_bytes = payload
                 .get(pos..end)
-                .ok_or_else(|| SagaxError::Layout("truncated string".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("truncated string"))?;
             pos = end;
-            decode_string_slice(s_bytes, col, arena)?;
+            decode_string_slice(s_bytes, col, at, arena)?;
         }
         8 => {
             let len = read_uvarint(payload, &mut pos)? as usize;
             let end = pos
                 .checked_add(len)
-                .ok_or_else(|| SagaxError::Layout("bytes length overflow".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("bytes length overflow"))?;
             let b_bytes = payload
                 .get(pos..end)
-                .ok_or_else(|| SagaxError::Layout("truncated bytes".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("truncated bytes"))?;
             pos = end;
-            decode_bytes_slice(b_bytes, col, arena)?;
+            decode_bytes_slice(b_bytes, col, at, arena)?;
         }
         other => {
-            return Err(SagaxError::Layout(format!(
-                "unsupported SelfDescribingScalar tag {other}"
-            )));
+            return Err(DecodeMiss::UnsupportedScalarTag(other));
         }
     }
     if pos != payload.len() {
-        return Err(SagaxError::Layout(
-            "trailing bytes in SelfDescribingScalar payload".to_owned(),
+        return Err(DecodeMiss::Msg(
+            "trailing bytes in SelfDescribingScalar payload",
         ));
     }
     Ok(())
@@ -404,21 +436,23 @@ fn decode_self_describing_scalar(
 fn decode_string_slice(
     payload: &[u8],
     col: &mut ColumnVector,
+    at: Option<usize>,
     _arena: &mut crate::ChunkArena,
-) -> Result<()> {
+) -> Miss<()> {
     if core::str::from_utf8(payload).is_err() {
-        return Err(SagaxError::Layout("invalid UTF-8 in row string".to_owned()));
+        return Err(DecodeMiss::Msg("invalid UTF-8 in row string"));
     }
     match &mut col.data {
         ColumnData::String(dst) => {
-            // SAFETY: payload borrows from the host RowPage which outlives the chunk step;
-            // long views are interned into dst.arena on compaction or pipeline handoff.
-            dst.push(unsafe { StringView::from_borrowed(payload) });
-            col.validity.push(true);
+            // SAFETY: contract P (layout/program.rs): the bytes are the page lent to this resume;
+            // every holder that outlives it copies.
+            put_miss(dst, &mut col.validity, at, unsafe {
+                StringView::from_borrowed(payload)
+            })?;
             Ok(())
         }
-        _ => Err(SagaxError::Layout(
-            "expected String column for LengthPrefixedString".to_owned(),
+        _ => Err(DecodeMiss::Msg(
+            "expected String column for LengthPrefixedString",
         )),
     }
 }
@@ -426,27 +460,28 @@ fn decode_string_slice(
 fn decode_bytes_slice(
     payload: &[u8],
     col: &mut ColumnVector,
+    at: Option<usize>,
     _arena: &mut crate::ChunkArena,
-) -> Result<()> {
+) -> Miss<()> {
     match &mut col.data {
         ColumnData::Bytes(dst) => {
-            dst.push(unsafe { StringView::from_borrowed(payload) });
-            col.validity.push(true);
+            // SAFETY: as for the string column above (contract P, layout/program.rs).
+            put_miss(dst, &mut col.validity, at, unsafe {
+                StringView::from_borrowed(payload)
+            })?;
             Ok(())
         }
-        _ => Err(SagaxError::Layout(
-            "expected Bytes column for LengthPrefixedBytes".to_owned(),
+        _ => Err(DecodeMiss::Msg(
+            "expected Bytes column for LengthPrefixedBytes",
         )),
     }
 }
 
-fn decode_json_slice(payload: &[u8], col: &mut ColumnVector) -> Result<()> {
+fn decode_json_slice(payload: &[u8], col: &mut ColumnVector) -> Miss<()> {
     let mut pos = 0usize;
     let val = decode_json_value(payload, &mut pos, 0)?;
     if pos != payload.len() {
-        return Err(SagaxError::Layout(
-            "trailing bytes in JsonBytes payload".to_owned(),
-        ));
+        return Err(DecodeMiss::Msg("trailing bytes in JsonBytes payload"));
     }
     match &mut col.data {
         ColumnData::Json(dst) => {
@@ -454,17 +489,13 @@ fn decode_json_slice(payload: &[u8], col: &mut ColumnVector) -> Result<()> {
             col.validity.push(true);
             Ok(())
         }
-        _ => Err(SagaxError::Layout(
-            "expected Json column for JsonBytes".to_owned(),
-        )),
+        _ => Err(DecodeMiss::Msg("expected Json column for JsonBytes")),
     }
 }
 
-fn decode_json_value(raw: &[u8], pos: &mut usize, depth: usize) -> Result<JsonValue> {
+fn decode_json_value(raw: &[u8], pos: &mut usize, depth: usize) -> Miss<JsonValue> {
     if depth > MAX_JSON_DEPTH {
-        return Err(SagaxError::Layout(
-            "json nesting depth exceeds limit".to_owned(),
-        ));
+        return Err(DecodeMiss::Msg("json nesting depth exceeds limit"));
     }
     match read_byte(raw, pos)? {
         0 => Ok(JsonValue::Null),
@@ -473,9 +504,9 @@ fn decode_json_value(raw: &[u8], pos: &mut usize, depth: usize) -> Result<JsonVa
         3 => {
             let end = (*pos)
                 .checked_add(8)
-                .ok_or_else(|| SagaxError::Layout("json float overflow".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("json float overflow"))?;
             if end > raw.len() {
-                return Err(SagaxError::Layout("truncated json float".to_owned()));
+                return Err(DecodeMiss::Msg("truncated json float"));
             }
             let b = &raw[*pos..end];
             *pos = end;
@@ -487,21 +518,19 @@ fn decode_json_value(raw: &[u8], pos: &mut usize, depth: usize) -> Result<JsonVa
             let len = read_uvarint(raw, pos)? as usize;
             let end = (*pos)
                 .checked_add(len)
-                .ok_or_else(|| SagaxError::Layout("json string overflow".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("json string overflow"))?;
             let bytes = raw
                 .get(*pos..end)
-                .ok_or_else(|| SagaxError::Layout("truncated json string".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("truncated json string"))?;
             *pos = end;
             let s = core::str::from_utf8(bytes)
-                .map_err(|_| SagaxError::Layout("invalid UTF-8 in json string".to_owned()))?;
+                .map_err(|_| DecodeMiss::Msg("invalid UTF-8 in json string"))?;
             Ok(JsonValue::String(s.to_owned()))
         }
         5 => {
             let len = read_uvarint(raw, pos)? as usize;
             if len > MAX_LIST_ELEMENTS {
-                return Err(SagaxError::Layout(
-                    "json array length exceeds limit".to_owned(),
-                ));
+                return Err(DecodeMiss::Msg("json array length exceeds limit"));
             }
             let mut items = Vec::with_capacity(len.min(256));
             for _ in 0..len {
@@ -512,22 +541,20 @@ fn decode_json_value(raw: &[u8], pos: &mut usize, depth: usize) -> Result<JsonVa
         6 => {
             let len = read_uvarint(raw, pos)? as usize;
             if len > MAX_LIST_ELEMENTS {
-                return Err(SagaxError::Layout(
-                    "json object length exceeds limit".to_owned(),
-                ));
+                return Err(DecodeMiss::Msg("json object length exceeds limit"));
             }
             let mut entries = Vec::with_capacity(len.min(256));
             for _ in 0..len {
                 let klen = read_uvarint(raw, pos)? as usize;
                 let end = (*pos)
                     .checked_add(klen)
-                    .ok_or_else(|| SagaxError::Layout("json key overflow".to_owned()))?;
+                    .ok_or(DecodeMiss::Msg("json key overflow"))?;
                 let bytes = raw
                     .get(*pos..end)
-                    .ok_or_else(|| SagaxError::Layout("truncated json key".to_owned()))?;
+                    .ok_or(DecodeMiss::Msg("truncated json key"))?;
                 *pos = end;
                 let k = core::str::from_utf8(bytes)
-                    .map_err(|_| SagaxError::Layout("invalid UTF-8 json key".to_owned()))?
+                    .map_err(|_| DecodeMiss::Msg("invalid UTF-8 json key"))?
                     .to_owned();
                 let v = decode_json_value(raw, pos, depth + 1)?;
                 entries.push((k, v));
@@ -535,7 +562,7 @@ fn decode_json_value(raw: &[u8], pos: &mut usize, depth: usize) -> Result<JsonVa
             entries.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
             Ok(JsonValue::Object(entries))
         }
-        tag => Err(SagaxError::Layout(format!("unknown json tag {tag}"))),
+        tag => Err(DecodeMiss::UnknownJsonTag(tag)),
     }
 }
 
@@ -583,8 +610,8 @@ pub(super) fn truncate_vector(col: &mut ColumnVector, target_len: usize) {
     match &mut col.data {
         ColumnData::Null => {}
         ColumnData::Bool(v) => v.truncate(target_len),
-        ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.truncate(target_len),
-        ColumnData::Float64(v) => v.truncate(target_len),
+        ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.owned_mut().truncate(target_len),
+        ColumnData::Float64(v) => v.owned_mut().truncate(target_len),
         ColumnData::String(v) | ColumnData::Bytes(v) => v.truncate(target_len),
         ColumnData::Json(v) => v.truncate(target_len),
         ColumnData::List { offsets, child, .. } => {
@@ -803,4 +830,43 @@ pub fn empty_chunk_for_fields(
         row_count: 0,
         arena: crate::ChunkArena::default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_uvarint, write_uvarint};
+
+    #[test]
+    fn uvarint_round_trips_one_and_multi_byte_values() {
+        for v in [
+            0u64,
+            1,
+            127,
+            128,
+            300,
+            16_383,
+            16_384,
+            u64::from(u32::MAX),
+            u64::MAX,
+        ] {
+            let mut buf = vec![0xAA];
+            write_uvarint(&mut buf, v);
+            buf.push(0x55);
+            let mut pos = 1;
+            assert_eq!(read_uvarint(&buf, &mut pos).ok(), Some(v), "value {v}");
+            assert_eq!(buf[pos], 0x55, "value {v} left pos at the next byte");
+        }
+    }
+
+    #[test]
+    fn uvarint_rejects_eof_truncation_and_overlong_input() {
+        let mut pos = 0;
+        assert!(read_uvarint(&[], &mut pos).is_err());
+        let mut pos = 1;
+        assert!(read_uvarint(&[0x01], &mut pos).is_err());
+        let mut pos = 0;
+        assert!(read_uvarint(&[0x80, 0x80], &mut pos).is_err());
+        let mut pos = 0;
+        assert!(read_uvarint(&[0xFF; 11], &mut pos).is_err());
+    }
 }

@@ -12,20 +12,89 @@ doc:
 test:
     cargo test --workspace
 
+test-unit:
+    cargo test --workspace --exclude sagax-tests
+
 test-top:
     cargo test -p sagax-tests
 
+package:
+    cargo package --workspace
+
 wasm:
     cargo check --target wasm32-unknown-unknown -p sagax --no-default-features
+    RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_DIR=target/wasm-simd cargo clippy -p sagax-simd --all-targets --target wasm32-unknown-unknown -- -D warnings
+
+aarch64:
+    # blake3's build script compiles C for NEON and no aarch64 C cross compiler is installed; the variable skips it.
+    CARGO_FEATURE_NO_NEON=1 CARGO_TARGET_DIR=target/aarch64 cargo clippy -p sagax --target aarch64-unknown-linux-gnu -- -D warnings
+    CARGO_FEATURE_NO_NEON=1 CARGO_TARGET_DIR=target/aarch64 cargo clippy -p sagax-simd --all-targets --target aarch64-unknown-linux-gnu -- -D warnings
 
 tla:
-    tlc -workers auto -metadir /tmp/tlc_states proofs/tla/PipelineDriver.tla -config proofs/tla/PipelineDriver.cfg
-    tlc -workers auto -metadir /tmp/tlc_states proofs/tla/CacheFindOrAdd.tla -config proofs/tla/CacheFindOrAdd.cfg
-    tlc -workers auto -metadir /tmp/tlc_states proofs/tla/CacheDiskLifecycle.tla -config proofs/tla/CacheDiskLifecycle.cfg
-    tlc -workers auto -metadir /tmp/tlc_states proofs/tla/SpillProtocol.tla -config proofs/tla/SpillProtocol.cfg
+    #!/usr/bin/env bash
+    set -uo pipefail
+    cd proofs/tla
+    # A `tlc` launcher on PATH wins; otherwise fetch the pinned jar, verified by SHA-256.
+    if command -v tlc >/dev/null 2>&1; then
+        tlc=(tlc)
+    else
+        ver=1.7.4
+        sha=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+        jar="${XDG_CACHE_HOME:-$HOME/.cache}/sagax/tla2tools-$ver.jar"
+        if ! echo "$sha  $jar" | sha256sum -c - >/dev/null 2>&1; then
+            mkdir -p "$(dirname "$jar")"
+            curl -fsSL --retry 3 -o "$jar" "https://github.com/tlaplus/tlaplus/releases/download/v$ver/tla2tools.jar" || { echo "error: could not download tla2tools $ver" >&2; exit 1; }
+            echo "$sha  $jar" | sha256sum -c - >/dev/null || { echo "error: tla2tools $ver checksum mismatch" >&2; exit 1; }
+        fi
+        tlc=(java -XX:+UseParallelGC -cp "$jar" tlc2.TLC)
+    fi
+    meta=$(mktemp -d)
+    trap 'rm -rf "$meta"' EXIT
+    run() { # config model -> TLC exit status
+        "${tlc[@]}" -workers auto -metadir "$(mktemp -d -p "$meta")" -config "$1" "$2.tla" >"$meta/out" 2>&1
+    }
+    fail=0
+    for m in CacheDiskLifecycle CacheFindOrAdd GroupTable PincDissemination KeptStore PipelineDriver RowViewLifetime SpillProtocol ZeroAllocExecution HashJoin; do
+        s=$SECONDS
+        # `<model>.cfg` is the main config; `<model>_nospill.cfg` is a further passing config of the same model.
+        bases=("$m.cfg" "${m}_nospill.cfg")
+        [ -e "$m.cfg" ] || [ -e "${m}_nospill.cfg" ] || { echo "FAIL $m: no $m.cfg or ${m}_nospill.cfg found" >&2; fail=1; }
+        for b in "${bases[@]}"; do
+            [ -e "$b" ] || continue
+            run "$b" "$m"; code=$?
+            if [ $code -eq 0 ]; then echo "ok   $b ($((SECONDS-s))s)"
+            else echo "FAIL $b: expected exit 0, TLC exited $code" >&2; tail -n 20 "$meta/out" >&2; fail=1; fi
+        done
+        # Every `<model>_red*.cfg` injects one bug; each must be caught.
+        reds=("${m}"_red*.cfg)
+        if [ ! -e "${reds[0]}" ]; then echo "FAIL $m: no ${m}_red*.cfg found" >&2; fail=1; fi
+        for r in "${reds[@]}"; do
+            [ -e "$r" ] || continue
+            s=$SECONDS
+            run "$r" "$m"; code=$?
+            # TLC exits 12 on a safety violation and 13 on a liveness violation; anything else is not a red result.
+            if [ $code -eq 12 ] || [ $code -eq 13 ]; then echo "ok   $r (violation, exit $code, $((SECONDS-s))s)"
+            else echo "FAIL $r: expected a property violation (exit 12 or 13), TLC exited $code" >&2; tail -n 20 "$meta/out" >&2; fail=1; fi
+        done
+    done
+    exit $fail
 
 lean:
-    cd proofs/lean && lake build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export PATH="$HOME/.elan/bin:$PATH"
+    cd proofs/lean
+    lake build
+    if grep -rnwE --include='*.lean' --exclude-dir=.lake 'sorry|admit|axiom' .; then
+        echo "error: proofs/lean holds sorry, admit or axiom; every proof must be complete" >&2
+        exit 1
+    fi
+
+# The arena hands out views into pool blocks; Stacked Borrows violations only Miri reports.
+# Run it after a change to the kept store, the page pool or the string view arena.
+miri:
+    cargo +nightly miri test -p sagax-data --lib -- kept:: string_view lent_tests
+    cargo +nightly miri test -p sagax-data --test batch_bind
 
 pbt:
     cargo test --manifest-path pbt/Cargo.toml --release --no-fail-fast
@@ -33,4 +102,16 @@ pbt:
 bench:
     cargo bench --manifest-path benches/Cargo.toml
 
-gate: fmt clippy doc test wasm
+bench-datafusion *args:
+    cd benches/datafusion && cargo bench {{args}}
+
+# Arrow and DataFusion stay out of every sagax dependency graph; only benches/datafusion may hold them.
+no-arrow:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if grep -HnE '^name = "(arrow|datafusion|parquet)' Cargo.lock pbt/Cargo.lock benches/Cargo.lock; then
+        echo "error: Arrow or DataFusion is in a sagax dependency graph; it may only appear under benches/datafusion" >&2
+        exit 1
+    fi
+
+gate: fmt clippy doc test wasm aarch64 no-arrow

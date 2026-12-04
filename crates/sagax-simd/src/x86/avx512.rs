@@ -1,4 +1,9 @@
 //! x86_64 AVX-512 512-bit SIMD primitive implementations (`avx512f + avx512dq + avx512vl`).
+//!
+//! Every entry function here is reachable only through the table built by [`avx512_table`], and
+//! `SimdTable::detect` and `SimdTable::for_tier` build that table only after
+//! `is_x86_feature_detected!` confirms the AVX-512 features, so the `#[target_feature]` kernels
+//! never run on a CPU without them.
 
 use core::arch::x86_64::*;
 
@@ -7,7 +12,7 @@ use sagax_core::{Result, SagaxError, SimdTier};
 use crate::{CmpKind, SimdTable, scalar};
 
 /// Construct the AVX-512 primitive table with all primitives natively 512-bit vectorized.
-pub fn avx512_table() -> SimdTable {
+pub(crate) fn avx512_table() -> SimdTable {
     SimdTable {
         tier: SimdTier::Avx512,
         add_i64: add_i64_entry,
@@ -29,91 +34,93 @@ pub fn avx512_table() -> SimdTable {
         filter_f64_selected: scalar::filter_f64_selected,
         bitmap_and: bitmap_and_entry,
         bitmap_or: bitmap_or_entry,
-        sum_i64: sum_i64_entry,
-        min_i64: min_i64_entry,
-        max_i64: max_i64_entry,
-        sum_f64: sum_f64_entry,
-        min_f64: min_f64_entry,
-        max_f64: max_f64_entry,
         dot_f32: dot_f32_entry,
         euclidean_f32: euclidean_f32_entry,
         cosine_f32: cosine_f32_entry,
+        hash_i64: hash_i64_entry,
+        hash_f64: hash_f64_entry,
+        hash_ts: hash_ts_entry,
+        hash_bool: hash_bool_entry,
+        hash_view: hash_view_entry,
+        agg: crate::agg::SCALAR,
+        prims: crate::gate::pick(SimdTier::Avx512, prims::table()),
     }
 }
 
 fn add_i64_entry(a: &[i64], b: &[i64], out: &mut [i64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { add_i64_avx512(a, b, out) }
 }
 fn sub_i64_entry(a: &[i64], b: &[i64], out: &mut [i64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { sub_i64_avx512(a, b, out) }
 }
 fn mul_i64_entry(a: &[i64], b: &[i64], out: &mut [i64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { mul_i64_avx512(a, b, out) }
 }
 fn checked_add_i64_entry(a: &[i64], b: &[i64], out: &mut [i64]) -> Result<()> {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { checked_add_i64_avx512(a, b, out) }
 }
 fn checked_sub_i64_entry(a: &[i64], b: &[i64], out: &mut [i64]) -> Result<()> {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { checked_sub_i64_avx512(a, b, out) }
 }
 fn add_f64_entry(a: &[f64], b: &[f64], out: &mut [f64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { add_f64_avx512(a, b, out) }
 }
 fn sub_f64_entry(a: &[f64], b: &[f64], out: &mut [f64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { sub_f64_avx512(a, b, out) }
 }
 fn mul_f64_entry(a: &[f64], b: &[f64], out: &mut [f64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { mul_f64_avx512(a, b, out) }
 }
 fn filter_i64_param_entry(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Vec<u16>) {
-    unsafe { filter_i64_param_avx512(vals, op, param, out_idx) }
+    // SAFETY: reached only through the table; see the module invariant.
+    unsafe { dispatch_cmp!(op, filter_i64_param_avx512(vals, param, out_idx)) }
 }
 fn filter_f64_param_entry(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Vec<u16>) {
-    unsafe { filter_f64_param_avx512(vals, op, param, out_idx) }
+    // SAFETY: reached only through the table; see the module invariant.
+    unsafe { dispatch_cmp!(op, filter_f64_param_avx512(vals, param, out_idx)) }
 }
 fn filter_i64_param_bitmap_entry(vals: &[i64], op: CmpKind, param: i64, out_words: &mut [u64]) {
-    unsafe { filter_i64_param_bitmap_avx512(vals, op, param, out_words) }
+    // SAFETY: reached only through the table; see the module invariant.
+    unsafe { dispatch_cmp!(op, filter_i64_param_bitmap_avx512(vals, param, out_words)) }
 }
 fn filter_f64_param_bitmap_entry(vals: &[f64], op: CmpKind, param: f64, out_words: &mut [u64]) {
-    unsafe { filter_f64_param_bitmap_avx512(vals, op, param, out_words) }
+    // SAFETY: reached only through the table; see the module invariant.
+    unsafe { dispatch_cmp!(op, filter_f64_param_bitmap_avx512(vals, param, out_words)) }
 }
 fn filter_i64_col_entry(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>) {
-    unsafe { filter_i64_col_avx512(a, op, b, out_idx) }
+    // SAFETY: reached only through the table; see the module invariant.
+    unsafe { dispatch_cmp!(op, filter_i64_col_avx512(a, b, out_idx)) }
 }
 fn filter_f64_col_entry(a: &[f64], op: CmpKind, b: &[f64], out_idx: &mut Vec<u16>) {
-    unsafe { filter_f64_col_avx512(a, op, b, out_idx) }
+    // SAFETY: reached only through the table; see the module invariant.
+    unsafe { dispatch_cmp!(op, filter_f64_col_avx512(a, b, out_idx)) }
 }
 fn bitmap_and_entry(dst: &mut [u64], src: &[u64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { bitmap_and_avx512(dst, src) }
 }
 fn bitmap_or_entry(dst: &mut [u64], src: &[u64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { bitmap_or_avx512(dst, src) }
 }
-fn sum_i64_entry(vals: &[i64]) -> i64 {
-    unsafe { sum_i64_avx512(vals) }
-}
-fn min_i64_entry(vals: &[i64]) -> Option<i64> {
-    unsafe { min_i64_avx512(vals) }
-}
-fn max_i64_entry(vals: &[i64]) -> Option<i64> {
-    unsafe { max_i64_avx512(vals) }
-}
-fn sum_f64_entry(vals: &[f64]) -> f64 {
-    unsafe { sum_f64_avx512(vals) }
-}
-fn min_f64_entry(vals: &[f64]) -> Option<f64> {
-    scalar::min_f64(vals)
-}
-fn max_f64_entry(vals: &[f64]) -> Option<f64> {
-    scalar::max_f64(vals)
-}
 fn dot_f32_entry(a: &[f32], b: &[f32]) -> f64 {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { dot_f32_avx512(a, b) }
 }
 fn euclidean_f32_entry(a: &[f32], b: &[f32]) -> f64 {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { euclidean_f32_avx512(a, b) }
 }
 fn cosine_f32_entry(a: &[f32], b: &[f32]) -> f64 {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { cosine_f32_avx512(a, b) }
 }
 
@@ -274,7 +281,8 @@ unsafe fn cmp_mask8_i64_avx512(v: __m512i, p: __m512i, op: CmpKind) -> u8 {
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn filter_i64_param_avx512(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Vec<u16>) {
+unsafe fn filter_i64_param_avx512<const OP: u8>(vals: &[i64], param: i64, out_idx: &mut Vec<u16>) {
+    let op = const { CmpKind::from_u8(OP) };
     out_idx.clear();
     let n = vals.len().min(u16::MAX as usize);
     let vp = _mm512_set1_epi64(param);
@@ -291,20 +299,18 @@ unsafe fn filter_i64_param_avx512(vals: &[i64], op: CmpKind, param: i64, out_idx
         }
         i += 8;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        if scalar::cmp_i64_op(v, param, op) {
-            out_idx.push((i + off) as u16);
-        }
+    if i < n {
+        scalar::append_i64_param(&vals[..n], i, op, param, out_idx);
     }
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn filter_i64_param_bitmap_avx512(
+unsafe fn filter_i64_param_bitmap_avx512<const OP: u8>(
     vals: &[i64],
-    op: CmpKind,
     param: i64,
     out_words: &mut [u64],
 ) {
+    let op = const { CmpKind::from_u8(OP) };
     for w in out_words.iter_mut() {
         *w = 0;
     }
@@ -319,20 +325,14 @@ unsafe fn filter_i64_param_bitmap_avx512(
         out_words[i / 64] |= u64::from(mask) << (i % 64);
         i += 8;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        let idx = i + off;
-        let w = idx / 64;
-        if w >= out_words.len() {
-            break;
-        }
-        if scalar::cmp_i64_op(v, param, op) {
-            out_words[w] |= 1u64 << (idx % 64);
-        }
+    if i < vals.len() {
+        scalar::or_i64_param_bits(vals, i, op, param, out_words);
     }
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn filter_i64_col_avx512(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>) {
+unsafe fn filter_i64_col_avx512<const OP: u8>(a: &[i64], b: &[i64], out_idx: &mut Vec<u16>) {
+    let op = const { CmpKind::from_u8(OP) };
     out_idx.clear();
     let n = a.len().min(b.len()).min(u16::MAX as usize);
     let mut i = 0usize;
@@ -349,10 +349,8 @@ unsafe fn filter_i64_col_avx512(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut
         }
         i += 8;
     }
-    for idx in i..n {
-        if scalar::cmp_i64_op(a[idx], b[idx], op) {
-            out_idx.push(idx as u16);
-        }
+    if i < n {
+        scalar::append_i64_col(&a[..n], &b[..n], i, op, out_idx);
     }
 }
 
@@ -372,7 +370,8 @@ unsafe fn cmp_mask8_f64_avx512(va: __m512d, vb: __m512d, op: CmpKind) -> (u8, u8
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn filter_f64_param_avx512(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Vec<u16>) {
+unsafe fn filter_f64_param_avx512<const OP: u8>(vals: &[f64], param: f64, out_idx: &mut Vec<u16>) {
+    let op = const { CmpKind::from_u8(OP) };
     if param.is_nan() {
         scalar::filter_f64_param(vals, op, param, out_idx);
         return;
@@ -387,15 +386,13 @@ unsafe fn filter_f64_param_avx512(vals: &[f64], op: CmpKind, param: f64, out_idx
             cmp_mask8_f64_avx512(va, vp, op)
         };
         if unord != 0 {
-            for lane in 0..8 {
-                if (unord & (1 << lane)) != 0 {
-                    if scalar::cmp_f64_op(vals[i + lane], param, op) {
-                        mask |= 1 << lane;
-                    } else {
-                        mask &= !(1 << lane);
-                    }
-                }
-            }
+            mask = scalar::fix_f64_lanes(
+                u32::from(mask),
+                u32::from(unord),
+                |l| vals[i + l],
+                |_| param,
+                op,
+            ) as u8;
         }
         while mask != 0 {
             let lane = mask.trailing_zeros() as usize;
@@ -404,20 +401,18 @@ unsafe fn filter_f64_param_avx512(vals: &[f64], op: CmpKind, param: f64, out_idx
         }
         i += 8;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        if scalar::cmp_f64_op(v, param, op) {
-            out_idx.push((i + off) as u16);
-        }
+    if i < n {
+        scalar::append_f64_param(&vals[..n], i, op, param, out_idx);
     }
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn filter_f64_param_bitmap_avx512(
+unsafe fn filter_f64_param_bitmap_avx512<const OP: u8>(
     vals: &[f64],
-    op: CmpKind,
     param: f64,
     out_words: &mut [u64],
 ) {
+    let op = const { CmpKind::from_u8(OP) };
     if param.is_nan() {
         scalar::filter_f64_param_bitmap(vals, op, param, out_words);
         return;
@@ -434,33 +429,25 @@ unsafe fn filter_f64_param_bitmap_avx512(
             cmp_mask8_f64_avx512(va, vp, op)
         };
         if unord != 0 {
-            for lane in 0..8 {
-                if (unord & (1 << lane)) != 0 {
-                    if scalar::cmp_f64_op(vals[i + lane], param, op) {
-                        mask |= 1 << lane;
-                    } else {
-                        mask &= !(1 << lane);
-                    }
-                }
-            }
+            mask = scalar::fix_f64_lanes(
+                u32::from(mask),
+                u32::from(unord),
+                |l| vals[i + l],
+                |_| param,
+                op,
+            ) as u8;
         }
         out_words[i / 64] |= u64::from(mask) << (i % 64);
         i += 8;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        let idx = i + off;
-        let w = idx / 64;
-        if w >= out_words.len() {
-            break;
-        }
-        if scalar::cmp_f64_op(v, param, op) {
-            out_words[w] |= 1u64 << (idx % 64);
-        }
+    if i < vals.len() {
+        scalar::or_f64_param_bits(vals, i, op, param, out_words);
     }
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn filter_f64_col_avx512(a: &[f64], op: CmpKind, b: &[f64], out_idx: &mut Vec<u16>) {
+unsafe fn filter_f64_col_avx512<const OP: u8>(a: &[f64], b: &[f64], out_idx: &mut Vec<u16>) {
+    let op = const { CmpKind::from_u8(OP) };
     out_idx.clear();
     let n = a.len().min(b.len()).min(u16::MAX as usize);
     let mut i = 0usize;
@@ -471,15 +458,13 @@ unsafe fn filter_f64_col_avx512(a: &[f64], op: CmpKind, b: &[f64], out_idx: &mut
             cmp_mask8_f64_avx512(va, vb, op)
         };
         if unord != 0 {
-            for lane in 0..8 {
-                if (unord & (1 << lane)) != 0 {
-                    if scalar::cmp_f64_op(a[i + lane], b[i + lane], op) {
-                        mask |= 1 << lane;
-                    } else {
-                        mask &= !(1 << lane);
-                    }
-                }
-            }
+            mask = scalar::fix_f64_lanes(
+                u32::from(mask),
+                u32::from(unord),
+                |l| a[i + l],
+                |l| b[i + l],
+                op,
+            ) as u8;
         }
         while mask != 0 {
             let lane = mask.trailing_zeros() as usize;
@@ -488,10 +473,8 @@ unsafe fn filter_f64_col_avx512(a: &[f64], op: CmpKind, b: &[f64], out_idx: &mut
         }
         i += 8;
     }
-    for idx in i..n {
-        if scalar::cmp_f64_op(a[idx], b[idx], op) {
-            out_idx.push(idx as u16);
-        }
+    if i < n {
+        scalar::append_f64_col(&a[..n], &b[..n], i, op, out_idx);
     }
 }
 
@@ -529,94 +512,6 @@ unsafe fn bitmap_or_avx512(dst: &mut [u64], src: &[u64]) {
         i += 8;
     }
     scalar::bitmap_or(&mut dst[i..n], &src[i..n]);
-}
-
-#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn sum_i64_avx512(vals: &[i64]) -> i64 {
-    let n = vals.len();
-    let mut i = 0;
-    let mut acc = _mm512_setzero_si512();
-    while i + 8 <= n {
-        unsafe {
-            let v = _mm512_loadu_si512(vals.as_ptr().add(i).cast::<__m512i>());
-            acc = _mm512_add_epi64(acc, v);
-        }
-        i += 8;
-    }
-    let mut tmp = [0i64; 8];
-    unsafe { _mm512_storeu_si512(tmp.as_mut_ptr().cast::<__m512i>(), acc) };
-    tmp.into_iter()
-        .fold(0i64, i64::wrapping_add)
-        .wrapping_add(scalar::sum_i64(&vals[i..n]))
-}
-
-#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn min_i64_avx512(vals: &[i64]) -> Option<i64> {
-    if vals.len() < 8 {
-        return scalar::min_i64(vals);
-    }
-    let mut acc = unsafe { _mm512_loadu_si512(vals.as_ptr().cast::<__m512i>()) };
-    let mut i = 8;
-    while i + 8 <= vals.len() {
-        unsafe {
-            let v = _mm512_loadu_si512(vals.as_ptr().add(i).cast::<__m512i>());
-            acc = _mm512_min_epi64(acc, v);
-        }
-        i += 8;
-    }
-    let mut tmp = [0i64; 8];
-    unsafe { _mm512_storeu_si512(tmp.as_mut_ptr().cast::<__m512i>(), acc) };
-    let mut best = tmp[0];
-    for &x in &tmp[1..] {
-        best = best.min(x);
-    }
-    for &x in &vals[i..] {
-        best = best.min(x);
-    }
-    Some(best)
-}
-
-#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn max_i64_avx512(vals: &[i64]) -> Option<i64> {
-    if vals.len() < 8 {
-        return scalar::max_i64(vals);
-    }
-    let mut acc = unsafe { _mm512_loadu_si512(vals.as_ptr().cast::<__m512i>()) };
-    let mut i = 8;
-    while i + 8 <= vals.len() {
-        unsafe {
-            let v = _mm512_loadu_si512(vals.as_ptr().add(i).cast::<__m512i>());
-            acc = _mm512_max_epi64(acc, v);
-        }
-        i += 8;
-    }
-    let mut tmp = [0i64; 8];
-    unsafe { _mm512_storeu_si512(tmp.as_mut_ptr().cast::<__m512i>(), acc) };
-    let mut best = tmp[0];
-    for &x in &tmp[1..] {
-        best = best.max(x);
-    }
-    for &x in &vals[i..] {
-        best = best.max(x);
-    }
-    Some(best)
-}
-
-#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn sum_f64_avx512(vals: &[f64]) -> f64 {
-    let n = vals.len();
-    let mut i = 0;
-    let mut acc = _mm512_setzero_pd();
-    while i + 8 <= n {
-        unsafe {
-            let v = _mm512_loadu_pd(vals.as_ptr().add(i));
-            acc = _mm512_add_pd(acc, v);
-        }
-        i += 8;
-    }
-    let mut tmp = [0.0f64; 8];
-    unsafe { _mm512_storeu_pd(tmp.as_mut_ptr(), acc) };
-    tmp.into_iter().sum::<f64>() + scalar::sum_f64(&vals[i..n])
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
@@ -703,3 +598,184 @@ unsafe fn cosine_f32_avx512(a: &[f32], b: &[f32]) -> f64 {
         1.0 - (s_dot / denom)
     }
 }
+
+crate::hash_drive::hash_entries!(
+    mum_xor_avx512,
+    hash_i64_entry,
+    hash_f64_entry,
+    hash_ts_entry,
+    hash_bool_entry,
+    hash_view_entry
+);
+
+/// `a[i] = mum_xor(a[i], b[i])`: the 64x64 to 128 bit product of each pair folded to 64 bits,
+/// from 32x32 to 64 bit partial products (`lo` is the low and `hi` the high word of the product).
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn mum_xor_avx512(a: &mut [u64], b: &[u64]) {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        unsafe {
+            let va = _mm512_loadu_si512(a.as_ptr().add(i).cast::<__m512i>());
+            let vb = _mm512_loadu_si512(b.as_ptr().add(i).cast::<__m512i>());
+            let mask = _mm512_set1_epi64(0xffff_ffff);
+            let a_hi = _mm512_srli_epi64::<32>(va);
+            let b_hi = _mm512_srli_epi64::<32>(vb);
+            let p00 = _mm512_mul_epu32(va, vb);
+            let p01 = _mm512_mul_epu32(va, b_hi);
+            let p10 = _mm512_mul_epu32(a_hi, vb);
+            let p11 = _mm512_mul_epu32(a_hi, b_hi);
+            let mid = _mm512_add_epi64(
+                _mm512_add_epi64(_mm512_srli_epi64::<32>(p00), _mm512_and_si512(p01, mask)),
+                _mm512_and_si512(p10, mask),
+            );
+            let lo = _mm512_add_epi64(p00, _mm512_slli_epi64::<32>(_mm512_add_epi64(p01, p10)));
+            let hi = _mm512_add_epi64(
+                _mm512_add_epi64(p11, _mm512_srli_epi64::<32>(p01)),
+                _mm512_add_epi64(_mm512_srli_epi64::<32>(p10), _mm512_srli_epi64::<32>(mid)),
+            );
+            _mm512_storeu_si512(
+                a.as_mut_ptr().add(i).cast::<__m512i>(),
+                _mm512_xor_si512(lo, hi),
+            );
+        }
+        i += 8;
+    }
+    for (x, &y) in a[i..n].iter_mut().zip(&b[i..n]) {
+        *x = sagax_core::hash::mum_xor(*x, y);
+    }
+}
+
+/// The AVX-512 lanes: eight `i64` or `f64` per 512-bit register, masks in mask registers.
+///
+/// SAFETY of every method: reached only from the `#[target_feature]` entries of `prims`, which
+/// run only on a CPU that has `avx512f`, `avx512dq` and `avx512vl` (the module invariant);
+/// pointers are valid per the trait.
+struct Avx512L;
+
+impl crate::lanes::Lanes for Avx512L {
+    const N: usize = 8;
+    type I = __m512i;
+    type F = __m512d;
+
+    #[inline(always)]
+    unsafe fn load_i(p: *const i64) -> __m512i {
+        unsafe { _mm512_loadu_si512(p.cast()) }
+    }
+    #[inline(always)]
+    unsafe fn store_i(p: *mut i64, v: __m512i) {
+        unsafe { _mm512_storeu_si512(p.cast(), v) }
+    }
+    #[inline(always)]
+    unsafe fn load_f(p: *const f64) -> __m512d {
+        unsafe { _mm512_loadu_pd(p) }
+    }
+    #[inline(always)]
+    unsafe fn store_f(p: *mut f64, v: __m512d) {
+        unsafe { _mm512_storeu_pd(p, v) }
+    }
+    #[inline(always)]
+    unsafe fn splat_i(x: i64) -> __m512i {
+        unsafe { _mm512_set1_epi64(x) }
+    }
+    #[inline(always)]
+    unsafe fn splat_f(x: f64) -> __m512d {
+        unsafe { _mm512_set1_pd(x) }
+    }
+    #[inline(always)]
+    unsafe fn add_i(a: __m512i, b: __m512i) -> __m512i {
+        unsafe { _mm512_add_epi64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn sub_i(a: __m512i, b: __m512i) -> __m512i {
+        unsafe { _mm512_sub_epi64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn and_i(a: __m512i, b: __m512i) -> __m512i {
+        unsafe { _mm512_and_si512(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn xor_i(a: __m512i, b: __m512i) -> __m512i {
+        unsafe { _mm512_xor_si512(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn srl_i<const K: i32>(a: __m512i) -> __m512i {
+        unsafe { _mm512_srl_epi64(a, _mm_cvtsi32_si128(K)) }
+    }
+    #[inline(always)]
+    unsafe fn gt_i(a: __m512i, b: __m512i) -> u32 {
+        unsafe { u32::from(_mm512_cmpgt_epi64_mask(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn eq_i(a: __m512i, b: __m512i) -> u32 {
+        unsafe { u32::from(_mm512_cmpeq_epi64_mask(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn sign_i(a: __m512i) -> u32 {
+        unsafe { u32::from(_mm512_movepi64_mask(a)) }
+    }
+    #[inline(always)]
+    unsafe fn sel_i(m: u32, a: __m512i, b: __m512i) -> __m512i {
+        unsafe { _mm512_mask_blend_epi64(m as u8, b, a) }
+    }
+    #[inline(always)]
+    unsafe fn sel_f(m: u32, a: __m512d, b: __m512d) -> __m512d {
+        unsafe { _mm512_mask_blend_pd(m as u8, b, a) }
+    }
+    #[inline(always)]
+    unsafe fn add_f(a: __m512d, b: __m512d) -> __m512d {
+        unsafe { _mm512_add_pd(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn sub_f(a: __m512d, b: __m512d) -> __m512d {
+        unsafe { _mm512_sub_pd(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn mul_f(a: __m512d, b: __m512d) -> __m512d {
+        unsafe { _mm512_mul_pd(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn div_f(a: __m512d, b: __m512d) -> __m512d {
+        unsafe { _mm512_div_pd(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn eq_f(a: __m512d, b: __m512d) -> u32 {
+        unsafe { u32::from(_mm512_cmp_pd_mask::<_CMP_EQ_OQ>(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn lt_f(a: __m512d, b: __m512d) -> u32 {
+        unsafe { u32::from(_mm512_cmp_pd_mask::<_CMP_LT_OQ>(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn nan_f(a: __m512d) -> u32 {
+        unsafe { u32::from(_mm512_cmp_pd_mask::<_CMP_UNORD_Q>(a, a)) }
+    }
+    #[inline(always)]
+    unsafe fn i_as_f(a: __m512i) -> __m512d {
+        unsafe { _mm512_castsi512_pd(a) }
+    }
+    #[inline(always)]
+    unsafe fn f_as_i(a: __m512d) -> __m512i {
+        unsafe { _mm512_castpd_si512(a) }
+    }
+    #[inline(always)]
+    unsafe fn mul_lo32(a: __m512i, b: __m512i) -> __m512i {
+        unsafe { _mm512_mul_epi32(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn idx_store(out: *mut u16, lut: *const u16, base: u16) {
+        unsafe {
+            let v = _mm_add_epi16(_mm_loadu_si128(lut.cast()), _mm_set1_epi16(base as i16));
+            _mm_storeu_si128(out.cast(), v);
+        }
+    }
+    #[inline(always)]
+    unsafe fn and128(a: *const u8, b: *const u8, out: *mut u8) {
+        unsafe {
+            let v = _mm_and_si128(_mm_loadu_si128(a.cast()), _mm_loadu_si128(b.cast()));
+            _mm_storeu_si128(out.cast(), v);
+        }
+    }
+}
+
+crate::lanes::tier_prims!(prims, "avx512f,avx512dq,avx512vl", Avx512L);

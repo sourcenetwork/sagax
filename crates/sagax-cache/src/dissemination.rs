@@ -267,7 +267,10 @@ pub(crate) fn emit_record_event(
         kind,
         artifact,
         compile_ns,
-        exec_count: rec.use_count.load(core::sync::atomic::Ordering::Relaxed),
+        exec_count: rec
+            .counts
+            .use_count
+            .load(core::sync::atomic::Ordering::Relaxed),
     });
 }
 

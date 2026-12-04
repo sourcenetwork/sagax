@@ -156,7 +156,7 @@ fn compiled_binary_is_pic_portable_across_addresses_and_rejects_mismatched_tags(
     type FilterFn = unsafe extern "C" fn(
         *const core::ffi::c_void,
         *const *const u8,
-        *const *const u64,
+        *const [usize; 2],
         usize,
         *const u64,
         *mut u8,
@@ -164,7 +164,7 @@ fn compiled_binary_is_pic_portable_across_addresses_and_rejects_mismatched_tags(
 
     let col_data: [i64; 4] = [1, 10, 3, 25];
     let col_ptrs = [col_data.as_ptr() as *const u8];
-    let valid_ptrs = [core::ptr::null::<u64>()];
+    let valid_ptrs = [[0usize; 2]];
     let params = [5i64 as u64];
     let mut out_a = [0u8; 4];
     let mut out_b = [0u8; 4];
@@ -319,8 +319,8 @@ proptest! {
         sagax::encode_plan(&fallback_plan, &mut fb_bytes).unwrap();
 
         let mut ws = eng.workspace();
-        let mut prep_fast = eng.prepare(&mut ws, &fast_bytes).unwrap();
-        let mut prep_fb = eng.prepare(&mut ws, &fb_bytes).unwrap();
+        let prep_fast = eng.prepare(&mut ws, &fast_bytes).unwrap();
+        let prep_fb = eng.prepare(&mut ws, &fb_bytes).unwrap();
 
         for (i, (age, name)) in rows.into_iter().enumerate() {
             let mut raw = Vec::new();
@@ -346,18 +346,18 @@ proptest! {
 
             let mut run = prep_fast.start_in_workspace(&mut ws, &params).unwrap();
             let mut sink = MemoryRowSink::default();
-            let mut fed = false;
-            let mut inp = None;
+            let mut pages = 0u64;
+            let mut cur: Option<RowPage<'_>> = None;
             loop {
-                match run.resume(inp.take(), 1024, &mut sink).unwrap() {
+                match run.resume(cur.map(ResumeInput::Page), 1024, &mut sink).unwrap() {
                     Step::NeedPage(_) => {
-                        let ents: &[RowEntry<'_>] = if !fed {
-                            fed = true;
+                        let ents: &[RowEntry<'_>] = if pages == 0 {
                             std::slice::from_ref(&entry)
                         } else {
                             &[]
                         };
-                        inp = Some(ResumeInput::Page(RowPage { page_id: 1, entries: ents }));
+                        pages += 1;
+                        cur = Some(RowPage { page_id: pages, entries: ents });
                     }
                     Step::Yield => {}
                     Step::Done => break,
@@ -372,18 +372,18 @@ proptest! {
             let got_fb = prep_fb.eval_single_doc(&mut ws, &fb_params, &entry).unwrap();
             let mut run_fb = prep_fb.start_in_workspace(&mut ws, &fb_params).unwrap();
             let mut sink_fb = MemoryRowSink::default();
-            let mut fed_fb = false;
-            let mut inp_fb = None;
+            let mut pages_fb = 0u64;
+            let mut cur_fb: Option<RowPage<'_>> = None;
             loop {
-                match run_fb.resume(inp_fb.take(), 1024, &mut sink_fb).unwrap() {
+                match run_fb.resume(cur_fb.map(ResumeInput::Page), 1024, &mut sink_fb).unwrap() {
                     Step::NeedPage(_) => {
-                        let ents: &[RowEntry<'_>] = if !fed_fb {
-                            fed_fb = true;
+                        let ents: &[RowEntry<'_>] = if pages_fb == 0 {
                             std::slice::from_ref(&entry)
                         } else {
                             &[]
                         };
-                        inp_fb = Some(ResumeInput::Page(RowPage { page_id: 1, entries: ents }));
+                        pages_fb += 1;
+                        cur_fb = Some(RowPage { page_id: pages_fb, entries: ents });
                     }
                     Step::Yield => {}
                     Step::Done => break,

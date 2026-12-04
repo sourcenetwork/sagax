@@ -5,7 +5,9 @@ use core::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 
-use sagax_core::{Ledger, Result, ScalarValue, SpillHandle, SpillStore, UnlimitedLedger};
+use crate::handle::Shared;
+
+use sagax_core::{Ledger, RankKind, Result, ScalarValue, SpillHandle, SpillStore, UnlimitedLedger};
 
 use super::{KeyedRow, deserialize_keyed_row, read_u32, row_approx_bytes, serialize_keyed_row};
 
@@ -13,9 +15,9 @@ const SPILL_READ_CHUNK: usize = 256 * 1024;
 
 /// External sorter supporting `Ledger` accounting, `SpillStore` k-way merge,
 /// full-key tiebreaking over prefixed sort keys, and streaming `prefix_sorted_len` group flushes.
-pub struct ExternalSort {
-    ledger: Arc<dyn Ledger>,
-    spill: Arc<dyn SpillStore>,
+pub struct ExternalSort<'l> {
+    ledger: Shared<'l, dyn Ledger>,
+    spill: Shared<'l, dyn SpillStore>,
     soft_budget_bytes: usize,
     held_bytes: usize,
     peak_held_bytes: usize,
@@ -27,11 +29,11 @@ pub struct ExternalSort {
     completed_groups: VecDeque<Vec<ScalarValue>>,
 }
 
-impl ExternalSort {
+impl<'l> ExternalSort<'l> {
     /// Create a new external sorter charging every buffered row to `ledger`.
     pub fn new(
-        ledger: Arc<dyn Ledger>,
-        spill: Arc<dyn SpillStore>,
+        ledger: Shared<'l, dyn Ledger>,
+        spill: Shared<'l, dyn SpillStore>,
         soft_budget_bytes: usize,
     ) -> Self {
         Self {
@@ -89,7 +91,7 @@ impl ExternalSort {
             if let Some(prev) = &self.last_prefix
                 && prev.as_slice() != prefix_key
             {
-                self.flush_prefix_group();
+                self.flush_prefix_group()?;
             }
             if self.last_prefix.as_deref() != Some(prefix_key) {
                 self.last_prefix = Some(prefix_key.to_vec());
@@ -105,19 +107,19 @@ impl ExternalSort {
         Ok(())
     }
 
-    fn flush_prefix_group(&mut self) {
+    fn flush_prefix_group(&mut self) -> Result<()> {
         if self.rows.is_empty() {
-            return;
+            return Ok(());
         }
         if !self.spilled_runs.is_empty() {
             // Once spilled, fall back cleanly to global run merge for this boundary.
-            let _ = self.spill_current_run();
-            return;
+            return self.spill_current_run();
         }
         self.rows.sort_unstable_by(KeyedRow::cmp_key);
         for kr in self.rows.drain(..) {
             self.completed_groups.push_back(kr.row);
         }
+        Ok(())
     }
 
     /// Drain ready rows already sorted in earlier prefix groups (returns empty if none).
@@ -168,17 +170,17 @@ impl ExternalSort {
     }
 
     /// Convert this sorter into a streaming k-way merge cursor releasing memory gradually.
-    pub fn into_cursor(mut self) -> Result<SortMergeCursor> {
+    pub fn into_cursor(mut self) -> Result<SortMergeCursor<'l>> {
         if self.has_prefix_groups && self.spilled_runs.is_empty() {
-            self.flush_prefix_group();
+            self.flush_prefix_group()?;
         } else {
             self.rows.sort_unstable_by(KeyedRow::cmp_key);
         }
 
         let spill_bytes = self.spill_bytes;
         let peak_held_bytes = self.peak_held_bytes;
-        let ledger = Arc::clone(&self.ledger);
-        let spill = Arc::clone(&self.spill);
+        let ledger = self.ledger.clone();
+        let spill = self.spill.clone();
         let held_bytes = core::mem::take(&mut self.held_bytes);
         let completed_groups = core::mem::take(&mut self.completed_groups);
         let in_mem = core::mem::take(&mut self.rows);
@@ -194,6 +196,7 @@ impl ExternalSort {
                 in_mem_only: Some(in_mem.into_iter()),
                 streams: Vec::new(),
                 heap: BinaryHeap::new(),
+                skip: 0,
             });
         }
 
@@ -214,7 +217,7 @@ impl ExternalSort {
             streams.push(RunStream::Memory(in_mem.into_iter()));
         }
         for h in handles {
-            streams.push(RunStream::Spill(SpillRunReader::new(Arc::clone(&spill), h)));
+            streams.push(RunStream::Spill(SpillRunReader::new(spill.clone(), h)));
         }
 
         let mut heap = BinaryHeap::with_capacity(streams.len());
@@ -235,6 +238,7 @@ impl ExternalSort {
             in_mem_only: None,
             streams,
             heap,
+            skip: 0,
         })
     }
 
@@ -242,12 +246,12 @@ impl ExternalSort {
     pub fn finish(self) -> Result<Vec<Vec<ScalarValue>>> {
         let mut cursor = self.into_cursor()?;
         let mut all = Vec::new();
-        while !cursor.next_batch(usize::MAX, &mut all)? {}
+        while !cursor.next_batch(usize::MAX, &mut all)?.0 {}
         Ok(all)
     }
 }
 
-impl Drop for ExternalSort {
+impl Drop for ExternalSort<'_> {
     fn drop(&mut self) {
         for h in self.spilled_runs.drain(..) {
             self.spill.drop_spill(h);
@@ -259,8 +263,8 @@ impl Drop for ExternalSort {
     }
 }
 
-struct SpillRunReader {
-    spill: Arc<dyn SpillStore>,
+struct SpillRunReader<'l> {
+    spill: Shared<'l, dyn SpillStore>,
     handle: Option<SpillHandle>,
     offset: u64,
     buf: Vec<u8>,
@@ -268,8 +272,8 @@ struct SpillRunReader {
     eof: bool,
 }
 
-impl SpillRunReader {
-    fn new(spill: Arc<dyn SpillStore>, handle: SpillHandle) -> Self {
+impl<'l> SpillRunReader<'l> {
+    fn new(spill: Shared<'l, dyn SpillStore>, handle: SpillHandle) -> Self {
         Self {
             spill,
             handle: Some(handle),
@@ -320,7 +324,7 @@ impl SpillRunReader {
     }
 }
 
-impl Drop for SpillRunReader {
+impl Drop for SpillRunReader<'_> {
     fn drop(&mut self) {
         if let Some(h) = self.handle.take() {
             self.spill.drop_spill(h);
@@ -328,12 +332,12 @@ impl Drop for SpillRunReader {
     }
 }
 
-enum RunStream {
+enum RunStream<'l> {
     Memory(std::vec::IntoIter<KeyedRow>),
-    Spill(SpillRunReader),
+    Spill(SpillRunReader<'l>),
 }
 
-impl RunStream {
+impl<'l> RunStream<'l> {
     fn next_row(&mut self) -> Result<Option<KeyedRow>> {
         match self {
             Self::Memory(it) => Ok(it.next()),
@@ -365,18 +369,34 @@ impl Ord for MergeEntry {
 }
 
 /// Incremental resumable cursor yielding sorted rows in bounded batches.
-pub struct SortMergeCursor {
-    ledger: Arc<dyn Ledger>,
+pub struct SortMergeCursor<'l> {
+    ledger: Shared<'l, dyn Ledger>,
     held_bytes: usize,
     spill_bytes: u64,
     peak_held_bytes: usize,
     prefix_ready: VecDeque<Vec<ScalarValue>>,
     in_mem_only: Option<std::vec::IntoIter<KeyedRow>>,
-    streams: Vec<RunStream>,
+    streams: Vec<RunStream<'l>>,
     heap: BinaryHeap<MergeEntry>,
+    skip: usize,
 }
 
-impl SortMergeCursor {
+impl<'l> SortMergeCursor<'l> {
+    /// Drop the first `rows` sorted rows instead of emitting them (an `OFFSET`).
+    pub fn with_skip(mut self, rows: usize) -> Self {
+        self.skip = rows;
+        self
+    }
+
+    fn emit(&mut self, row: Vec<ScalarValue>, out: &mut Vec<Vec<ScalarValue>>, worked: &mut usize) {
+        *worked += 1;
+        if self.skip > 0 {
+            self.skip -= 1;
+        } else {
+            out.push(row);
+        }
+    }
+
     /// Total spill bytes produced during sorting.
     pub fn spill_bytes(&self) -> u64 {
         self.spill_bytes
@@ -387,36 +407,34 @@ impl SortMergeCursor {
         self.peak_held_bytes
     }
 
-    /// Emit up to `budget_rows` sorted rows into `out`. Returns `true` when exhausted.
+    /// Pop up to `budget_rows` sorted rows, kept or skipped by the offset, into `out`. Returns
+    /// whether the cursor is exhausted and the rows read back, kept or skipped.
     pub fn next_batch(
         &mut self,
         budget_rows: usize,
         out: &mut Vec<Vec<ScalarValue>>,
-    ) -> Result<bool> {
-        let mut emitted = 0usize;
-        while emitted < budget_rows {
+    ) -> Result<(bool, usize)> {
+        let mut worked = 0usize;
+        while worked < budget_rows {
             if let Some(row) = self.prefix_ready.pop_front() {
-                out.push(row);
-                emitted += 1;
+                self.emit(row, out, &mut worked);
                 continue;
             }
             if let Some(it) = &mut self.in_mem_only {
                 if let Some(kr) = it.next() {
-                    out.push(kr.row);
-                    emitted += 1;
+                    self.emit(kr.row, out, &mut worked);
                     continue;
                 }
                 self.in_mem_only = None;
                 self.release_held();
-                return Ok(true);
+                return Ok((true, worked));
             }
             let Some(top) = self.heap.pop() else {
                 self.release_held();
-                return Ok(true);
+                return Ok((true, worked));
             };
             let s_idx = top.stream_idx;
-            out.push(top.kr.row);
-            emitted += 1;
+            self.emit(top.kr.row, out, &mut worked);
             if let Some(next) = self.streams[s_idx].next_row()? {
                 self.heap.push(MergeEntry {
                     kr: next,
@@ -424,7 +442,7 @@ impl SortMergeCursor {
                 });
             }
         }
-        Ok(false)
+        Ok((false, worked))
     }
 
     fn release_held(&mut self) {
@@ -435,19 +453,19 @@ impl SortMergeCursor {
     }
 }
 
-impl Drop for SortMergeCursor {
+impl Drop for SortMergeCursor<'_> {
     fn drop(&mut self) {
         self.release_held();
     }
 }
 
 /// Bounded top-k sort holding at most `limit + offset` rows in a max-heap, charged to [`Ledger`].
-pub struct BoundedTopK {
+pub struct BoundedTopK<'l> {
     cap: usize,
     offset: usize,
     heap: BinaryHeap<TopKEntry>,
     seq: u64,
-    ledger: Arc<dyn Ledger>,
+    ledger: Shared<'l, dyn Ledger>,
     held_bytes: usize,
     peak_held_bytes: usize,
 }
@@ -459,6 +477,47 @@ struct TopKEntry {
     seq: u64,
     approx_bytes: usize,
     row: Vec<ScalarValue>,
+    /// Rank of `sort_key` and its kind, when the entry came through `push_ranked`.
+    rank: StoredRank,
+}
+
+/// A rank as 9 bytes: the low 64 bits plus one tag byte (kind in bits 2.., class in bits 0..2),
+/// so an entry stays at 8-byte alignment instead of the 16 a `u128` forces. Tag 0 means no rank.
+#[derive(Clone, Copy, Debug)]
+struct StoredRank {
+    word: u64,
+    tag: u8,
+}
+
+impl StoredRank {
+    const NONE: Self = Self { word: 0, tag: 0 };
+
+    fn new(kind: RankKind, rank: u128) -> Self {
+        Self {
+            word: rank as u64,
+            tag: ((kind as u8 + 1) << 2) | (rank >> 64) as u8,
+        }
+    }
+
+    /// The rank, when it was stored for `kind`.
+    #[inline]
+    fn of(self, kind: RankKind) -> Option<u128> {
+        (self.tag >> 2 == kind as u8 + 1)
+            .then(|| (u128::from(self.tag & 3) << 64) | u128::from(self.word))
+    }
+}
+
+/// What a caller holding the rank of a candidate key may do, from [`BoundedTopK::gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopKGate {
+    /// The heap has room: every row is admitted.
+    Open,
+    /// The heap is full and its worst key carries a rank of the asked kind: a row is admitted
+    /// only when its rank is strictly below this one.
+    Below(u128),
+    /// The heap is full and its worst key has no rank of the asked kind: the caller compares
+    /// encoded keys with [`BoundedTopK::would_accept`].
+    ByKey,
 }
 
 impl PartialEq for TopKEntry {
@@ -481,14 +540,18 @@ impl Ord for TopKEntry {
     }
 }
 
-impl BoundedTopK {
+impl<'l> BoundedTopK<'l> {
     /// Create a bounded top-k heap using `UnlimitedLedger`.
     pub fn new(limit: usize, offset: usize) -> Self {
-        Self::new_with_ledger(limit, offset, Arc::new(UnlimitedLedger::new()))
+        Self::new_with_ledger(
+            limit,
+            offset,
+            Shared::owned(Arc::new(UnlimitedLedger::new())),
+        )
     }
 
     /// Create a bounded top-k heap keeping `limit` rows after `offset`, charged to `ledger`.
-    pub fn new_with_ledger(limit: usize, offset: usize, ledger: Arc<dyn Ledger>) -> Self {
+    pub fn new_with_ledger(limit: usize, offset: usize, ledger: Shared<'l, dyn Ledger>) -> Self {
         let cap = limit.saturating_add(offset);
         Self {
             cap,
@@ -532,6 +595,48 @@ impl BoundedTopK {
         tie_key: Vec<u8>,
         row: Vec<ScalarValue>,
     ) -> Result<()> {
+        self.push_entry(StoredRank::NONE, sort_key, tie_key, row)
+    }
+
+    /// [`BoundedTopK::push_full`] that also records the rank of `sort_key` for `kind`, so
+    /// [`BoundedTopK::gate`] can later admit rows by rank. The rank must order as the key does.
+    pub fn push_ranked(
+        &mut self,
+        kind: RankKind,
+        rank: u128,
+        sort_key: Vec<u8>,
+        tie_key: Vec<u8>,
+        row: Vec<ScalarValue>,
+    ) -> Result<()> {
+        self.push_entry(StoredRank::new(kind, rank), sort_key, tie_key, row)
+    }
+
+    /// How rows of `kind` are admitted now. With a zero cap nothing is admitted.
+    ///
+    /// Comparing only with the worst entry is enough: the candidate and the worst entry have
+    /// the same kind, so their ranks order as their keys do, and no other entry takes part in
+    /// the admission test.
+    #[inline]
+    pub fn gate(&self, kind: RankKind) -> TopKGate {
+        if self.cap == 0 {
+            return TopKGate::Below(0);
+        }
+        if self.heap.len() < self.cap {
+            return TopKGate::Open;
+        }
+        match self.heap.peek().and_then(|w| w.rank.of(kind)) {
+            Some(r) => TopKGate::Below(r),
+            None => TopKGate::ByKey,
+        }
+    }
+
+    fn push_entry(
+        &mut self,
+        rank: StoredRank,
+        sort_key: Vec<u8>,
+        tie_key: Vec<u8>,
+        row: Vec<ScalarValue>,
+    ) -> Result<()> {
         if self.cap == 0 {
             return Ok(());
         }
@@ -550,6 +655,7 @@ impl BoundedTopK {
                 seq,
                 approx_bytes,
                 row,
+                rank,
             });
         } else if let Some(worst) = self.heap.peek()
             && (sort_key.as_slice(), tie_key.as_slice())
@@ -573,6 +679,7 @@ impl BoundedTopK {
                 seq,
                 approx_bytes,
                 row,
+                rank,
             });
         }
         Ok(())
@@ -593,11 +700,98 @@ impl BoundedTopK {
     }
 }
 
-impl Drop for BoundedTopK {
+impl Drop for BoundedTopK<'_> {
     fn drop(&mut self) {
         if self.held_bytes > 0 {
             self.ledger.release(self.held_bytes);
             self.held_bytes = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod topk_gate_tests {
+    use super::*;
+
+    fn push(t: &mut BoundedTopK, kind: RankKind, rank: u64) {
+        let row = vec![ScalarValue::Int64(rank as i64)];
+        t.push_ranked(
+            kind,
+            u128::from(rank),
+            rank.to_be_bytes().to_vec(),
+            Vec::new(),
+            row,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn gate_is_open_until_limit_plus_offset_rows_are_in() {
+        let mut t = BoundedTopK::new(2, 1);
+        for r in [5, 3] {
+            assert_eq!(t.gate(RankKind::Int64), TopKGate::Open);
+            push(&mut t, RankKind::Int64, r);
+        }
+        assert_eq!(t.gate(RankKind::Int64), TopKGate::Open);
+        push(&mut t, RankKind::Int64, 4);
+        assert_eq!(t.gate(RankKind::Int64), TopKGate::Below(5));
+    }
+
+    #[test]
+    fn a_stored_rank_round_trips_and_the_entry_stays_small() {
+        for kind in [RankKind::Int64, RankKind::Float64, RankKind::Timestamp] {
+            for r in [0u128, 1, u128::from(u64::MAX), 1 << 64, (2 << 64) | 7] {
+                let s = StoredRank::new(kind, r);
+                assert_eq!(s.of(kind), Some(r));
+                for other in [RankKind::Int64, RankKind::Float64, RankKind::Timestamp] {
+                    assert_eq!(s.of(other).is_some(), other == kind);
+                }
+            }
+        }
+        assert_eq!(StoredRank::NONE.of(RankKind::Int64), None);
+        assert!(core::mem::size_of::<TopKEntry>() <= 104);
+    }
+
+    #[test]
+    fn worst_rank_follows_evictions() {
+        let mut t = BoundedTopK::new(2, 0);
+        push(&mut t, RankKind::Int64, 9);
+        push(&mut t, RankKind::Int64, 7);
+        assert_eq!(t.gate(RankKind::Int64), TopKGate::Below(9));
+        push(&mut t, RankKind::Int64, 1);
+        assert_eq!(t.gate(RankKind::Int64), TopKGate::Below(7));
+        push(&mut t, RankKind::Int64, 2);
+        assert_eq!(t.gate(RankKind::Int64), TopKGate::Below(2));
+    }
+
+    #[test]
+    fn gate_is_by_key_without_a_rank_of_the_asked_kind() {
+        let mut t = BoundedTopK::new(1, 0);
+        t.push_full(vec![1], Vec::new(), vec![ScalarValue::Null])
+            .unwrap();
+        assert_eq!(t.gate(RankKind::Int64), TopKGate::ByKey);
+        let mut t = BoundedTopK::new(1, 0);
+        push(&mut t, RankKind::Float64, 1);
+        assert_eq!(t.gate(RankKind::Int64), TopKGate::ByKey);
+        assert_eq!(t.gate(RankKind::Float64), TopKGate::Below(1));
+    }
+
+    #[test]
+    fn zero_cap_admits_nothing() {
+        let t = BoundedTopK::new(0, 0);
+        assert_eq!(t.gate(RankKind::Timestamp), TopKGate::Below(0));
+        assert!(!t.would_accept(&[0], &[]));
+    }
+
+    #[test]
+    fn equal_rank_is_rejected_so_the_later_row_loses_a_tie() {
+        let mut t = BoundedTopK::new(1, 0);
+        push(&mut t, RankKind::Int64, 4);
+        let TopKGate::Below(w) = t.gate(RankKind::Int64) else {
+            panic!("expected a rank gate");
+        };
+        assert!(!(u128::from(4u64) < w));
+        assert!(!t.would_accept(&4u64.to_be_bytes(), &[]));
+        assert!(t.would_accept(&3u64.to_be_bytes(), &[]));
     }
 }

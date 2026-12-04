@@ -29,15 +29,16 @@ pub fn simd128_table() -> SimdTable {
         filter_f64_selected: scalar::filter_f64_selected,
         bitmap_and: bitmap_and_wasm,
         bitmap_or: bitmap_or_wasm,
-        sum_i64: sum_i64_wasm,
-        min_i64: min_i64_wasm,
-        max_i64: max_i64_wasm,
-        sum_f64: sum_f64_wasm,
-        min_f64: scalar::min_f64,
-        max_f64: scalar::max_f64,
         dot_f32: dot_f32_wasm,
         euclidean_f32: euclidean_f32_wasm,
         cosine_f32: cosine_f32_wasm,
+        hash_i64: hash_i64_entry,
+        hash_f64: hash_f64_entry,
+        hash_ts: hash_ts_entry,
+        hash_bool: hash_bool_entry,
+        hash_view: hash_view_entry,
+        agg: crate::agg::SCALAR,
+        prims: crate::prim::scalar_prim_table(),
     }
 }
 
@@ -179,6 +180,11 @@ fn cmp2_i64_mask_wasm(va: v128, vb: v128, op: CmpKind) -> u8 {
 }
 
 fn filter_i64_param_wasm(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Vec<u16>) {
+    dispatch_cmp!(op, filter_i64_param_wasm_k(vals, param, out_idx))
+}
+
+fn filter_i64_param_wasm_k<const OP: u8>(vals: &[i64], param: i64, out_idx: &mut Vec<u16>) {
+    let op = const { CmpKind::from_u8(OP) };
     out_idx.clear();
     let n = vals.len().min(u16::MAX as usize);
     let vp = i64x2_splat(param);
@@ -197,14 +203,17 @@ fn filter_i64_param_wasm(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Ve
         }
         i += 2;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        if scalar::cmp_i64_op(v, param, op) {
-            out_idx.push((i + off) as u16);
-        }
+    if i < n {
+        scalar::append_i64_param(&vals[..n], i, op, param, out_idx);
     }
 }
 
 fn filter_i64_param_bitmap_wasm(vals: &[i64], op: CmpKind, param: i64, out_words: &mut [u64]) {
+    dispatch_cmp!(op, filter_i64_param_bitmap_wasm_k(vals, param, out_words))
+}
+
+fn filter_i64_param_bitmap_wasm_k<const OP: u8>(vals: &[i64], param: i64, out_words: &mut [u64]) {
+    let op = const { CmpKind::from_u8(OP) };
     for w in out_words.iter_mut() {
         *w = 0;
     }
@@ -220,19 +229,17 @@ fn filter_i64_param_bitmap_wasm(vals: &[i64], op: CmpKind, param: i64, out_words
         out_words[i / 64] |= u64::from(mask) << (i % 64);
         i += 2;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        let idx = i + off;
-        let w = idx / 64;
-        if w >= out_words.len() {
-            break;
-        }
-        if scalar::cmp_i64_op(v, param, op) {
-            out_words[w] |= 1u64 << (idx % 64);
-        }
+    if i < vals.len() {
+        scalar::or_i64_param_bits(vals, i, op, param, out_words);
     }
 }
 
 fn filter_i64_col_wasm(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>) {
+    dispatch_cmp!(op, filter_i64_col_wasm_k(a, b, out_idx))
+}
+
+fn filter_i64_col_wasm_k<const OP: u8>(a: &[i64], b: &[i64], out_idx: &mut Vec<u16>) {
+    let op = const { CmpKind::from_u8(OP) };
     out_idx.clear();
     let n = a.len().min(b.len()).min(u16::MAX as usize);
     let mut i = 0;
@@ -250,14 +257,17 @@ fn filter_i64_col_wasm(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>
         }
         i += 2;
     }
-    for idx in i..n {
-        if scalar::cmp_i64_op(a[idx], b[idx], op) {
-            out_idx.push(idx as u16);
-        }
+    if i < n {
+        scalar::append_i64_col(&a[..n], &b[..n], i, op, out_idx);
     }
 }
 
 fn filter_f64_param_wasm(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Vec<u16>) {
+    dispatch_cmp!(op, filter_f64_param_wasm_k(vals, param, out_idx))
+}
+
+fn filter_f64_param_wasm_k<const OP: u8>(vals: &[f64], param: f64, out_idx: &mut Vec<u16>) {
+    let op = const { CmpKind::from_u8(OP) };
     if param.is_nan() {
         scalar::filter_f64_param(vals, op, param, out_idx);
         return;
@@ -278,15 +288,13 @@ fn filter_f64_param_wasm(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Ve
             CmpKind::Ge => f64x2_ge(va, vp),
         });
         if nan_mask != 0 {
-            for lane in 0..2 {
-                if (nan_mask & (1 << lane)) != 0 {
-                    if scalar::cmp_f64_op(vals[i + lane], param, op) {
-                        mask |= 1 << lane;
-                    } else {
-                        mask &= !(1 << lane);
-                    }
-                }
-            }
+            mask = scalar::fix_f64_lanes(
+                u32::from(mask),
+                u32::from(nan_mask),
+                |l| vals[i + l],
+                |_| param,
+                op,
+            ) as u8;
         }
         if (mask & 1) != 0 {
             out_idx.push(i as u16);
@@ -296,10 +304,8 @@ fn filter_f64_param_wasm(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Ve
         }
         i += 2;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        if scalar::cmp_f64_op(v, param, op) {
-            out_idx.push((i + off) as u16);
-        }
+    if i < n {
+        scalar::append_f64_param(&vals[..n], i, op, param, out_idx);
     }
 }
 
@@ -337,66 +343,6 @@ fn bitmap_or_wasm(dst: &mut [u64], src: &[u64]) {
         i += 2;
     }
     scalar::bitmap_or(&mut dst[i..n], &src[i..n]);
-}
-
-fn sum_i64_wasm(vals: &[i64]) -> i64 {
-    let mut acc = i64x2_splat(0);
-    let mut i = 0;
-    while i + 2 <= vals.len() {
-        let v = unsafe { v128_load(vals.as_ptr().add(i).cast::<v128>()) };
-        acc = i64x2_add(acc, v);
-        i += 2;
-    }
-    i64x2_extract_lane::<0>(acc)
-        .wrapping_add(i64x2_extract_lane::<1>(acc))
-        .wrapping_add(scalar::sum_i64(&vals[i..]))
-}
-
-fn min_i64_wasm(vals: &[i64]) -> Option<i64> {
-    if vals.len() < 2 {
-        return scalar::min_i64(vals);
-    }
-    let mut acc = unsafe { v128_load(vals.as_ptr().cast::<v128>()) };
-    let mut i = 2;
-    while i + 2 <= vals.len() {
-        let v = unsafe { v128_load(vals.as_ptr().add(i).cast::<v128>()) };
-        acc = v128_bitselect(v, acc, i64x2_lt(v, acc));
-        i += 2;
-    }
-    let mut best = i64x2_extract_lane::<0>(acc).min(i64x2_extract_lane::<1>(acc));
-    for &v in &vals[i..] {
-        best = best.min(v);
-    }
-    Some(best)
-}
-
-fn max_i64_wasm(vals: &[i64]) -> Option<i64> {
-    if vals.len() < 2 {
-        return scalar::max_i64(vals);
-    }
-    let mut acc = unsafe { v128_load(vals.as_ptr().cast::<v128>()) };
-    let mut i = 2;
-    while i + 2 <= vals.len() {
-        let v = unsafe { v128_load(vals.as_ptr().add(i).cast::<v128>()) };
-        acc = v128_bitselect(v, acc, i64x2_gt(v, acc));
-        i += 2;
-    }
-    let mut best = i64x2_extract_lane::<0>(acc).max(i64x2_extract_lane::<1>(acc));
-    for &v in &vals[i..] {
-        best = best.max(v);
-    }
-    Some(best)
-}
-
-fn sum_f64_wasm(vals: &[f64]) -> f64 {
-    let mut acc = f64x2_splat(0.0);
-    let mut i = 0;
-    while i + 2 <= vals.len() {
-        let v = unsafe { v128_load(vals.as_ptr().add(i).cast::<v128>()) };
-        acc = f64x2_add(acc, v);
-        i += 2;
-    }
-    f64x2_extract_lane::<0>(acc) + f64x2_extract_lane::<1>(acc) + scalar::sum_f64(&vals[i..])
 }
 
 fn dot_f32_wasm(a: &[f32], b: &[f32]) -> f64 {
@@ -474,5 +420,53 @@ fn cosine_f32_wasm(a: &[f32], b: &[f32]) -> f64 {
         1.0
     } else {
         1.0 - (s_dot / denom)
+    }
+}
+
+crate::hash_drive::hash_entries!(
+    mum_xor_wasm,
+    hash_i64_entry,
+    hash_f64_entry,
+    hash_ts_entry,
+    hash_bool_entry,
+    hash_view_entry
+);
+
+/// `a[i] = mum_xor(a[i], b[i])`: the 64x64 to 128 bit product of each pair folded to 64 bits,
+/// from 32x32 to 64 bit partial products.
+///
+/// # Safety
+/// Always safe where `simd128` is compiled in; `unsafe` only to match the shared kernel type.
+unsafe fn mum_xor_wasm(a: &mut [u64], b: &[u64]) {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 2 <= n {
+        unsafe {
+            let va = v128_load(a.as_ptr().add(i).cast::<v128>());
+            let vb = v128_load(b.as_ptr().add(i).cast::<v128>());
+            let mask = u64x2_splat(0xffff_ffff);
+            let a_lo = i32x4_shuffle::<0, 2, 0, 2>(va, va);
+            let a_hi = i32x4_shuffle::<1, 3, 1, 3>(va, va);
+            let b_lo = i32x4_shuffle::<0, 2, 0, 2>(vb, vb);
+            let b_hi = i32x4_shuffle::<1, 3, 1, 3>(vb, vb);
+            let p00 = u64x2_extmul_low_u32x4(a_lo, b_lo);
+            let p01 = u64x2_extmul_low_u32x4(a_lo, b_hi);
+            let p10 = u64x2_extmul_low_u32x4(a_hi, b_lo);
+            let p11 = u64x2_extmul_low_u32x4(a_hi, b_hi);
+            let mid = i64x2_add(
+                i64x2_add(u64x2_shr(p00, 32), v128_and(p01, mask)),
+                v128_and(p10, mask),
+            );
+            let lo = i64x2_add(p00, u64x2_shl(i64x2_add(p01, p10), 32));
+            let hi = i64x2_add(
+                i64x2_add(p11, u64x2_shr(p01, 32)),
+                i64x2_add(u64x2_shr(p10, 32), u64x2_shr(mid, 32)),
+            );
+            v128_store(a.as_mut_ptr().add(i).cast::<v128>(), v128_xor(lo, hi));
+        }
+        i += 2;
+    }
+    for (x, &y) in a[i..n].iter_mut().zip(&b[i..n]) {
+        *x = sagax_core::hash::mum_xor(*x, y);
     }
 }

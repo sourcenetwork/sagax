@@ -1,13 +1,15 @@
 //! Zero-allocation single-document filter evaluator reusing [`DriverScratch`] in place.
 
 use sagax_core::{Dialect, ParamValue, Result, SagaxError};
-use sagax_data::{DataChunk, FallbackDecoder, LayoutDecoder, LayoutId, LayoutRegistry, RowEntry};
+use sagax_data::native::KernelClass;
+use sagax_data::{FallbackDecoder, LayoutId, LayoutRegistry, RowEntry};
 use sagax_simd::SimdTable;
 
 use super::DriverScratch;
+use super::row_program::input_form;
 use crate::bytecode::{BytecodeProgram, PipelineSink, PipelineSource, RegInst, StageOp};
 use crate::interpreter::eval_filter_stage_with_scratch;
-use crate::state::{ExecutionKnobs, NativeHooks};
+use crate::state::{ExecutionKnobs, StageTable};
 
 fn supports_single_row_fast_path(program: &BytecodeProgram) -> bool {
     let [pipe] = program.pipelines.as_slice() else {
@@ -50,7 +52,8 @@ fn supports_single_row_fast_path(program: &BytecodeProgram) -> bool {
 }
 
 /// Evaluate a flat `Scan -> Filter* -> LoadCol-Project* -> Emit` bytecode program against a single
-/// [`RowEntry`] without constructing a [`super::PipelineDriver`] or cloning `Arc` handles.
+/// [`RowEntry`] without constructing a [`super::PipelineDriver`] or cloning `Arc` handles, in the
+/// interpreter.
 ///
 /// Returns `Ok(None)` when the program shape requires the full resumable [`super::PipelineDriver`].
 #[allow(clippy::too_many_arguments)]
@@ -63,7 +66,40 @@ pub fn eval_single_row_filter(
     fallback: Option<&dyn FallbackDecoder>,
     simd: &SimdTable,
     knobs: ExecutionKnobs,
-    scratch: &mut DriverScratch,
+    scratch: &mut DriverScratch<'_>,
+) -> Result<Option<bool>> {
+    eval_single_row_filter_with(
+        program,
+        params,
+        entry,
+        dialect,
+        layouts,
+        fallback,
+        simd,
+        knobs,
+        scratch,
+        &mut |table| {
+            table.unload();
+            Ok(())
+        },
+    )
+}
+
+/// As [`eval_single_row_filter`], with `fill` loading the native stages of the plan into the
+/// scratch's stage table at the start of every call (the table holds nothing from an earlier
+/// call, whose plan may differ). A plan whose decode has a generated walk for one row runs it.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_single_row_filter_with(
+    program: &BytecodeProgram,
+    params: &[ParamValue<'_>],
+    entry: &RowEntry<'_>,
+    dialect: &dyn Dialect,
+    layouts: &LayoutRegistry,
+    fallback: Option<&dyn FallbackDecoder>,
+    simd: &SimdTable,
+    knobs: ExecutionKnobs,
+    scratch: &mut DriverScratch<'_>,
+    fill: &mut dyn FnMut(&mut StageTable) -> Result<()>,
 ) -> Result<Option<bool>> {
     if !supports_single_row_fast_path(program) {
         return Ok(None);
@@ -79,7 +115,6 @@ pub fn eval_single_row_filter(
             ),
         });
     }
-    scratch.params.clear();
     for (i, (p, expected)) in params.iter().zip(program.param_types.iter()).enumerate() {
         if !p.matches_type(expected) {
             return Err(SagaxError::ParamMismatch {
@@ -87,8 +122,12 @@ pub fn eval_single_row_filter(
                 reason: format!("expected {expected:?}"),
             });
         }
-        scratch.params.push(p.to_owned());
     }
+    scratch.param_cache.reset(params.len());
+    // vertexia: the tables index the borrowed arguments, and a host may pass different contents at
+    // the same address and length between calls, so the tables are rebuilt per call. A handle that
+    // borrows the arguments for many documents would let them be reused across calls.
+    scratch.param_tables.clear();
 
     let pipe = &program.pipelines[0];
     let PipelineSource::Scan {
@@ -96,6 +135,7 @@ pub fn eval_single_row_filter(
         projection,
         schema,
         pred_cols,
+        out_cols,
         ..
     } = &pipe.source
     else {
@@ -107,7 +147,26 @@ pub fn eval_single_row_filter(
         .get(layout_id)
         .ok_or_else(|| SagaxError::Layout(format!("no layout registered for {:?}", layout_id)))?;
 
+    // The stages of this plan, loaded for this call. The decode of a leading filter runs a
+    // generated walk when the table has one for the first stage's operator; the walk was built for
+    // the program of a run, which decodes the output columns as its second stage, so the program
+    // is built in that form while the walk runs and in the predicate-only form otherwise.
+    fill(&mut scratch.state.native)?;
+    let decode_op = program.decode_key(0).unwrap_or(u16::MAX);
+    let form = input_form(&pipe.source, layouts);
+    let leading_filter = matches!(pipe.stages.first(), Some(StageOp::Filter { .. }));
+    let out_has_fields = out_cols.iter().any(|&c| usize::from(c) < projection.len());
+    let walk = leading_filter
+        && out_has_fields
+        && scratch
+            .state
+            .native
+            .callable(decode_op, KernelClass::LayoutWalk, form, 1)
+            .is_some();
+    let prog_out: &[u16] = if walk { out_cols } else { &[] };
+
     let prog_ptr = (program as *const BytecodeProgram) as usize;
+    let digest = layouts.digest();
     let cache_hit = scratch.last_single_prog_ptr == prog_ptr
         && scratch.state.filter_orders.len() == program.num_ops as usize
         && scratch.chunk.columns.len() == projection.len()
@@ -117,44 +176,27 @@ pub fn eval_single_row_filter(
             .iter()
             .zip(schema[..projection.len()].iter())
             .all(|(col, ty)| &col.data_type == ty)
-        && scratch.pred_fids.len() == pred_cols.len()
         && scratch
-            .pred_fids
-            .iter()
-            .copied()
-            .zip(
-                pred_cols
-                    .iter()
-                    .filter_map(|&c| projection.get(c as usize).copied()),
-            )
-            .all(|(a, b)| a == b);
+            .single_program
+            .matches_scan(digest, projection, pred_cols, prog_out);
 
     if !cache_hit {
-        scratch.last_program_ptr = 0;
         scratch.last_single_prog_ptr = prog_ptr;
-        scratch
-            .state
-            .reset_for_program(program.num_ops, knobs, NativeHooks::default());
-        scratch.staged_pred_cols.clear();
-        scratch.pred_fids.clear();
-        scratch.pred_fid_schema.clear();
-        for &c in pred_cols {
-            if let Some(&fid) = projection.get(c as usize) {
-                scratch.staged_pred_cols.push(c);
-                scratch.pred_fids.push(fid);
-                scratch.pred_fid_schema.push(schema[c as usize].clone());
-            }
-        }
-        scratch
-            .batch_pred_chunk
-            .reset_for_schema(&scratch.pred_fid_schema, 1);
+        scratch.state.reset_ops(program.num_ops, knobs);
         scratch
             .chunk
             .reset_for_schema(&schema[..projection.len()], 1);
+        scratch.single_program.invalidate();
+        scratch.single_program.ensure_scan(
+            spec,
+            digest,
+            projection,
+            &scratch.chunk.columns,
+            pred_cols,
+            prog_out,
+        )?;
     } else {
         scratch.state.knobs = knobs;
-        scratch.state.native = NativeHooks::default();
-        scratch.param_tables.clear();
         scratch.filter_scratch.clear();
         scratch.chunk.arena.reset();
         scratch.chunk.row_count = 0;
@@ -163,46 +205,22 @@ pub fn eval_single_row_filter(
     scratch.chunk.row_count = 1;
     scratch.chunk.selection.reset_flat(1);
 
-    let pred_is_direct = scratch.pred_fids.len() == projection.len()
-        && scratch
-            .staged_pred_cols
-            .iter()
-            .enumerate()
-            .all(|(i, &c)| i == c as usize);
-
-    let entry_slice = std::slice::from_ref(entry);
-    if !scratch.pred_fids.is_empty() {
-        if pred_is_direct {
-            let chunk: &mut DataChunk = &mut scratch.chunk;
-            LayoutDecoder::decode_stage_with_scratch(
-                spec,
-                entry_slice,
-                &scratch.pred_fids,
-                None,
-                &mut chunk.columns,
-                &mut chunk.arena,
-                fallback,
-                &mut scratch.decode_scratch,
-            )?;
-        } else {
-            scratch.batch_pred_chunk.reset();
-            LayoutDecoder::decode_stage_with_scratch(
-                spec,
-                entry_slice,
-                &scratch.pred_fids,
-                None,
-                &mut scratch.batch_pred_chunk.columns,
-                &mut scratch.chunk.arena,
-                fallback,
-                &mut scratch.decode_scratch,
-            )?;
-            for (idx, &ci) in scratch.staged_pred_cols.iter().enumerate() {
-                core::mem::swap(
-                    &mut scratch.chunk.columns[ci as usize],
-                    &mut scratch.batch_pred_chunk.columns[idx],
-                );
-            }
-        }
+    if scratch.single_program.has_slots() {
+        let native = scratch
+            .state
+            .native
+            .walk(decode_op, form, scratch.single_program.main_slots(), 1)
+            .filter(|_| walk && !scratch.single_program.is_split());
+        scratch.state.stats.native_calls += u64::from(native.is_some());
+        scratch.single_program.first_stage(
+            std::slice::from_ref(entry),
+            &mut scratch.chunk,
+            fallback,
+            &mut scratch.row_table,
+            &mut scratch.decode_scratch,
+            &mut scratch.col_perm,
+            native.as_ref(),
+        )?;
     }
 
     let mut matched = true;
@@ -212,41 +230,22 @@ pub fn eval_single_row_filter(
             predicates,
         } = stage
         {
-            let filter_res = eval_filter_stage_with_scratch(
+            scratch.state.native.note_filter_interpreted(*op_index, 1);
+            eval_filter_stage_with_scratch(
                 *op_index,
                 predicates,
                 &mut scratch.chunk,
-                &scratch.params,
+                scratch.param_cache.args(params),
                 dialect,
                 simd,
                 &mut scratch.state,
                 &mut scratch.filter_scratch,
                 &mut scratch.param_tables,
-            );
-            if let Err(e) = filter_res {
-                if !pred_is_direct && !scratch.pred_fids.is_empty() {
-                    for (idx, &ci) in scratch.staged_pred_cols.iter().enumerate() {
-                        core::mem::swap(
-                            &mut scratch.chunk.columns[ci as usize],
-                            &mut scratch.batch_pred_chunk.columns[idx],
-                        );
-                    }
-                }
-                return Err(e);
-            }
+            )?;
             if scratch.chunk.selection.is_empty() {
                 matched = false;
                 break;
             }
-        }
-    }
-
-    if !pred_is_direct && !scratch.pred_fids.is_empty() {
-        for (idx, &ci) in scratch.staged_pred_cols.iter().enumerate() {
-            core::mem::swap(
-                &mut scratch.chunk.columns[ci as usize],
-                &mut scratch.batch_pred_chunk.columns[idx],
-            );
         }
     }
 

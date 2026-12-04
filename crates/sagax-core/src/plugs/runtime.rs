@@ -219,6 +219,20 @@ pub trait SpillStore: Send + Sync {
     /// Read all bytes from a spill slot starting at `offset` up to `max_len`.
     fn read_spill(&self, handle: SpillHandle, offset: u64, max_len: usize) -> Result<Vec<u8>>;
 
+    /// Read from `offset` into `out` and return the bytes read (fewer than `out.len()` only
+    /// at the end of the slot). The default copies out of [`SpillStore::read_spill`]; a store
+    /// that can read in place overrides it so a read allocates nothing.
+    fn read_spill_into(&self, handle: SpillHandle, offset: u64, out: &mut [u8]) -> Result<usize> {
+        let bytes = self.read_spill(handle, offset, out.len())?;
+        if bytes.len() > out.len() {
+            return Err(SagaxError::Spill(
+                "The spill store returned more bytes than were requested.".to_owned(),
+            ));
+        }
+        out[..bytes.len()].copy_from_slice(&bytes);
+        Ok(bytes.len())
+    }
+
     /// Drop a spill slot and free its backing storage.
     fn drop_spill(&self, handle: SpillHandle);
 }
@@ -286,12 +300,28 @@ impl SpillSlot {
     }
 
     fn read_range(&self, offset: u64, max_len: usize) -> Vec<u8> {
-        if max_len == 0 {
-            return Vec::new();
-        }
-        let mut cur = self.head.load(AtomicOrdering::Acquire);
+        let mut out = vec![0u8; max_len.min(self.len_after(offset))];
+        let n = self.read_range_into(offset, &mut out);
+        out.truncate(n);
+        out
+    }
+
+    /// Bytes stored at or after `offset`.
+    fn len_after(&self, offset: u64) -> usize {
+        let cur = self.head.load(AtomicOrdering::Acquire);
         if cur.is_null() {
-            return Vec::new();
+            return 0;
+        }
+        // SAFETY: head chunk stays alive while `&self` is borrowed.
+        let h = unsafe { &*cur };
+        let total = h.offset.saturating_add(h.data.len() as u64);
+        usize::try_from(total.saturating_sub(offset)).unwrap_or(usize::MAX)
+    }
+
+    fn read_range_into(&self, offset: u64, out: &mut [u8]) -> usize {
+        let mut cur = self.head.load(AtomicOrdering::Acquire);
+        if out.is_empty() || cur.is_null() {
+            return 0;
         }
         // SAFETY: head chunk stays alive while `&self` is borrowed.
         let total_len = {
@@ -299,11 +329,10 @@ impl SpillSlot {
             h.offset.saturating_add(h.data.len() as u64)
         };
         if offset >= total_len {
-            return Vec::new();
+            return 0;
         }
-        let req_end = offset.saturating_add(max_len as u64).min(total_len);
+        let req_end = offset.saturating_add(out.len() as u64).min(total_len);
         let out_len = (req_end - offset) as usize;
-        let mut out = vec![0u8; out_len];
 
         while !cur.is_null() {
             // SAFETY: `cur` is immutable and valid for `&self`'s lifetime.
@@ -323,7 +352,7 @@ impl SpillSlot {
             }
             cur = c.next;
         }
-        out
+        out_len
     }
 }
 
@@ -469,6 +498,16 @@ impl SpillStore for MemorySpillStore {
         Ok(slot.read_range(offset, max_len))
     }
 
+    fn read_spill_into(&self, handle: SpillHandle, offset: u64, out: &mut [u8]) -> Result<usize> {
+        let cell = self
+            .slot_cell(handle)
+            .ok_or_else(|| SagaxError::Spill(format!("unknown spill handle {}", handle.0)))?;
+        let guard = cell
+            .load()
+            .ok_or_else(|| SagaxError::Spill(format!("unknown spill handle {}", handle.0)))?;
+        Ok(guard.read_range_into(offset, out))
+    }
+
     fn drop_spill(&self, handle: SpillHandle) {
         if let Some(cell) = self.slot_cell(handle) {
             cell.store_none();
@@ -540,6 +579,31 @@ pub trait KeyBounds: Send + Sync {
         }
         Ok(range)
     }
+
+    /// Build composite key bounds into `out`. `out` holds the range of an earlier scan, so an
+    /// override must write `lower`, `upper` and `reverse`; it may refill their buffers
+    /// instead of allocating a new range.
+    #[allow(clippy::too_many_arguments)]
+    fn build_composite_bounds_into(
+        &self,
+        index: IndexId,
+        lower: Option<&[ParamValue<'_>]>,
+        lower_inclusive: bool,
+        upper: Option<&[ParamValue<'_>]>,
+        upper_inclusive: bool,
+        reverse: bool,
+        out: &mut ScanRange,
+    ) -> Result<()> {
+        *out = self.build_composite_bounds(
+            index,
+            lower,
+            lower_inclusive,
+            upper,
+            upper_inclusive,
+            reverse,
+        )?;
+        Ok(())
+    }
 }
 
 /// Per-operator execution counters emitted by every query run for adaptivity and `EXPLAIN`.
@@ -572,10 +636,65 @@ pub struct RunStats {
     pub spill_bytes: u64,
     /// Peak bytes reserved against [`Ledger`] during this run.
     pub peak_memory_bytes: u64,
-    /// Sampled CPU cycles spent inside execution kernels (0 when unavailable).
-    pub elapsed_cycles: u64,
+    /// Interpreted kernel calls: one per `resume` of a run holding no native entry.
+    pub kernel_calls: u64,
+    /// Kernel calls bracketed by two cycle-counter reads.
+    pub sampled_calls: u64,
+    /// Cycle-counter cycles the sampled calls took (0 when the target has no counter).
+    pub sampled_cycles: u64,
+    /// Native stage calls the run made: one per chunk a generated stage ran instead of the
+    /// interpreter's, counted by the run and never shared.
+    pub native_calls: u64,
     /// Number of malformed/opaque rows handled via `FallbackDecoder`.
     pub fallback_decodes: u64,
+    /// Lent batches the driver checked itself when their cursor opened (a batch the host passed
+    /// as checked is not counted).
+    pub batches_checked: u64,
     /// Per-filter predicate selectivity observations `(pred_slot, evaluated, dropped)`.
     pub filter_stats: Vec<(u16, u64, u64)>,
+}
+
+impl RunStats {
+    /// The run's kernel-call counters, as added to its record at the run's end.
+    pub fn sample(&self) -> crate::SampleCounts {
+        crate::SampleCounts {
+            kernel_calls: self.kernel_calls,
+            sampled_calls: self.sampled_calls,
+            sampled_cycles: self.sampled_cycles,
+        }
+    }
+}
+
+#[cfg(test)]
+mod spill_tests {
+    use super::*;
+
+    struct Overreader(usize);
+
+    impl SpillStore for Overreader {
+        fn create_spill(&self) -> Result<SpillHandle> {
+            Ok(SpillHandle(0))
+        }
+        fn write_spill(&self, _: SpillHandle, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn read_spill(&self, _: SpillHandle, _: u64, _: usize) -> Result<Vec<u8>> {
+            Ok(vec![7; self.0])
+        }
+        fn drop_spill(&self, _: SpillHandle) {}
+    }
+
+    #[test]
+    fn read_spill_into_rejects_a_store_that_returns_too_many_bytes() {
+        let mut out = [0u8; 4];
+        let err = Overreader(5).read_spill_into(SpillHandle(0), 0, &mut out);
+        assert!(matches!(err, Err(SagaxError::Spill(_))));
+        assert_eq!(
+            Overreader(4)
+                .read_spill_into(SpillHandle(0), 0, &mut out)
+                .ok(),
+            Some(4)
+        );
+        assert_eq!(out, [7; 4]);
+    }
 }

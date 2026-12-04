@@ -5,11 +5,13 @@ name = "sagax-benches"
 version = "0.1.0"
 edition = "2024"
 publish = false
+description = "SAGAX: benchmark harness and real-life workload benchmarks for the sagax engine"
 license = "Apache-2.0"
 authors = ["Theo Mahmut Bulut <theo@source.network>"]
 
 [dependencies]
 sagax = { path = "../crates/sagax" }
+sagax-data = { path = "../crates/sagax-data", features = ["reference-decoder"] }
 cranelift-codegen = { version = "0.138.0", features = ["arm64"] }
 cranelift-frontend = "0.138.0"
 
@@ -25,6 +27,14 @@ name = "phase0_alloc"
 harness = false
 
 [[bench]]
+name = "row_decode"
+harness = false
+
+[[bench]]
+name = "native_tier"
+harness = false
+
+[[bench]]
 name = "plan_cache"
 harness = false
 
@@ -34,6 +44,10 @@ harness = false
 
 [[bench]]
 name = "simd_kernels"
+harness = false
+
+[[bench]]
+name = "primitives"
 harness = false
 
 [[bench]]

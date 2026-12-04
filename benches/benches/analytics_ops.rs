@@ -6,12 +6,12 @@
 use std::sync::Arc;
 
 use sagax::{
-    AggSpec, AggregateKind, CollectionId, CollectionSchema, DataType, ExecutionKnobs, Expr,
-    FieldId, FieldSchema, JoinKind, MemoryCatalog, MemorySpillStore, NativeHooks, NullOrder,
-    ParamValue, PipelineDriver, PlanLowerer, PlanNode, PlanSpec, ScalarValue, SimdTable, SimdTier,
-    SortDir, SortKeySpec, StandardDialect, UnlimitedLedger,
+    AggSpec, AggregateKind, CacheConfig, CollectionId, CollectionSchema, ColumnBufferRef, DataType,
+    Engine, ExecutionKnobs, Expr, FieldId, FieldSchema, JoinKind, MemoryCatalog, MemorySpillStore,
+    NativeHooks, NullOrder, ParamValue, PipelineDriver, PlanLowerer, PlanNode, PlanSpec,
+    ScalarValue, SimdTable, SimdTier, SortDir, SortKeySpec, StandardDialect, UnlimitedLedger,
 };
-use sagax_benches::{FastRng, drive_decoded_pages, run_bench};
+use sagax_benches::{FastRng, drive_column_batches, drive_decoded_pages, run_bench};
 
 fn main() {
     println!("=== sagax blocking analytics benchmarks (50k rows) ===");
@@ -278,6 +278,138 @@ fn main() {
             )
             .expect("topk drv");
             let (cnt, chk) = drive_decoded_pages(&mut drv, &[&orders], 2048);
+            cnt ^ chk
+        },
+    );
+
+    // Top-k over lent column batches: many 8,192-row pages, nearly every row rejected by the heap.
+    let n_lent = 1_000_000usize;
+    let page_rows = 8_192usize;
+    let mut lent_cat = MemoryCatalog::new(1);
+    lent_cat.insert_collection(CollectionSchema {
+        id: CollectionId(3),
+        name: "wide".to_owned(),
+        fields: [
+            DataType::Int64,
+            DataType::Int64,
+            DataType::Float64,
+            DataType::Int64,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, data_type)| FieldSchema {
+            id: FieldId(i as u32),
+            name: format!("c{i}"),
+            data_type,
+            nullable: false,
+        })
+        .collect(),
+    });
+    let mut rng = FastRng::new(0x709C_2026);
+    let c0: Vec<i64> = (0..n_lent).map(|_| rng.bound(1_000_000) as i64).collect();
+    let c1: Vec<i64> = (0..n_lent).map(|_| rng.bound(1_000) as i64).collect();
+    let c2: Vec<f64> = (0..n_lent)
+        .map(|_| rng.bound(1_000_000_000) as f64 * 0.01)
+        .collect();
+    let c3: Vec<i64> = (0..n_lent).map(|_| rng.bound(100) as i64).collect();
+    let page_cols: Vec<[(FieldId, ColumnBufferRef<'_>); 4]> = (0..n_lent.div_ceil(page_rows))
+        .map(|p| {
+            let r = p * page_rows..((p + 1) * page_rows).min(n_lent);
+            [
+                (
+                    FieldId(0),
+                    ColumnBufferRef::Int64 {
+                        values: &c0[r.clone()],
+                        validity: &[],
+                    },
+                ),
+                (
+                    FieldId(1),
+                    ColumnBufferRef::Int64 {
+                        values: &c1[r.clone()],
+                        validity: &[],
+                    },
+                ),
+                (
+                    FieldId(2),
+                    ColumnBufferRef::Float64 {
+                        values: &c2[r.clone()],
+                        validity: &[],
+                    },
+                ),
+                (
+                    FieldId(3),
+                    ColumnBufferRef::Int64 {
+                        values: &c3[r],
+                        validity: &[],
+                    },
+                ),
+            ]
+        })
+        .collect();
+    let pages: Vec<(&[(FieldId, ColumnBufferRef<'_>)], usize)> = page_cols
+        .iter()
+        .enumerate()
+        .map(|(p, cols)| (&cols[..], page_rows.min(n_lent - p * page_rows)))
+        .collect();
+    let lent_root = PlanNode::TopK {
+        input: Box::new(PlanNode::Scan {
+            collection: CollectionId(3),
+            projection: (0..4).map(FieldId).collect(),
+            reverse: false,
+            include_meta: false,
+        }),
+        keys: vec![SortKeySpec {
+            expr: Expr::Column(2),
+            dir: SortDir::Desc,
+            nulls: NullOrder::NullsLast,
+        }],
+        limit_param: 0,
+        offset_param: 1,
+    };
+    let engine = Engine::builder()
+        .catalog(Arc::new(lent_cat) as Arc<dyn sagax::Catalog>)
+        .dialect(Arc::clone(&dialect) as Arc<dyn sagax::Dialect>)
+        .layouts(Arc::clone(&layouts))
+        .cache(
+            CacheConfig::memory()
+                .max_memory(32 * 1024 * 1024)
+                .build()
+                .expect("mem cache"),
+        )
+        .max_simd(SimdTier::Avx512)
+        .build()
+        .expect("build engine");
+    let mut ws = engine.workspace();
+    let plan_bytes = ws
+        .plan_builder(&[DataType::Int64, DataType::Int64])
+        .expect("plan builder")
+        .finish_node(&lent_root)
+        .expect("finish plan")
+        .as_bytes()
+        .to_vec();
+    let _ = engine
+        .prepare(&mut ws, &plan_bytes)
+        .expect("prepare lent topk");
+    while engine.run_job() {}
+    let prepared = engine
+        .prepare(&mut ws, &plan_bytes)
+        .expect("re-prepare lent topk");
+    let lent_params = [ParamValue::Int64(50), ParamValue::Int64(0)];
+    {
+        let mut run = prepared.start(&ws, &lent_params).expect("start lent topk");
+        let (cnt, _) = drive_column_batches(&mut run, &pages);
+        assert_eq!(cnt, 50, "lent top-k must emit exactly the limit");
+    }
+    run_bench(
+        "topk_lent_batches_1m_rows_limit_50_desc",
+        n_lent as u64,
+        2,
+        10,
+        1,
+        || {
+            let mut run = prepared.start(&ws, &lent_params).expect("start lent topk");
+            let (cnt, chk) = drive_column_batches(&mut run, &pages);
             cnt ^ chk
         },
     );

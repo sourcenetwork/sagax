@@ -1,20 +1,26 @@
 //! Helper kernels, SIMD/bitmap fused paths, and arena-backed expression evaluation.
 
-use sagax_core::types::canon_f64_cmp;
-use sagax_core::{DataType, Dialect, Result, ScalarValue};
+use std::borrow::Cow;
+
+use sagax_core::vector::ArgVec;
+use sagax_core::{DataType, Dialect, ParamValue, Result, ScalarValue};
 use sagax_data::vector::ColumnData;
 use sagax_data::{
-    ChunkArena, ColumnVector, DEFAULT_CHUNK_CAP, DataChunk, SelectionMode, SelectionVector,
-    StringView, ValidityBitmap,
+    ChunkArena, ColumnVector, DEFAULT_CHUNK_CAP, DataChunk, SelectionVector, StringView,
+    ValidityBitmap,
 };
 use sagax_plan::BinaryOp;
 use sagax_plan::reference::eval_binary_non_null;
 use sagax_simd::{CmpKind, SimdTable};
 
+use super::args::{Arg, Args};
 use super::eval_expr_chunk_in_arena;
+use super::pool::{Operand, begin};
 use super::prepared::FilterScratch;
+use super::prims::{self, Form, PrimBufs};
 use crate::bytecode::{ExprCode, RegInst};
-use crate::state::{ExecutionKnobs, NativeHooks};
+use crate::state::{StageFn, StageTable};
+use sagax_data::native::KernelClass;
 
 /// Lightweight zero-copy view over a chunk's columns paired with a custom [`SelectionVector`].
 pub(super) struct EvalView<'a> {
@@ -48,7 +54,7 @@ impl<'a> EvalView<'a> {
 pub fn eval_expr_into_arena(
     expr: &ExprCode,
     chunk: &DataChunk,
-    params: &[ScalarValue],
+    params: &[ParamValue<'_>],
     dialect: &dyn Dialect,
     simd: &SimdTable,
     target_arena: &mut ChunkArena,
@@ -88,17 +94,20 @@ pub(super) fn is_row_active(bitmap: Option<&[u64]>, row_count: usize, row: usize
 }
 
 /// Clone `col`, copying any non-inline [`StringView`]s into `arena` so `col` outlives its source.
-pub(super) fn clone_reintern_views(col: &ColumnVector, arena: &mut ChunkArena) -> ColumnVector {
-    match &col.data {
+pub(super) fn clone_reintern_views(
+    col: &ColumnVector,
+    arena: &mut ChunkArena,
+) -> Result<ColumnVector> {
+    Ok(match &col.data {
         ColumnData::String(views) => ColumnVector {
             data_type: col.data_type.clone(),
             validity: col.validity.clone(),
-            data: ColumnData::String(copy_views(views, arena)),
+            data: ColumnData::String(copy_views(views, arena)?),
         },
         ColumnData::Bytes(views) => ColumnVector {
             data_type: col.data_type.clone(),
             validity: col.validity.clone(),
-            data: ColumnData::Bytes(copy_views(views, arena)),
+            data: ColumnData::Bytes(copy_views(views, arena)?),
         },
         ColumnData::List {
             offsets,
@@ -109,22 +118,22 @@ pub(super) fn clone_reintern_views(col: &ColumnVector, arena: &mut ChunkArena) -
             validity: col.validity.clone(),
             data: ColumnData::List {
                 offsets: offsets.clone(),
-                child: Box::new(clone_reintern_views(child, arena)),
+                child: Box::new(clone_reintern_views(child, arena)?),
                 elem_type: elem_type.clone(),
             },
         },
         _ => col.clone(),
-    }
+    })
 }
 
-fn copy_views(views: &[StringView], arena: &mut ChunkArena) -> Vec<StringView> {
+fn copy_views(views: &[StringView], arena: &mut ChunkArena) -> Result<Vec<StringView>> {
     views
         .iter()
         .map(|v| {
             if v.is_inline() {
-                *v
+                Ok(*v)
             } else {
-                StringView::from_arena(unsafe { v.as_bytes() }, arena)
+                arena.view(unsafe { v.as_bytes() })
             }
         })
         .collect()
@@ -135,15 +144,19 @@ pub(super) fn try_eval_native_multi_filter(
     op_index: u16,
     predicates: &[ExprCode],
     chunk: &mut DataChunk,
-    params: &[ScalarValue],
-    native: &NativeHooks,
+    params: Args<'_>,
+    native: &StageTable,
     scratch: &mut FilterScratch,
 ) -> bool {
-    let Some(f) = native.multi_filter else {
+    let Some(StageFn::MultiFilter(f)) =
+        native.callable_any_form(op_index, KernelClass::MultiFilter, chunk.row_count)
+    else {
         return false;
     };
-    if native.multi_filter_op != Some(op_index)
-        || !chunk.selection.is_flat()
+    let Some(helpers_ptr) = native.ctx().map(|c| c.helpers) else {
+        return false;
+    };
+    if !chunk.selection.is_flat()
         || chunk.row_count == 0
         || chunk.row_count > DEFAULT_CHUNK_CAP
         || chunk.columns.len() > 32
@@ -163,17 +176,17 @@ pub(super) fn try_eval_native_multi_filter(
         let Some(p) = params.get(*param as usize) else {
             return false;
         };
-        if p.is_null() {
+        if matches!(p, ParamValue::Null) {
             return false;
         }
         let type_ok = matches!(
             (&c.data, p),
             (
                 ColumnData::Int64(_) | ColumnData::Timestamp(_),
-                ScalarValue::Int64(_) | ScalarValue::Timestamp(_)
-            ) | (ColumnData::Float64(_), ScalarValue::Float64(_))
-                | (ColumnData::Bool(_), ScalarValue::Bool(_))
-                | (ColumnData::String(_), ScalarValue::String(_))
+                ParamValue::Int64(_) | ParamValue::Timestamp(_)
+            ) | (ColumnData::Float64(_), ParamValue::Float64(_))
+                | (ColumnData::Bool(_), ParamValue::Bool(_))
+                | (ColumnData::String(_), ParamValue::String(_))
         );
         if !type_ok {
             return false;
@@ -194,7 +207,7 @@ pub(super) fn try_eval_native_multi_filter(
     }
 
     let mut col_ptrs = [core::ptr::null::<u8>(); 32];
-    let mut valid_ptrs = [core::ptr::null::<u64>(); 32];
+    let mut valids = [[0usize; 2]; 32];
     for (i, c) in chunk.columns.iter().enumerate() {
         col_ptrs[i] = match &c.data {
             ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.as_ptr().cast::<u8>(),
@@ -203,19 +216,17 @@ pub(super) fn try_eval_native_multi_filter(
             ColumnData::String(v) => v.as_ptr().cast::<u8>(),
             _ => core::ptr::null(),
         };
-        valid_ptrs[i] = c
-            .validity
-            .words()
-            .map_or(core::ptr::null(), <[u64]>::as_ptr);
+        let (bytes, bit_off) = c.validity.abi();
+        valids[i] = [bytes as usize, bit_off as usize];
     }
     let mut sv_params = [StringView::EMPTY; 32];
     let mut param_words = [0u64; 32];
-    for (i, p) in params.iter().enumerate() {
-        param_words[i] = match p {
-            ScalarValue::Int64(v) | ScalarValue::Timestamp(v) => *v as u64,
-            ScalarValue::Float64(v) => v.to_bits(),
-            ScalarValue::Bool(b) => u64::from(*b),
-            ScalarValue::String(s) => {
+    for i in 0..params.len() {
+        param_words[i] = match params.value(i) {
+            ParamValue::Int64(v) | ParamValue::Timestamp(v) => v as u64,
+            ParamValue::Float64(v) => v.to_bits(),
+            ParamValue::Bool(b) => u64::from(b),
+            ParamValue::String(s) => {
                 // SAFETY: `params` outlives the native call directly below.
                 sv_params[i] = unsafe { StringView::from_borrowed(s.as_bytes()) };
                 (&raw const sv_params[i]) as u64
@@ -224,11 +235,13 @@ pub(super) fn try_eval_native_multi_filter(
         };
     }
     scratch.native_mask.resize(chunk.row_count, 0);
+    // SAFETY: `abi()` of every column covers `bit_offset + row_count` bits (`lend` copies a
+    // buffer too short for its window), so the kernel's byte reads stay inside the validity bytes.
     let rc = unsafe {
         f(
-            native.helpers_ptr,
+            helpers_ptr,
             col_ptrs.as_ptr(),
-            valid_ptrs.as_ptr(),
+            valids.as_ptr(),
             chunk.row_count,
             param_words.as_ptr(),
             scratch.native_mask.as_mut_ptr(),
@@ -248,8 +261,28 @@ pub(super) fn try_eval_native_multi_filter(
     true
 }
 
+/// Whether the dialect's order on `ty` is the engine's, so a primitive may replace its compare.
 #[inline]
-fn op_to_cmp_kind(op: BinaryOp) -> Option<CmpKind> {
+fn engine_ordered(dialect: &dyn Dialect, ty: &DataType) -> bool {
+    dialect.engine_order(ty)
+}
+
+/// [`engine_ordered`] for the type of an argument value; a NULL or a nested value has no claim.
+fn param_engine_ordered(dialect: &dyn Dialect, p: &ParamValue<'_>) -> bool {
+    let ty = match p {
+        ParamValue::Bool(_) => DataType::Bool,
+        ParamValue::Int64(_) => DataType::Int64,
+        ParamValue::Float64(_) => DataType::Float64,
+        ParamValue::Timestamp(_) => DataType::Timestamp,
+        ParamValue::String(_) => DataType::String,
+        ParamValue::Bytes(_) => DataType::Bytes,
+        _ => return true,
+    };
+    dialect.engine_order(&ty)
+}
+
+#[inline]
+pub(super) fn op_to_cmp_kind(op: BinaryOp) -> Option<CmpKind> {
     match op {
         BinaryOp::Eq | BinaryOp::StrictEq => Some(CmpKind::Eq),
         BinaryOp::Ne | BinaryOp::StrictNe => Some(CmpKind::Ne),
@@ -261,209 +294,85 @@ fn op_to_cmp_kind(op: BinaryOp) -> Option<CmpKind> {
     }
 }
 
-#[inline]
-pub(super) fn should_use_bitmap(knobs: &ExecutionKnobs, active: usize, domain_len: usize) -> bool {
-    let ratio = active as f64 / domain_len.max(1) as f64;
-    (knobs.bitmap_threshold < 1.0 || knobs.selection_mode == SelectionMode::Bitmap)
-        && ratio >= knobs.bitmap_threshold
-}
-
-pub(super) fn commit_bitmap_selection(
-    words: &[u64],
-    domain_len: usize,
-    knobs: &ExecutionKnobs,
-    selection: &mut SelectionVector,
-    scratch_idx: &mut Vec<u16>,
+/// Set the bit of every selected row of `selection` whose Bool result `bools` is true and valid,
+/// into `words` (cleared and sized for `n` rows first). One pass over the selected rows, in the
+/// form the selection holds them.
+pub(super) fn keep_words(
+    selection: &SelectionVector,
+    bools: &[u8],
+    validity: &ValidityBitmap,
+    n: usize,
+    words: &mut Vec<u64>,
 ) {
-    let mut hits = 0usize;
-    let total_words = domain_len.div_ceil(64);
-    for (w_idx, &word) in words.iter().take(total_words).enumerate() {
-        let valid_bits = if w_idx + 1 == total_words && !domain_len.is_multiple_of(64) {
-            word & ((1u64 << (domain_len % 64)) - 1)
-        } else {
-            word
-        };
-        hits += valid_bits.count_ones() as usize;
-    }
-    if hits > 0 && should_use_bitmap(knobs, hits, domain_len) {
-        selection.set_from_bitmap(words, domain_len);
-        return;
-    }
-    unpack_bitmap_indices(words, domain_len, scratch_idx);
-    selection.set_indices(scratch_idx);
-}
-
-pub(super) fn unpack_bitmap_indices(words: &[u64], domain_len: usize, out: &mut Vec<u16>) {
-    out.clear();
-    for (w_idx, &word) in words.iter().enumerate() {
-        let mut w = word;
-        while w != 0 {
-            let bit = w.trailing_zeros() as usize;
-            let row = w_idx * 64 + bit;
-            if row < domain_len {
-                out.push(row as u16);
-            }
-            w &= w - 1;
+    words.clear();
+    words.resize(n.div_ceil(64), 0);
+    let mut keep = |r: usize| {
+        if r < n && validity.is_valid(r) && bools.get(r).is_some_and(|&b| b != 0) {
+            words[r >> 6] |= 1u64 << (r & 63);
         }
+    };
+    if selection.is_flat() {
+        (0..selection.len().min(n)).for_each(&mut keep);
+    } else if let Some(prev) = selection.bitmap_words() {
+        for (w, &pw) in prev.iter().enumerate() {
+            let mut m = pw;
+            while m != 0 {
+                keep((w << 6) + m.trailing_zeros() as usize);
+                m &= m - 1;
+            }
+        }
+    } else if let Some(idx) = selection.indices() {
+        idx.iter().for_each(|&r| keep(r as usize));
     }
 }
 
-#[inline]
+/// Filter `selection` by `col op param` where a primitive or a per-row compare covers the pair,
+/// writing the survivors in `form`. `Ok(false)` when nothing covers it: the selection is then
+/// untouched and the caller evaluates the part as an expression.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_eval_fused_filter_in_place(
     col: &ColumnVector,
     op: BinaryOp,
-    param: &ScalarValue,
+    param: ParamValue<'_>,
     domain_len: usize,
     selection: &mut SelectionVector,
-    knobs: &ExecutionKnobs,
+    form: Form,
+    dialect: &dyn Dialect,
     simd: &SimdTable,
     scratch: &mut FilterScratch,
-) -> bool {
+) -> Result<bool> {
     let Some(ck) = op_to_cmp_kind(op) else {
-        return false;
+        return Ok(false);
     };
 
     // In SQL/ReferenceEvaluator, any comparison against Null returns Null (drops row in Filter).
-    if param.is_null() || matches!(col.data, ColumnData::Null) {
+    if matches!(param, ParamValue::Null) || matches!(col.data, ColumnData::Null) {
         selection.set_indices(&[]);
-        return true;
+        return Ok(true);
+    }
+
+    // A dialect whose order is not the engine's on these types never gets a primitive: the part
+    // runs as an expression, which asks the dialect once per chunk.
+    if !engine_ordered(dialect, &col.data_type) || !param_engine_ordered(dialect, &param) {
+        return Ok(false);
+    }
+
+    if let (Some(a), Some(b)) = (
+        prims::Side::of_col(col, domain_len),
+        prims::Side::of_param(param),
+    ) {
+        return prims::filter(a, ck, b, domain_len, selection, form, simd, scratch);
     }
 
     match (&col.data, param) {
-        (
-            ColumnData::Int64(vals) | ColumnData::Timestamp(vals),
-            ScalarValue::Int64(p) | ScalarValue::Timestamp(p),
-        ) => {
-            let n = domain_len.min(vals.len());
-            if col.validity.is_all_valid() {
-                if selection.is_flat() && should_use_bitmap(knobs, selection.len(), n) {
-                    let words = n.div_ceil(64);
-                    scratch.bitmap_words.resize(words, 0);
-                    (simd.filter_i64_param_bitmap)(&vals[..n], ck, *p, &mut scratch.bitmap_words);
-                    commit_bitmap_selection(
-                        &scratch.bitmap_words,
-                        n,
-                        knobs,
-                        selection,
-                        &mut scratch.indices,
-                    );
-                } else if selection.is_flat() {
-                    (simd.filter_i64_param)(&vals[..n], ck, *p, &mut scratch.indices);
-                    selection.set_indices(&scratch.indices);
-                } else if selection.is_bitmap() && should_use_bitmap(knobs, selection.len(), n) {
-                    let words = n.div_ceil(64);
-                    scratch.bitmap_words.resize(words, 0);
-                    (simd.filter_i64_param_bitmap)(&vals[..n], ck, *p, &mut scratch.bitmap_words);
-                    if let Some(prev) = selection.bitmap_words() {
-                        (simd.bitmap_and)(
-                            &mut scratch.bitmap_words[..prev.len().min(words)],
-                            &prev[..prev.len().min(words)],
-                        );
-                    }
-                    commit_bitmap_selection(
-                        &scratch.bitmap_words,
-                        n,
-                        knobs,
-                        selection,
-                        &mut scratch.indices,
-                    );
-                } else if let Some(sel) = selection.indices() {
-                    (simd.filter_i64_selected)(&vals[..n], sel, ck, *p, &mut scratch.indices);
-                    selection.set_indices(&scratch.indices);
-                } else {
-                    let p = *p;
-                    selection.filter_in_place(|row| cmp_i64_val(vals[row], p, ck));
-                }
-            } else {
-                let p = *p;
-                selection.filter_in_place(|row| {
-                    col.validity.is_valid(row) && cmp_i64_val(vals[row], p, ck)
-                });
-            }
-            true
-        }
-        (ColumnData::Float64(vals), ScalarValue::Float64(p)) => {
-            let n = domain_len.min(vals.len());
-            if col.validity.is_all_valid() {
-                if selection.is_flat() && should_use_bitmap(knobs, selection.len(), n) {
-                    let words = n.div_ceil(64);
-                    scratch.bitmap_words.resize(words, 0);
-                    (simd.filter_f64_param_bitmap)(&vals[..n], ck, *p, &mut scratch.bitmap_words);
-                    commit_bitmap_selection(
-                        &scratch.bitmap_words,
-                        n,
-                        knobs,
-                        selection,
-                        &mut scratch.indices,
-                    );
-                } else if selection.is_flat() {
-                    (simd.filter_f64_param)(&vals[..n], ck, *p, &mut scratch.indices);
-                    selection.set_indices(&scratch.indices);
-                } else if selection.is_bitmap() && should_use_bitmap(knobs, selection.len(), n) {
-                    let words = n.div_ceil(64);
-                    scratch.bitmap_words.resize(words, 0);
-                    (simd.filter_f64_param_bitmap)(&vals[..n], ck, *p, &mut scratch.bitmap_words);
-                    if let Some(prev) = selection.bitmap_words() {
-                        (simd.bitmap_and)(
-                            &mut scratch.bitmap_words[..prev.len().min(words)],
-                            &prev[..prev.len().min(words)],
-                        );
-                    }
-                    commit_bitmap_selection(
-                        &scratch.bitmap_words,
-                        n,
-                        knobs,
-                        selection,
-                        &mut scratch.indices,
-                    );
-                } else if let Some(sel) = selection.indices() {
-                    (simd.filter_f64_selected)(&vals[..n], sel, ck, *p, &mut scratch.indices);
-                    selection.set_indices(&scratch.indices);
-                } else {
-                    selection.filter_in_place(|row| cmp_ordering(canon_f64_cmp(vals[row], *p), ck));
-                }
-            } else {
-                selection.filter_in_place(|row| {
-                    col.validity.is_valid(row) && cmp_ordering(canon_f64_cmp(vals[row], *p), ck)
-                });
-            }
-            true
-        }
-        (ColumnData::Bool(vals), ScalarValue::Bool(p)) => {
-            let pb = u8::from(*p);
+        (ColumnData::Bool(vals), ParamValue::Bool(p)) => {
+            let pb = u8::from(p);
             selection.filter_in_place(|row| {
                 col.validity.is_valid(row) && cmp_ordering(vals[row].cmp(&pb), ck)
             });
-            true
+            Ok(true)
         }
-        (ColumnData::String(views) | ColumnData::Bytes(views), ScalarValue::String(s)) => {
-            let pview = unsafe { StringView::from_borrowed(s.as_bytes()) };
-            selection.filter_in_place(|row| {
-                col.validity.is_valid(row) && unsafe { eval_view_cmp(&views[row], &pview, op) }
-            });
-            true
-        }
-        (ColumnData::String(views) | ColumnData::Bytes(views), ScalarValue::Bytes(b)) => {
-            let pview = unsafe { StringView::from_borrowed(b) };
-            selection.filter_in_place(|row| {
-                col.validity.is_valid(row) && unsafe { eval_view_cmp(&views[row], &pview, op) }
-            });
-            true
-        }
-        _ => false,
-    }
-}
-
-#[inline]
-fn cmp_i64_val(a: i64, b: i64, ck: CmpKind) -> bool {
-    match ck {
-        CmpKind::Eq => a == b,
-        CmpKind::Ne => a != b,
-        CmpKind::Lt => a < b,
-        CmpKind::Le => a <= b,
-        CmpKind::Gt => a > b,
-        CmpKind::Ge => a >= b,
+        _ => Ok(false),
     }
 }
 
@@ -479,201 +388,105 @@ fn cmp_ordering(ord: core::cmp::Ordering, ck: CmpKind) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn eval_fused_col_cmp_param(
     col: &ColumnVector,
     op: BinaryOp,
-    param: &ScalarValue,
+    arg: Arg<'_>,
     view: &EvalView<'_>,
-    dialect: &dyn Dialect,
-    simd: &SimdTable,
-) -> Result<ColumnVector> {
-    let row_count = view.row_count;
-    let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
-    let cmp_kind = op_to_cmp_kind(op);
-
-    if param.is_null() {
-        for _ in 0..row_count {
-            out.push_null();
-        }
-        return Ok(out);
-    }
-
-    match (&col.data, param, cmp_kind) {
-        (
-            ColumnData::Int64(vals) | ColumnData::Timestamp(vals),
-            ScalarValue::Int64(p) | ScalarValue::Timestamp(p),
-            Some(ck),
-        ) if col.validity.is_all_valid() && view.selection.is_flat() => {
-            let mut matched_idx = Vec::with_capacity(row_count);
-            (simd.filter_i64_param)(&vals[..row_count.min(vals.len())], ck, *p, &mut matched_idx);
-            let ColumnData::Bool(dst) = &mut out.data else {
-                unreachable!();
-            };
-            dst.resize(row_count, 0);
-            for idx in matched_idx {
-                dst[idx as usize] = 1;
-            }
-            out.validity = ValidityBitmap::new_all_valid(row_count);
-            Ok(out)
-        }
-        (ColumnData::Float64(vals), ScalarValue::Float64(p), Some(ck))
-            if col.validity.is_all_valid() && view.selection.is_flat() =>
-        {
-            let mut matched_idx = Vec::with_capacity(row_count);
-            (simd.filter_f64_param)(&vals[..row_count.min(vals.len())], ck, *p, &mut matched_idx);
-            let ColumnData::Bool(dst) = &mut out.data else {
-                unreachable!();
-            };
-            dst.resize(row_count, 0);
-            for idx in matched_idx {
-                dst[idx as usize] = 1;
-            }
-            out.validity = ValidityBitmap::new_all_valid(row_count);
-            Ok(out)
-        }
-        (ColumnData::String(views) | ColumnData::Bytes(views), ScalarValue::String(s), _)
-            if is_view_cmp_op(op) =>
-        {
-            eval_fused_view_cmp(col, views, s.as_bytes(), op, &mut out);
-            Ok(out)
-        }
-        (ColumnData::String(views) | ColumnData::Bytes(views), ScalarValue::Bytes(b), _)
-            if is_view_cmp_op(op) =>
-        {
-            eval_fused_view_cmp(col, views, b, op, &mut out);
-            Ok(out)
-        }
-        _ => {
-            let mut dummy_arena = ChunkArena::default();
-            for row in 0..row_count {
-                if !col.validity.is_valid(row) {
-                    out.push_null();
-                    continue;
-                }
-                let lv = unsafe { col.get_scalar(row) };
-                let v = eval_binary_non_null(dialect, op, &lv, param)?;
-                out.push_scalar(&v, &mut dummy_arena)?;
-            }
-            Ok(out)
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn eval_binary_vectors(
-    l: &ColumnVector,
-    op: BinaryOp,
-    r: &ColumnVector,
-    view: &EvalView<'_>,
+    active_bmp: Option<&[u64]>,
     dialect: &dyn Dialect,
     simd: &SimdTable,
     arena: &mut ChunkArena,
-    active_buf: &mut Vec<u64>,
-) -> Result<ColumnVector> {
+    bufs: &mut PrimBufs,
+    dst: &mut ColumnVector,
+) -> Result<()> {
     let row_count = view.row_count;
-    let flat_all_valid =
-        l.validity.is_all_valid() && r.validity.is_all_valid() && view.selection.is_flat();
+    begin(dst, &DataType::Bool);
+    let param = arg.value;
 
-    // Checked i64 SIMD arithmetic path for flat all-valid chunks.
-    if flat_all_valid
-        && let (ColumnData::Int64(la), ColumnData::Int64(rb)) = (&l.data, &r.data)
-        && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
-    {
-        let mut out = ColumnVector::with_capacity(DataType::Int64, row_count);
-        let ColumnData::Int64(dst) = &mut out.data else {
-            unreachable!();
-        };
-        dst.resize(row_count, 0);
-        match op {
-            BinaryOp::Add => (simd.checked_add_i64)(&la[..row_count], &rb[..row_count], dst)?,
-            BinaryOp::Sub => (simd.checked_sub_i64)(&la[..row_count], &rb[..row_count], dst)?,
-            BinaryOp::Mul => (simd.checked_mul_i64)(&la[..row_count], &rb[..row_count], dst)?,
-            _ => {}
-        }
-        out.validity = ValidityBitmap::new_all_valid(row_count);
-        return Ok(out);
+    if matches!(param, ParamValue::Null) {
+        dst.pad_nulls_to(row_count);
+        return Ok(());
     }
 
-    // Float64 SIMD arithmetic path for flat all-valid chunks.
-    if flat_all_valid
-        && let (ColumnData::Float64(la), ColumnData::Float64(rb)) = (&l.data, &r.data)
-        && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
+    let engine = engine_ordered(dialect, &col.data_type) && param_engine_ordered(dialect, &param);
+    if engine
+        && let (Some(a), Some(b)) = (
+            prims::Side::of_col(col, row_count),
+            prims::Side::of_param(param),
+        )
+        && prims::binary(a, op, b, row_count, view.selection, simd, bufs, dst)?
     {
-        let mut out = ColumnVector::with_capacity(DataType::Float64, row_count);
-        let ColumnData::Float64(dst) = &mut out.data else {
-            unreachable!();
-        };
-        dst.resize(row_count, 0.0);
-        match op {
-            BinaryOp::Add => (simd.add_f64)(&la[..row_count], &rb[..row_count], dst),
-            BinaryOp::Sub => (simd.sub_f64)(&la[..row_count], &rb[..row_count], dst),
-            BinaryOp::Mul => (simd.mul_f64)(&la[..row_count], &rb[..row_count], dst),
-            _ => {}
-        }
-        out.validity = ValidityBitmap::new_all_valid(row_count);
-        return Ok(out);
+        return Ok(());
+    }
+    if !engine
+        && prims::dialect_binary(
+            prims::col_arg(col, row_count),
+            op,
+            Some(ArgVec::Param(param)),
+            row_count,
+            view.selection,
+            dialect,
+            bufs,
+            dst,
+        )?
+    {
+        return Ok(());
     }
 
-    // SIMD column-vs-column comparison path for flat all-valid chunks.
-    if flat_all_valid && let Some(ck) = op_to_cmp_kind(op) {
-        match (&l.data, &r.data) {
-            (
-                ColumnData::Int64(la) | ColumnData::Timestamp(la),
-                ColumnData::Int64(rb) | ColumnData::Timestamp(rb),
-            ) => {
-                let mut matched = Vec::with_capacity(row_count);
-                (simd.filter_i64_col)(&la[..row_count], ck, &rb[..row_count], &mut matched);
-                let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
-                let ColumnData::Bool(dst) = &mut out.data else {
-                    unreachable!();
-                };
-                dst.resize(row_count, 0);
-                for idx in matched {
-                    dst[idx as usize] = 1;
-                }
-                out.validity = ValidityBitmap::new_all_valid(row_count);
-                return Ok(out);
-            }
-            (ColumnData::Float64(la), ColumnData::Float64(rb)) => {
-                let mut matched = Vec::with_capacity(row_count);
-                (simd.filter_f64_col)(&la[..row_count], ck, &rb[..row_count], &mut matched);
-                let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
-                let ColumnData::Bool(dst) = &mut out.data else {
-                    unreachable!();
-                };
-                dst.resize(row_count, 0);
-                for idx in matched {
-                    dst[idx as usize] = 1;
-                }
-                out.validity = ValidityBitmap::new_all_valid(row_count);
-                return Ok(out);
-            }
-            _ => {}
+    let pv = arg.scalar();
+    for row in 0..row_count {
+        if !is_row_active(active_bmp, row_count, row) || !col.validity.is_valid(row) {
+            dst.push_null();
+            continue;
         }
+        let lv = unsafe { col.get_scalar(row) };
+        let v = eval_binary_non_null(dialect, op, &lv, &pv)?;
+        dst.push_scalar(&v, arena)?;
     }
+    Ok(())
+}
 
-    let active_bmp = prepare_active_bitmap(view.selection, row_count, active_buf);
+/// Evaluate `l op r` into `dst`. A scalar operand is read in place, never broadcast.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_binary_into(
+    l: Operand<'_>,
+    op: BinaryOp,
+    r: Operand<'_>,
+    view: &EvalView<'_>,
+    active_bmp: Option<&[u64]>,
+    dialect: &dyn Dialect,
+    simd: &SimdTable,
+    arena: &mut ChunkArena,
+    bufs: &mut PrimBufs,
+    dst: &mut ColumnVector,
+) -> Result<()> {
+    let row_count = view.row_count;
 
-    // StringView column comparison fast path.
-    if let (
-        ColumnData::String(ls) | ColumnData::Bytes(ls),
-        ColumnData::String(rs) | ColumnData::Bytes(rs),
-    ) = (&l.data, &r.data)
-        && is_view_cmp_op(op)
+    let engine = engine_ordered(dialect, l.data_type()) && engine_ordered(dialect, r.data_type());
+    if engine
+        && let (Some(a), Some(b)) = (
+            prims::Side::of_operand(&l, row_count),
+            prims::Side::of_operand(&r, row_count),
+        )
+        && prims::binary(a, op, b, row_count, view.selection, simd, bufs, dst)?
     {
-        let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
-        for row in 0..row_count {
-            if !is_row_active(active_bmp, row_count, row)
-                || !l.validity.is_valid(row)
-                || !r.validity.is_valid(row)
-            {
-                out.push_null();
-                continue;
-            }
-            let hit = unsafe { eval_view_cmp(&ls[row], &rs[row], op) };
-            out.push_scalar(&ScalarValue::Bool(hit), arena)?;
-        }
-        return Ok(out);
+        return Ok(());
+    }
+    if !engine
+        && prims::dialect_binary(
+            prims::operand_arg(&l, row_count),
+            op,
+            prims::operand_arg(&r, row_count),
+            row_count,
+            view.selection,
+            dialect,
+            bufs,
+            dst,
+        )?
+    {
+        return Ok(());
     }
 
     let out_ty = match op {
@@ -688,105 +501,122 @@ pub(super) fn eval_binary_vectors(
         | BinaryOp::Gt
         | BinaryOp::Ge => DataType::Bool,
         _ => {
-            if l.data_type == DataType::Float64 || r.data_type == DataType::Float64 {
+            if *l.data_type() == DataType::Float64 || *r.data_type() == DataType::Float64 {
                 DataType::Float64
             } else {
                 DataType::Int64
             }
         }
     };
-    let mut out = ColumnVector::with_capacity(out_ty, row_count);
+    begin(dst, &out_ty);
+    // An argument side is resolved once, not per row.
+    let lp = match l {
+        Operand::Param(a, _) => Some(a.scalar()),
+        _ => None,
+    };
+    let rp = match r {
+        Operand::Param(a, _) => Some(a.scalar()),
+        _ => None,
+    };
     for row in 0..row_count {
         if !is_row_active(active_bmp, row_count, row) {
-            out.push_null();
+            dst.push_null();
             continue;
         }
-        let lv = unsafe { l.get_scalar(row) };
-        let rv = unsafe { r.get_scalar(row) };
+        let lv = lp.as_deref().map_or_else(|| l.at(row), Cow::Borrowed);
+        let rv = rp.as_deref().map_or_else(|| r.at(row), Cow::Borrowed);
         match op {
             BinaryOp::And => {
-                if matches!(lv, ScalarValue::Bool(false)) || matches!(rv, ScalarValue::Bool(false))
+                if matches!(*lv, ScalarValue::Bool(false))
+                    || matches!(*rv, ScalarValue::Bool(false))
                 {
-                    out.push_scalar(&ScalarValue::Bool(false), arena)?;
-                } else if matches!(lv, ScalarValue::Bool(true))
-                    && matches!(rv, ScalarValue::Bool(true))
+                    dst.push_scalar(&ScalarValue::Bool(false), arena)?;
+                } else if matches!(*lv, ScalarValue::Bool(true))
+                    && matches!(*rv, ScalarValue::Bool(true))
                 {
-                    out.push_scalar(&ScalarValue::Bool(true), arena)?;
+                    dst.push_scalar(&ScalarValue::Bool(true), arena)?;
                 } else {
-                    out.push_null();
+                    dst.push_null();
                 }
             }
             BinaryOp::Or => {
-                if matches!(lv, ScalarValue::Bool(true)) || matches!(rv, ScalarValue::Bool(true)) {
-                    out.push_scalar(&ScalarValue::Bool(true), arena)?;
-                } else if matches!(lv, ScalarValue::Bool(false))
-                    && matches!(rv, ScalarValue::Bool(false))
+                if matches!(*lv, ScalarValue::Bool(true)) || matches!(*rv, ScalarValue::Bool(true))
                 {
-                    out.push_scalar(&ScalarValue::Bool(false), arena)?;
+                    dst.push_scalar(&ScalarValue::Bool(true), arena)?;
+                } else if matches!(*lv, ScalarValue::Bool(false))
+                    && matches!(*rv, ScalarValue::Bool(false))
+                {
+                    dst.push_scalar(&ScalarValue::Bool(false), arena)?;
                 } else {
-                    out.push_null();
+                    dst.push_null();
                 }
             }
             _ => {
                 if lv.is_null() || rv.is_null() {
-                    out.push_null();
+                    dst.push_null();
                 } else {
                     let v = eval_binary_non_null(dialect, op, &lv, &rv)?;
-                    out.push_scalar(&v, arena)?;
+                    dst.push_scalar(&v, arena)?;
                 }
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
-#[inline]
-fn is_view_cmp_op(op: BinaryOp) -> bool {
-    matches!(
-        op,
-        BinaryOp::Eq
-            | BinaryOp::StrictEq
-            | BinaryOp::Ne
-            | BinaryOp::StrictNe
-            | BinaryOp::Lt
-            | BinaryOp::Le
-            | BinaryOp::Gt
-            | BinaryOp::Ge
-    )
-}
-
-fn eval_fused_view_cmp(
-    col: &ColumnVector,
-    views: &[StringView],
-    pbytes: &[u8],
-    op: BinaryOp,
+/// Copy `src` into `out` (rows and validity), reusing `out`'s buffers. Long views are interned
+/// into `arena` when given, so the copy never borrows from the source chunk's arena.
+pub(super) fn copy_column_into(
+    src: &ColumnVector,
     out: &mut ColumnVector,
-) {
-    let pview = unsafe { StringView::from_borrowed(pbytes) };
-    let ColumnData::Bool(dst) = &mut out.data else {
-        unreachable!();
-    };
-    dst.reserve(views.len());
-    for (row, view) in views.iter().enumerate() {
-        if !col.validity.is_valid(row) {
-            dst.push(0);
-            out.validity.push(false);
-        } else {
-            let hit = unsafe { eval_view_cmp(view, &pview, op) };
-            dst.push(u8::from(hit));
-            out.validity.push(true);
+    arena: Option<&mut ChunkArena>,
+) -> Result<()> {
+    begin(out, &src.data_type);
+    match (&src.data, &mut out.data) {
+        (ColumnData::Bool(s), ColumnData::Bool(d)) => d.extend_from_slice(s),
+        (ColumnData::Int64(s), ColumnData::Int64(d))
+        | (ColumnData::Timestamp(s), ColumnData::Timestamp(d)) => {
+            d.owned_mut().extend_from_slice(s)
+        }
+        (ColumnData::Float64(s), ColumnData::Float64(d)) => d.owned_mut().extend_from_slice(s),
+        (ColumnData::String(s), ColumnData::String(d))
+        | (ColumnData::Bytes(s), ColumnData::Bytes(d)) => match arena {
+            Some(arena) => {
+                d.reserve(s.len());
+                for v in s {
+                    d.push(if v.is_inline() {
+                        *v
+                    } else {
+                        // SAFETY: the source chunk's backing memory is live during the copy.
+                        arena.view(unsafe { v.as_bytes() })?
+                    });
+                }
+            }
+            None => d.extend_from_slice(s),
+        },
+        _ => {
+            *out = match arena {
+                Some(arena) => clone_reintern_views(src, arena)?,
+                None => src.clone(),
+            };
+            return Ok(());
         }
     }
+    out.validity.copy_from(&src.validity);
+    Ok(())
 }
 
-unsafe fn eval_view_cmp(a: &StringView, b: &StringView, op: BinaryOp) -> bool {
-    match op {
-        BinaryOp::Eq | BinaryOp::StrictEq => unsafe { a.eq_bytes(b) },
-        BinaryOp::Ne | BinaryOp::StrictNe => !unsafe { a.eq_bytes(b) },
-        BinaryOp::Lt => (unsafe { a.cmp_bytes(b) }) == core::cmp::Ordering::Less,
-        BinaryOp::Le => (unsafe { a.cmp_bytes(b) }) != core::cmp::Ordering::Greater,
-        BinaryOp::Gt => (unsafe { a.cmp_bytes(b) }) == core::cmp::Ordering::Greater,
-        BinaryOp::Ge => (unsafe { a.cmp_bytes(b) }) != core::cmp::Ordering::Less,
-        _ => false,
+/// Fill `out` with `row_count` copies of `val`.
+pub(super) fn broadcast_into(
+    val: &ScalarValue,
+    ty: &DataType,
+    row_count: usize,
+    out: &mut ColumnVector,
+    arena: &mut ChunkArena,
+) -> Result<()> {
+    begin(out, ty);
+    for _ in 0..row_count {
+        out.push_scalar(val, arena)?;
     }
+    Ok(())
 }

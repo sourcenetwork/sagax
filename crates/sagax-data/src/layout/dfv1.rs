@@ -2,37 +2,39 @@
 
 use sagax_core::{DataType, Result, SagaxError, ScalarValue};
 
-use super::{DecodeScratch, LayoutSpec};
+use super::LayoutSpec;
+use super::miss::{DecodeMiss, Miss, put_miss};
+use super::program::{DecodeProgram, SlotTable, bucket};
+use crate::StringView;
 use crate::vector::{ColumnData, ColumnVector};
-use crate::{ChunkArena, StringView};
 
 const MAGIC: &[u8; 4] = b"DFV\x01";
 const KIND_LWW: u8 = 0;
-const KIND_INT64: u8 = 1;
+pub(super) const KIND_INT64: u8 = 1;
 const KIND_FLOAT32: u8 = 2;
-const KIND_FLOAT64: u8 = 3;
+pub(super) const KIND_FLOAT64: u8 = 3;
 const KIND_CUSTOM: u8 = 6;
 
 #[inline]
-fn read_u32_be(raw: &[u8], pos: &mut usize) -> Result<u32> {
+fn read_u32_be(raw: &[u8], pos: &mut usize) -> Miss<u32> {
     let end = pos
         .checked_add(4)
-        .ok_or_else(|| SagaxError::Layout("DFV01 u32 offset overflow".to_owned()))?;
+        .ok_or(DecodeMiss::Msg("DFV01 u32 offset overflow"))?;
     let bytes = raw
         .get(*pos..end)
-        .ok_or_else(|| SagaxError::Layout("DFV01 truncated u32".to_owned()))?;
+        .ok_or(DecodeMiss::Msg("DFV01 truncated u32"))?;
     *pos = end;
     Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 #[inline]
-fn read_cbor_uint(head_info: u8, payload: &[u8], pos: &mut usize) -> Result<u64> {
+fn read_cbor_uint(head_info: u8, payload: &[u8], pos: &mut usize) -> Miss<u64> {
     match head_info {
         0..=23 => Ok(u64::from(head_info)),
         24 => {
             let b = *payload
                 .get(*pos)
-                .ok_or_else(|| SagaxError::Layout("truncated CBOR u8".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("truncated CBOR u8"))?;
             *pos += 1;
             Ok(u64::from(b))
         }
@@ -40,7 +42,7 @@ fn read_cbor_uint(head_info: u8, payload: &[u8], pos: &mut usize) -> Result<u64>
             let end = *pos + 2;
             let b = payload
                 .get(*pos..end)
-                .ok_or_else(|| SagaxError::Layout("truncated CBOR u16".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("truncated CBOR u16"))?;
             *pos = end;
             Ok(u64::from(u16::from_be_bytes([b[0], b[1]])))
         }
@@ -48,7 +50,7 @@ fn read_cbor_uint(head_info: u8, payload: &[u8], pos: &mut usize) -> Result<u64>
             let end = *pos + 4;
             let b = payload
                 .get(*pos..end)
-                .ok_or_else(|| SagaxError::Layout("truncated CBOR u32".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("truncated CBOR u32"))?;
             *pos = end;
             Ok(u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])))
         }
@@ -56,15 +58,13 @@ fn read_cbor_uint(head_info: u8, payload: &[u8], pos: &mut usize) -> Result<u64>
             let end = *pos + 8;
             let b = payload
                 .get(*pos..end)
-                .ok_or_else(|| SagaxError::Layout("truncated CBOR u64".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("truncated CBOR u64"))?;
             *pos = end;
             Ok(u64::from_be_bytes([
                 b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
             ]))
         }
-        _ => Err(SagaxError::Layout(
-            "unsupported CBOR additional info".to_owned(),
-        )),
+        _ => Err(DecodeMiss::Msg("unsupported CBOR additional info")),
     }
 }
 
@@ -75,10 +75,10 @@ fn read_cbor_uint(head_info: u8, payload: &[u8], pos: &mut usize) -> Result<u64>
 pub(super) fn decode_cbor_scalar_into(
     payload: &[u8],
     col: &mut ColumnVector,
-    arena: &mut ChunkArena,
-) -> Result<()> {
+    at: Option<usize>,
+) -> Miss<()> {
     if payload.is_empty() {
-        col.push_null();
+        col.push_null_at(at);
         return Ok(());
     }
     let initial = payload[0];
@@ -90,205 +90,224 @@ pub(super) fn decode_cbor_scalar_into(
         0 => {
             let v = read_cbor_uint(info, payload, &mut pos)?;
             if pos != payload.len() {
-                return Err(SagaxError::Layout("trailing bytes in CBOR uint".to_owned()));
+                return Err(DecodeMiss::Msg("trailing bytes in CBOR uint"));
             }
             match &mut col.data {
                 ColumnData::Int64(dst) => {
                     let iv = i64::try_from(v)
-                        .map_err(|_| SagaxError::Layout("CBOR uint exceeds i64::MAX".to_owned()))?;
-                    dst.push(iv);
-                    col.validity.push(true);
+                        .map_err(|_| DecodeMiss::Msg("CBOR uint exceeds i64::MAX"))?;
+                    // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
+                    put_miss(unsafe { dst.vec_mut() }, &mut col.validity, at, iv)?;
                 }
                 ColumnData::Float64(dst) => {
-                    dst.push(v as f64);
-                    col.validity.push(true);
+                    // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
+                    put_miss(unsafe { dst.vec_mut() }, &mut col.validity, at, v as f64)?;
                 }
                 _ => {
-                    return Err(SagaxError::Layout(format!(
-                        "CBOR uint incompatible with column {:?}",
-                        col.data_type
-                    )));
+                    return Err(DecodeMiss::CborIncompatible {
+                        item: "uint",
+                        col: 0,
+                    });
                 }
             }
         }
         1 => {
             let v = read_cbor_uint(info, payload, &mut pos)?;
             if pos != payload.len() {
-                return Err(SagaxError::Layout("trailing bytes in CBOR nint".to_owned()));
+                return Err(DecodeMiss::Msg("trailing bytes in CBOR nint"));
             }
             let iv = i64::try_from(v)
-                .map_err(|_| SagaxError::Layout("CBOR nint underflows i64".to_owned()))
+                .map_err(|_| DecodeMiss::Msg("CBOR nint underflows i64"))
                 .and_then(|u| {
                     (-1i64)
                         .checked_sub(u)
-                        .ok_or_else(|| SagaxError::Layout("CBOR nint underflows i64".to_owned()))
+                        .ok_or(DecodeMiss::Msg("CBOR nint underflows i64"))
                 })?;
             match &mut col.data {
                 ColumnData::Int64(dst) => {
-                    dst.push(iv);
-                    col.validity.push(true);
+                    // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
+                    put_miss(unsafe { dst.vec_mut() }, &mut col.validity, at, iv)?;
                 }
                 ColumnData::Float64(dst) => {
-                    dst.push(iv as f64);
-                    col.validity.push(true);
+                    // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
+                    put_miss(unsafe { dst.vec_mut() }, &mut col.validity, at, iv as f64)?;
                 }
                 _ => {
-                    return Err(SagaxError::Layout(format!(
-                        "CBOR nint incompatible with column {:?}",
-                        col.data_type
-                    )));
+                    return Err(DecodeMiss::CborIncompatible {
+                        item: "nint",
+                        col: 0,
+                    });
                 }
             }
         }
         2 => {
             let len = usize::try_from(read_cbor_uint(info, payload, &mut pos)?)
-                .map_err(|_| SagaxError::Layout("CBOR bytes length overflow".to_owned()))?;
+                .map_err(|_| DecodeMiss::Msg("CBOR bytes length overflow"))?;
             let end = pos
                 .checked_add(len)
-                .ok_or_else(|| SagaxError::Layout("CBOR bytes offset overflow".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("CBOR bytes offset overflow"))?;
             let slice = payload
                 .get(pos..end)
-                .ok_or_else(|| SagaxError::Layout("truncated CBOR byte string".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("truncated CBOR byte string"))?;
             if end != payload.len() {
-                return Err(SagaxError::Layout("trailing CBOR byte string".to_owned()));
+                return Err(DecodeMiss::Msg("trailing CBOR byte string"));
             }
             let ColumnData::Bytes(dst) = &mut col.data else {
-                return Err(SagaxError::Layout(format!(
-                    "CBOR bytes incompatible with column {:?}",
-                    col.data_type
-                )));
+                return Err(DecodeMiss::CborIncompatible {
+                    item: "bytes",
+                    col: 0,
+                });
             };
-            dst.push(StringView::from_arena(slice, arena));
-            col.validity.push(true);
+            put_miss(
+                dst,
+                &mut col.validity,
+                at,
+                // SAFETY: contract P (layout/program.rs): the bytes are the page lent to this
+                // resume; every holder that outlives it copies.
+                unsafe { StringView::from_borrowed(slice) },
+            )?;
         }
         3 => {
             let len = usize::try_from(read_cbor_uint(info, payload, &mut pos)?)
-                .map_err(|_| SagaxError::Layout("CBOR text length overflow".to_owned()))?;
+                .map_err(|_| DecodeMiss::Msg("CBOR text length overflow"))?;
             let end = pos
                 .checked_add(len)
-                .ok_or_else(|| SagaxError::Layout("CBOR text offset overflow".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("CBOR text offset overflow"))?;
             let slice = payload
                 .get(pos..end)
-                .ok_or_else(|| SagaxError::Layout("truncated CBOR text string".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("truncated CBOR text string"))?;
             if end != payload.len() {
-                return Err(SagaxError::Layout("trailing CBOR text string".to_owned()));
+                return Err(DecodeMiss::Msg("trailing CBOR text string"));
             }
             let ColumnData::String(dst) = &mut col.data else {
-                return Err(SagaxError::Layout(format!(
-                    "CBOR text incompatible with column {:?}",
-                    col.data_type
-                )));
+                return Err(DecodeMiss::CborIncompatible {
+                    item: "text",
+                    col: 0,
+                });
             };
             let _ = core::str::from_utf8(slice)
-                .map_err(|_| SagaxError::Layout("invalid UTF-8 in CBOR text".to_owned()))?;
-            dst.push(StringView::from_arena(slice, arena));
-            col.validity.push(true);
+                .map_err(|_| DecodeMiss::Msg("invalid UTF-8 in CBOR text"))?;
+            put_miss(
+                dst,
+                &mut col.validity,
+                at,
+                // SAFETY: contract P (layout/program.rs): the bytes are the page lent to this
+                // resume; every holder that outlives it copies.
+                unsafe { StringView::from_borrowed(slice) },
+            )?;
         }
         7 => match info {
             20 | 21 => {
                 if pos != payload.len() {
-                    return Err(SagaxError::Layout("trailing bytes in CBOR bool".to_owned()));
+                    return Err(DecodeMiss::Msg("trailing bytes in CBOR bool"));
                 }
                 let ColumnData::Bool(dst) = &mut col.data else {
-                    return Err(SagaxError::Layout(format!(
-                        "CBOR bool incompatible with column {:?}",
-                        col.data_type
-                    )));
+                    return Err(DecodeMiss::CborIncompatible {
+                        item: "bool",
+                        col: 0,
+                    });
                 };
-                dst.push(u8::from(info == 21));
-                col.validity.push(true);
+                put_miss(dst, &mut col.validity, at, u8::from(info == 21))?;
             }
             22 | 23 => {
                 if pos != payload.len() {
-                    return Err(SagaxError::Layout("trailing bytes in CBOR null".to_owned()));
+                    return Err(DecodeMiss::Msg("trailing bytes in CBOR null"));
                 }
-                col.push_null();
+                col.push_null_at(at);
             }
             26 => {
                 let end = pos + 4;
                 let b = payload
                     .get(pos..end)
-                    .ok_or_else(|| SagaxError::Layout("truncated CBOR f32".to_owned()))?;
+                    .ok_or(DecodeMiss::Msg("truncated CBOR f32"))?;
                 if end != payload.len() {
-                    return Err(SagaxError::Layout("trailing bytes in CBOR f32".to_owned()));
+                    return Err(DecodeMiss::Msg("trailing bytes in CBOR f32"));
                 }
                 let ColumnData::Float64(dst) = &mut col.data else {
-                    return Err(SagaxError::Layout(format!(
-                        "CBOR f32 incompatible with column {:?}",
-                        col.data_type
-                    )));
+                    return Err(DecodeMiss::CborIncompatible {
+                        item: "f32",
+                        col: 0,
+                    });
                 };
-                dst.push(f64::from(f32::from_be_bytes([b[0], b[1], b[2], b[3]])));
-                col.validity.push(true);
+                put_miss(
+                    // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
+                    unsafe { dst.vec_mut() },
+                    &mut col.validity,
+                    at,
+                    f64::from(f32::from_be_bytes([b[0], b[1], b[2], b[3]])),
+                )?;
             }
             27 => {
                 let end = pos + 8;
                 let b = payload
                     .get(pos..end)
-                    .ok_or_else(|| SagaxError::Layout("truncated CBOR f64".to_owned()))?;
+                    .ok_or(DecodeMiss::Msg("truncated CBOR f64"))?;
                 if end != payload.len() {
-                    return Err(SagaxError::Layout("trailing bytes in CBOR f64".to_owned()));
+                    return Err(DecodeMiss::Msg("trailing bytes in CBOR f64"));
                 }
                 let ColumnData::Float64(dst) = &mut col.data else {
-                    return Err(SagaxError::Layout(format!(
-                        "CBOR f64 incompatible with column {:?}",
-                        col.data_type
-                    )));
+                    return Err(DecodeMiss::CborIncompatible {
+                        item: "f64",
+                        col: 0,
+                    });
                 };
-                dst.push(f64::from_be_bytes([
-                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-                ]));
-                col.validity.push(true);
+                put_miss(
+                    // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
+                    unsafe { dst.vec_mut() },
+                    &mut col.validity,
+                    at,
+                    f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+                )?;
             }
             _ => {
-                return Err(SagaxError::Layout(
-                    "unsupported CBOR simple/float item".to_owned(),
-                ));
+                return Err(DecodeMiss::Msg("unsupported CBOR simple/float item"));
             }
         },
         _ => {
-            return Err(SagaxError::Layout(format!(
-                "unsupported CBOR major type {major} for fast path"
-            )));
+            return Err(DecodeMiss::CborMajor(major));
         }
     }
     Ok(())
 }
 
-/// Decode a single `DFV\x01` document blob, parsing ONLY requested `scratch.wanted_indices`.
-pub(super) fn decode_defra_dfv1(
-    spec: &LayoutSpec,
-    field_names: &[String],
+/// Frame one `DFV\x01` document and record the byte range and kind of every wanted part.
+///
+/// Every frame is checked to the end of the row (header bounds, count bound, no trailing bytes),
+/// but once every wanted name is matched the remaining parts are only skipped by length: no name
+/// lookup. The first occurrence of a name wins.
+pub(super) fn walk_dfv1(
+    program: &DecodeProgram,
     raw: &[u8],
-    dst: &mut [ColumnVector],
-    arena: &mut ChunkArena,
-    scratch: &mut DecodeScratch,
-) -> Result<()> {
+    r: usize,
+    table: &mut SlotTable,
+) -> Miss<()> {
     if raw.len() < 8 || &raw[..4] != MAGIC {
-        return Err(SagaxError::Layout("not a DFV\\x01 blob".to_owned()));
+        return Err(DecodeMiss::Msg("not a DFV\\x01 blob"));
     }
     let mut pos = 4usize;
     let count = read_u32_be(raw, &mut pos)? as usize;
     if count > (raw.len() - pos) / 21 {
-        return Err(SagaxError::Layout(
-            "DFV01 part count exceeds bounds".to_owned(),
-        ));
+        return Err(DecodeMiss::Msg("DFV01 part count exceeds bounds"));
     }
-
-    scratch.dfv1_matched.clear();
-    scratch
-        .dfv1_matched
-        .resize(scratch.wanted_indices.len(), None);
-    let target_matches = scratch.wanted_indices.len();
-    let mut matched_count = 0usize;
+    let words = program.words;
+    let slots = program.slots.len();
+    for (w, m) in table.unmatched.iter_mut().enumerate() {
+        let used = slots.saturating_sub(w * 64).min(64);
+        *m = if used == 64 {
+            u64::MAX
+        } else {
+            (1u64 << used) - 1
+        };
+    }
+    let mut left = slots;
 
     for _ in 0..count {
         // id: u32 BE
         let end_id = pos
             .checked_add(4)
-            .ok_or_else(|| SagaxError::Layout("DFV01 id overflow".to_owned()))?;
+            .ok_or(DecodeMiss::Msg("DFV01 id overflow"))?;
         if end_id >= raw.len() {
-            return Err(SagaxError::Layout("DFV01 truncated id".to_owned()));
+            return Err(DecodeMiss::Msg("DFV01 truncated id"));
         }
         pos = end_id;
 
@@ -297,141 +316,131 @@ pub(super) fn decode_defra_dfv1(
         if kind == KIND_CUSTOM {
             let clen = usize::from(
                 *raw.get(pos)
-                    .ok_or_else(|| SagaxError::Layout("DFV01 truncated custom len".to_owned()))?,
+                    .ok_or(DecodeMiss::Msg("DFV01 truncated custom len"))?,
             );
             pos = pos
                 .checked_add(1 + clen)
-                .ok_or_else(|| SagaxError::Layout("DFV01 custom name overflow".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("DFV01 custom name overflow"))?;
             if pos > raw.len() {
-                return Err(SagaxError::Layout("DFV01 truncated custom name".to_owned()));
+                return Err(DecodeMiss::Msg("DFV01 truncated custom name"));
             }
         }
 
         // priority: u64 BE
         let end_prio = pos
             .checked_add(8)
-            .ok_or_else(|| SagaxError::Layout("DFV01 priority overflow".to_owned()))?;
+            .ok_or(DecodeMiss::Msg("DFV01 priority overflow"))?;
         if end_prio > raw.len() {
-            return Err(SagaxError::Layout("DFV01 truncated priority".to_owned()));
+            return Err(DecodeMiss::Msg("DFV01 truncated priority"));
         }
         pos = end_prio;
 
         let name_len = read_u32_be(raw, &mut pos)? as usize;
         let name_end = pos
             .checked_add(name_len)
-            .ok_or_else(|| SagaxError::Layout("DFV01 name overflow".to_owned()))?;
+            .ok_or(DecodeMiss::Msg("DFV01 name overflow"))?;
         let name = raw
             .get(pos..name_end)
-            .ok_or_else(|| SagaxError::Layout("DFV01 truncated name".to_owned()))?;
+            .ok_or(DecodeMiss::Msg("DFV01 truncated name"))?;
         pos = name_end;
 
         let val_len = read_u32_be(raw, &mut pos)? as usize;
         let val_start = pos;
         let val_end = pos
             .checked_add(val_len)
-            .ok_or_else(|| SagaxError::Layout("DFV01 value overflow".to_owned()))?;
+            .ok_or(DecodeMiss::Msg("DFV01 value overflow"))?;
         if val_end > raw.len() {
-            return Err(SagaxError::Layout("DFV01 truncated value".to_owned()));
+            return Err(DecodeMiss::Msg("DFV01 truncated value"));
         }
         pos = val_end;
 
-        if matched_count < target_matches {
-            for (w_i, &field_idx) in scratch.wanted_indices.iter().enumerate() {
-                if scratch.dfv1_matched[w_i].is_none() {
-                    let fname = field_names
-                        .get(field_idx)
-                        .map(String::as_bytes)
-                        .unwrap_or(b"");
-                    if name.len() == fname.len() && name == fname {
-                        scratch.dfv1_matched[w_i] = Some((kind, val_start, val_end));
-                        matched_count += 1;
-                    }
+        if left == 0 {
+            continue;
+        }
+        let base = bucket(name) * words;
+        for w in 0..words {
+            let (Some(&cand), Some(open)) = (program.cand.get(base + w), table.unmatched.get(w))
+            else {
+                break;
+            };
+            let mut m = cand & *open;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let slot = w * 64 + bit;
+                if name == program.name(slot) {
+                    table.put(slot, r, val_start as u32, val_end as u32, kind);
+                    table.unmatched[w] &= !(1u64 << bit);
+                    left -= 1;
                 }
             }
         }
     }
 
     if pos != raw.len() {
-        return Err(SagaxError::Layout("trailing bytes in DFV01 row".to_owned()));
+        return Err(DecodeMiss::Msg("trailing bytes in DFV01 row"));
     }
+    Ok(())
+}
 
-    for (i, slot) in scratch.dfv1_matched.iter().enumerate() {
-        let Some((kind, s, e)) = *slot else {
-            let _ = spec;
-            dst[i].push_null();
-            continue;
-        };
-        let payload = &raw[s..e];
-        match kind {
-            KIND_LWW => decode_cbor_scalar_into(payload, &mut dst[i], arena)?,
-            KIND_INT64 => {
-                let v = if payload.is_empty() {
-                    0i64
-                } else if payload.len() == 8 {
-                    i64::from_be_bytes([
-                        payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
-                        payload[6], payload[7],
-                    ])
-                } else {
-                    return Err(SagaxError::Layout(
-                        "invalid DFV01 Int64 counter len".to_owned(),
-                    ));
-                };
-                match &mut dst[i].data {
-                    ColumnData::Int64(vec) => {
-                        vec.push(v);
-                        dst[i].validity.push(true);
-                    }
-                    ColumnData::Float64(vec) => {
-                        vec.push(v as f64);
-                        dst[i].validity.push(true);
-                    }
-                    _ => return Err(SagaxError::Layout("DFV01 Int64 type mismatch".to_owned())),
+/// Convert one recorded `DFV\x01` part payload of part `kind` into `col`.
+pub(super) fn convert_dfv1_value(
+    kind: u8,
+    payload: &[u8],
+    col: &mut ColumnVector,
+    at: Option<usize>,
+) -> Miss<()> {
+    match kind {
+        KIND_LWW => decode_cbor_scalar_into(payload, col, at)?,
+        KIND_INT64 => {
+            let v = if payload.is_empty() {
+                0i64
+            } else if let Ok(b) = <[u8; 8]>::try_from(payload) {
+                i64::from_be_bytes(b)
+            } else {
+                return Err(DecodeMiss::Msg("invalid DFV01 Int64 counter len"));
+            };
+            match &mut col.data {
+                // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
+                ColumnData::Int64(vec) => {
+                    put_miss(unsafe { vec.vec_mut() }, &mut col.validity, at, v)?
                 }
-            }
-            KIND_FLOAT32 => {
-                let v = if payload.is_empty() {
-                    0.0f64
-                } else if payload.len() == 4 {
-                    f64::from(f32::from_be_bytes([
-                        payload[0], payload[1], payload[2], payload[3],
-                    ]))
-                } else {
-                    return Err(SagaxError::Layout(
-                        "invalid DFV01 Float32 counter len".to_owned(),
-                    ));
-                };
-                let ColumnData::Float64(vec) = &mut dst[i].data else {
-                    return Err(SagaxError::Layout("DFV01 Float32 type mismatch".to_owned()));
-                };
-                vec.push(v);
-                dst[i].validity.push(true);
-            }
-            KIND_FLOAT64 => {
-                let v = if payload.is_empty() {
-                    0.0f64
-                } else if payload.len() == 8 {
-                    f64::from_be_bytes([
-                        payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
-                        payload[6], payload[7],
-                    ])
-                } else {
-                    return Err(SagaxError::Layout(
-                        "invalid DFV01 Float64 counter len".to_owned(),
-                    ));
-                };
-                let ColumnData::Float64(vec) = &mut dst[i].data else {
-                    return Err(SagaxError::Layout("DFV01 Float64 type mismatch".to_owned()));
-                };
-                vec.push(v);
-                dst[i].validity.push(true);
-            }
-            _ => {
-                return Err(SagaxError::Layout(format!(
-                    "DFV01 part kind {kind} requires host fallback"
-                )));
+                ColumnData::Float64(vec) => {
+                    // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
+                    put_miss(unsafe { vec.vec_mut() }, &mut col.validity, at, v as f64)?
+                }
+                _ => return Err(DecodeMiss::Msg("DFV01 Int64 type mismatch")),
             }
         }
+        KIND_FLOAT32 => {
+            let v = if payload.is_empty() {
+                0.0f64
+            } else if let Ok(b) = <[u8; 4]>::try_from(payload) {
+                f64::from(f32::from_be_bytes(b))
+            } else {
+                return Err(DecodeMiss::Msg("invalid DFV01 Float32 counter len"));
+            };
+            let ColumnData::Float64(vec) = &mut col.data else {
+                return Err(DecodeMiss::Msg("DFV01 Float32 type mismatch"));
+            };
+            // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
+            put_miss(unsafe { vec.vec_mut() }, &mut col.validity, at, v)?;
+        }
+        KIND_FLOAT64 => {
+            let v = if payload.is_empty() {
+                0.0f64
+            } else if let Ok(b) = <[u8; 8]>::try_from(payload) {
+                f64::from_be_bytes(b)
+            } else {
+                return Err(DecodeMiss::Msg("invalid DFV01 Float64 counter len"));
+            };
+            let ColumnData::Float64(vec) = &mut col.data else {
+                return Err(DecodeMiss::Msg("DFV01 Float64 type mismatch"));
+            };
+            // SAFETY: the caller meets the `Buf::lend` contract: no per-value write until the buffer is cleared or owned.
+            put_miss(unsafe { vec.vec_mut() }, &mut col.validity, at, v)?;
+        }
+        _ => return Err(DecodeMiss::DfvKind(kind)),
     }
     Ok(())
 }

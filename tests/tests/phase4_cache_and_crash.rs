@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use sagax::cache::{QueryCache, segment_filename};
 use sagax::{
-    BinaryOp, CacheConfig, CollectionId, DataType, Digest32, Engine, Expr, FieldId, LoadMode,
-    NoopNotifier, PlanNode, PlanSpec, UnlimitedLedger,
+    BinaryOp, CacheConfig, CollectionId, DataType, Engine, Expr, FieldId, LoadMode, NoopNotifier,
+    PlanNode, PlanSpec, UnlimitedLedger,
 };
 
 fn unique_tmp(tag: &str) -> std::path::PathBuf {
@@ -121,7 +121,7 @@ fn disk_persistence_lazy_verify_eviction_and_crash_recovery() {
             .dialect(Arc::clone(&fx.dialect) as Arc<dyn sagax::Dialect>)
             .layouts(Arc::clone(&fx.layouts))
             .cache(cfg_write.clone())
-            .compile_threshold_ns(1)
+            .compile_policy(sagax::CompilePolicy::FirstRun)
             .force_jit_multi_filter(true)
             .build()
             .unwrap();
@@ -144,7 +144,7 @@ fn disk_persistence_lazy_verify_eviction_and_crash_recovery() {
             .dialect(Arc::clone(&fx.dialect) as Arc<dyn sagax::Dialect>)
             .layouts(Arc::clone(&fx.layouts))
             .cache(cfg_write)
-            .compile_threshold_ns(1)
+            .compile_policy(sagax::CompilePolicy::FirstRun)
             .force_jit_multi_filter(true)
             .build()
             .unwrap();
@@ -193,7 +193,8 @@ fn disk_persistence_lazy_verify_eviction_and_crash_recovery() {
             None,
         )
         .unwrap();
-        while qc.run_job(None, 1, Digest32::ZERO, Digest32::ZERO) {}
+        let dialect: Arc<dyn sagax::Dialect> = Arc::new(sagax::StandardDialect::new());
+        while qc.run_job(None, 1, &dialect, &Arc::new(sagax::LayoutRegistry::new())) {}
     }
 
     // Test LoadMode::Copied ledger reservation + release.

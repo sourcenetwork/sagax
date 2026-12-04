@@ -1,11 +1,20 @@
 <p align="center">
-  <img src="art/sagax-banner.png" alt="SAGAX: Adaptive Query Compilation Engine" width="100%">
+  <img src="https://raw.githubusercontent.com/sourcenetwork/sagax/master/art/sagax-banner.png" alt="SAGAX: Adaptive Query Engine" width="100%">
 </p>
 <div align="center">
-  <strong>SAGAX: Adaptive Query Compilation Engine</strong>
-</div>
+  <strong>SAGAX: Adaptive Query Engine</strong>
+<hr>
 
----
+[![Crates.io](https://img.shields.io/crates/v/sagax.svg)](https://crates.io/crates/sagax)
+[![Documentation](https://docs.rs/sagax/badge.svg)](https://docs.rs/sagax)
+
+[![CI](https://github.com/sourcenetwork/sagax/actions/workflows/ci.yml/badge.svg)](https://github.com/sourcenetwork/sagax/actions/workflows/ci.yml)
+[![TLA+](https://github.com/sourcenetwork/sagax/actions/workflows/tla.yml/badge.svg)](https://github.com/sourcenetwork/sagax/actions/workflows/tla.yml)
+[![Lean](https://github.com/sourcenetwork/sagax/actions/workflows/lean.yml/badge.svg)](https://github.com/sourcenetwork/sagax/actions/workflows/lean.yml)
+[![PBT](https://github.com/sourcenetwork/sagax/actions/workflows/pbt.yml/badge.svg)](https://github.com/sourcenetwork/sagax/actions/workflows/pbt.yml)
+[![Integration](https://github.com/sourcenetwork/sagax/actions/workflows/integration.yml/badge.svg)](https://github.com/sourcenetwork/sagax/actions/workflows/integration.yml)
+
+</div>
 
 SAGAX compiles query plans once, runs them vector-at-a-time on your own threads, and swaps in Cranelift machine code once a plan gets hot.
 
@@ -20,11 +29,7 @@ Run a filtered query against a worker's `Workspace`:
 
 ```rust
 use std::sync::Arc;
-use sagax::{
-    BinaryOp, CacheConfig, CollectionId, CollectionSchema, DataType, Expr, FieldEncoding,
-    FieldId, FieldSchema, LayoutEncoding, LayoutField, LayoutId, LayoutRegistry, LayoutSpec,
-    MemoryCatalog, MemoryRowSink, ParamValue, PlanNode, SagaxEngine, StandardDialect,
-};
+use sagax::prelude::*;
 
 let mut catalog = MemoryCatalog::new(1);
 catalog.insert_collection(CollectionSchema {
@@ -110,12 +115,15 @@ Turn off the default `jit` flag with `default-features = false` on embedded targ
 ## Build and test
 
 ```sh
-just gate    # format, clippy -D warnings, docs, workspace tests, wasm32 check
-just test    # workspace unit, integration, proptest, and LD_PRELOAD crash tests
-just wasm    # check wasm32-unknown-unknown with JIT turned off
-just lean    # build Lean 4 proofs
-just tla     # run TLC model checks
-just pbt     # extended property-based fuzz suite
+just gate       # format, clippy -D warnings, docs, workspace tests, wasm32 check
+just test       # workspace unit, integration, proptest, and LD_PRELOAD crash tests
+just test-unit  # workspace tests without the sagax-tests crate
+just test-top   # sagax-tests only (integration, LD_PRELOAD crash tests)
+just wasm       # check wasm32-unknown-unknown with JIT turned off
+just package    # cargo package every crate
+just lean       # build Lean 4 proofs; fails on any sorry, admit, or axiom
+just tla        # TLC: 6 models, green configs pass and *_red.cfg configs must violate
+just pbt        # extended property-based fuzz suite
 ```
 
 ## References
@@ -126,16 +134,16 @@ The full 101-source architecture survey is collected in [docs/papers/query-compi
 2. Karpathiotakis, Alagiannis, and Ailamaki, "[Fast Queries Over Heterogeneous Data Through Engine Customization](https://www.vldb.org/pvldb/vol9/p972-karpathiotakis.pdf)," *Proc. VLDB Endow.*, vol. 9, no. 12, 2016.
 3. Menon, Mowry, and Pavlo, "[Relaxed Operator Fusion for In-Memory Databases: Making Compilation, Vectorization, and Prefetching Work Together At Last](https://www.vldb.org/pvldb/vol11/p1-menon.pdf)," *Proc. VLDB Endow.*, vol. 11, no. 1, 2017.
 4. Kersten, Leis, Kemper, Neumann, Pavlo, and Boncz, "[Everything You Always Wanted to Know About Compiled and Vectorized Queries But Were Afraid to Ask](https://www.vldb.org/pvldb/vol11/p2209-kersten.pdf)," *Proc. VLDB Endow.*, vol. 11, no. 13, 2018.
-5. Kohn, Leis, and Neumann, "[Adaptive Execution of Compiled Queries](https://db.in.tum.de/~leis/papers/adaptiveexecution.pdf)," in *Proc. IEEE ICDE*, pp. 197–208, 2018.
+5. Kohn, Leis, and Neumann, "[Adaptive Execution of Compiled Queries](https://db.in.tum.de/~leis/papers/adaptiveexecution.pdf)," in *Proc. IEEE ICDE*, pp. 197-208, 2018.
 6. Ngom, Menon, Butrovich, Ma, Lim, Mowry, and Pavlo, "[Filter Representation in Vectorized Query Execution](https://www.pdl.cmu.edu/PDL-FTP/Database/ngom-damon2021.pdf)," in *Proc. DaMoN*, 2021.
 7. Behm et al., "[Photon: A Fast Query Engine for Lakehouse Systems](https://people.eecs.berkeley.edu/~matei/papers/2022/sigmod_photon.pdf)," in *Proc. ACM SIGMOD*, 2022.
 8. Pedreira et al., "[Velox: Meta's Unified Execution Engine](https://www.vldb.org/pvldb/vol15/p3372-pedreira.pdf)," *Proc. VLDB Endow.*, vol. 15, no. 12, 2022.
 9. Kuiper and Muehleisen, "[These Rows Are Made for Sorting and That's Just What We'll Do](https://ir.cwi.nl/pub/33316/33316.pdf)," in *Proc. IEEE ICDE*, 2023.
-10. Engelke and Schwarz, "[Compile-Time Analysis of Compiler Frameworks for Query Compilation](https://home.cit.tum.de/~engelke/pubs/2403-cgo.pdf)," in *Proc. IEEE/ACM CGO*, pp. 233–244, 2024, doi: 10.1109/CGO57630.2024.10444856.
+10. Engelke and Schwarz, "[Compile-Time Analysis of Compiler Frameworks for Query Compilation](https://home.cit.tum.de/~engelke/pubs/2403-cgo.pdf)," in *Proc. IEEE/ACM CGO*, pp. 233-244, 2024, doi: 10.1109/CGO57630.2024.10444856.
 11. Kuiper, Boncz, and Muehleisen, "[Robust External Hash Aggregation in the Solid State Age](https://ir.cwi.nl/pub/34106/34106.pdf)," in *Proc. IEEE ICDE*, 2024.
 12. Birler, Schmidt, Fent, and Neumann, "[Simple, Efficient, and Robust Hash Tables for Join Processing](https://db.in.tum.de/~birler/papers/hashtable.pdf)," in *Proc. DaMoN*, 2024.
 13. Qiao and Zhang, "[Data Chunk Compaction in Vectorized Execution](https://yimingqiao.github.io/files/data-chunk-compaction-sigmod25.pdf)," in *Proc. ACM SIGMOD*, 2025, doi: 10.1145/3709676.
-14. Govindaraju, Shen, Chinta, Fernando, Pfeil, Polychroniou, and Chainani, "[FastCompose: Eliminating Compilation Cold Starts in Query Execution with Composition](https://www.vldb.org/pvldb/vol19/p3996-govindaraju.pdf)," *Proc. VLDB Endow.*, vol. 19, no. 12, pp. 3996–4008, 2026.
+14. Govindaraju, Shen, Chinta, Fernando, Pfeil, Polychroniou, and Chainani, "[FastCompose: Eliminating Compilation Cold Starts in Query Execution with Composition](https://www.vldb.org/pvldb/vol19/p3996-govindaraju.pdf)," *Proc. VLDB Endow.*, vol. 19, no. 12, pp. 3996-4008, 2026.
 
 ## License
 

@@ -81,7 +81,7 @@ fn setup_engine(dir: &std::path::Path) -> (Engine, LayoutSpec) {
             nudges: AtomicUsize::new(0),
         }))
         .cache(cfg)
-        .compile_threshold_ns(100)
+        .compile_policy(sagax::CompilePolicy::FirstRun)
         .build()
         .unwrap();
 
@@ -113,12 +113,12 @@ fn plan_reuse_across_values_and_row_vs_column_parity() {
     let plan_bytes = ws.plan_bytes().to_vec();
 
     // First prepare misses and queues AddRecord; run_job inserts it.
-    let mut p1 = engine.prepare(&mut ws, &plan_bytes).unwrap();
+    let p1 = engine.prepare(&mut ws, &plan_bytes).unwrap();
     while engine.run_job() {}
 
     // Second prepare hits the exact same shared record!
-    let mut p2 = engine.prepare(&mut ws, &plan_bytes).unwrap();
-    assert_eq!(engine.metrics().cache.hits, 1);
+    let p2 = engine.prepare(&mut ws, &plan_bytes).unwrap();
+    assert_eq!(ws.metrics().hits, 1);
 
     let mut r0 = Vec::new();
     let mut r1 = Vec::new();
@@ -288,7 +288,7 @@ fn multi_worker_concurrent_prepare_and_job_execution() {
         workers.push(thread::spawn(move || {
             let mut w = eng.workspace();
             for _ in 0..50 {
-                let mut prep = eng.prepare(&mut w, &pb).unwrap();
+                let prep = eng.prepare(&mut w, &pb).unwrap();
                 let mut run = prep.start(&w, &[]).unwrap();
                 let mut sink = MemoryRowSink::new();
                 let _ = run.resume(None, 100, &mut sink).unwrap();
@@ -317,6 +317,132 @@ fn multi_worker_concurrent_prepare_and_job_execution() {
 
     // Exactly 1 record in the shared index for that plan!
     assert_eq!(engine.metrics().cache.index_len, 1);
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `SELECT age WHERE age > $0` over a nullable `Int64` column, native filter forced.
+fn filter_engine(dir: &std::path::Path) -> Engine {
+    let mut cat = MemoryCatalog::new(1);
+    cat.insert_collection(CollectionSchema {
+        id: CollectionId(1),
+        name: "users".to_owned(),
+        fields: vec![FieldSchema {
+            id: FieldId(1),
+            name: "age".to_owned(),
+            data_type: DataType::Int64,
+            nullable: true,
+        }],
+    });
+    Engine::builder()
+        .catalog(Arc::new(cat))
+        .dialect(Arc::new(StandardDialect::new()))
+        .cache(
+            CacheConfig::dir(dir)
+                .segment_size(32 * 1024)
+                .max_bytes(4 * 32 * 1024)
+                .max_memory(1024 * 1024)
+                .build()
+                .unwrap(),
+        )
+        .compile_policy(sagax::CompilePolicy::FirstRun)
+        .force_jit_multi_filter(true)
+        .build()
+        .unwrap()
+}
+
+/// Run the filter plan over one column and return the rows it emits, and whether the prepared
+/// plan had native code when it started.
+fn filter_rows(engine: &Engine, values: &[i64], validity: &[u8]) -> (Vec<Vec<ScalarValue>>, bool) {
+    let mut ws = engine.workspace();
+    let node = PlanNode::Filter {
+        input: Box::new(PlanNode::Scan {
+            collection: CollectionId(1),
+            projection: vec![FieldId(1)],
+            reverse: false,
+            include_meta: false,
+        }),
+        predicates: vec![Expr::Binary {
+            op: BinaryOp::Gt,
+            left: Box::new(Expr::Column(0)),
+            right: Box::new(Expr::Param(0)),
+        }],
+    };
+    ws.plan_builder(&[DataType::Int64])
+        .unwrap()
+        .finish_node(&node)
+        .unwrap();
+    let bytes = ws.plan_bytes().to_vec();
+    let prepared = engine.prepare(&mut ws, &bytes).unwrap();
+    let native = prepared.has_native_code();
+    let mut run = prepared.start(&ws, &[ParamValue::Int64(20)]).unwrap();
+    let mut sink = MemoryRowSink::new();
+    assert!(matches!(
+        run.resume(None, 1000, &mut sink).unwrap(),
+        Step::NeedPage(_)
+    ));
+    let cols = [(FieldId(1), ColumnBufferRef::Int64 { values, validity })];
+    let batch = ColumnBatch {
+        columns: &cols,
+        len: values.len(),
+    };
+    assert!(matches!(
+        run.resume(Some(ResumeInput::Batch(batch)), 1000, &mut sink)
+            .unwrap(),
+        Step::NeedPage(_)
+    ));
+    assert!(matches!(
+        run.resume(
+            Some(ResumeInput::DecodedRows {
+                rows: Vec::new(),
+                eof: true
+            }),
+            1000,
+            &mut sink
+        )
+        .unwrap(),
+        Step::Done
+    ));
+    (sink.rows, native)
+}
+
+#[test]
+fn a_placed_filter_kernel_stored_and_loaded_again_matches_the_interpreter() {
+    let dir = std::env::temp_dir().join(format!("sagax_e2e_placed_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let values: Vec<i64> = (0..77).map(|i| (i * 7) % 41).collect();
+    // Every fifth row is NULL.
+    let mut validity = vec![0xFFu8; values.len().div_ceil(8)];
+    (0..values.len())
+        .filter(|i| i % 5 == 0)
+        .for_each(|i| validity[i / 8] &= !(1 << (i % 8)));
+
+    // The first run misses and is interpreted: its rows are the reference.
+    let engine = filter_engine(&dir);
+    let (want_all, native) = filter_rows(&engine, &values, &[]);
+    assert!(!native, "the first run is interpreted");
+    let (want_null, _) = filter_rows(&engine, &values, &validity);
+    assert!(want_null.len() < want_all.len() && !want_null.is_empty());
+
+    let warm = |engine: &Engine| {
+        for _ in 0..200 {
+            while engine.run_job() {}
+            if filter_rows(engine, &values, &[]).1 {
+                return;
+            }
+        }
+        panic!("the plan never got native code");
+    };
+    warm(&engine);
+    assert_eq!(filter_rows(&engine, &values, &[]).0, want_all);
+    assert_eq!(filter_rows(&engine, &values, &validity).0, want_null);
+    drop(engine);
+
+    // A new engine on the same directory gets the stored code back.
+    let engine = filter_engine(&dir);
+    warm(&engine);
+    assert_eq!(filter_rows(&engine, &values, &[]).0, want_all);
+    assert_eq!(filter_rows(&engine, &values, &validity).0, want_null);
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }

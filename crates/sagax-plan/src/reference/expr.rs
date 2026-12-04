@@ -4,6 +4,7 @@ use core::cmp::Ordering;
 
 use sagax_core::{
     AggregateKind, Dialect, JsonValue, NullOrder, Result, SagaxError, ScalarValue, SortDir,
+    sort_cmp_column_scalar,
 };
 
 use super::ReferenceEvaluator;
@@ -269,24 +270,7 @@ impl<'a> ReferenceEvaluator<'a> {
                         .get(i)
                         .copied()
                         .unwrap_or((SortDir::Asc, NullOrder::NullsFirst));
-                    let ord = match (lv.is_null(), rv.is_null()) {
-                        (true, true) => Ordering::Equal,
-                        (true, false) => match nulls {
-                            NullOrder::NullsFirst => Ordering::Less,
-                            NullOrder::NullsLast => Ordering::Greater,
-                        },
-                        (false, true) => match nulls {
-                            NullOrder::NullsFirst => Ordering::Greater,
-                            NullOrder::NullsLast => Ordering::Less,
-                        },
-                        (false, false) => {
-                            let c = self.dialect.compare(&lv, &rv);
-                            match dir {
-                                SortDir::Asc => c,
-                                SortDir::Desc => c.reverse(),
-                            }
-                        }
-                    };
+                    let ord = sort_cmp_column_scalar(self.dialect, dir, nulls, &lv, &rv);
                     if ord != Ordering::Equal {
                         let res = match op {
                             BinaryOp::Eq => false,
@@ -413,14 +397,18 @@ pub fn eval_binary_non_null(
         BinaryOp::StrictNe => Ok(ScalarValue::Bool(
             dialect.equals(lv, rv, false) == Some(false),
         )),
-        BinaryOp::Lt => Ok(ScalarValue::Bool(dialect.compare(lv, rv) == Ordering::Less)),
+        BinaryOp::Lt => Ok(ScalarValue::Bool(
+            dialect.compare_scalar(lv, rv) == Ordering::Less,
+        )),
         BinaryOp::Le => Ok(ScalarValue::Bool(
-            dialect.compare(lv, rv) != Ordering::Greater,
+            dialect.compare_scalar(lv, rv) != Ordering::Greater,
         )),
         BinaryOp::Gt => Ok(ScalarValue::Bool(
-            dialect.compare(lv, rv) == Ordering::Greater,
+            dialect.compare_scalar(lv, rv) == Ordering::Greater,
         )),
-        BinaryOp::Ge => Ok(ScalarValue::Bool(dialect.compare(lv, rv) != Ordering::Less)),
+        BinaryOp::Ge => Ok(ScalarValue::Bool(
+            dialect.compare_scalar(lv, rv) != Ordering::Less,
+        )),
         BinaryOp::Add => match (lv, rv) {
             (ScalarValue::Int64(a), ScalarValue::Int64(b)) => a
                 .checked_add(*b)
@@ -485,12 +473,13 @@ pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
     let (mut si, mut pi) = (0usize, 0usize);
     let (mut star_pi, mut match_si) = (None, 0usize);
     while si < s.len() {
-        if pi < p.len() && (p[pi] == '_' || p[pi] == s[si]) {
-            si += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '%' {
+        // `%` is tested first: it is a wildcard even where the text holds a `%` at this place.
+        if pi < p.len() && p[pi] == '%' {
             star_pi = Some(pi);
             match_si = si;
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '_' || p[pi] == s[si]) {
+            si += 1;
             pi += 1;
         } else if let Some(sp) = star_pi {
             pi = sp + 1;
@@ -620,13 +609,15 @@ pub fn eval_agg_values(
                 }
                 Ok(ScalarValue::Float64(s))
             } else {
-                let mut s = 0i64;
+                // The total is exact (an i128) and is range checked once, so the answer does not
+                // depend on the row order.
+                let mut s = 0i128;
                 for v in vals {
-                    s = s
-                        .checked_add(expect_i64(&v)?)
-                        .ok_or_else(|| SagaxError::Execution("sum overflow".to_owned()))?;
+                    s += i128::from(expect_i64(&v)?);
                 }
-                Ok(ScalarValue::Int64(s))
+                i64::try_from(s)
+                    .map(ScalarValue::Int64)
+                    .map_err(|_| SagaxError::Execution("sum overflow".to_owned()))
             }
         }
         AggregateKind::Avg => {
@@ -646,7 +637,7 @@ pub fn eval_agg_values(
             for v in vals {
                 if best
                     .as_ref()
-                    .is_none_or(|b| dialect.compare(&v, b) == Ordering::Less)
+                    .is_none_or(|b| dialect.compare_scalar(&v, b) == Ordering::Less)
                 {
                     best = Some(v);
                 }
@@ -658,7 +649,7 @@ pub fn eval_agg_values(
             for v in vals {
                 if best
                     .as_ref()
-                    .is_none_or(|b| dialect.compare(&v, b) == Ordering::Greater)
+                    .is_none_or(|b| dialect.compare_scalar(&v, b) == Ordering::Greater)
                 {
                     best = Some(v);
                 }
@@ -701,5 +692,46 @@ impl core::hash::Hash for KeyWrap {
         H: core::hash::Hasher,
     {
         self.0.hash_into(state);
+    }
+}
+
+#[cfg(test)]
+mod sum_tests {
+    use super::*;
+    use sagax_core::StandardDialect;
+
+    fn permutations(items: &mut Vec<i64>, k: usize, out: &mut Vec<Vec<i64>>) {
+        if k == items.len() {
+            out.push(items.clone());
+            return;
+        }
+        for i in k..items.len() {
+            items.swap(k, i);
+            permutations(items, k + 1, out);
+            items.swap(k, i);
+        }
+    }
+
+    fn sum(vals: &[i64]) -> Result<ScalarValue> {
+        let vals = vals.iter().map(|v| ScalarValue::Int64(*v)).collect();
+        eval_agg_values(AggregateKind::Sum, &StandardDialect::new(), vals)
+    }
+
+    #[test]
+    fn int_sum_that_leaves_i64_and_comes_back_gives_the_total() {
+        let mut all = Vec::new();
+        permutations(&mut vec![i64::MAX, 5, i64::MIN, -3, 1], 0, &mut all);
+        for p in all {
+            assert_eq!(sum(&p).unwrap(), ScalarValue::Int64(2), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn int_sum_outside_i64_fails_in_every_order() {
+        let mut all = Vec::new();
+        permutations(&mut vec![i64::MAX, 1, -2, 5, 0], 0, &mut all);
+        for p in all {
+            assert!(sum(&p).is_err(), "{p:?}");
+        }
     }
 }

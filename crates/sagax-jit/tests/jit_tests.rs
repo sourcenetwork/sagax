@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 
 use sagax_data::{ChunkArena, StringView, ValidityBitmap};
-use sagax_jit::compiler::{NativeFilterTerm, NativeKeyKind, NativeTermKind, TaggedDecodeSpec};
+use sagax_jit::compiler::{NativeFilterTerm, NativeTermKind, TaggedDecodeSpec};
 use sagax_jit::{
     CodeTag, ExecutableMapping, HelperTable, JitCompiler, KernelClass, LoadMode,
     SegmentReservation, probe_load_mode, probe_load_mode_with_reason,
@@ -50,16 +50,16 @@ fn cranelift_emits_zero_relocs_and_zero_traps_and_executes_correctly() {
     let f_fn: unsafe extern "C" fn(
         *const c_void,
         *const *const u8,
-        *const *const u64,
+        *const [usize; 2],
         usize,
         *const u64,
         *mut u8,
     ) -> i32 = unsafe { core::mem::transmute(map_f.as_ptr()) };
 
     let mut arena = ChunkArena::default();
-    let sv_ok = StringView::from_arena(b"ok", &mut arena);
-    let sv_long_ok = StringView::from_arena(b"ok_exceeds_inline", &mut arena);
-    let sv_param = StringView::from_arena(b"ok", &mut arena);
+    let sv_ok = arena.view(b"ok").unwrap();
+    let sv_long_ok = arena.view(b"ok_exceeds_inline").unwrap();
+    let sv_param = arena.view(b"ok").unwrap();
 
     let col0 = [5i64, 15, 25, 11, 20];
     let col1 = [1.0f64, 2.5, 3.0, -0.0, 2.0];
@@ -67,7 +67,7 @@ fn cranelift_emits_zero_relocs_and_zero_traps_and_executes_correctly() {
     let col3 = [sv_ok, sv_ok, sv_ok, sv_ok, sv_long_ok];
     let mut valid0 = ValidityBitmap::new_all_valid(5);
     valid0.set(3, false); // Row 3 has null in col0 -> must fail predicate!
-    let valid_words0 = valid0.words().unwrap();
+    let (valid_ptr0, valid_bit0) = valid0.abi();
 
     let cols = [
         col0.as_ptr().cast::<u8>(),
@@ -76,10 +76,10 @@ fn cranelift_emits_zero_relocs_and_zero_traps_and_executes_correctly() {
         col3.as_ptr().cast::<u8>(),
     ];
     let valids = [
-        valid_words0.as_ptr(),
-        core::ptr::null(),
-        core::ptr::null(),
-        core::ptr::null(),
+        [valid_ptr0 as usize, valid_bit0 as usize],
+        [0, 0],
+        [0, 0],
+        [0, 0],
     ];
     let params = [
         10i64 as u64,
@@ -102,50 +102,7 @@ fn cranelift_emits_zero_relocs_and_zero_traps_and_executes_correctly() {
     assert_eq!(rc, 0);
     assert_eq!(out_mask, [0, 1, 0, 0, 0]);
 
-    // 2. Multi-column key-hash kernel covering Int64, Float64, Bool, StringView, and nulls.
-    let key_kinds = [
-        NativeKeyKind::Int64,
-        NativeKeyKind::Float64,
-        NativeKeyKind::Bool,
-        NativeKeyKind::StringView,
-    ];
-    let hash_kernel = compiler.compile_key_hash(&key_kinds).unwrap();
-    let map_h = ExecutableMapping::from_copied_bytes(&hash_kernel.code).unwrap();
-    let h_fn: unsafe extern "C" fn(
-        *const c_void,
-        *const *const u8,
-        *const *const u64,
-        usize,
-        *mut u64,
-    ) -> i32 = unsafe { core::mem::transmute(map_h.as_ptr()) };
-
-    let hk0 = [100i64, 100, 100];
-    let hk1 = [-0.0f64, 0.0f64, f64::NAN];
-    let hk2 = [1u8, 1, 1];
-    let hk3 = [sv_ok, sv_ok, sv_long_ok];
-    let h_cols = [
-        hk0.as_ptr().cast::<u8>(),
-        hk1.as_ptr().cast::<u8>(),
-        hk2.as_ptr().cast::<u8>(),
-        hk3.as_ptr().cast::<u8>(),
-    ];
-    let h_valids = [core::ptr::null::<u64>(); 4];
-    let mut hashes = [0u64; 3];
-    let rc_h = unsafe {
-        h_fn(
-            (&helpers as *const HelperTable).cast(),
-            h_cols.as_ptr(),
-            h_valids.as_ptr(),
-            3,
-            hashes.as_mut_ptr(),
-        )
-    };
-    assert_eq!(rc_h, 0);
-    // -0.0 and +0.0 canonicalize to the exact same hash!
-    assert_eq!(hashes[0], hashes[1]);
-    assert_ne!(hashes[0], hashes[2]);
-
-    // 3. Fixed decode kernel with bounds check guard.
+    // 2. Fixed decode kernel with bounds check guard.
     let dec_kernel = compiler.compile_fixed_decode(2).unwrap();
     let map_d = ExecutableMapping::from_copied_bytes(&dec_kernel.code).unwrap();
     let d_fn: unsafe extern "C" fn(*const c_void, *const u8, usize, *mut i64, *mut u8) -> i32 =
@@ -184,7 +141,7 @@ fn cranelift_emits_zero_relocs_and_zero_traps_and_executes_correctly() {
         1
     );
 
-    // 4. TaggedPartList (DFV\x01) decode kernel with guard fallback.
+    // 3. TaggedPartList (DFV\x01) decode kernel with guard fallback.
     let tag_spec = TaggedDecodeSpec {
         magic: b"DFV\x01".to_vec(),
         has_priority: false,
@@ -263,7 +220,14 @@ fn load_mode_probe_and_file_backed_execution() {
         let _ = std::fs::remove_dir_all(&tmp);
         return;
     };
-    let kernel = compiler.compile_key_hash(&[NativeKeyKind::Int64]).unwrap();
+    let kernel = compiler
+        .compile_multi_filter(&[NativeFilterTerm {
+            col_idx: 0,
+            op: BinaryOp::Gt,
+            param_idx: 0,
+            kind: NativeTermKind::Int64,
+        }])
+        .unwrap();
     let page = sagax_jit::loader::os_page_size() as usize;
     let mut padded = vec![0u8; page];
     padded[..kernel.code.len()].copy_from_slice(&kernel.code);
@@ -281,30 +245,33 @@ fn load_mode_probe_and_file_backed_execution() {
             .map_readonly_file_at(&ro, 0, 0, kernel.code.len(), false)
             .unwrap();
         let helpers = HelperTable::new();
-        let h_fn: unsafe extern "C" fn(
+        let f_fn: unsafe extern "C" fn(
             *const c_void,
             *const *const u8,
-            *const *const u64,
+            *const [usize; 2],
             usize,
-            *mut u64,
+            *const u64,
+            *mut u8,
         ) -> i32 = unsafe { core::mem::transmute(mapping.as_ptr()) };
-        let vals = [7i64];
+        let vals = [7i64, 12];
         let cols = [vals.as_ptr().cast::<u8>()];
-        let valids = [core::ptr::null::<u64>()];
-        let mut out = [0u64];
+        let valids = [[0usize, 0usize]];
+        let params = [10i64 as u64];
+        let mut mask = [0u8; 2];
         assert_eq!(
             unsafe {
-                h_fn(
+                f_fn(
                     (&helpers as *const HelperTable).cast(),
                     cols.as_ptr(),
                     valids.as_ptr(),
-                    1,
-                    out.as_mut_ptr(),
+                    2,
+                    params.as_ptr(),
+                    mask.as_mut_ptr(),
                 )
             },
             0
         );
-        assert_eq!(out[0], (helpers.hash_mix_u64)(0x517c_c1b7_2722_0a95, 7));
+        assert_eq!(mask, [0, 1]);
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -333,4 +300,85 @@ fn encode_dfv_i64_row(parts: &[(u32, i64)]) -> Vec<u8> {
         out.extend_from_slice(&val.to_le_bytes());
     }
     out
+}
+
+/// Both row loops of a multi-term Int64 filter (no validity, and with validity) agree with a
+/// plain evaluation, at term counts either side of the register budget.
+#[test]
+fn int64_filter_loops_agree_with_plain_evaluation_with_and_without_nulls() {
+    let Ok(compiler) = JitCompiler::new() else {
+        return;
+    };
+    let helpers = HelperTable::new();
+    const ROWS: usize = 70;
+    for nterms in [1usize, 3, 4, 6, 9] {
+        let terms: Vec<_> = (0..nterms)
+            .map(|i| NativeFilterTerm {
+                col_idx: i as u16,
+                op: BinaryOp::Lt,
+                param_idx: i as u16,
+                kind: NativeTermKind::Int64,
+            })
+            .collect();
+        let kernel = compiler.compile_multi_filter(&terms).unwrap();
+        let map = ExecutableMapping::from_copied_bytes(&kernel.code).unwrap();
+        let f: unsafe extern "C" fn(
+            *const c_void,
+            *const *const u8,
+            *const [usize; 2],
+            usize,
+            *const u64,
+            *mut u8,
+        ) -> i32 = unsafe { core::mem::transmute(map.as_ptr()) };
+        let cols: Vec<Vec<i64>> = (0..nterms)
+            .map(|c| {
+                (0..ROWS as i64)
+                    .map(|r| (r * 7 + c as i64 * 3) % 50)
+                    .collect()
+            })
+            .collect();
+        let col_ptrs: Vec<*const u8> = cols.iter().map(|c| c.as_ptr().cast()).collect();
+        let params: Vec<u64> = (0..nterms).map(|i| 40 - i as u64).collect();
+        for null_col in std::iter::once(None).chain((0..nterms).map(Some)) {
+            let mut valid = ValidityBitmap::new_all_valid(ROWS);
+            if null_col.is_some() {
+                for r in (0..ROWS).step_by(5) {
+                    valid.set(r, false);
+                }
+            }
+            let (vptr, vbit) = valid.abi();
+            let valids: Vec<[usize; 2]> = (0..nterms)
+                .map(|c| {
+                    if Some(c) == null_col {
+                        [vptr as usize, vbit as usize]
+                    } else {
+                        [0, 0]
+                    }
+                })
+                .collect();
+            let mut out = [0xffu8; ROWS];
+            let rc = unsafe {
+                f(
+                    (&helpers as *const HelperTable).cast(),
+                    col_ptrs.as_ptr(),
+                    valids.as_ptr(),
+                    ROWS,
+                    params.as_ptr(),
+                    out.as_mut_ptr(),
+                )
+            };
+            assert_eq!(rc, 0);
+            for r in 0..ROWS {
+                let pass = (0..nterms).all(|c| {
+                    let valid_here = Some(c) != null_col || r % 5 != 0;
+                    valid_here && cols[c][r] < params[c] as i64
+                });
+                assert_eq!(
+                    out[r],
+                    u8::from(pass),
+                    "terms {nterms} null col {null_col:?} row {r}"
+                );
+            }
+        }
+    }
 }

@@ -1,19 +1,19 @@
-//! Pipeline sink initialization, boundary finalization, and Grace-hash outer/spilled draining.
+//! Pipeline sink initialization and boundary finalization.
 
-use std::sync::Arc;
+use sagax_core::{NullOrder, ParamValue, Result, SagaxError, SortDir};
 
-use sagax_core::{NullOrder, Result, SagaxError, ScalarValue, SortDir};
-use sagax_plan::JoinKind;
-
-use super::sinks::{eval_hash_join_over_table, schema_for_pipeline};
-use super::{BlockingSinkState, PipeStageWait, PipelineDriver, RowSink, Step};
+use super::agg_sink::{GroupSink, roomy_ledger};
+use super::pools::Slot;
+use super::{BlockingSinkState, DriverCore, PipeStageWait, RowSink, Step};
 use crate::blocking::{
-    BoundedTopK, DistinctState, ExternalHashGroupBy, ExternalSort, HashJoinTable, NestJoinState,
+    BoundedTopK, DistinctState, ExternalHashGroupBy, ExternalSort, NestJoinState,
 };
-use crate::bytecode::{PipelineSink, PipelineSource, StageOp};
+use crate::bytecode::{BytecodeProgram, PipelineSink, PipelineSource, StageOp};
 
-impl PipelineDriver {
+impl DriverCore<'_> {
     pub(super) fn advance_pipeline(&mut self) {
+        let finished = self.scratch.state.pipeline_idx;
+        self.scratch.pools.chunk(finished, Slot::Pack).reset();
         self.scratch.state.pipeline_idx += 1;
         self.source_eof = false;
         self.page_cursor = 0;
@@ -21,23 +21,20 @@ impl PipelineDriver {
         self.pending_chunks.clear();
         self.limit_seen = 0;
         self.limit_emitted = 0;
-        self.spilled_join_part = 0;
-        self.spilled_join_nulls_done = false;
-        self.right_outer_drained = false;
+        self.scratch.join.reset_end();
         self.scratch.pack_active = false;
-        self.scratch.pack_chunk.reset();
-        self.wait = PipeStageWait::Idle;
+        self.scratch.pack_input_views = false;
+        self.scratch.scan_range_built = false;
+        self.scratch.wait = PipeStageWait::Idle;
     }
 
-    pub(super) fn ensure_sink_initialized(&mut self) -> Result<()> {
-        if self.active_sink.is_some() {
+    pub(super) fn ensure_sink_initialized(&mut self, prog: &BytecodeProgram) -> Result<()> {
+        if self.scratch.active_sink.is_some() {
             return Ok(());
         }
-        let sink = self.program.pipelines[self.scratch.state.pipeline_idx]
-            .sink
-            .clone();
-        let params = &self.scratch.params;
-        self.active_sink = match sink {
+        let sink = prog.pipelines[self.scratch.state.pipeline_idx].sink.clone();
+        let params = self.params;
+        self.scratch.active_sink = match sink {
             PipelineSink::Sort {
                 keys,
                 prefix_sorted_len,
@@ -46,8 +43,8 @@ impl PipelineDriver {
                 let specs: Vec<(SortDir, NullOrder)> =
                     keys.iter().map(|k| (k.dir, k.nulls)).collect();
                 let sorter = ExternalSort::new(
-                    Arc::clone(&self.ledger),
-                    Arc::clone(&self.spill),
+                    self.ledger.clone(),
+                    self.spill.clone(),
                     self.soft_spill_budget,
                 )
                 .with_prefix_sorted_len(prefix_sorted_len);
@@ -60,11 +57,11 @@ impl PipelineDriver {
                 ..
             } => {
                 let limit = match params[limit_param as usize] {
-                    ScalarValue::Int64(v) => v.max(0) as usize,
+                    ParamValue::Int64(v) => usize::try_from(v).ok(),
                     _ => return Err(SagaxError::Execution("TopK limit must be Int64".to_owned())),
                 };
                 let offset = match params[offset_param as usize] {
-                    ScalarValue::Int64(v) => v.max(0) as usize,
+                    ParamValue::Int64(v) => usize::try_from(v.max(0)).unwrap_or(usize::MAX),
                     _ => {
                         return Err(SagaxError::Execution(
                             "TopK offset must be Int64".to_owned(),
@@ -73,14 +70,51 @@ impl PipelineDriver {
                 };
                 let specs: Vec<(SortDir, NullOrder)> =
                     keys.iter().map(|k| (k.dir, k.nulls)).collect();
-                Some(BlockingSinkState::TopK(
-                    BoundedTopK::new_with_ledger(limit, offset, Arc::clone(&self.ledger)),
-                    specs,
-                ))
+                match limit {
+                    Some(limit) => Some(BlockingSinkState::TopK(
+                        BoundedTopK::new_with_ledger(limit, offset, self.ledger.clone()),
+                        specs,
+                    )),
+                    // A negative limit means no limit: sort with spill, as the reference does.
+                    None => Some(BlockingSinkState::TopKUnlimited(
+                        ExternalSort::new(
+                            self.ledger.clone(),
+                            self.spill.clone(),
+                            self.soft_spill_budget,
+                        ),
+                        specs,
+                        offset,
+                        0,
+                    )),
+                }
             }
             PipelineSink::Aggregate {
                 group_by,
                 aggs,
+                keep_group_members,
+                ..
+            } if !keep_group_members && roomy_ledger(&*self.ledger) => {
+                let pipe_idx = self.scratch.state.pipeline_idx;
+                let input = self
+                    .scratch
+                    .stage_schema
+                    .get(pipe_idx)
+                    .and_then(|s| s.get(prog.pipelines[pipe_idx].stages.len()))
+                    .ok_or_else(|| {
+                        SagaxError::Execution("the aggregate has no input schema".to_owned())
+                    })?;
+                Some(BlockingSinkState::Group(Box::new(GroupSink::new(
+                    &group_by,
+                    &aggs,
+                    input,
+                    self.soft_spill_budget,
+                    &*self.dialect,
+                    &mut self.scratch.group_mem,
+                )?)))
+            }
+            PipelineSink::Aggregate {
+                aggs,
+                group_by,
                 keep_group_members,
                 ..
             } => {
@@ -89,22 +123,12 @@ impl PipelineDriver {
                     kinds,
                     keep_group_members,
                     group_by.is_empty(),
-                    Arc::clone(&self.ledger),
-                    Arc::clone(&self.spill),
+                    self.ledger.clone(),
+                    self.spill.clone(),
                     self.soft_spill_budget,
                 )))
             }
-            PipelineSink::HashJoinBuild { .. } => {
-                let width = self.program.pipelines[self.scratch.state.pipeline_idx]
-                    .output_schema
-                    .len();
-                Some(BlockingSinkState::HashBuild(HashJoinTable::new_with_spill(
-                    Arc::clone(&self.ledger),
-                    Arc::clone(&self.spill),
-                    self.soft_spill_budget,
-                    width,
-                )))
-            }
+            sink @ PipelineSink::HashJoinBuild { .. } => Some(self.new_join_table(prog, &sink)?),
             PipelineSink::NestJoinChild {
                 child_sort,
                 child_limit_param,
@@ -113,7 +137,7 @@ impl PipelineDriver {
             } => {
                 let limit = child_limit_param
                     .map(|p| match params[p as usize] {
-                        ScalarValue::Int64(v) if v >= 0 => Ok(v as usize),
+                        ParamValue::Int64(v) if v >= 0 => Ok(v as usize),
                         _ => Err(SagaxError::Execution(
                             "NestJoin child limit must be non-negative Int64".to_owned(),
                         )),
@@ -121,7 +145,7 @@ impl PipelineDriver {
                     .transpose()?;
                 let offset = child_offset_param
                     .map(|p| match params[p as usize] {
-                        ScalarValue::Int64(v) if v >= 0 => Ok(v as usize),
+                        ParamValue::Int64(v) if v >= 0 => Ok(v as usize),
                         _ => Err(SagaxError::Execution(
                             "NestJoin child offset must be non-negative Int64".to_owned(),
                         )),
@@ -129,14 +153,14 @@ impl PipelineDriver {
                     .transpose()?
                     .unwrap_or(0);
                 Some(BlockingSinkState::NestChild(
-                    NestJoinState::new_with_ledger(Arc::clone(&self.ledger)),
+                    NestJoinState::new_with_ledger(self.ledger.clone()),
                     !child_sort.is_empty(),
                     limit,
                     offset,
                 ))
             }
             PipelineSink::Distinct { key_cols, .. } => Some(BlockingSinkState::Distinct(
-                DistinctState::new_with_ledger(key_cols, Arc::clone(&self.ledger)),
+                DistinctState::new_with_ledger(key_cols, self.ledger.clone()),
             )),
             PipelineSink::Emit { .. }
             | PipelineSink::NestJoinParent { .. }
@@ -148,31 +172,42 @@ impl PipelineDriver {
 
     pub(super) fn finish_current_pipeline(
         &mut self,
+        prog: &BytecodeProgram,
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
         // 1. Flush any sparse packed batch buffered before a blocking sink.
-        self.flush_packed_blocking_chunk()?;
+        self.flush_packed_blocking_chunk(prog)?;
 
-        // 2. Drain any spilled Grace-hash join partitions or Right/Full unmatched right rows.
-        if let Some(step) = self.drain_pending_hash_join_eof(budget_left, sink)? {
+        // 2. Finish the join probes of the pipeline: spilled passes and unmatched build rows.
+        if let Some(step) = self.finish_joins(prog, budget_left, sink)? {
             return Ok(Some(step));
         }
 
         // 3. Finalize blocking sink state (Sort/Aggregate use incremental cursors yielding on budget).
-        let sink_desc = self.program.pipelines[self.scratch.state.pipeline_idx]
-            .sink
-            .clone();
-        let active = self.active_sink.take();
+        let sink_desc = prog.pipelines[self.scratch.state.pipeline_idx].sink.clone();
+        let active = self.scratch.active_sink.take();
         match (sink_desc, active) {
             (PipelineSink::Sort { buf_id, .. }, Some(BlockingSinkState::Sort(sorter, _, _))) => {
                 let cursor = sorter.into_cursor()?;
-                self.wait = PipeStageWait::FinalizingSort { buf_id, cursor };
+                self.scratch.wait = PipeStageWait::FinalizingSort { buf_id, cursor };
                 return Ok(None);
             }
             (PipelineSink::Aggregate { buf_id, .. }, Some(BlockingSinkState::Aggregate(agg))) => {
-                let cursor = agg.into_cursor();
-                self.wait = PipeStageWait::FinalizingAggregate { buf_id, cursor };
+                let cursor = agg.into_cursor()?;
+                self.scratch.wait = PipeStageWait::FinalizingAggregate { buf_id, cursor };
+                return Ok(None);
+            }
+            (PipelineSink::Aggregate { buf_id, .. }, Some(BlockingSinkState::Group(sink))) => {
+                self.scratch.wait = PipeStageWait::FinalizingGroup { buf_id, sink };
+                return Ok(None);
+            }
+            (
+                PipelineSink::TopK { buf_id, .. },
+                Some(BlockingSinkState::TopKUnlimited(sorter, _, offset, _)),
+            ) => {
+                let cursor = sorter.into_cursor()?.with_skip(offset);
+                self.scratch.wait = PipeStageWait::FinalizingSort { buf_id, cursor };
                 return Ok(None);
             }
             (PipelineSink::TopK { buf_id, .. }, Some(BlockingSinkState::TopK(topk, _))) => {
@@ -185,11 +220,15 @@ impl PipelineDriver {
                 PipelineSink::HashJoinBuild { table_id, .. },
                 Some(BlockingSinkState::HashBuild(mut tbl)),
             ) => {
-                tbl.seal()?;
-                self.scratch.state.record_spill(tbl.spill_bytes());
-                self.scratch
-                    .state
-                    .record_peak_memory(tbl.peak_held_bytes() as u64);
+                // A table that spilled ends its build with `finish_build`, in one call; one that
+                // did not seals in steps the budget bounds, and the next call comes back here.
+                if tbl.is_spilled() {
+                    tbl.finish_build(&mut self.scratch.mem, &*self.spill)?;
+                } else if !tbl.seal(&mut self.scratch.mem, budget_left)? {
+                    self.scratch.active_sink = Some(BlockingSinkState::HashBuild(tbl));
+                    self.scratch.wait = PipeStageWait::FinishingPipeline;
+                    return Ok(Some(Step::Yield));
+                }
                 self.join_tables[table_id as usize] = Some(tbl);
             }
             (
@@ -235,8 +274,8 @@ impl PipelineDriver {
                 },
                 _,
             ) if !is_left => {
-                let k = match self.scratch.params[k_param as usize] {
-                    ScalarValue::Int64(v) => v,
+                let k = match self.params[k_param as usize] {
+                    ParamValue::Int64(v) => v,
                     _ => 60,
                 };
                 if let Some(rf) = self.rf_states[rf_id as usize].take() {
@@ -252,146 +291,8 @@ impl PipelineDriver {
         Ok(None)
     }
 
-    fn drain_pending_hash_join_eof(
-        &mut self,
-        budget_left: &mut usize,
-        sink: &mut dyn RowSink,
-    ) -> Result<Option<Step>> {
-        if self.join_tables.is_empty() {
-            return Ok(None);
-        }
-        let pipe_idx = self.scratch.state.pipeline_idx;
-        let pipe = &self.program.pipelines[pipe_idx];
-        if !pipe
-            .stages
-            .iter()
-            .any(|s| matches!(s, StageOp::HashJoinProbe { .. }))
-        {
-            return Ok(None);
-        }
-        let mut found = None;
-        let mut cur_schema = pipe.source.schema().to_vec();
-        for (stage_idx, stage) in pipe.stages.iter().enumerate() {
-            if let StageOp::HashJoinProbe {
-                op_index,
-                table_id,
-                on_filter,
-                right_schema,
-                kind,
-                ..
-            } = stage
-            {
-                let lw = cur_schema.len();
-                found = Some((
-                    stage_idx,
-                    *op_index,
-                    *table_id,
-                    on_filter.clone(),
-                    right_schema.clone(),
-                    *kind,
-                    lw,
-                ));
-                break;
-            }
-            cur_schema = schema_for_pipeline(pipe, stage_idx + 1);
-        }
-        let Some((stage_idx, op_index, table_id, on_filter, right_schema, kind, left_width)) =
-            found
-        else {
-            return Ok(None);
-        };
-
-        let is_spilled = self.join_tables[table_id as usize]
-            .as_ref()
-            .is_some_and(HashJoinTable::is_spilled);
-        if is_spilled {
-            while self.spilled_join_part < 16 {
-                let p = self.spilled_join_part;
-                self.spilled_join_part += 1;
-                let taken = {
-                    let tbl = self.join_tables[table_id as usize].as_mut().unwrap();
-                    tbl.take_spilled_partition(p)?
-                };
-                if let Some((mut local_tbl, probe_rows)) = taken {
-                    let mut left_schema = cur_schema.clone();
-                    left_schema.truncate(left_width);
-                    let (mut out_rows, hits, misses) = eval_hash_join_over_table(
-                        &mut local_tbl,
-                        &probe_rows,
-                        on_filter.as_ref(),
-                        kind,
-                        &left_schema,
-                        &right_schema,
-                        &self.scratch.params,
-                        &*self.dialect,
-                        &self.simd,
-                    )?;
-                    if matches!(kind, JoinKind::Right | JoinKind::Full) {
-                        out_rows.extend(local_tbl.unmatched_right_rows(left_width));
-                    }
-                    self.scratch.state.record_probe(op_index, hits, misses);
-                    self.scratch
-                        .state
-                        .record_op(op_index, probe_rows.len(), out_rows.len());
-                    if !out_rows.is_empty()
-                        && let Some(step) =
-                            self.continue_stages_from(stage_idx + 1, out_rows, budget_left, sink)?
-                    {
-                        return Ok(Some(step));
-                    }
-                }
-            }
-            if !self.spilled_join_nulls_done {
-                self.spilled_join_nulls_done = true;
-                let (null_probe, null_right, spill_b) = {
-                    let tbl = self.join_tables[table_id as usize].as_mut().unwrap();
-                    let np = tbl.take_spilled_null_probe()?;
-                    let nr = tbl.take_spilled_null_right()?;
-                    let sb = tbl.spill_bytes();
-                    (np, nr, sb)
-                };
-                self.scratch.state.record_spill(spill_b);
-                let mut extra = Vec::new();
-                if matches!(kind, JoinKind::Left | JoinKind::Full | JoinKind::Anti) {
-                    for mut lr in null_probe {
-                        if matches!(kind, JoinKind::Left | JoinKind::Full) {
-                            lr.resize(left_width + right_schema.len(), ScalarValue::Null);
-                        }
-                        extra.push(lr);
-                    }
-                }
-                if matches!(kind, JoinKind::Right | JoinKind::Full) {
-                    for rr in null_right {
-                        let mut combined = vec![ScalarValue::Null; left_width];
-                        combined.extend(rr);
-                        extra.push(combined);
-                    }
-                }
-                if !extra.is_empty()
-                    && let Some(step) =
-                        self.continue_stages_from(stage_idx + 1, extra, budget_left, sink)?
-                {
-                    return Ok(Some(step));
-                }
-            }
-            return Ok(None);
-        }
-
-        if matches!(kind, JoinKind::Right | JoinKind::Full) && !self.right_outer_drained {
-            self.right_outer_drained = true;
-            let unmatched = self.join_tables[table_id as usize]
-                .as_ref()
-                .map_or_else(Vec::new, |t| t.unmatched_right_rows(left_width));
-            self.scratch.state.record_op(op_index, 0, unmatched.len());
-            if !unmatched.is_empty() {
-                return self.continue_stages_from(stage_idx + 1, unmatched, budget_left, sink);
-            }
-        }
-        Ok(None)
-    }
-
-    pub(super) fn scan_stop_bound(&self) -> Option<usize> {
-        let pipe = &self.program.pipelines[self.scratch.state.pipeline_idx];
+    pub(super) fn scan_stop_bound(&self, prog: &BytecodeProgram) -> Option<usize> {
+        let pipe = &prog.pipelines[self.scratch.state.pipeline_idx];
         let PipelineSource::Scan {
             limit_param: Some(lp),
             ..
@@ -399,14 +300,14 @@ impl PipelineDriver {
         else {
             return None;
         };
-        let limit = match self.scratch.params.get(lp as usize) {
-            Some(ScalarValue::Int64(v)) if *v >= 0 => *v as usize,
+        let limit = match self.params.get(lp as usize) {
+            Some(ParamValue::Int64(v)) if *v >= 0 => *v as usize,
             _ => return None,
         };
         let offset = match pipe.stages.first() {
             Some(StageOp::Limit { offset_param, .. }) => {
-                match self.scratch.params.get(*offset_param as usize) {
-                    Some(ScalarValue::Int64(v)) if *v > 0 => *v as usize,
+                match self.params.get(*offset_param as usize) {
+                    Some(ParamValue::Int64(v)) if *v > 0 => *v as usize,
                     _ => 0,
                 }
             }

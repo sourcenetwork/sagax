@@ -217,8 +217,13 @@ fn dfv_engine(ledger: Arc<dyn Ledger>) -> Engine {
         .dialect(Arc::new(StandardDialect::new()))
         .layouts(Arc::new(reg))
         .ledger(ledger)
-        .cache(CacheConfig::memory().max_memory(8 << 20).build().unwrap())
-        .compile_threshold_ns(u64::MAX)
+        .cache(
+            CacheConfig::memory()
+                .max_memory(8 << 20)
+                .load_mode(sagax::LoadMode::InterpreterOnly)
+                .build()
+                .unwrap(),
+        )
         .build()
         .unwrap()
 }
@@ -357,8 +362,13 @@ fn batch_engine() -> Engine {
     Engine::builder()
         .catalog(Arc::new(catalog))
         .dialect(Arc::new(StandardDialect::new()))
-        .cache(CacheConfig::memory().max_memory(4 << 20).build().unwrap())
-        .compile_threshold_ns(u64::MAX)
+        .cache(
+            CacheConfig::memory()
+                .max_memory(4 << 20)
+                .load_mode(sagax::LoadMode::InterpreterOnly)
+                .build()
+                .unwrap(),
+        )
         .build()
         .unwrap()
 }

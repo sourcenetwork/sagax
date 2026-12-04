@@ -53,11 +53,11 @@ fn engine(fx: &common::TestFixture, budget: usize, spill: Arc<CountingSpill>) ->
         .cache(
             CacheConfig::memory()
                 .max_memory(4 * 1024 * 1024)
+                .load_mode(sagax::LoadMode::InterpreterOnly)
                 .build()
                 .unwrap(),
         )
         .soft_spill_budget(budget)
-        .compile_threshold_ns(u64::MAX)
         .build()
         .unwrap()
 }

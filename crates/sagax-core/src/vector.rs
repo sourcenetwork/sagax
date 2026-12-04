@@ -124,92 +124,83 @@ impl StringView {
 
     /// Construct the view of `data[start..end]` for any offsets: `end` is clamped to `data.len()`
     /// and `start` to `end`, so a wrong offset gives a wrong view and never a read outside
-    /// `data`. Equal to [`Self::from_borrowed`] of the clamped slice. A short value with 16 bytes
-    /// readable from its start is built from one unaligned load masked to its length (the zero
-    /// padding stays), with no call; near the end of `data` a byte loop with a constant bound runs.
+    /// `data`. Equal to [`Self::from_borrowed`] of the clamped slice.
     ///
     /// # Safety
     /// As [`Self::from_borrowed`], for `data`.
-    #[inline]
+    #[inline(always)]
     pub unsafe fn from_span(data: &[u8], start: usize, end: usize) -> Self {
         let end = end.min(data.len());
         let start = start.min(end);
-        let n = end - start;
-        if n <= 12 {
-            let mut bytes = [0u8; 12];
-            if data.len() - start >= 16 {
-                // SAFETY: 16 bytes are readable from `start` (checked above); the load is
-                // unaligned.
-                let w = unsafe {
-                    core::ptr::read_unaligned(data.as_ptr().add(start).cast::<[u8; 16]>())
-                };
-                let masked = u128::from_le_bytes(w) & ((1u128 << (8 * n)) - 1);
-                bytes.copy_from_slice(&masked.to_le_bytes()[..12]);
-            } else {
-                // Near the end of `data`: a loop with a constant bound, no call.
-                for (i, b) in bytes.iter_mut().enumerate() {
-                    // SAFETY: `i < n` gives `start + i < end <= data.len()`.
-                    *b = if i < n {
-                        unsafe { *data.get_unchecked(start + i) }
-                    } else {
-                        0
-                    };
-                }
-            }
-            return Self {
-                inline: InlineView {
-                    len: n as u32,
-                    bytes,
-                },
-            };
-        }
         // SAFETY: `start <= end <= data.len()`; the lifetime rule is this function's contract.
-        unsafe { Self::from_borrowed(data.get_unchecked(start..end)) }
+        unsafe { Self::from_span_unclamped(data, start, end) }
     }
 
     /// The view of `data[start..end]` for offsets already known to satisfy
-    /// `start <= end <= data.len()`: the same 16 bytes as [`Self::from_span`], without its clamps.
-    /// A short value with 16 bytes readable from its start is two unaligned `u64` loads masked
-    /// from a constant table; near the end of `data` a byte loop runs; a long value is its
-    /// length, 4-byte prefix and pointer.
+    /// `start <= end <= data.len()`: the same 16 bytes as [`Self::from_borrowed`] of that slice.
+    /// On a little-endian target the view is built as two `u64` words in registers (never through
+    /// a byte array): a short value from one `u64` and one `u32` load masked from a constant
+    /// table (12 readable bytes from `start`) or a bounded shift loop near the end of `data`; a
+    /// long value is its length, 4-byte prefix and pointer.
     ///
     /// # Safety
     /// `start <= end <= data.len()`, and as [`Self::from_borrowed`] for `data`.
-    #[inline]
+    #[cfg(target_endian = "little")]
+    #[inline(always)]
     pub unsafe fn from_span_unclamped(data: &[u8], start: usize, end: usize) -> Self {
         debug_assert!(start <= end && end <= data.len());
         let n = end - start;
-        if n <= 12 {
-            let mut bytes = [0u8; 12];
-            if data.len() - start >= 16 {
-                let p = data.as_ptr();
-                // SAFETY: 16 bytes are readable from `start` (checked above); loads are unaligned.
-                let (lo, hi) = unsafe {
+        let p = data.as_ptr();
+        let words: [u64; 2] = if n <= 12 {
+            let (lo, hi) = if data.len() - start >= 12 {
+                // SAFETY: 12 bytes are readable from `start` (checked above); loads are unaligned.
+                unsafe {
                     (
-                        core::ptr::read_unaligned(p.add(start).cast::<u64>()),
-                        core::ptr::read_unaligned(p.add(start + 8).cast::<u64>()),
+                        u64::from_le(core::ptr::read_unaligned(p.add(start).cast::<u64>())),
+                        u64::from(u32::from_le(core::ptr::read_unaligned(
+                            p.add(start + 8).cast::<u32>(),
+                        ))),
                     )
-                };
-                let (mlo, mhi) = INLINE_MASKS[n];
-                bytes[..8].copy_from_slice(&(u64::from_le(lo) & mlo).to_le_bytes());
-                bytes[8..].copy_from_slice(&(u64::from_le(hi) & mhi).to_le_bytes()[..4]);
-            } else {
-                for (i, b) in bytes.iter_mut().enumerate() {
-                    // SAFETY: `i < n` gives `start + i < end <= data.len()`.
-                    *b = if i < n {
-                        unsafe { *data.get_unchecked(start + i) }
-                    } else {
-                        0
-                    };
                 }
-            }
-            return Self {
-                inline: InlineView {
-                    len: n as u32,
-                    bytes,
-                },
+            } else {
+                let (mut lo, mut hi) = (0u64, 0u64);
+                for i in 0..12 {
+                    if i < n {
+                        // SAFETY: `i < n` gives `start + i < end <= data.len()`.
+                        let b = u64::from(unsafe { *data.get_unchecked(start + i) });
+                        if i < 8 {
+                            lo |= b << (8 * i);
+                        } else {
+                            hi |= b << (8 * (i - 8));
+                        }
+                    }
+                }
+                (lo, hi)
             };
-        }
+            let (mlo, mhi) = INLINE_MASKS[n];
+            let (lo, hi) = (lo & mlo, hi & mhi);
+            [n as u64 | (lo << 32), (lo >> 32) | (hi << 32)]
+        } else {
+            // SAFETY: `n > 12` and `start + n <= data.len()`, so 4 bytes are readable at `start`.
+            let prefix =
+                u32::from_le(unsafe { core::ptr::read_unaligned(p.add(start).cast::<u32>()) });
+            // SAFETY: `start <= data.len()`, so the pointer is in bounds or one past.
+            let ptr = unsafe { p.add(start) }.expose_provenance() as u64;
+            [u64::from(n as u32) | (u64::from(prefix) << 32), ptr]
+        };
+        // SAFETY: a view is 16 bytes; the words follow the `#[repr(C)]` layout above on a
+        // little-endian target (len, then inline bytes or prefix and pointer).
+        unsafe { core::mem::transmute::<[u64; 2], Self>(words) }
+    }
+
+    /// Big-endian targets: the byte-wise construction; the word path is little-endian only.
+    ///
+    /// # Safety
+    /// `start <= end <= data.len()`, and as [`Self::from_borrowed`] for `data`.
+    #[cfg(target_endian = "big")]
+    #[inline(always)]
+    pub unsafe fn from_span_unclamped(data: &[u8], start: usize, end: usize) -> Self {
+        debug_assert!(start <= end && end <= data.len());
         // SAFETY: `start <= end <= data.len()`; the lifetime rule is this function's contract.
         unsafe { Self::from_borrowed(data.get_unchecked(start..end)) }
     }
@@ -932,7 +923,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn from_span_unclamped_equals_from_span_for_every_valid_span() {
+    fn from_span_unclamped_equals_from_borrowed_for_every_valid_span() {
         for dl in (0..=40usize).chain([63, 100, 200]) {
             let data: Vec<u8> = (0..dl).map(|i| (i as u8).wrapping_mul(37) | 1).collect();
             for start in 0..=dl {
@@ -940,7 +931,7 @@ mod tests {
                     // SAFETY: `data` outlives both views; `start <= end <= data.len()`.
                     let (a, b) = unsafe {
                         (
-                            StringView::from_span(&data, start, end),
+                            StringView::from_borrowed(&data[start..end]),
                             StringView::from_span_unclamped(&data, start, end),
                         )
                     };

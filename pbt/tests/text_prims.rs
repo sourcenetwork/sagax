@@ -93,7 +93,7 @@ fn prop_unclamped_span_equals_the_clamped_span_for_every_valid_span() {
         // SAFETY: `data` outlives both views; `start <= end <= data.len()`.
         let (a, b) = unsafe {
             (
-                core::mem::transmute::<StringView, [u8; 16]>(StringView::from_span(&data, start, end)),
+                core::mem::transmute::<StringView, [u8; 16]>(StringView::from_borrowed(&data[start..end])),
                 core::mem::transmute::<StringView, [u8; 16]>(StringView::from_span_unclamped(&data, start, end)),
             )
         };

@@ -203,7 +203,7 @@ mod span_tests {
                     // SAFETY: `data` outlives both views; `start <= end <= data.len()`.
                     let (a, b) = unsafe {
                         (
-                            StringView::from_span(&data, start, end),
+                            StringView::from_borrowed(&data[start..end]),
                             StringView::from_span_unclamped(&data, start, end),
                         )
                     };

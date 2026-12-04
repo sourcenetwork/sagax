@@ -194,6 +194,7 @@ impl ExternalSort {
                 in_mem_only: Some(in_mem.into_iter()),
                 streams: Vec::new(),
                 heap: BinaryHeap::new(),
+                skip: 0,
             });
         }
 
@@ -235,6 +236,7 @@ impl ExternalSort {
             in_mem_only: None,
             streams,
             heap,
+            skip: 0,
         })
     }
 
@@ -374,9 +376,30 @@ pub struct SortMergeCursor {
     in_mem_only: Option<std::vec::IntoIter<KeyedRow>>,
     streams: Vec<RunStream>,
     heap: BinaryHeap<MergeEntry>,
+    skip: usize,
 }
 
 impl SortMergeCursor {
+    /// Drop the first `rows` sorted rows instead of emitting them (an `OFFSET`).
+    pub fn with_skip(mut self, rows: usize) -> Self {
+        self.skip = rows;
+        self
+    }
+
+    fn emit(
+        &mut self,
+        row: Vec<ScalarValue>,
+        out: &mut Vec<Vec<ScalarValue>>,
+        emitted: &mut usize,
+    ) {
+        if self.skip > 0 {
+            self.skip -= 1;
+        } else {
+            out.push(row);
+            *emitted += 1;
+        }
+    }
+
     /// Total spill bytes produced during sorting.
     pub fn spill_bytes(&self) -> u64 {
         self.spill_bytes
@@ -396,14 +419,12 @@ impl SortMergeCursor {
         let mut emitted = 0usize;
         while emitted < budget_rows {
             if let Some(row) = self.prefix_ready.pop_front() {
-                out.push(row);
-                emitted += 1;
+                self.emit(row, out, &mut emitted);
                 continue;
             }
             if let Some(it) = &mut self.in_mem_only {
                 if let Some(kr) = it.next() {
-                    out.push(kr.row);
-                    emitted += 1;
+                    self.emit(kr.row, out, &mut emitted);
                     continue;
                 }
                 self.in_mem_only = None;
@@ -415,8 +436,7 @@ impl SortMergeCursor {
                 return Ok(true);
             };
             let s_idx = top.stream_idx;
-            out.push(top.kr.row);
-            emitted += 1;
+            self.emit(top.kr.row, out, &mut emitted);
             if let Some(next) = self.streams[s_idx].next_row()? {
                 self.heap.push(MergeEntry {
                     kr: next,

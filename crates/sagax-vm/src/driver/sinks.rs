@@ -115,8 +115,17 @@ impl DriverCore {
                         &mut eval_arena,
                     )?);
                 }
-                let Some(BlockingSinkState::TopK(topk, specs)) = &mut self.active_sink else {
-                    return Err(SagaxError::Execution("missing TopK state".to_owned()));
+                let (mut topk, mut unlimited) = (None, None);
+                let specs = match &mut self.active_sink {
+                    Some(BlockingSinkState::TopK(t, specs)) => {
+                        topk = Some(t);
+                        specs
+                    }
+                    Some(BlockingSinkState::TopKUnlimited(sorter, specs, _, seq)) => {
+                        unlimited = Some((sorter, seq));
+                        specs
+                    }
+                    _ => return Err(SagaxError::Execution("missing TopK state".to_owned())),
                 };
                 let key_buf = &mut self.scratch.sort_key_buf;
                 let tie_buf = &mut self.scratch.sort_tie_buf;
@@ -167,7 +176,9 @@ impl DriverCore {
                         }
                         encode_prefixed_sort_key(kvals, specs, 24, key_buf, tie_buf);
                     }
-                    if !topk.would_accept(key_buf, tie_buf) {
+                    if let Some(topk) = &topk
+                        && !topk.would_accept(key_buf, tie_buf)
+                    {
                         continue;
                     }
                     let row: Vec<ScalarValue> = chunk
@@ -175,7 +186,13 @@ impl DriverCore {
                         .iter()
                         .map(|c| unsafe { c.get_scalar(phys) })
                         .collect();
-                    topk.push_full(key_buf.clone(), tie_buf.clone(), row)?;
+                    if let Some(topk) = &mut topk {
+                        topk.push_full(key_buf.clone(), tie_buf.clone(), row)?;
+                    } else if let Some((sorter, seq)) = &mut unlimited {
+                        tie_buf.extend_from_slice(&seq.to_be_bytes());
+                        **seq += 1;
+                        sorter.push_full(&[], key_buf.clone(), tie_buf.clone(), row)?;
+                    }
                 }
                 Ok(())
             }

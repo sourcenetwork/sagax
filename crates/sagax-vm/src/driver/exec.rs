@@ -60,12 +60,11 @@ impl DriverCore {
                 ..
             } => {
                 let limit = match params[limit_param as usize] {
-                    // A negative limit keeps every row, as in the reference evaluator.
-                    ScalarValue::Int64(v) => usize::try_from(v).unwrap_or(usize::MAX),
+                    ScalarValue::Int64(v) => usize::try_from(v).ok(),
                     _ => return Err(SagaxError::Execution("TopK limit must be Int64".to_owned())),
                 };
                 let offset = match params[offset_param as usize] {
-                    ScalarValue::Int64(v) => v.max(0) as usize,
+                    ScalarValue::Int64(v) => usize::try_from(v.max(0)).unwrap_or(usize::MAX),
                     _ => {
                         return Err(SagaxError::Execution(
                             "TopK offset must be Int64".to_owned(),
@@ -74,10 +73,23 @@ impl DriverCore {
                 };
                 let specs: Vec<(SortDir, NullOrder)> =
                     keys.iter().map(|k| (k.dir, k.nulls)).collect();
-                Some(BlockingSinkState::TopK(
-                    BoundedTopK::new_with_ledger(limit, offset, Arc::clone(&self.ledger)),
-                    specs,
-                ))
+                match limit {
+                    Some(limit) => Some(BlockingSinkState::TopK(
+                        BoundedTopK::new_with_ledger(limit, offset, Arc::clone(&self.ledger)),
+                        specs,
+                    )),
+                    // A negative limit means no limit: sort with spill, as the reference does.
+                    None => Some(BlockingSinkState::TopKUnlimited(
+                        ExternalSort::new(
+                            Arc::clone(&self.ledger),
+                            Arc::clone(&self.spill),
+                            self.soft_spill_budget,
+                        ),
+                        specs,
+                        offset,
+                        0,
+                    )),
+                }
             }
             PipelineSink::Aggregate {
                 group_by,
@@ -173,6 +185,14 @@ impl DriverCore {
             (PipelineSink::Aggregate { buf_id, .. }, Some(BlockingSinkState::Aggregate(agg))) => {
                 let cursor = agg.into_cursor()?;
                 self.wait = PipeStageWait::FinalizingAggregate { buf_id, cursor };
+                return Ok(None);
+            }
+            (
+                PipelineSink::TopK { buf_id, .. },
+                Some(BlockingSinkState::TopKUnlimited(sorter, _, offset, _)),
+            ) => {
+                let cursor = sorter.into_cursor()?.with_skip(offset);
+                self.wait = PipeStageWait::FinalizingSort { buf_id, cursor };
                 return Ok(None);
             }
             (PipelineSink::TopK { buf_id, .. }, Some(BlockingSinkState::TopK(topk, _))) => {

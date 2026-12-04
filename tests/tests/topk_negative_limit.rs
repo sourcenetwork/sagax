@@ -1,13 +1,14 @@
-//! A `TopK` with a negative limit keeps every row after the offset, as the reference evaluator
-//! does; the engine used to clamp the limit to zero and return nothing.
+//! A `TopK` with a negative limit keeps every row after the offset, in reference order, and
+//! sorts through the spill store instead of holding every row under the ledger.
 mod common;
 
 use std::sync::Arc;
 
 use sagax::{
-    CacheConfig, CollectionId, CollectionSchema, DataType, Engine, Expr, FieldId, FieldSchema,
-    LayoutRegistry, MemoryCatalog, MemoryRowSink, NullOrder, ParamValue, PlanNode, PlanSpec,
-    ReferenceEvaluator, ResumeInput, ScalarValue, SortDir, SortKeySpec, StandardDialect, Step,
+    CacheConfig, CappedLedger, CollectionId, CollectionSchema, DataType, Engine, Expr, FieldId,
+    FieldSchema, LayoutRegistry, MemoryCatalog, MemoryRowSink, MemorySpillStore, NullOrder,
+    ParamValue, PlanNode, PlanSpec, ReferenceEvaluator, ResumeInput, ScalarValue, SortDir,
+    SortKeySpec, StandardDialect, Step,
 };
 
 const COLL: CollectionId = CollectionId(3);
@@ -16,6 +17,10 @@ const FIELDS: [FieldId; 2] = [FieldId(0), FieldId(1)];
 type Rows = Vec<Vec<ScalarValue>>;
 
 fn engine() -> Engine {
+    engine_with(None)
+}
+
+fn engine_with(tight: Option<(Arc<CappedLedger>, Arc<MemorySpillStore>)>) -> Engine {
     let mut catalog = MemoryCatalog::new(1);
     let field = |id: u32, name: &str| FieldSchema {
         id: FieldId(id),
@@ -28,7 +33,14 @@ fn engine() -> Engine {
         name: "t".to_owned(),
         fields: vec![field(0, "k"), field(1, "v")],
     });
-    Engine::builder()
+    let mut builder = Engine::builder();
+    if let Some((ledger, spill)) = tight {
+        builder = builder
+            .ledger(ledger as Arc<dyn sagax::Ledger>)
+            .spill_store(spill as Arc<dyn sagax::SpillStore>)
+            .soft_spill_budget(4096);
+    }
+    builder
         .catalog(Arc::new(catalog) as Arc<dyn sagax::Catalog>)
         .dialect(Arc::new(StandardDialect::new()) as Arc<dyn sagax::Dialect>)
         .layouts(Arc::new(LayoutRegistry::new()))
@@ -73,7 +85,10 @@ fn data() -> Rows {
 }
 
 fn run_engine(rows: &Rows, params: &[ParamValue<'_>]) -> Rows {
-    let eng = engine();
+    run_on(&engine(), rows, params)
+}
+
+fn run_on(eng: &Engine, rows: &Rows, params: &[ParamValue<'_>]) -> Rows {
     let mut ws = eng.workspace();
     let bytes = common::encode_spec(&spec());
     let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
@@ -132,4 +147,24 @@ fn negative_limit_with_offset_skips_then_keeps_the_rest() {
 fn non_negative_limits_still_match() {
     check(0, 0);
     check(3, 1);
+}
+
+#[test]
+fn negative_limit_spills_instead_of_holding_every_row() {
+    let rows: Rows = (0..3000i64)
+        .map(|i| vec![ScalarValue::Int64((i * 7919) % 211), ScalarValue::Int64(i)])
+        .collect();
+    let mut host = common::FixtureHost::default();
+    host.col_schemas.insert(COLL, FIELDS.to_vec());
+    host.collections.insert(COLL, rows.clone());
+    for offset in [0, 40] {
+        let params = [ParamValue::Int64(-1), ParamValue::Int64(offset)];
+        let expected = ReferenceEvaluator::new(&StandardDialect::new(), &host)
+            .eval(&spec(), &params, None)
+            .expect("reference eval");
+        let ledger = Arc::new(CappedLedger::new(160 * 1024));
+        let spill = Arc::new(MemorySpillStore::new());
+        let eng = engine_with(Some((ledger, Arc::clone(&spill))));
+        assert_eq!(run_on(&eng, &rows, &params), expected, "offset {offset}");
+    }
 }

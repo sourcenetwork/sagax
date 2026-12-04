@@ -83,6 +83,9 @@ pub(super) enum PipeStageWait {
 pub(super) enum BlockingSinkState {
     Sort(ExternalSort, Vec<(SortDir, NullOrder)>, u16),
     TopK(BoundedTopK, Vec<(SortDir, NullOrder)>),
+    /// A `TopK` without a limit: a spilling sort, `offset` rows dropped at the merge, and a
+    /// running arrival number appended to the tie key so equal keys keep input order.
+    TopKUnlimited(ExternalSort, Vec<(SortDir, NullOrder)>, usize, u64),
     Aggregate(ExternalHashGroupBy),
     HashBuild(HashJoinTable),
     NestChild(NestJoinState, bool, Option<usize>, usize),

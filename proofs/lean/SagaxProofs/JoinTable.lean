@@ -886,8 +886,9 @@ theorem implRow_short_eq (kind : Kind) (hk : kind = Kind.semi ∨ kind = Kind.an
   obtain ⟨t, ht, h1, h2⟩ := scan_short_any kind hk on l htot cs RowSt.init
   unfold implRow refRowOf
   rw [scanBatches_eq_scan, hbs, ht, evalOn_total on l htot cs]
-  simp [h1, h2, RowSt.init, filter_isEmpty]
-  rcases hk with rfl | rfl <;> cases cs.any (passes on l) <;> simp [finish, refOut]
+  rcases hk with rfl | rfl <;>
+  · simp only [Option.map, refOut, finish, filter_isEmpty, h1, h2, RowSt.init, Bool.false_or]
+    cases cs.any (passes on l) <;> simp
 
 /-! #### The whole join -/
 
@@ -928,6 +929,7 @@ theorem dirProbe_eq_cands (c : Cfg K) (rows : List (BRow K B))
     exact (filter_nil_of_all_false _ rows (fun r _ => (null_key_never_matches c.eq r.key).1)).symm
   | some k =>
     unfold dirProbe cands
+    show probe c (build c (dirRows rows)) k = _
     rw [build_then_probe_eq_filter c (dirRows rows) hroom k]
     exact dir_cands_eq c.eq k rows
 

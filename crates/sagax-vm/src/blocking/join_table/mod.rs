@@ -36,17 +36,24 @@
 //! [`JoinTable::release`]; output order is probe order, then build order within a key, then the
 //! unmatched build rows in build order.
 
+mod bits;
 mod drain;
 mod eq;
+mod finish;
+mod passes;
 mod probe;
+mod rows;
 mod seal;
+mod spill;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_kinds;
+#[cfg(test)]
+mod tests_spill;
 
 use sagax_core::{DataType, Result, SagaxError, SpillStore};
-use sagax_data::kept::{AppendSrc, ChargedVec, KeptConfig, KeptStore, RowAddr, RunMemory};
+use sagax_data::kept::{ChargedVec, KeptConfig, KeptStore, RowAddr, RunMemory};
 use sagax_data::{ColumnData, DEFAULT_CHUNK_CAP, DataChunk, SelectionVector};
 use sagax_plan::JoinKind;
 use sagax_simd::SimdTable;
@@ -56,6 +63,7 @@ pub(crate) use probe::{OnFilter, ProbeCursor, Probed};
 
 use eq::{hash_chunk, stored_key_is_null};
 use seal::SealState;
+use spill::Spill;
 
 /// Most key columns a join may have. The probe holds its key columns in an array of this size so
 /// no chunk allocates; a plan with more is refused when the table is made.
@@ -77,7 +85,7 @@ const _: () = assert!(DEFAULT_CHUNK_CAP <= u16::MAX as usize);
 /// Matched bits per store page: one per slot of a page of [`DEFAULT_CHUNK_CAP`] rows.
 const PAGE_BITS: usize = DEFAULT_CHUNK_CAP;
 /// Words of matched bits per store page.
-const WORDS_PER_PAGE: usize = PAGE_BITS / 64;
+pub(super) const WORDS_PER_PAGE: usize = PAGE_BITS / 64;
 const _: () = assert!(DEFAULT_CHUNK_CAP % 64 == 0);
 
 /// How a join table is bounded and what it keeps.
@@ -115,10 +123,11 @@ pub(super) fn tag_of(h: u64) -> u8 {
     ((h >> 56) as u8).max(1)
 }
 
-/// The word index and mask of the matched bit of a build row.
+/// The word index and mask of the matched bit of a build row of the segment that starts at page
+/// `lo` (0 for a table that never spilled).
 #[inline]
-pub(super) fn bit_of(a: RowAddr) -> (usize, u64) {
-    let b = a.page() * PAGE_BITS + a.slot();
+pub(super) fn bit_of(a: RowAddr, lo: usize) -> (usize, u64) {
+    let b = a.page().saturating_sub(lo) * PAGE_BITS + a.slot();
     (b / 64, 1 << (b % 64))
 }
 
@@ -159,6 +168,8 @@ pub(crate) struct JoinTable {
     /// Key columns among the build columns.
     keys: Vec<usize>,
     kind: JoinKind,
+    /// Bytes of build pages the store may hold in memory (the config's budget).
+    budget: usize,
     keep_null_keys: bool,
     phase: Phase,
     /// Rows appended, and the ones of them with no NULL key column.
@@ -201,6 +212,21 @@ pub(crate) struct JoinTable {
     out_pos: ChargedVec<u16>,
     out_cand: ChargedVec<u16>,
     pair_sel: SelectionVector,
+    /// The first and one past the last store page the directory covers: every page for a table
+    /// that never spilled, a run of pages for a segment of a spilled one.
+    seg_lo: usize,
+    seg_hi: usize,
+    /// Rows of the segment the directory covers (a spilled table only).
+    seg_rows: u64,
+    /// Whether a probe is a segment pass of a spilled join: it emits only passing pairs and lists
+    /// the probe rows that had one in `hits`, and leaves padding and Semi and Anti to the final merge.
+    pass_mode: bool,
+    /// Selected positions of the probe rows of the last call that had a passing pair (pass mode).
+    hits: ChargedVec<u16>,
+    /// A selection parked while the stage's own is used.
+    spare_sel: SelectionVector,
+    /// The spill of the build side and the passes over it; `None` until the build side spills.
+    sp: Option<Box<Spill>>,
 }
 
 impl JoinTable {
@@ -227,6 +253,9 @@ impl JoinTable {
         let width = right_schema.len();
         let mut schema = right_schema.to_vec();
         schema.push(DataType::Int64);
+        // The stage also has the arrival column that rows kept after a spill carry.
+        let mut stage_schema = schema.clone();
+        stage_schema.push(DataType::Int64);
         let store = KeptStore::new(
             &schema,
             KeptConfig {
@@ -240,6 +269,7 @@ impl JoinTable {
             width,
             keys: keys.to_vec(),
             kind: cfg.kind,
+            budget: cfg.budget,
             keep_null_keys: matches!(cfg.kind, JoinKind::Right | JoinKind::Full),
             phase: Phase::Build,
             rows: 0,
@@ -249,7 +279,7 @@ impl JoinTable {
             st: SealState::default(),
             slot_of: ChargedVec::default(),
             counts: ChargedVec::default(),
-            stage: DataChunk::with_schema(&schema, DEFAULT_CHUNK_CAP),
+            stage: DataChunk::with_schema(&stage_schema, DEFAULT_CHUNK_CAP),
             stage_cols: (0..=width).collect(),
             gather: DataChunk::with_schema(right_schema, DEFAULT_CHUNK_CAP),
             right_cols: (0..width).collect(),
@@ -267,6 +297,13 @@ impl JoinTable {
             out_pos: ChargedVec::default(),
             out_cand: ChargedVec::default(),
             pair_sel: SelectionVector::default(),
+            seg_lo: 0,
+            seg_hi: usize::MAX,
+            seg_rows: 0,
+            pass_mode: false,
+            hits: ChargedVec::default(),
+            spare_sel: SelectionVector::default(),
+            sp: None,
         };
         // The scratch is charged once here and sized to one chunk, so no chunk charges the ledger.
         // A refusal drops `t` with part of it charged; the run's end writes that off.
@@ -279,6 +316,7 @@ impl JoinTable {
         mem.reserve_vec(&mut t.pass, DEFAULT_CHUNK_CAP)?;
         mem.reserve_vec(&mut t.out_pos, DEFAULT_CHUNK_CAP)?;
         mem.reserve_vec(&mut t.out_cand, DEFAULT_CHUNK_CAP)?;
+        mem.reserve_vec(&mut t.hits, DEFAULT_CHUNK_CAP)?;
         if !t.addrs.resize_within(DEFAULT_CHUNK_CAP, RowAddr::new(0, 0)) {
             return Err(corrupt());
         }
@@ -301,7 +339,8 @@ impl JoinTable {
     /// Every long string or bytes view of the chunk must point at live memory, and every valid
     /// String value must be UTF-8, as for any read of the chunk.
     ///
-    /// A store that reaches its budget is an error: the build side does not fit its grant.
+    /// A store that reaches its budget spills: its pages are written as they are, and this chunk's
+    /// remaining rows and every later one are kept in partitions (see `spill.rs`).
     pub(crate) fn ingest(
         &mut self,
         simd: &SimdTable,
@@ -351,27 +390,12 @@ impl JoinTable {
             std::mem::swap(&mut chunk.selection, &mut self.stage.selection);
         }
         self.stage.row_count = chunk.row_count;
-        let src = AppendSrc {
-            chunk: &self.stage,
-            from: 0,
-            cols: &self.stage_cols,
-            keys: None,
-        };
-        // SAFETY: this function's contract: the chunk's long views are live and its String values
-        // are UTF-8; the stage holds the chunk's own columns until they are swapped back below.
-        let got = unsafe {
-            self.store
-                .append_selected(&src, mem, spill, self.addrs.as_mut_slice())
-        };
+        let done = self.append_staged(want, hlen, mem, spill);
         swap_columns(chunk, &mut self.stage, self.width);
         if !filter {
             std::mem::swap(&mut chunk.selection, &mut self.stage.selection);
         }
-        if got? < want {
-            return Err(SagaxError::Execution(
-                "the build side of the join does not fit the memory it may use".to_owned(),
-            ));
-        }
+        done?;
         self.rows += want as u64;
         self.dir_rows += (n - nulls) as u64;
         Ok(())
@@ -438,6 +462,14 @@ impl JoinTable {
             pass,
             out_pos,
             out_cand,
+            hits,
+            sp,
+            budget: _,
+            seg_lo: _,
+            seg_hi: _,
+            seg_rows: _,
+            pass_mode: _,
+            spare_sel: _,
             width: _,
             keys: _,
             kind: _,
@@ -477,12 +509,42 @@ impl JoinTable {
         mem.release_vec(pair_addr)?;
         mem.release_vec(pass)?;
         mem.release_vec(out_pos)?;
-        mem.release_vec(out_cand)
+        mem.release_vec(out_cand)?;
+        mem.release_vec(hits)?;
+        match sp {
+            Some(sp) => JoinTable::release_spill(*sp, mem, spill),
+            None => Ok(()),
+        }
+    }
+
+    /// The kind a probe works to: the table's, except that a segment pass of a spilled join emits
+    /// only passing pairs (Left as Inner, Full as Right), the padding and the Semi and Anti rows
+    /// being decided by the final merge from the matched bits.
+    pub(super) fn eff_kind(&self) -> JoinKind {
+        match (self.pass_mode, self.kind) {
+            (true, JoinKind::Left) => JoinKind::Inner,
+            (true, JoinKind::Full) => JoinKind::Right,
+            (_, k) => k,
+        }
     }
 
     /// Whether the kind emits the build columns (every kind but Semi and Anti).
     fn emits_right(&self) -> bool {
         !matches!(self.kind, JoinKind::Semi | JoinKind::Anti)
+    }
+
+    /// Rows the directory is sized for: all of them, or the rows of the loaded segment.
+    pub(super) fn seal_rows(&self) -> u64 {
+        if self.seg_hi == usize::MAX {
+            self.rows
+        } else {
+            self.seg_rows
+        }
+    }
+
+    /// One past the last store page the directory covers.
+    pub(super) fn row_end(&self) -> usize {
+        self.seg_hi.min(self.store.page_count())
     }
 
     /// Whether the kind marks matched build rows (Right and Full).
@@ -492,14 +554,14 @@ impl JoinTable {
 
     /// Set the matched bit of a build row.
     fn set_matched(&mut self, addr: RowAddr) -> Result<()> {
-        let (w, m) = bit_of(addr);
+        let (w, m) = bit_of(addr, self.seg_lo);
         let v = at(&self.matched_bits, w)?;
         put(&mut self.matched_bits, w, v | m)
     }
 
     /// Whether the matched bit of a build row is set.
     fn is_matched(&self, addr: RowAddr) -> Result<bool> {
-        let (w, m) = bit_of(addr);
+        let (w, m) = bit_of(addr, self.seg_lo);
         Ok(at(&self.matched_bits, w)? & m != 0)
     }
 

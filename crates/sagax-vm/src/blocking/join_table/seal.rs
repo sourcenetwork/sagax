@@ -41,10 +41,24 @@ pub(super) struct RowCursor {
 }
 
 impl RowCursor {
-    /// The next row and its ordinal among all rows, or `None` after the last.
-    pub(super) fn next(&mut self, store: &KeptStore) -> Result<Option<(RowAddr, usize)>> {
+    /// A cursor at the first row of page `page`; ordinals count from there.
+    pub(super) fn at(page: usize) -> Self {
+        Self {
+            page,
+            slot: 0,
+            ord: 0,
+        }
+    }
+
+    /// The next row and its ordinal among the rows from the cursor's start, or `None` after the
+    /// last row of the pages below `end`.
+    pub(super) fn next(
+        &mut self,
+        store: &KeptStore,
+        end: usize,
+    ) -> Result<Option<(RowAddr, usize)>> {
         loop {
-            if self.page >= store.page_count() {
+            if self.page >= store.page_count().min(end) {
                 return Ok(None);
             }
             let rows = store.page_rows(self.page).ok_or_else(|| {
@@ -104,6 +118,11 @@ impl JoinTable {
     pub(crate) fn seal(&mut self, mem: &mut RunMemory, budget_left: &mut usize) -> Result<bool> {
         match self.phase {
             Phase::Sealed => return Ok(true),
+            Phase::Build if self.sp.is_some() => {
+                return Err(SagaxError::Execution(
+                    "a join table that spilled ends its build side with finish_build".to_owned(),
+                ));
+            }
             Phase::Build => self.begin_seal(mem)?,
             Phase::Sealing => {}
         }
@@ -123,7 +142,7 @@ impl JoinTable {
                 }
                 Step::Pass1 => {
                     while *budget_left > 0 {
-                        let Some((addr, _)) = self.st.cursor.next(&self.store)? else {
+                        let Some((addr, _)) = self.st.cursor.next(&self.store, self.row_end())? else {
                             mem.reserve_vec(&mut self.dir.dups, self.dup_words)?;
                             self.st.step = Step::ZeroDups;
                             break;
@@ -151,12 +170,12 @@ impl JoinTable {
                         self.st.at += 1;
                         *budget_left = budget_left.saturating_sub(1);
                     }
-                    self.st.cursor = RowCursor::default();
+                    self.st.cursor = RowCursor::at(self.seg_lo);
                     self.st.step = Step::Pass3;
                 }
                 Step::Pass3 => {
                     while *budget_left > 0 {
-                        let Some((addr, ord)) = self.st.cursor.next(&self.store)? else {
+                        let Some((addr, ord)) = self.st.cursor.next(&self.store, self.row_end())? else {
                             mem.release_vec(std::mem::take(&mut self.slot_of))?;
                             mem.release_vec(std::mem::take(&mut self.counts))?;
                             self.phase = Phase::Sealed;
@@ -174,7 +193,7 @@ impl JoinTable {
     /// Size the directory from the exact row count (load at most 1/2) and charge it with the seal
     /// scratch before any of it exists.
     fn begin_seal(&mut self, mem: &mut RunMemory) -> Result<()> {
-        let rows = usize::try_from(self.rows).unwrap_or(usize::MAX);
+        let rows = usize::try_from(self.seal_rows()).unwrap_or(usize::MAX);
         let dir_rows = usize::try_from(self.dir_rows).unwrap_or(usize::MAX);
         let cap = dir_rows
             .saturating_mul(2)
@@ -192,7 +211,10 @@ impl JoinTable {
         mem.reserve_vec(&mut self.slot_of, rows)?;
         mem.reserve_vec(&mut self.matched_bits, self.matched_words())?;
         self.dir.mask = (cap - 1) as u64;
-        self.st = Default::default();
+        self.st = SealState {
+            cursor: RowCursor::at(self.seg_lo),
+            ..SealState::default()
+        };
         self.phase = Phase::Sealing;
         Ok(())
     }
@@ -200,7 +222,7 @@ impl JoinTable {
     /// Words of matched bits: a few for each store page when the kind marks matched rows, else none.
     fn matched_words(&self) -> usize {
         if self.marks_matched() {
-            self.store.page_count() * WORDS_PER_PAGE
+            (self.row_end() - self.seg_lo) * WORDS_PER_PAGE
         } else {
             0
         }

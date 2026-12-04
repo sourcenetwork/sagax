@@ -94,6 +94,11 @@ impl JoinTable {
                 "a join table is probed only after it is sealed".to_owned(),
             ));
         }
+        if self.sp.is_some() {
+            return Err(SagaxError::Execution(
+                "a join table that spilled is probed with probe_spilled".to_owned(),
+            ));
+        }
         if keys.len() != self.keys.len() {
             return Err(SagaxError::Execution(
                 "the probe has a different number of keys than the build".to_owned(),
@@ -127,7 +132,7 @@ impl JoinTable {
         })?;
 
         let has_on = on.is_some();
-        let semi_anti = matches!(self.kind, JoinKind::Semi | JoinKind::Anti);
+        let semi_anti = matches!(self.eff_kind(), JoinKind::Semi | JoinKind::Anti);
         // Semi and Anti with no ON filter are decided by whether the key has a row: no candidates.
         let by_entry = semi_anti && !has_on;
         // Either leaves a key's rows at its first passing pair only when no candidate can fail.
@@ -248,7 +253,7 @@ impl JoinTable {
         self.pair_pos.clear();
         self.pair_addr.clear();
         let n = cursor.rows;
-        let kind = self.kind;
+        let kind = self.eff_kind();
         let per_candidate = !matches!(kind, JoinKind::Semi | JoinKind::Anti);
         let (mut p, mut k) = (cursor.pos, cursor.run_pos);
         let mut outs = 0usize;
@@ -337,7 +342,8 @@ impl JoinTable {
     ) -> Result<bool> {
         self.out_pos.clear();
         self.out_cand.clear();
-        let kind = self.kind;
+        self.hits.clear();
+        let kind = self.eff_kind();
         let n = cursor.rows;
         // The null row of the candidate chunk, one past its last candidate.
         let null_row = self.pair_pos.len() as u16;
@@ -396,7 +402,12 @@ impl JoinTable {
                 break;
             }
             let present = if by_entry { e != NO_MATCH } else { any };
+            if self.pass_mode && present {
+                // A segment pass of a spilled join: the final merge decides the row from the bits.
+                self.hits.push(p as u16).map_err(|_| corrupt())?;
+            }
             let row = match kind {
+                _ if self.pass_mode => None,
                 JoinKind::Left | JoinKind::Full if !present => {
                     identity = false;
                     Some(null_row)

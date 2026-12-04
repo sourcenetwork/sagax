@@ -34,11 +34,16 @@ impl JoinTable {
                 "a join table is drained only after it is sealed".to_owned(),
             ));
         }
+        if self.sp.is_some() {
+            return Err(SagaxError::Execution(
+                "a join table that spilled is drained with drain_spilled".to_owned(),
+            ));
+        }
         self.ensure_schema(left_types.len(), |i| left_types.get(i).ok_or_else(corrupt))?;
         self.pair_addr.clear();
         let mut done = !self.marks_matched();
         while !done && self.pair_addr.len() < DEFAULT_CHUNK_CAP && *budget_left > 0 {
-            let Some((addr, _)) = cursor.rows.next(&self.store)? else {
+            let Some((addr, _)) = cursor.rows.next(&self.store, usize::MAX)? else {
                 done = true;
                 break;
             };

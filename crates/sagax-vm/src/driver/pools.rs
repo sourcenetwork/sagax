@@ -11,9 +11,8 @@ use std::sync::Arc;
 use sagax_core::{DataType, Result, SagaxError};
 use sagax_data::DataChunk;
 
-use super::sinks::schema_for_pipeline;
-use crate::bytecode::{BytecodeProgram, StageOp};
-use sagax_plan::JoinKind;
+use super::sinks::{schema_for_pipeline, visit_stage_output};
+use crate::bytecode::BytecodeProgram;
 
 /// Where the rows currently moving through a pipeline's stages live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +27,8 @@ pub(super) enum Slot {
 
 /// Whether `schemas` (built by [`ChunkPools::for_program`]) still describe `program`. A program has
 /// no id, so a program freed and replaced at the same address is caught here by comparing what
-/// the pooled chunks depend on. Allocation free; the cost is one pass over the stages per run.
+/// the pooled chunks depend on. Walks the same stage definition that builds the schemas
+/// ([`visit_stage_output`]); allocation free, one pass over the stages per run.
 pub(super) fn schemas_match(program: &BytecodeProgram, schemas: &[Vec<Arc<[DataType]>>]) -> bool {
     program.pipelines.len() == schemas.len()
         && program.pipelines.iter().zip(schemas).all(|(pipe, sch)| {
@@ -36,40 +36,12 @@ pub(super) fn schemas_match(program: &BytecodeProgram, schemas: &[Vec<Arc<[DataT
                 && *sch[0] == *pipe.source.schema()
                 && pipe.stages.iter().enumerate().all(|(i, st)| {
                     let (prev, next) = (&sch[i], &sch[i + 1]);
-                    match st {
-                        StageOp::Filter { .. } | StageOp::Limit { .. } => prev == next,
-                        StageOp::Project { exprs, .. } => {
-                            exprs.len() == next.len()
-                                && exprs
-                                    .iter()
-                                    .zip(next.iter())
-                                    .all(|(e, t)| e.result_type == *t)
-                        }
-                        StageOp::LookupJoin {
-                            right_schema, kind, ..
-                        }
-                        | StageOp::HashJoinProbe {
-                            right_schema, kind, ..
-                        } => {
-                            let adds = matches!(
-                                kind,
-                                JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
-                            );
-                            next.len() == prev.len() + if adds { right_schema.len() } else { 0 }
-                                && next[..prev.len()] == **prev
-                                && (!adds || next[prev.len()..] == right_schema[..])
-                        }
-                        StageOp::HostStep { output_cols, .. } => {
-                            next.len() == prev.len() + output_cols.len()
-                                && next[..prev.len()] == **prev
-                                && next[prev.len()..] == output_cols[..]
-                        }
-                        StageOp::Unnest { col_idx, .. } => {
-                            next.len() == prev.len()
-                                && (0..prev.len())
-                                    .all(|c| c == *col_idx as usize || prev[c] == next[c])
-                        }
-                    }
+                    let mut k = 0;
+                    visit_stage_output(st, prev, &mut |t| {
+                        let ok = next.get(k) == Some(&*t);
+                        k += 1;
+                        ok
+                    }) && k == next.len()
                 })
         })
 }
@@ -141,5 +113,57 @@ impl ChunkPools {
                 "chunk slots must differ and move forward".to_owned(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sagax_plan::{SinkMode, UnnestMode};
+
+    use super::*;
+    use crate::bytecode::{PipelineCode, PipelineSink, PipelineSource, StageOp};
+
+    fn program(mode: UnnestMode) -> BytecodeProgram {
+        let schema = vec![DataType::Int64, DataType::List(Box::new(DataType::Int64))];
+        BytecodeProgram {
+            version: 0,
+            param_types: Vec::new(),
+            pipelines: vec![PipelineCode {
+                source: PipelineSource::Scan {
+                    collection: sagax_core::CollectionId(1),
+                    projection: Vec::new(),
+                    schema: schema.clone(),
+                    pred_cols: Vec::new(),
+                    out_cols: Vec::new(),
+                    reverse: false,
+                    include_meta: false,
+                    limit_param: None,
+                },
+                stages: vec![StageOp::Unnest {
+                    op_index: 0,
+                    col_idx: 1,
+                    mode,
+                }],
+                sink: PipelineSink::Emit {
+                    mode: SinkMode::Rows,
+                },
+                output_schema: schema,
+            }],
+            num_buffers: 0,
+            num_join_tables: 0,
+            num_nest_states: 0,
+            num_set_states: 0,
+            num_rf_states: 0,
+            num_ops: 1,
+            final_schema: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unnest_mode_change_is_a_schema_mismatch() {
+        let (_, schemas) = ChunkPools::for_program(&program(UnnestMode::List));
+        assert!(schemas_match(&program(UnnestMode::List), &schemas));
+        // Same shape and column counts, but the exploded column keeps its list type.
+        assert!(!schemas_match(&program(UnnestMode::JsonLeaves), &schemas));
     }
 }

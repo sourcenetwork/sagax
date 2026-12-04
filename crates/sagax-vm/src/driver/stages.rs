@@ -292,7 +292,8 @@ impl DriverCore {
                     let rows_in = chunk.active_len();
                     let mut schema: Vec<DataType> =
                         chunk.columns.iter().map(|c| c.data_type.clone()).collect();
-                    schema[*col_idx as usize] = unnest_col_type(*mode, &schema[*col_idx as usize]);
+                    schema[*col_idx as usize] =
+                        unnest_col_type(*mode, &schema[*col_idx as usize]).into_owned();
                     let in_rows = chunk_to_rows(chunk);
                     let mut out_rows = Vec::new();
                     for row in in_rows {

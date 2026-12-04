@@ -1,6 +1,7 @@
 //! Blocking sink ingestion, vectorized hash-join probe helper, and chunk/row conversion.
 
 use core::ops::Deref;
+use std::borrow::Cow;
 
 use sagax_core::{DataType, Dialect, NullOrder, Result, SagaxError, ScalarValue, SortDir};
 use sagax_data::vector::ColumnData;
@@ -536,44 +537,67 @@ pub(super) fn eval_hash_join_over_table(
 pub(super) fn schema_for_pipeline(pipe: &PipelineCode, stage_count: usize) -> Vec<DataType> {
     let mut schema = pipe.source.schema().to_vec();
     for st in pipe.stages.iter().take(stage_count) {
-        match st {
-            StageOp::Filter { .. } | StageOp::Limit { .. } => {}
-            StageOp::Project { exprs, .. } => {
-                schema = exprs.iter().map(|e| e.result_type.clone()).collect();
-            }
-            StageOp::LookupJoin {
-                right_schema, kind, ..
-            }
-            | StageOp::HashJoinProbe {
-                right_schema, kind, ..
-            } => {
-                if matches!(
-                    kind,
-                    JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
-                ) {
-                    schema.extend(right_schema.iter().cloned());
-                }
-            }
-            StageOp::Unnest { col_idx, mode, .. } => {
-                schema[*col_idx as usize] = unnest_col_type(*mode, &schema[*col_idx as usize]);
-            }
-            StageOp::HostStep { output_cols, .. } => {
-                schema.extend(output_cols.iter().cloned());
-            }
-        }
+        let mut next = Vec::with_capacity(schema.len());
+        visit_stage_output(st, &schema, &mut |t| {
+            next.push(t.into_owned());
+            true
+        });
+        schema = next;
     }
     schema
 }
 
-pub(super) fn unnest_col_type(mode: UnnestMode, ty: &DataType) -> DataType {
-    match (mode, ty) {
-        (UnnestMode::List, DataType::List(inner)) => (**inner).clone(),
-        (UnnestMode::JsonLeaves, DataType::Json) => DataType::Json,
-        (UnnestMode::Tokens, DataType::String | DataType::Json) => DataType::String,
-        (UnnestMode::Tokens, DataType::List(inner)) if **inner == DataType::String => {
-            DataType::String
+/// Feed `visit` every column type `st` outputs given its input schema `prev`, in order, stopping
+/// at the first `false`. The one place a stage's output schema is defined: building the pooled
+/// schemas and checking them both walk it, and it allocates nothing.
+pub(super) fn visit_stage_output<'a>(
+    st: &'a StageOp,
+    prev: &'a [DataType],
+    visit: &mut impl FnMut(Cow<'a, DataType>) -> bool,
+) -> bool {
+    match st {
+        StageOp::Filter { .. } | StageOp::Limit { .. } => {
+            prev.iter().all(|t| visit(Cow::Borrowed(t)))
         }
-        (_, other) => other.clone(),
+        StageOp::Project { exprs, .. } => {
+            exprs.iter().all(|e| visit(Cow::Borrowed(&e.result_type)))
+        }
+        StageOp::LookupJoin {
+            right_schema, kind, ..
+        }
+        | StageOp::HashJoinProbe {
+            right_schema, kind, ..
+        } => {
+            let adds = matches!(
+                kind,
+                JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
+            );
+            prev.iter().all(|t| visit(Cow::Borrowed(t)))
+                && (!adds || right_schema.iter().all(|t| visit(Cow::Borrowed(t))))
+        }
+        StageOp::Unnest { col_idx, mode, .. } => prev.iter().enumerate().all(|(i, t)| {
+            visit(if i == *col_idx as usize {
+                unnest_col_type(*mode, t)
+            } else {
+                Cow::Borrowed(t)
+            })
+        }),
+        StageOp::HostStep { output_cols, .. } => {
+            prev.iter().all(|t| visit(Cow::Borrowed(t)))
+                && output_cols.iter().all(|t| visit(Cow::Borrowed(t)))
+        }
+    }
+}
+
+pub(super) fn unnest_col_type(mode: UnnestMode, ty: &DataType) -> Cow<'_, DataType> {
+    match (mode, ty) {
+        (UnnestMode::List, DataType::List(inner)) => Cow::Borrowed(&**inner),
+        (UnnestMode::Tokens, DataType::String | DataType::Json) => Cow::Owned(DataType::String),
+        (UnnestMode::Tokens, DataType::List(inner)) if **inner == DataType::String => {
+            Cow::Owned(DataType::String)
+        }
+        // JsonLeaves over Json and every unlisted pairing keep the column type.
+        (_, other) => Cow::Borrowed(other),
     }
 }
 

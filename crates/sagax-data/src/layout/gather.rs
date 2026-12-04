@@ -53,9 +53,6 @@ impl Gather {
         // call (pooled capacity kept) reserves nothing.
         self.raw.reserve(rows.valid);
         self.dst.reserve(rows.valid);
-        let raw_ptr = self.raw.as_mut_ptr();
-        let dst_ptr = self.dst.as_mut_ptr();
-        let mut n = 0usize;
         for pos in 0..rows.valid {
             let r = rows.phys(pos);
             if table.state(r) != RowState::Pending {
@@ -72,22 +69,11 @@ impl Gather {
                 .and_then(|payload| want(kind, payload));
             match loaded {
                 Some(x) => {
-                    // SAFETY: `n <= pos < rows.valid <= capacity` of both lists after the reserve
-                    // above, and this function is the only writer of them during the loop.
-                    unsafe {
-                        raw_ptr.add(n).write(x);
-                        dst_ptr.add(n).write(d);
-                    }
-                    n += 1;
+                    self.raw.push(x);
+                    self.dst.push(d);
                 }
                 None => self.residual.push(pos),
             }
-        }
-        // SAFETY: the first `n` slots of both lists were initialised above, and `n` never exceeds
-        // the capacity reserved for `rows.valid` rows.
-        unsafe {
-            self.raw.set_len(n);
-            self.dst.set_len(n);
         }
         for (&x, &d) in self.raw.iter().zip(&self.dst) {
             if let Some(cell) = vals.get_mut(d) {

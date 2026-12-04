@@ -69,10 +69,12 @@ impl<T> SetOnce<T> {
         {
             Ok(_) => {
                 // SAFETY: this thread moved `EMPTY` to `STORING`, so it is the only writer, and
-                // no reader touches `value` before `READY`.
-                let stored = unsafe { (*self.value.get()).write(value) };
+                // no reader touches `value` before `READY`. The unique borrow `write` returns
+                // ends here, before any reader can exist.
+                unsafe { (*self.value.get()).write(value) };
                 self.state.store(READY, Ordering::Release);
-                Ok(stored)
+                // SAFETY: this thread just published `READY`.
+                Ok(unsafe { self.stored() })
             }
             // SAFETY: the failed exchange loaded `READY` with acquire ordering.
             Err(READY) => Ok(unsafe { self.stored() }),

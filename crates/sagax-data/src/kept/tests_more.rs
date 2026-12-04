@@ -361,3 +361,73 @@ fn only_the_first_large_value_of_a_row_may_overrun_the_budget() {
     }
     assert_eq!(gather(&s, &addrs), rows);
 }
+
+fn list_text(n: usize, seed: u8) -> ScalarValue {
+    ScalarValue::List(vec![ScalarValue::String(text(n, seed))])
+}
+
+/// A store of a nested column and a string column, filled by one chunk of eight rows whose
+/// values come in the given sizes.
+fn window_of(
+    nested: &[usize],
+    strings: &[usize],
+) -> (KeptStore, Vec<RowAddr>, Vec<Vec<ScalarValue>>, RunMemory) {
+    let schema = [DataType::List(Box::new(DataType::String)), DataType::String];
+    let rows: Vec<_> = nested
+        .iter()
+        .zip(strings)
+        .enumerate()
+        .map(|(i, (&n, &t))| vec![list_text(n, i as u8), ScalarValue::String(text(t, i as u8))])
+        .collect();
+    let c = build(&schema, &rows);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(8, 1 << 30)).unwrap();
+    let addrs = append_all(&mut s, &c, &mut mem, &sp);
+    (s, addrs, rows, mem)
+}
+
+#[test]
+fn nested_and_string_values_of_mixed_sizes_across_a_page_boundary_in_one_window() {
+    let sizes = [
+        240_000, 240_000, 240_000, 240_000, 200_000, 5, 100_000, 240_000,
+    ];
+    let (s, addrs, rows, _mem) = window_of(&sizes, &[5; 8]);
+    // The first page takes four rows, the second the other four: the second page's rows read
+    // the window from offset 4, for their sizes and for their nested values.
+    assert_eq!(s.page_count(), 2);
+    assert_eq!((s.page_rows(0), s.page_rows(1)), (Some(4), Some(4)));
+    assert_eq!(gather(&s, &addrs), rows);
+}
+
+#[test]
+fn a_large_nested_value_on_the_second_page_of_a_window_is_placed() {
+    // The strings fill a page after four rows; the large nested values sit at positions 1 and 3
+    // of the second page, so a window offset that is dropped finds the small values of rows 1
+    // and 3 instead.
+    let nested = [5, 5, 5, 5, 5, LARGE_MIN + 8000, 5, LARGE_MIN + 16_000];
+    let (s, addrs, rows, _mem) = window_of(&nested, &[240_000; 8]);
+    assert_eq!(s.page_count(), 2);
+    assert_eq!(s.page_rows(0), Some(4));
+    assert_eq!(gather(&s, &addrs), rows);
+}
+
+#[test]
+fn a_row_wider_than_a_page_at_a_window_offset_gets_a_page_of_its_own_size() {
+    // Five strings of 250 KB take 1.25 MB, more than the page maximum, and sit at offset 1.
+    let schema = [const { DataType::String }; 5];
+    let narrow = || vec![ScalarValue::String(text(100, 1)); 5];
+    let wide = || {
+        (0..5)
+            .map(|k| ScalarValue::String(text(250_000, k)))
+            .collect::<Vec<_>>()
+    };
+    let rows = vec![narrow(), wide(), narrow()];
+    let c = build(&schema, &rows);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(8, 1 << 30)).unwrap();
+    let addrs = append_all(&mut s, &c, &mut mem, &sp);
+    assert_eq!(gather(&s, &addrs), rows);
+    assert!(s.held() > super::PAGE_MAX);
+}

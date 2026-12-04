@@ -840,7 +840,7 @@ fn warm_scan_with_the_layout_walk_loaded_allocates_nothing_per_page() {
         .collect();
     let params = [ParamValue::Int64(2)];
     let mut ws = engine.workspace();
-    let mut run = |ws: &mut Workspace, pages, count| {
+    let run = |ws: &mut Workspace, pages, count| {
         let mut sink = ChunkSink::default();
         let allocs = run_pages(
             &engine, ws, &plan_root, &params, &entries, pages, None, &mut sink, count, 1 << 20,

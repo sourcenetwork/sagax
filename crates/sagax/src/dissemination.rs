@@ -7,7 +7,7 @@ use sagax_core::{BYTECODE_VERSION, Result, SagaxError};
 use sagax_plan::{PlanKey, TypeChecker, decode_plan};
 use sagax_vm::{BytecodeProgram, BytecodeVerifier, PlanLowerer};
 
-use crate::engine::{Engine, EngineInner};
+use crate::engine::Engine;
 
 impl Engine {
     /// Export hot cached plans meeting `min_exec_count` as portable [`PlanArtifact`] envelopes

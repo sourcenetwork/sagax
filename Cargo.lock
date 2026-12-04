@@ -698,6 +698,7 @@ dependencies = [
  "cranelift-frontend",
  "cranelift-native",
  "libc",
+ "rapidhash",
  "sagax-core",
  "sagax-data",
  "sagax-plan",

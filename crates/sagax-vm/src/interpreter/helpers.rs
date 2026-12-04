@@ -19,7 +19,8 @@ use super::pool::{Operand, begin};
 use super::prepared::FilterScratch;
 use super::prims::{self, Form, PrimBufs};
 use crate::bytecode::{ExprCode, RegInst};
-use crate::state::NativeHooks;
+use crate::state::{ExecutionKnobs, StageFn, StageTable};
+use sagax_data::native::KernelClass;
 
 /// Lightweight zero-copy view over a chunk's columns paired with a custom [`SelectionVector`].
 pub(super) struct EvalView<'a> {
@@ -144,14 +145,17 @@ pub(super) fn try_eval_native_multi_filter(
     predicates: &[ExprCode],
     chunk: &mut DataChunk,
     params: Args<'_>,
-    native: &NativeHooks,
+    native: &StageTable,
     scratch: &mut FilterScratch,
 ) -> bool {
-    let Some(f) = native.multi_filter else {
+    let Some(StageFn::MultiFilter(f)) = native.callable(op_index, KernelClass::MultiFilter, chunk.row_count)
+    else {
         return false;
     };
-    if native.multi_filter_op != Some(op_index)
-        || !chunk.selection.is_flat()
+    let Some(helpers_ptr) = native.ctx().map(|c| c.helpers) else {
+        return false;
+    };
+    if !chunk.selection.is_flat()
         || chunk.row_count == 0
         || chunk.row_count > DEFAULT_CHUNK_CAP
         || chunk.columns.len() > 32
@@ -234,7 +238,7 @@ pub(super) fn try_eval_native_multi_filter(
     // buffer too short for its window), so the kernel's byte reads stay inside the validity bytes.
     let rc = unsafe {
         f(
-            native.helpers_ptr,
+            helpers_ptr,
             col_ptrs.as_ptr(),
             valids.as_ptr(),
             chunk.row_count,

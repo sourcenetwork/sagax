@@ -5,7 +5,7 @@
 //! All index writes, compiles, file I/O, mappings, and unmappings run inside [`QueryCache::run_job`].
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -142,6 +142,9 @@ pub struct QueryCache {
     config: CacheConfig,
     index: HopscotchMap<PlanKey, Arc<PlanRecord>, rapidhash::fast::GlobalState>,
     jobs: ArrayQueue<CacheJob>,
+    /// Entries in `jobs`: the queue has no length of its own.
+    jobs_len: AtomicUsize,
+    compiles_len: AtomicUsize,
     /// Compile requests, answered hottest first by the estimate read when a job picks; a queue of
     /// their own so adds and checks never wait behind a scan of requests.
     compile_requests: ArrayQueue<Arc<PlanRecord>>,
@@ -233,6 +236,7 @@ impl QueryCache {
             (None, 0)
         };
 
+        let compile_requests = ArrayQueue::new(config.job_queue_cap);
         Ok(Self {
             config,
             index: HopscotchMap::with_capacity_and_hasher(
@@ -240,7 +244,9 @@ impl QueryCache {
                 rapidhash::fast::GlobalState::default(),
             ),
             jobs,
-            compile_requests: ArrayQueue::new(config.job_queue_cap),
+            jobs_len: AtomicUsize::new(0),
+            compiles_len: AtomicUsize::new(0),
+            compile_requests,
             jobs_run: AtomicU64::new(0),
             release_queue,
             notifier,
@@ -465,10 +471,34 @@ impl QueryCache {
         queued
     }
 
+    fn enqueue_job(&self, job: CacheJob) -> core::result::Result<(), CacheJob> {
+        self.jobs.push(job)?;
+        self.jobs_len.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn dequeue_job(&self) -> Option<CacheJob> {
+        let job = self.jobs.pop()?;
+        self.jobs_len.fetch_sub(1, Ordering::Relaxed);
+        Some(job)
+    }
+
+    fn enqueue_compile(&self, record: Arc<PlanRecord>) -> core::result::Result<(), Arc<PlanRecord>> {
+        self.compile_requests.push(record)?;
+        self.compiles_len.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn dequeue_compile(&self) -> Option<Arc<PlanRecord>> {
+        let record = self.compile_requests.pop()?;
+        self.compiles_len.fetch_sub(1, Ordering::Relaxed);
+        Some(record)
+    }
+
     /// Push a compile request, or when the queue is full count the drop and release the claim, so
     /// a later run of the plan asks again. Every push into the compile queue goes through here.
     fn push_compile_request(&self, record: Arc<PlanRecord>) -> bool {
-        let Err(dropped) = self.compile_requests.push(record) else {
+        let Err(dropped) = self.enqueue_compile(record) else {
             return true;
         };
         self.dropped_jobs.fetch_add(1, Ordering::Relaxed);
@@ -630,7 +660,7 @@ impl QueryCache {
         if compile_first && self.run_compile_request(compiler) {
             return true;
         }
-        if let Some(job) = self.jobs.pop() {
+        if let Some(job) = self.dequeue_job() {
             match job {
                 CacheJob::AddRecord(rec) => {
                     self.insert_with_memory_bound(Arc::clone(&rec));
@@ -669,8 +699,8 @@ impl QueryCache {
     /// push-back that finds the queue full releases that record's claim and counts a drop.
     fn pick_hottest(&self) -> Option<Arc<PlanRecord>> {
         let mut best: Option<(u64, Arc<PlanRecord>)> = None;
-        for _ in 0..self.compile_requests.len() {
-            let Some(record) = self.compile_requests.pop() else {
+        for _ in 0..self.compiles_len.load(Ordering::Relaxed) {
+            let Some(record) = self.dequeue_compile() else {
                 break;
             };
             // Cycles order as nanoseconds do (one clock), so no conversion is needed; a plan with no
@@ -889,7 +919,7 @@ impl QueryCache {
     /// carried, so the plan or check it stood for is asked again by a later run instead of never.
     /// Every push into the job queue goes through here. Returns whether the job was queued.
     fn push_job(&self, job: CacheJob) -> bool {
-        let Err(dropped) = self.jobs.push(job) else {
+        let Err(dropped) = self.enqueue_job(job) else {
             return true;
         };
         self.dropped_jobs.fetch_add(1, Ordering::Relaxed);
@@ -1034,7 +1064,7 @@ impl QueryCache {
             let mut batch = vec![(record, kernel)];
             // Batch any already-queued PersistAndLoad jobs into one segment fsync.
             while batch.len() < 16 {
-                let Some(next) = self.jobs.pop() else {
+                let Some(next) = self.dequeue_job() else {
                     break;
                 };
                 if let CacheJob::PersistAndLoad {
@@ -1127,8 +1157,8 @@ impl QueryCache {
     /// work queued while `jobs_run` does not move is not running jobs.
     pub fn job_status(&self) -> JobStatus {
         JobStatus {
-            queued: self.jobs.len(),
-            compiles_waiting: self.compile_requests.len(),
+            queued: self.jobs_len.load(Ordering::Relaxed),
+            compiles_waiting: self.compiles_len.load(Ordering::Relaxed),
             jobs_run: self.jobs_run.load(Ordering::Relaxed),
             dropped: self.dropped_jobs.load(Ordering::Relaxed),
         }
@@ -1194,6 +1224,7 @@ impl Drop for QueryCache {
 
 #[cfg(test)]
 mod tests {
+    use sagax_core::SampleCounts;
     use sagax_core::{BYTECODE_VERSION, CappedLedger, Digest32, NoopNotifier, StandardDialect};
     use sagax_data::LayoutRegistry;
     use sagax_data::native::{NativePlan, NativeStage};
@@ -1284,20 +1315,20 @@ mod tests {
     }
 
     fn fill(cache: &QueryCache) {
-        while cache.jobs.push(CacheJob::EvictStalePins).is_ok() {}
+        while cache.enqueue_job(CacheJob::EvictStalePins).is_ok() {}
     }
 
     fn drain(cache: &QueryCache) {
-        while cache.jobs.pop().is_some() {}
+        while cache.dequeue_job().is_some() {}
     }
 
     /// Fill the compile queue with requests of records that hold no claim.
     fn fill_compiles(cache: &QueryCache) {
-        while cache.compile_requests.push(record(b"filler")).is_ok() {}
+        while cache.enqueue_compile(record(b"filler")).is_ok() {}
     }
 
     fn drain_compiles(cache: &QueryCache) {
-        while cache.compile_requests.pop().is_some() {}
+        while cache.dequeue_compile().is_some() {}
     }
 
     fn one_stage_plan() -> NativePlan {
@@ -1564,7 +1595,7 @@ mod tests {
         let first = requested(&cache, b"first", 10, 0);
         let second = requested(&cache, b"second", 20, 0);
         // A worker fills the queue while the scan holds one request: the push-back finds it full.
-        let held = cache.compile_requests.pop().unwrap();
+        let held = cache.dequeue_compile().unwrap();
         fill_compiles(&cache);
         assert!(cache.compile_requests.is_full());
         assert!(!cache.push_compile_request(Arc::clone(&held)));

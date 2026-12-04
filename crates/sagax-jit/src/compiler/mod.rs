@@ -295,7 +295,7 @@ impl JitCompiler {
     }
 
     /// Compile each function of `stages` and lay the results end to end at 16-byte boundaries.
-    #[cfg(feature = "jit")]
+    #[cfg(all(feature = "jit", test))]
     fn assemble(
         &self,
         stages: Vec<(u16, KernelClass, cranelift_codegen::Context)>,

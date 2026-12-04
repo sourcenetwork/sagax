@@ -13,7 +13,8 @@ use sagax::{BinaryOp, ExecutableMapping, HelperTable, JitCompiler, NativeHooks, 
 use sagax_core::{CostClass, DataType, ParamValue, SimdTier, StandardDialect};
 use sagax_data::vector::ColumnData;
 use sagax_data::{ColumnVector, DataChunk, ValidityBitmap};
-use sagax_vm::state::ExecutionKnobs;
+use sagax_data::native::{InputForm, KernelClass, NativeCtx};
+use sagax_vm::state::{ExecutionKnobs, StageEntry, StageFn};
 use sagax_vm::{ExprCode, PipelineState, RegId, RegInst};
 
 type Kernel = unsafe extern "C" fn(
@@ -129,7 +130,10 @@ fn expected_row(cols: &[(Vec<i64>, &[u8], usize)], r: usize) -> Vec<ScalarValue>
         .collect()
 }
 
-fn run(chunk_cols: &[(Vec<i64>, &[u8], usize)], n: usize, hooks: NativeHooks) -> Vec<u16> {
+unsafe extern "C" fn no_convert(_: *mut core::ffi::c_void, _: u32) {}
+
+/// Run the filter; `native` is the helper table the loaded kernel is called with, or none.
+fn run(chunk_cols: &[(Vec<i64>, &[u8], usize)], n: usize, native: Option<&HelperTable>) -> Vec<u16> {
     let mut chunk = DataChunk::empty();
     for (vals, bytes, first) in chunk_cols {
         let mut validity = ValidityBitmap::new_all_valid(0);
@@ -154,7 +158,23 @@ fn run(chunk_cols: &[(Vec<i64>, &[u8], usize)], n: usize, hooks: NativeHooks) ->
         ParamValue::Int64(5),
         ParamValue::Int64(9),
     ];
-    let mut state = PipelineState::new(1, ExecutionKnobs::default(), hooks);
+    let mut state = PipelineState::new(1, ExecutionKnobs::default(), NativeHooks::none());
+    if let Some(helpers) = native {
+        let ledger: std::sync::Arc<dyn sagax_core::Ledger> = std::sync::Arc::new(sagax_core::UnlimitedLedger::default());
+        let ctx = NativeCtx {
+            helpers: (helpers as *const HelperTable).cast(),
+            convert_slot: no_convert,
+            primitives: core::ptr::null(),
+        };
+        let f: Kernel = counting_kernel;
+        let entry = StageEntry {
+            op_index: 0,
+            class: KernelClass::MultiFilter,
+            form: InputForm::LentBatch,
+            func: StageFn::MultiFilter(f),
+        };
+        state.native.load(&ledger, ctx, [entry].into_iter()).unwrap();
+    }
     sagax_vm::interpreter::eval_filter_stage(
         0,
         &preds,
@@ -200,13 +220,6 @@ fn lent_windows_at_every_bit_offset_agree_across_native_interpreter_and_referenc
     let helpers = HelperTable::new();
     // SAFETY: the kernel was compiled with the signature of `Kernel`.
     KERNEL.store(map.as_ptr() as usize, Ordering::SeqCst);
-    let f: Kernel = counting_kernel;
-    let hooks = NativeHooks {
-        helpers_ptr: (&helpers as *const HelperTable).cast(),
-        multi_filter: Some(f),
-        multi_filter_op: Some(0),
-        ..NativeHooks::default()
-    };
 
     let n = 40usize;
     let vals: Vec<Vec<i64>> = (0..3)
@@ -241,13 +254,13 @@ fn lent_windows_at_every_bit_offset_agree_across_native_interpreter_and_referenc
                 .collect()
         };
         let before = CALLS.load(Ordering::SeqCst);
-        let interp = run(&cols, n, NativeHooks::default());
+        let interp = run(&cols, n, None);
         assert_eq!(
             CALLS.load(Ordering::SeqCst),
             before,
             "interpreter leg, round {round}"
         );
-        let native = run(&cols, n, hooks);
+        let native = run(&cols, n, Some(&helpers));
         assert_eq!(
             CALLS.load(Ordering::SeqCst),
             before + 1,

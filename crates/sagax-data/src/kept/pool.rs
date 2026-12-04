@@ -64,6 +64,10 @@ fn class_of(min_bytes: usize) -> usize {
     min_bytes.max(PAGE_MIN).next_power_of_two()
 }
 
+fn out_of_balance() -> SagaxError {
+    SagaxError::Execution("memory accounting is out of balance".to_owned())
+}
+
 fn alloc_failed(bytes: usize) -> SagaxError {
     SagaxError::Execution(format!(
         "the system could not allocate {bytes} bytes for this query"
@@ -137,9 +141,7 @@ impl PagePool {
     /// Drop `bytes` from the charge and release them; a charge smaller than `bytes` means the
     /// caller returned something this pool never created, which is an error, not a wrap.
     fn uncharge(&mut self, bytes: usize) -> Result<()> {
-        self.charged = self.charged.checked_sub(bytes).ok_or_else(|| {
-            SagaxError::Execution("memory accounting is out of balance".to_owned())
-        })?;
+        self.charged = self.charged.checked_sub(bytes).ok_or_else(out_of_balance)?;
         self.release(bytes);
         Ok(())
     }
@@ -182,9 +184,13 @@ impl PagePool {
     }
 
     /// Return a buffer: a pooled one goes idle with no ledger write, an exact one is freed and
-    /// its charge released. An exact buffer this pool did not create is an error.
+    /// its charge released. A buffer this pool did not create is an error: an exact one whose
+    /// charge is missing, or a pooled one that would put more idle bytes than the pool charged.
     pub fn give_page(&mut self, p: PageBuf) -> Result<()> {
         if p.pooled {
+            if self.idle.saturating_add(p.len_bytes()) > self.charged {
+                return Err(out_of_balance());
+            }
             self.idle += p.len_bytes();
             self.free.push(p);
             Ok(())
@@ -208,7 +214,7 @@ impl PagePool {
     }
 
     /// Free idle buffers, newest first, until at most `retain` bytes stay idle, with one ledger
-    /// release. Idle bytes are always part of the charge, so the subtraction cannot underflow.
+    /// release. [`PagePool::give_page`] keeps idle bytes within the charge, so it cannot underflow.
     pub fn release_excess(&mut self, retain: usize) {
         let mut freed = 0;
         while self.idle > retain
@@ -235,7 +241,10 @@ impl PagePool {
         {
             return Ok(());
         }
-        let out = self.charged - self.idle;
+        let out = self
+            .charged
+            .checked_sub(self.idle)
+            .ok_or_else(out_of_balance)?;
         ledger.try_reserve(out)?;
         self.free.clear();
         self.idle = 0;
@@ -403,7 +412,7 @@ impl RunMemory {
         let pool = self.arena.pool_mut();
         // A write-off beyond the charge cannot happen while `held` only counts buffers this
         // pool created; the clamp keeps a broken count from wrapping the charge.
-        let lost = lost.min(pool.charged - pool.idle);
+        let lost = lost.min(pool.charged.saturating_sub(pool.idle));
         pool.charged -= lost;
         pool.release(lost);
         pool.release_excess(retain);
@@ -748,6 +757,43 @@ mod tests {
         }
         // SAFETY: the arena is alive and not reset.
         assert_eq!(unsafe { first.as_bytes() }, LONG);
+    }
+
+    #[test]
+    fn giving_back_a_pooled_page_the_pool_never_charged_is_an_error() {
+        let p = PagePool::default().take_page(PAGE_MIN).unwrap();
+        let mut mem = RunMemory::default();
+        assert!(mem.give_page(p).is_err());
+        mem.end_run(usize::MAX);
+        let c = counting(None);
+        mem.bind(&as_ledger(&c)).unwrap();
+        assert_eq!(c.used_bytes(), 0);
+    }
+
+    #[test]
+    fn a_page_that_outlived_a_dropped_lent_arena_cannot_unbalance_the_next_run() {
+        let c = counting(None);
+        let mut mem = bound(&c);
+        let held = mem.take_page(PAGE_MIN).unwrap();
+        drop(mem.lend_arena().unwrap());
+        mem.end_run(usize::MAX);
+        assert!(mem.give_page(held).is_err());
+        mem.bind(&as_ledger(&c)).unwrap();
+        mem.end_run(usize::MAX);
+        assert_eq!(c.used_bytes(), 0);
+    }
+
+    #[test]
+    fn lending_the_arena_leaves_the_ledger_arc_untouched() {
+        let c = counting(None);
+        let ledger = as_ledger(&c);
+        let mut mem = RunMemory::default();
+        mem.bind(&ledger).unwrap();
+        let count = Arc::strong_count(&ledger);
+        let arena = mem.lend_arena().unwrap();
+        assert_eq!(Arc::strong_count(&ledger), count);
+        mem.reclaim_arena(arena).unwrap();
+        assert_eq!(Arc::strong_count(&ledger), count);
     }
 
     #[test]

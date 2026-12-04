@@ -5,10 +5,11 @@
 use std::sync::Arc;
 
 use sagax::{
-    AggSpec, AggregateKind, CappedLedger, CollectionId, DataType, ExecutionKnobs, Expr, FieldId,
-    MemorySpillStore, NativeHooks, NullOrder, ParamValue, PipelineDriver, PlanLowerer, PlanNode,
-    PlanSpec, ReferenceEvaluator, Result, ResumeInput, RowEntry, RowPage, RowSink, ScalarValue,
-    SimdTable, SinkStatus, SortDir, SortKeySpec, StandardDialect, Step,
+    AggSpec, AggregateKind, BinaryOp, CappedLedger, CollectionId, DataType, ExecutionKnobs, Expr,
+    FieldId, IndexId, IndexSchema, MemorySpillStore, NativeHooks, NullOrder, ParamValue,
+    PipelineDriver, PlanLowerer, PlanNode, PlanSpec, ReferenceEvaluator, Result, ResumeInput,
+    RowEntry, RowPage, RowSink, ScalarValue, SimdTable, SinkStatus, SortDir, SortKeySpec,
+    StandardDialect, Step,
 };
 use sagax_pbt::{SampleHost, sample_catalog};
 
@@ -148,8 +149,15 @@ fn run_with(
     cfg: Cfg,
 ) -> (Vec<usize>, Vec<Vec<ScalarValue>>) {
     let dialect = StandardDialect::new();
-    let prog =
-        Arc::new(PlanLowerer::lower(plan, &sample_catalog(1), &dialect).expect("the plan lowers"));
+    let mut catalog = sample_catalog(1);
+    catalog.insert_index(IndexSchema {
+        id: IndexId(1),
+        collection: CollectionId(1),
+        name: "idx_id".to_owned(),
+        key_fields: vec![FieldId(0)],
+        unique: true,
+    });
+    let prog = Arc::new(PlanLowerer::lower(plan, &catalog, &dialect).expect("the plan lowers"));
     let mut d = PipelineDriver::new(
         prog,
         params,
@@ -306,6 +314,17 @@ fn the_call_that_finishes_a_merge_pays_for_the_rows_it_read() {
 }
 
 #[test]
+fn the_call_that_finishes_a_group_finalize_pays_for_the_groups_it_read() {
+    let host = host(95);
+    let (per_call, mut rows) = run(&group_plan(), &host, 10, None);
+    let mut want = reference(&group_plan(), &host);
+    rows.sort_by_key(|r| key(r));
+    want.sort_by_key(|r| key(r));
+    assert_eq!(rows, want);
+    assert_eq!(first_emitting(&per_call), 8, "{per_call:?}");
+}
+
+#[test]
 fn rows_skipped_by_an_offset_are_charged_as_read() {
     let host = host(99);
     let params = [ParamValue::Int64(-1), ParamValue::Int64(94)];
@@ -335,6 +354,21 @@ fn sort_node() -> PlanNode {
 
 fn group_node() -> PlanNode {
     group_plan().root
+}
+
+/// An index scan that fetches its documents: a delivered batch asks for all its keys at once.
+fn index_docs_plan() -> PlanSpec {
+    PlanSpec {
+        param_types: Vec::new(),
+        root: PlanNode::IndexScan {
+            collection: CollectionId(1),
+            index: IndexId(1),
+            key_fields: vec![FieldId(0)],
+            reverse: false,
+            bound_params: None,
+            fetch_docs: true,
+        },
+    }
 }
 
 /// An inner join on the unique id column: each probe row matches at most one build row, so a
@@ -383,6 +417,7 @@ fn a_call_stays_within_budget_and_one_chunk_at_every_charge_site() {
             },
             true,
         ),
+        ("index docs", index_docs_plan(), true),
         ("sort", sort_plan(), true),
         ("group", group_plan(), false),
         ("project over sort", project_over(sort_node()), true),
@@ -394,7 +429,7 @@ fn a_call_stays_within_budget_and_one_chunk_at_every_charge_site() {
         for budget in [1usize, 3, 10, 13, 40] {
             for chunk_cap in [1usize, 4, 7] {
                 for owned in [true, false] {
-                    if !owned && what == &"owned rows" {
+                    if !owned && matches!(*what, "owned rows" | "index docs") {
                         continue;
                     }
                     let cfg = Cfg {
@@ -466,4 +501,71 @@ fn a_keys_answer_is_admitted_a_chunk_at_a_time() {
     let (per_call, rows) = run_with(&plan, &params, &host, cfg);
     assert_eq!(rows, host.rows);
     assert_bounded(&per_call, cfg, "keys");
+}
+
+/// Like `host`, with a null age (the join key) on every 25th row.
+fn host_with_null_keys(n: i64) -> SampleHost {
+    SampleHost::new(
+        (0..n)
+            .map(|i| {
+                vec![
+                    ScalarValue::String(format!("d{i:03}")),
+                    if i % 25 == 0 {
+                        ScalarValue::Null
+                    } else {
+                        ScalarValue::Int64((i * 37) % n)
+                    },
+                    ScalarValue::Float64(i as f64),
+                    ScalarValue::Bool(true),
+                ]
+            })
+            .collect(),
+    )
+}
+
+/// Outer join on age of the ids below `d200` with the ids above `d050`: rows are left over on
+/// both sides, and the null keys match nothing.
+fn outer_join_plan(kind: sagax::JoinKind) -> PlanSpec {
+    let side = |op, param| PlanNode::Filter {
+        input: Box::new(scan()),
+        predicates: vec![Expr::Binary {
+            op,
+            left: Box::new(Expr::Column(0)),
+            right: Box::new(Expr::Param(param)),
+        }],
+    };
+    PlanSpec {
+        param_types: vec![DataType::String, DataType::String],
+        root: PlanNode::HashJoin {
+            left: Box::new(side(BinaryOp::Lt, 0)),
+            right: Box::new(side(BinaryOp::Gt, 1)),
+            left_keys: vec![Expr::Column(1)],
+            right_keys: vec![Expr::Column(1)],
+            on_filter: None,
+            kind,
+        },
+    }
+}
+
+#[test]
+fn the_unmatched_rows_of_an_outer_join_are_admitted_a_chunk_at_a_time() {
+    let host = host_with_null_keys(300);
+    let params = [ParamValue::String("d200"), ParamValue::String("d050")];
+    for kind in [sagax::JoinKind::Right, sagax::JoinKind::Full] {
+        let plan = outer_join_plan(kind);
+        let want = sorted(reference_with(&plan, &params, &host));
+        for soft_spill in [64usize, 65536] {
+            for (budget, chunk_cap) in [(1usize, 1usize), (3, 4), (10, 7), (10, 4)] {
+                let cfg = Cfg {
+                    chunk_cap,
+                    soft_spill,
+                    owned: true,
+                    ..Cfg::new(budget)
+                };
+                let (per_call, rows) = run_with(&plan, &params, &host, cfg);
+                assert_eq!(sorted(rows), want, "{kind:?} spill {soft_spill}");
+                assert_bounded(&per_call, cfg, "outer join");
+            }
+        }
+    }
 }

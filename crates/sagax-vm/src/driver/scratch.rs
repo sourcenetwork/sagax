@@ -8,6 +8,7 @@ use sagax_simd::SimdTable;
 
 use super::pools::{ChunkPools, schemas_match};
 use super::{BlockingSinkState, PipeStageWait};
+use super::sinks::JoinScratch;
 use crate::bytecode::{BytecodeProgram, PipelineCode, PipelineSource};
 use crate::interpreter::{FilterScratch, ParamCache, PreparedParamTables};
 use crate::state::{ExecutionKnobs, NativeHooks, PipelineState};
@@ -26,6 +27,7 @@ pub struct DriverScratch {
     pub(super) filter_scratch: FilterScratch,
     pub(super) param_tables: PreparedParamTables,
     pub(super) param_cache: ParamCache,
+    pub(super) join: JoinScratch,
     pub(super) buffers: Vec<Vec<Vec<ScalarValue>>>,
     pub(super) emit_row_buf: Vec<ScalarValue>,
     /// Address and length words of the bytes a held chunk points into, refilled at each stop.
@@ -74,6 +76,7 @@ impl Default for DriverScratch {
             filter_scratch: FilterScratch::default(),
             param_tables: PreparedParamTables::default(),
             param_cache: ParamCache::default(),
+            join: JoinScratch::default(),
             buffers: Vec::new(),
             emit_row_buf: Vec::new(),
             held_ident: Vec::new(),

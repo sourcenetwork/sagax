@@ -360,7 +360,7 @@ impl DriverCore<'_> {
                 }
                 // One chunk of probe rows read back and charged once.
                 let n = cap.min(open.probe.len() - open.probed);
-                let (out_rows, hits, misses) = eval_hash_join_over_table(
+                let (hits, misses) = eval_hash_join_over_table(
                     &mut open.table,
                     &open.probe[open.probed..open.probed + n],
                     on_filter.as_ref(),
@@ -371,7 +371,9 @@ impl DriverCore<'_> {
                     &*self.dialect,
                     &self.scratch.simd,
                     &mut self.scratch.param_tables,
+                    &mut self.scratch.join,
                 )?;
+                let mut out_rows = core::mem::take(&mut self.scratch.join.out_rows);
                 open.probed += n;
                 *budget_left = budget_left.saturating_sub(n);
                 let unmatched = if open.probed >= open.probe.len() {
@@ -388,10 +390,14 @@ impl DriverCore<'_> {
                 self.scratch.state.record_probe(op_index, hits, misses);
                 self.scratch.state.record_op(op_index, n, out_rows.len());
                 self.scratch.state.record_op(op_index, 0, unmatched.len());
-                if !out_rows.is_empty()
-                    && let Some(step) =
-                        self.continue_stages_from(prog, stage_idx + 1, out_rows, sink)?
-                {
+                let stopped = if out_rows.is_empty() {
+                    None
+                } else {
+                    self.continue_stages_from(prog, stage_idx + 1, &out_rows, sink)?
+                };
+                out_rows.clear();
+                self.scratch.join.out_rows = out_rows;
+                if let Some(step) = stopped {
                     if !unmatched.is_empty() {
                         self.pending_chunks
                             .push_back((unmatched.into_iter(), stage_idx + 1));

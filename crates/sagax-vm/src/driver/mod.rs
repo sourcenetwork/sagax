@@ -45,7 +45,6 @@ pub(super) enum PipeStageWait {
     Idle,
     WaitingPage,
     WaitingIndexDocs {
-        schema: Vec<DataType>,
         requested_keys: Vec<ScalarValue>,
     },
     WaitingKeysLookup {
@@ -330,12 +329,25 @@ impl DriverCore<'_> {
             && let Some((rows, start_stage)) = self.pending_chunks.front_mut()
         {
             let start_stage = *start_stage;
-            let chunk: Vec<Vec<ScalarValue>> = rows.by_ref().take(cap).collect();
+            let n = cap.min(rows.len());
+            let taken = rows.as_slice();
+            // The chunk is filled from the front of the remaining rows, which are then dropped.
+            let filled = sinks::fill_chunk_from_rows(
+                self.scratch
+                    .pools
+                    .chunk(self.scratch.state.pipeline_idx, Slot::Source),
+                &taken[..n],
+                &self.scratch.stage_schema[self.scratch.state.pipeline_idx][start_stage],
+            );
+            rows.by_ref().take(n).for_each(drop);
             if rows.len() == 0 {
                 self.pending_chunks.pop_front();
             }
-            *budget_left = budget_left.saturating_sub(chunk.len());
-            if let Some(step) = self.continue_stages_from(prog, start_stage, chunk, sink)? {
+            filled?;
+            *budget_left = budget_left.saturating_sub(n);
+            if let Some(step) =
+                self.run_chunk_through_stages(prog, Slot::Source, start_stage, false, sink)?
+            {
                 return Ok(Some(step));
             }
         }
@@ -485,10 +497,7 @@ impl DriverCore<'_> {
                     }
                     continue;
                 }
-                PipeStageWait::WaitingIndexDocs {
-                    schema,
-                    requested_keys,
-                } => {
+                PipeStageWait::WaitingIndexDocs { requested_keys } => {
                     let Some(ResumeInput::Keys(pairs)) = input.take() else {
                         return Err(SagaxError::Protocol(
                             "expected ResumeInput::Keys for IndexScan fetch_docs".to_owned(),
@@ -505,15 +514,7 @@ impl DriverCore<'_> {
                             rows.extend(found.iter().cloned());
                         }
                     }
-                    let pipe_idx = self.scratch.state.pipeline_idx;
-                    sinks::fill_chunk_from_rows(
-                        self.scratch.pools.chunk(pipe_idx, Slot::Source),
-                        &rows,
-                        &schema,
-                    )?;
-                    if let Some(step) =
-                        self.run_chunk_through_stages(prog, Slot::Source, 0, false, sink)?
-                    {
+                    if let Some(step) = self.admit_owned_rows(prog, rows, &mut budget_left, sink)? {
                         return Ok(step);
                     }
                     if self.input_open() {
@@ -597,7 +598,7 @@ impl DriverCore<'_> {
                         .state
                         .record_op(op_idx, left_in, out_rows.len());
                     if let Some(step) =
-                        self.continue_stages_from(prog, stage_idx + 1, out_rows, sink)?
+                        self.continue_stages_from(prog, stage_idx + 1, &out_rows, sink)?
                     {
                         return Ok(step);
                     }
@@ -641,7 +642,7 @@ impl DriverCore<'_> {
                         .state
                         .record_op(op_index, rows_in, combined.len());
                     if let Some(step) =
-                        self.continue_stages_from(prog, stage_idx + 1, combined, sink)?
+                        self.continue_stages_from(prog, stage_idx + 1, &combined, sink)?
                     {
                         return Ok(step);
                     }

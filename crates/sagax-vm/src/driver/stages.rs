@@ -292,7 +292,7 @@ impl DriverCore<'_> {
                         return Ok(None);
                     }
 
-                    let (out_rows, hits, misses) = eval_hash_join_over_table(
+                    let (hits, misses) = eval_hash_join_over_table(
                         table,
                         &probe_pairs,
                         on_filter.as_ref(),
@@ -303,7 +303,9 @@ impl DriverCore<'_> {
                         &*self.dialect,
                         &self.scratch.simd,
                         &mut self.scratch.param_tables,
+                        &mut self.scratch.join,
                     )?;
+                    let out_rows = core::mem::take(&mut self.scratch.join.out_rows);
                     self.scratch.state.record_probe(*op_index, hits, misses);
                     self.scratch
                         .state
@@ -312,6 +314,9 @@ impl DriverCore<'_> {
                     // hand over columns of views instead of rows.
                     let out = self.scratch.pools.chunk(pipe_idx, Slot::Stage(idx));
                     fill_chunk_from_rows(out, &out_rows, &combined_schema)?;
+                    let mut out_rows = out_rows;
+                    out_rows.clear();
+                    self.scratch.join.out_rows = out_rows;
                     cur = Slot::Stage(idx);
                     if out.selection.is_empty() {
                         return Ok(None);
@@ -420,13 +425,13 @@ impl DriverCore<'_> {
         &mut self,
         prog: &BytecodeProgram,
         start_stage: usize,
-        rows: Vec<Vec<ScalarValue>>,
+        rows: &[Vec<ScalarValue>],
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
         let pipe_idx = self.scratch.state.pipeline_idx;
         fill_chunk_from_rows(
             self.scratch.pools.chunk(pipe_idx, Slot::Source),
-            &rows,
+            rows,
             &self.scratch.stage_schema[pipe_idx][start_stage],
         )?;
         self.run_chunk_through_stages(prog, Slot::Source, start_stage, false, sink)

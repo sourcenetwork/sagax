@@ -54,7 +54,6 @@ impl DriverCore<'_> {
                     fetch_docs: true,
                     collection,
                     key_fields,
-                    schema,
                     ..
                 } = source
                 {
@@ -63,7 +62,6 @@ impl DriverCore<'_> {
                         .map(|r| r.first().cloned().unwrap_or(ScalarValue::Null))
                         .collect();
                     self.scratch.wait = PipeStageWait::WaitingIndexDocs {
-                        schema: schema.clone(),
                         requested_keys: keys.clone(),
                     };
                     self.scratch.state.stats.steps_requested += 1;
@@ -92,10 +90,10 @@ impl DriverCore<'_> {
 
     /// Admit owned rows a chunk at a time while budget is left, charging each chunk once. When the
     /// budget or the sink stops the run, the rows not yet admitted move to the pending chunks.
-    fn admit_owned_rows(
+    pub(super) fn admit_owned_rows(
         &mut self,
         prog: &BytecodeProgram,
-        mut rows: Vec<Vec<ScalarValue>>,
+        rows: Vec<Vec<ScalarValue>>,
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
@@ -123,8 +121,9 @@ impl DriverCore<'_> {
             }
         }
         if start < rows.len() {
-            rows.drain(..start);
-            self.pending_chunks.push_back((rows.into_iter(), 0));
+            let mut rest = rows.into_iter();
+            rest.by_ref().take(start).for_each(drop);
+            self.pending_chunks.push_back((rest, 0));
         }
         Ok(stopped)
     }
@@ -208,7 +207,6 @@ impl DriverCore<'_> {
             fetch_docs: true,
             collection,
             key_fields,
-            schema,
             ..
         } = source
         {
@@ -223,7 +221,6 @@ impl DriverCore<'_> {
                 .map(|r| r.first().cloned().unwrap_or(ScalarValue::Null))
                 .collect();
             self.scratch.wait = PipeStageWait::WaitingIndexDocs {
-                schema: schema.clone(),
                 requested_keys: keys.clone(),
             };
             self.scratch.state.stats.steps_requested += 1;

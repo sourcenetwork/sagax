@@ -499,6 +499,22 @@ impl DriverCore<'_> {
     }
 }
 
+/// Buffers a hash join probe reuses from one chunk to the next, so a probe allocates only the
+/// rows it produces.
+#[derive(Debug, Default)]
+pub(super) struct JoinScratch {
+    cand_pairs: Vec<(usize, usize, Vec<ScalarValue>)>,
+    pair_ranges: Vec<(usize, usize)>,
+    pair_passed: Vec<bool>,
+    comb_schema: Vec<DataType>,
+    all_comb: Vec<Vec<ScalarValue>>,
+    arena: ChunkArena,
+    /// The rows the last probe produced; the caller takes them and puts the vector back.
+    pub(super) out_rows: Vec<Vec<ScalarValue>>,
+}
+
+/// Probe `table` with `probe_rows`, leaving the produced rows in `js.out_rows`. Returns the
+/// probe hits and misses.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_hash_join_over_table(
     table: &mut HashJoinTable,
@@ -511,9 +527,20 @@ pub(super) fn eval_hash_join_over_table(
     dialect: &dyn Dialect,
     simd: &SimdTable,
     tables: &mut PreparedParamTables,
-) -> Result<(Vec<Vec<ScalarValue>>, usize, usize)> {
-    let mut cand_pairs: Vec<(usize, usize, Vec<ScalarValue>)> = Vec::new();
-    let mut pair_ranges: Vec<(usize, usize)> = Vec::with_capacity(probe_rows.len());
+    js: &mut JoinScratch,
+) -> Result<(usize, usize)> {
+    let JoinScratch {
+        cand_pairs,
+        pair_ranges,
+        pair_passed,
+        comb_schema,
+        all_comb,
+        arena,
+        out_rows,
+    } = js;
+    cand_pairs.clear();
+    pair_ranges.clear();
+    out_rows.clear();
     for (p_idx, (key, lrow)) in probe_rows.iter().enumerate() {
         let start = cand_pairs.len();
         for (r_idx, rrow) in table.probe_indices(key) {
@@ -524,32 +551,25 @@ pub(super) fn eval_hash_join_over_table(
         pair_ranges.push((start, cand_pairs.len()));
     }
 
-    let mut pair_passed = vec![true; cand_pairs.len()];
+    pair_passed.clear();
+    pair_passed.resize(cand_pairs.len(), true);
     if let Some(on) = on_filter
         && !cand_pairs.is_empty()
     {
-        let mut comb_schema = left_schema.to_vec();
+        comb_schema.clear();
+        comb_schema.extend(left_schema.iter().cloned());
         comb_schema.extend(right_schema.iter().cloned());
-        let all_comb: Vec<Vec<ScalarValue>> =
-            cand_pairs.iter().map(|(_, _, c)| c.clone()).collect();
-        let tmp_chunk = rows_to_chunk(&all_comb, &comb_schema)?;
-        let mut eval_arena = ChunkArena::default();
+        all_comb.clear();
+        all_comb.extend(cand_pairs.iter().map(|(_, _, c)| c.clone()));
+        let tmp_chunk = rows_to_chunk(all_comb, comb_schema)?;
         let fv = eval_expr_chunk_with_tables(
-            on,
-            &tmp_chunk,
-            params,
-            dialect,
-            simd,
-            &mut eval_arena,
-            false,
-            tables,
+            on, &tmp_chunk, params, dialect, simd, arena, false, tables,
         )?;
         for (i, slot) in pair_passed.iter_mut().enumerate() {
             *slot = matches!(unsafe { fv.get_scalar(i) }, ScalarValue::Bool(true));
         }
     }
 
-    let mut out_rows = Vec::new();
     let mut hits = 0usize;
     let mut misses = 0usize;
     for (p_idx, (_, lrow)) in probe_rows.iter().enumerate() {
@@ -587,7 +607,7 @@ pub(super) fn eval_hash_join_over_table(
             }
         }
     }
-    Ok((out_rows, hits, misses))
+    Ok((hits, misses))
 }
 
 pub(super) fn schema_for_pipeline(pipe: &PipelineCode, stage_count: usize) -> Vec<DataType> {

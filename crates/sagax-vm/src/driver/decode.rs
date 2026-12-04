@@ -25,7 +25,6 @@ impl DriverCore<'_> {
     ) -> Result<Option<Step>> {
         let pipe_idx = self.scratch.state.pipeline_idx;
         let source = &prog.pipelines[pipe_idx].source;
-        let cap = self.scratch.state.knobs.chunk_cap.max(1);
         let stop_after = self.scan_stop_bound(prog);
 
         match input {
@@ -48,7 +47,8 @@ impl DriverCore<'_> {
                 {
                     self.source_eof = true;
                 }
-                let rows = &rows[..max_take];
+                let mut rows = rows;
+                rows.truncate(max_take);
                 self.scratch.state.stats.total_rows_in += rows.len() as u64;
                 if let PipelineSource::IndexScan {
                     fetch_docs: true,
@@ -58,75 +58,75 @@ impl DriverCore<'_> {
                     ..
                 } = source
                 {
-                    let rows: Vec<ScalarValue> = rows
+                    let keys: Vec<ScalarValue> = rows
                         .iter()
                         .map(|r| r.first().cloned().unwrap_or(ScalarValue::Null))
                         .collect();
                     self.scratch.wait = PipeStageWait::WaitingIndexDocs {
                         schema: schema.clone(),
-                        requested_keys: rows.clone(),
+                        requested_keys: keys.clone(),
                     };
                     self.scratch.state.stats.steps_requested += 1;
                     return Ok(Some(Step::NeedKeys(KeysRequest {
                         collection: *collection,
-                        keys: rows,
+                        keys,
                         projection: key_fields.clone(),
                     })));
                 }
                 if rows.is_empty() {
                     return Ok(None);
                 }
-                let schema = source.schema().to_vec();
-                let mut start = 0usize;
-                let mut stopped = None;
-                while start < rows.len() {
-                    if *budget_left == 0 {
-                        stopped = Some(Step::Yield);
-                        break;
-                    }
-                    let end = (start + cap).min(rows.len());
-                    *budget_left = budget_left.saturating_sub(end - start);
-                    fill_chunk_from_rows(
-                        self.scratch.pools.chunk(pipe_idx, Slot::Source),
-                        &rows[start..end],
-                        &schema,
-                    )?;
-                    start = end;
-                    if let Some(step) =
-                        self.run_chunk_through_stages(prog, Slot::Source, 0, false, sink)?
-                    {
-                        stopped = Some(step);
-                        break;
-                    }
-                }
-                let Some(step) = stopped else {
-                    return Ok(None);
-                };
-                while start < rows.len() {
-                    let rem_end = (start + cap).min(rows.len());
-                    let rem_rows = rows[start..rem_end].to_vec();
-                    start = rem_end;
-                    self.pending_chunks.push_back((rem_rows, 0));
-                }
-                Ok(Some(step))
+                self.admit_owned_rows(prog, rows, budget_left, sink)
             }
             ResumeInput::Keys(pairs) => {
                 self.source_eof = true;
                 let rows: Vec<Vec<ScalarValue>> = pairs.into_iter().map(|(_, r)| r).collect();
                 self.scratch.state.stats.total_rows_in += rows.len() as u64;
-                *budget_left = budget_left.saturating_sub(rows.len());
-                let schema = source.schema().to_vec();
-                fill_chunk_from_rows(
-                    self.scratch.pools.chunk(pipe_idx, Slot::Source),
-                    &rows,
-                    &schema,
-                )?;
-                self.run_chunk_through_stages(prog, Slot::Source, 0, false, sink)
+                self.admit_owned_rows(prog, rows, budget_left, sink)
             }
             ResumeInput::HostColumns(_) => Err(SagaxError::Protocol(
                 "unexpected HostColumns for source input".to_owned(),
             )),
         }
+    }
+
+    /// Admit owned rows a chunk at a time while budget is left, charging each chunk once. When the
+    /// budget or the sink stops the run, the rows not yet admitted move to the pending chunks.
+    fn admit_owned_rows(
+        &mut self,
+        prog: &BytecodeProgram,
+        mut rows: Vec<Vec<ScalarValue>>,
+        budget_left: &mut usize,
+        sink: &mut dyn RowSink,
+    ) -> Result<Option<Step>> {
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        let cap = self.scratch.state.knobs.chunk_cap.max(1);
+        let schema = prog.pipelines[pipe_idx].source.schema().to_vec();
+        let mut start = 0usize;
+        let mut stopped = None;
+        while start < rows.len() {
+            if *budget_left == 0 {
+                stopped = Some(Step::Yield);
+                break;
+            }
+            let end = (start + cap).min(rows.len());
+            *budget_left = budget_left.saturating_sub(end - start);
+            fill_chunk_from_rows(
+                self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                &rows[start..end],
+                &schema,
+            )?;
+            start = end;
+            if let Some(step) = self.run_chunk_through_stages(prog, Slot::Source, 0, false, sink)? {
+                stopped = Some(step);
+                break;
+            }
+        }
+        if start < rows.len() {
+            rows.drain(..start);
+            self.pending_chunks.push_back((rows.into_iter(), 0));
+        }
+        Ok(stopped)
     }
 
     /// Open the cursor on a delivered page or batch of `len` rows: the rows to admit stop at the

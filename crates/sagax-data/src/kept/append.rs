@@ -62,6 +62,12 @@ pub struct AppendSrc<'a> {
     pub keys: Option<&'a KeySpec<'a>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Rows measured by the current thread, so a test can see a chunk is measured once.
+    pub(super) static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Measure {
     total: usize,
     any_large: bool,
@@ -154,23 +160,48 @@ impl KeptStore {
         self.need.clear();
         let rpp = self.rows_per_page();
         mem.reserve_vec(&mut self.need, rpp)?;
+        self.offs.clear();
+        mem.reserve_vec(&mut self.offs, rpp)?;
+        if !self.offs.resize_within(rpp, 0) {
+            return Err(mismatch());
+        }
         let mut pos = src.from;
+        // The window is measured once and consumed page by page; it is measured again only when
+        // its rows are used up, so a chunk costs one measuring pass however many pages it fills.
+        let (mut base, mut len) = (pos, 0);
+        let mut m = Measure {
+            total: 0,
+            any_large: false,
+        };
         while pos < n {
-            let window = (n - pos).min(self.rows_per_page());
-            // SAFETY: forwarded from this function's contract.
-            let m = unsafe { self.measure(src, pos, window)? };
-            let Some((pi, mut count)) = self.fit(&m, window, mem)? else {
+            if pos >= base + len {
+                (base, len) = (pos, (n - pos).min(rpp));
+                // SAFETY: forwarded from this function's contract.
+                m = unsafe { self.measure(src, base, len)? };
+            }
+            let off = pos - base;
+            let window = len - off;
+            let Some((pi, mut count)) = self.fit(&m, off, window, mem)? else {
                 break;
             };
             let mut stalled = false;
             if m.any_large {
                 // SAFETY: as above.
-                (count, stalled) = unsafe { self.place_larges(src, pi, pos, count, mem, spill)? };
+                (count, stalled) =
+                    unsafe { self.place_larges(src, pi, (pos, off), count, mem, spill)? };
             }
             if count > 0 {
                 let out = addrs_out.get_mut(pos - src.from..).ok_or_else(outside)?;
                 // SAFETY: as above.
-                unsafe { self.write_rows(pi, src, pos, count, out)? };
+                unsafe { self.write_rows(pi, src, (pos, off), count, out)? };
+                let used = self
+                    .need
+                    .as_slice()
+                    .get(off..off + count)
+                    .ok_or_else(outside)?;
+                m.total = m
+                    .total
+                    .saturating_sub(used.iter().map(|&n| n as usize).sum());
                 pos += count;
             }
             if stalled {
@@ -217,6 +248,8 @@ impl KeptStore {
         pos: usize,
         window: usize,
     ) -> Result<Measure> {
+        #[cfg(test)]
+        MEASURED.with(|c| c.set(c.get() + window));
         let sel = &src.chunk.selection;
         let fill = u32::try_from(self.key_bound).unwrap_or(u32::MAX);
         if !self.need.resize_within(window, fill) {
@@ -285,6 +318,7 @@ impl KeptStore {
     fn fit(
         &mut self,
         m: &Measure,
+        off: usize,
         window: usize,
         mem: &mut RunMemory,
     ) -> Result<Option<(usize, usize)>> {
@@ -295,7 +329,11 @@ impl KeptStore {
                 let free_heap = p.buf.len_bytes() - p.heap_top as usize;
                 let free_rows = self.rows_per_page() - usize::from(p.rows);
                 let mut acc = 0usize;
-                let count = self.need.as_slice()[..window.min(free_rows)]
+                let count = self
+                    .need
+                    .as_slice()
+                    .get(off..off + window.min(free_rows))
+                    .ok_or_else(outside)?
                     .iter()
                     .take_while(|&&n| {
                         acc += n as usize;
@@ -307,7 +345,7 @@ impl KeptStore {
                 }
                 self.open = None;
             }
-            if !self.open_page(m, window, mem)? {
+            if !self.open_page(m, off, window, mem)? {
                 return Ok(None);
             }
         }
@@ -319,9 +357,15 @@ impl KeptStore {
     /// Open a page sized from the window's heap need or the running bytes per row, whichever is
     /// larger, up to [`PAGE_MAX`] unless one row needs more. `false` when the store is at its
     /// budget or the ledger refused and there is something to spill.
-    fn open_page(&mut self, m: &Measure, window: usize, mem: &mut RunMemory) -> Result<bool> {
+    fn open_page(
+        &mut self,
+        m: &Measure,
+        off: usize,
+        window: usize,
+        mem: &mut RunMemory,
+    ) -> Result<bool> {
         let heap_start = self.layout.heap_start as usize;
-        let first = self.need.as_slice().first().copied().unwrap_or(0) as usize;
+        let first = self.need.as_slice().get(off).copied().unwrap_or(0) as usize;
         let per_row = self
             .heap_bytes
             .checked_div(self.heap_rows)
@@ -379,14 +423,14 @@ impl KeptStore {
         &mut self,
         src: &AppendSrc<'_>,
         pi: usize,
-        pos: usize,
+        at: (usize, usize),
         count: usize,
         mem: &mut RunMemory,
         spill: &dyn SpillStore,
     ) -> Result<(usize, bool)> {
         let nested = std::mem::take(&mut self.nested);
         // SAFETY: forwarded from the caller's contract.
-        let r = unsafe { self.place_larges_in(src, &nested, pi, pos, count, mem, spill) };
+        let r = unsafe { self.place_larges_in(src, &nested, pi, at, count, mem, spill) };
         self.nested = nested;
         r
     }
@@ -397,7 +441,7 @@ impl KeptStore {
         src: &AppendSrc<'_>,
         nested: &[u8],
         pi: usize,
-        pos: usize,
+        (pos, off): (usize, usize),
         count: usize,
         mem: &mut RunMemory,
         spill: &dyn SpillStore,
@@ -420,7 +464,7 @@ impl KeptStore {
                     (view.len() as usize > LARGE_MIN)
                         .then(|| (unsafe { view.as_bytes() }, view.prefix_bytes()))
                 } else if kind.is_nested() {
-                    let (s, e) = self.spans[nci * rpp + i];
+                    let (s, e) = self.spans[nci * rpp + off + i];
                     nci += 1;
                     (valid && (e - s) as usize > LARGE_MIN)
                         .then(|| (&nested[s as usize..e as usize], [0; 4]))
@@ -558,7 +602,7 @@ impl KeptStore {
         &mut self,
         pi: usize,
         src: &AppendSrc<'_>,
-        pos: usize,
+        (pos, off): (usize, usize),
         count: usize,
         addrs: &mut [RowAddr],
     ) -> Result<()> {
@@ -569,7 +613,7 @@ impl KeptStore {
             pages,
             nested,
             spans,
-            need,
+            offs,
             key_bound,
             heap_bytes,
             heap_rows,
@@ -631,7 +675,7 @@ impl KeptStore {
                 Kind::Str | Kind::Bytes => {
                     let v = view_data(col)?;
                     // Pass one: long values into the heap, their offsets into `need`.
-                    for (i, n) in need.as_mut_slice().iter_mut().enumerate().take(count) {
+                    for (i, n) in offs.as_mut_slice().iter_mut().enumerate().take(count) {
                         let phys = sel.get(pos + i) as usize;
                         *n = 0;
                         if !col.validity.is_valid(phys) {
@@ -663,7 +707,7 @@ impl KeptStore {
                         } else if len as usize <= LARGE_MIN {
                             slot[..4].copy_from_slice(&len.to_le_bytes());
                             slot[4..8].copy_from_slice(&view.prefix_bytes());
-                            slot[8..12].copy_from_slice(&need.as_slice()[i].to_le_bytes());
+                            slot[8..12].copy_from_slice(&offs.as_slice()[i].to_le_bytes());
                             slot[12..].fill(0);
                         }
                     }
@@ -672,9 +716,9 @@ impl KeptStore {
                     let base = nci * rpp;
                     nci += 1;
                     let dst_at = at + r0 * 8;
-                    for (i, n) in need.as_mut_slice().iter_mut().enumerate().take(count) {
+                    for (i, n) in offs.as_mut_slice().iter_mut().enumerate().take(count) {
                         *n = 0;
-                        let (s, e) = spans[base + i];
+                        let (s, e) = spans[base + off + i];
                         if e > s && (e - s) as usize <= LARGE_MIN {
                             buf.write_at(top, &nested[s as usize..e as usize])?;
                             *n = top as u32;
@@ -683,9 +727,9 @@ impl KeptStore {
                     }
                     let dst = buf.region_mut(dst_at, count * 8)?;
                     for (i, slot) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-                        let (s, e) = spans[base + i];
+                        let (s, e) = spans[base + off + i];
                         if e > s && (e - s) as usize <= LARGE_MIN {
-                            slot[..4].copy_from_slice(&need.as_slice()[i].to_le_bytes());
+                            slot[..4].copy_from_slice(&offs.as_slice()[i].to_le_bytes());
                             slot[4..].copy_from_slice(&(e - s).to_le_bytes());
                         }
                     }

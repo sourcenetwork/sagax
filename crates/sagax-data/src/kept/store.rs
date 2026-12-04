@@ -77,6 +77,8 @@ pub struct KeptStore {
     pub(super) heap_rows: u64,
     /// Heap bytes each row of the window being appended needs.
     pub(super) need: ChargedVec<u32>,
+    /// Heap offset each row of the page being written was given.
+    pub(super) offs: ChargedVec<u32>,
     // vertexia: nested values (JSON, list, tuple) serialize into these scratch buffers, which are
     // not charged and grow once to the largest window; charge them through RunMemory when nested
     // kept columns matter for memory accounting.
@@ -142,6 +144,7 @@ impl KeptStore {
             heap_bytes: 0,
             heap_rows: 0,
             need: ChargedVec::default(),
+            offs: ChargedVec::default(),
             nested: Vec::new(),
             spans: Vec::new(),
         })

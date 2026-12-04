@@ -346,6 +346,7 @@ impl KeptStore {
         mem.release_vec(std::mem::take(&mut self.larges))?;
         mem.release_vec(std::mem::take(&mut self.retired))?;
         mem.release_vec(std::mem::take(&mut self.need))?;
+        mem.release_vec(std::mem::take(&mut self.offs))?;
         Ok(())
     }
 }

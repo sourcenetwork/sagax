@@ -59,11 +59,17 @@ tla:
         run "$m.cfg" "$m"; code=$?
         if [ $code -eq 0 ]; then echo "ok   $m.cfg ($((SECONDS-s))s)"
         else echo "FAIL $m.cfg: expected exit 0, TLC exited $code" >&2; tail -n 20 "$meta/out" >&2; fail=1; fi
-        s=$SECONDS
-        run "${m}_red.cfg" "$m"; code=$?
-        # TLC exits 12 on a safety violation and 13 on a liveness violation; anything else is not a red result.
-        if [ $code -eq 12 ] || [ $code -eq 13 ]; then echo "ok   ${m}_red.cfg (violation, exit $code, $((SECONDS-s))s)"
-        else echo "FAIL ${m}_red.cfg: expected a property violation (exit 12 or 13), TLC exited $code" >&2; tail -n 20 "$meta/out" >&2; fail=1; fi
+        # Every `<model>_red*.cfg` injects one bug; each must be caught.
+        reds=("${m}"_red*.cfg)
+        if [ ! -e "${reds[0]}" ]; then echo "FAIL $m: no ${m}_red*.cfg found" >&2; fail=1; fi
+        for r in "${reds[@]}"; do
+            [ -e "$r" ] || continue
+            s=$SECONDS
+            run "$r" "$m"; code=$?
+            # TLC exits 12 on a safety violation and 13 on a liveness violation; anything else is not a red result.
+            if [ $code -eq 12 ] || [ $code -eq 13 ]; then echo "ok   $r (violation, exit $code, $((SECONDS-s))s)"
+            else echo "FAIL $r: expected a property violation (exit 12 or 13), TLC exited $code" >&2; tail -n 20 "$meta/out" >&2; fail=1; fi
+        done
     done
     exit $fail
 

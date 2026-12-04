@@ -216,7 +216,9 @@ fn filter_i64_param_bitmap_wasm(vals: &[i64], op: CmpKind, param: i64, out_words
         out_words[i / 64] |= u64::from(mask) << (i % 64);
         i += 2;
     }
-    scalar::or_i64_param_bits(vals, i, op, param, out_words);
+    if i < vals.len() {
+        scalar::or_i64_param_bits(vals, i, op, param, out_words);
+    }
 }
 
 fn filter_i64_col_wasm(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>) {
@@ -237,7 +239,9 @@ fn filter_i64_col_wasm(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>
         }
         i += 2;
     }
-    scalar::append_i64_col(&a[..n], &b[..n], i, op, out_idx);
+    if i < n {
+        scalar::append_i64_col(&a[..n], &b[..n], i, op, out_idx);
+    }
 }
 
 fn filter_f64_param_wasm(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Vec<u16>) {
@@ -265,7 +269,7 @@ fn filter_f64_param_wasm(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Ve
                 u32::from(mask),
                 u32::from(nan_mask),
                 |l| vals[i + l],
-                |l| param,
+                |_| param,
                 op,
             ) as u8;
         }

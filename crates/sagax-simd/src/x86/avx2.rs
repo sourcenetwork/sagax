@@ -326,7 +326,9 @@ unsafe fn filter_i64_param_bitmap_avx2(
         out_words[i / 64] |= mask << (i % 64);
         i += 4;
     }
-    scalar::or_i64_param_bits(vals, i, op, param, out_words);
+    if i < vals.len() {
+        scalar::or_i64_param_bits(vals, i, op, param, out_words);
+    }
 }
 
 #[target_feature(enable = "avx2")]
@@ -347,7 +349,9 @@ unsafe fn filter_i64_col_avx2(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut V
         }
         i += 4;
     }
-    scalar::append_i64_col(&a[..n], &b[..n], i, op, out_idx);
+    if i < n {
+        scalar::append_i64_col(&a[..n], &b[..n], i, op, out_idx);
+    }
 }
 
 #[target_feature(enable = "avx2")]
@@ -421,7 +425,9 @@ unsafe fn filter_f64_param_bitmap_avx2(
         out_words[i / 64] |= u64::from(mask) << (i % 64);
         i += 4;
     }
-    scalar::or_f64_param_bits(vals, i, op, param, out_words);
+    if i < vals.len() {
+        scalar::or_f64_param_bits(vals, i, op, param, out_words);
+    }
 }
 
 #[target_feature(enable = "avx2")]
@@ -445,7 +451,9 @@ unsafe fn filter_f64_col_avx2(a: &[f64], op: CmpKind, b: &[f64], out_idx: &mut V
         }
         i += 4;
     }
-    scalar::append_f64_col(&a[..n], &b[..n], i, op, out_idx);
+    if i < n {
+        scalar::append_f64_col(&a[..n], &b[..n], i, op, out_idx);
+    }
 }
 
 #[target_feature(enable = "avx2")]

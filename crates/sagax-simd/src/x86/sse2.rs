@@ -313,7 +313,9 @@ unsafe fn filter_i64_param_bitmap_sse2(
         out_words[i / 64] |= mask << (i % 64);
         i += 2;
     }
-    scalar::or_i64_param_bits(vals, i, op, param, out_words);
+    if i < vals.len() {
+        scalar::or_i64_param_bits(vals, i, op, param, out_words);
+    }
 }
 
 #[target_feature(enable = "sse2")]
@@ -387,7 +389,9 @@ unsafe fn filter_f64_param_bitmap_sse2(
         out_words[i / 64] |= u64::from(mask) << (i % 64);
         i += 2;
     }
-    scalar::or_f64_param_bits(vals, i, op, param, out_words);
+    if i < vals.len() {
+        scalar::or_f64_param_bits(vals, i, op, param, out_words);
+    }
 }
 
 #[target_feature(enable = "sse2")]
@@ -411,7 +415,9 @@ unsafe fn filter_f64_col_sse2(a: &[f64], op: CmpKind, b: &[f64], out_idx: &mut V
         }
         i += 2;
     }
-    scalar::append_f64_col(&a[..n], &b[..n], i, op, out_idx);
+    if i < n {
+        scalar::append_f64_col(&a[..n], &b[..n], i, op, out_idx);
+    }
 }
 
 #[target_feature(enable = "sse2")]

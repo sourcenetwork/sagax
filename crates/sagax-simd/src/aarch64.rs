@@ -158,7 +158,9 @@ fn filter_i64_param_bitmap_neon(vals: &[i64], op: CmpKind, param: i64, out_words
         out_words[i / 64] |= mask << (i % 64);
         i += 2;
     }
-    scalar::or_i64_param_bits(vals, i, op, param, out_words);
+    if i < vals.len() {
+        scalar::or_i64_param_bits(vals, i, op, param, out_words);
+    }
 }
 
 fn filter_i64_col_neon(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>) {
@@ -181,7 +183,9 @@ fn filter_i64_col_neon(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>
         }
         i += 2;
     }
-    scalar::append_i64_col(&a[..n], &b[..n], i, op, out_idx);
+    if i < n {
+        scalar::append_i64_col(&a[..n], &b[..n], i, op, out_idx);
+    }
 }
 
 fn filter_f64_param_neon(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Vec<u16>) {

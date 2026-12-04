@@ -169,17 +169,18 @@ macro_rules! with_cmp {
 /// without a capacity test per row: room for every candidate is reserved once.
 #[inline(always)]
 fn emit(out: &mut Vec<u16>, it: impl ExactSizeIterator<Item = (u16, bool)>) {
-    out.reserve(it.len());
+    let n = it.len();
+    out.reserve(n);
     let len = out.len();
     let base = out.as_mut_ptr();
     let mut k = len;
-    for (idx, hit) in it {
+    for (idx, hit) in it.take(n) {
         // SAFETY: `k - len` never exceeds the candidates written so far, which is below
-        // `it.len()`, and `len + it.len()` was reserved above, so `k < capacity`.
+        // `n`, and `len + n` was reserved above, so `k < capacity`.
         unsafe { base.add(k).write(idx) };
         k += usize::from(hit);
     }
-    // SAFETY: slots `len..k` were written above and `k <= len + it.len() <= capacity`.
+    // SAFETY: slots `len..k` were written above and `k <= len + n <= capacity`.
     unsafe { out.set_len(k) };
 }
 
@@ -347,11 +348,7 @@ pub(crate) fn or_i64_param_bits(
 }
 
 /// OR into `out_words` the bits of rows `start..` matching `v <op> param` (SIMD tail).
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    all(target_arch = "wasm32", target_feature = "simd128")
-))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn or_f64_param_bits(
     vals: &[f64],
     start: usize,
@@ -368,6 +365,7 @@ pub(crate) fn or_f64_param_bits(
 
 /// Replace the `lanes` bits of `mask` by the canonical `f64` comparison of `a(lane) <op> b(lane)`,
 /// for lanes where a vector compare cannot follow [`canon_f64_cmp`] (NaN).
+#[inline(always)]
 #[cfg(any(
     target_arch = "x86_64",
     target_arch = "aarch64",

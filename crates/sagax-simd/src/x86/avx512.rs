@@ -315,7 +315,9 @@ unsafe fn filter_i64_param_bitmap_avx512(
         out_words[i / 64] |= u64::from(mask) << (i % 64);
         i += 8;
     }
-    scalar::or_i64_param_bits(vals, i, op, param, out_words);
+    if i < vals.len() {
+        scalar::or_i64_param_bits(vals, i, op, param, out_words);
+    }
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
@@ -336,7 +338,9 @@ unsafe fn filter_i64_col_avx512(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut
         }
         i += 8;
     }
-    scalar::append_i64_col(&a[..n], &b[..n], i, op, out_idx);
+    if i < n {
+        scalar::append_i64_col(&a[..n], &b[..n], i, op, out_idx);
+    }
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
@@ -422,7 +426,9 @@ unsafe fn filter_f64_param_bitmap_avx512(
         out_words[i / 64] |= u64::from(mask) << (i % 64);
         i += 8;
     }
-    scalar::or_f64_param_bits(vals, i, op, param, out_words);
+    if i < vals.len() {
+        scalar::or_f64_param_bits(vals, i, op, param, out_words);
+    }
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
@@ -452,7 +458,9 @@ unsafe fn filter_f64_col_avx512(a: &[f64], op: CmpKind, b: &[f64], out_idx: &mut
         }
         i += 8;
     }
-    scalar::append_f64_col(&a[..n], &b[..n], i, op, out_idx);
+    if i < n {
+        scalar::append_f64_col(&a[..n], &b[..n], i, op, out_idx);
+    }
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]

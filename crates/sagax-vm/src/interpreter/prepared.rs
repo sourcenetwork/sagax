@@ -3,7 +3,7 @@
 use rapidhash::RapidHashSet;
 use rapidhash::v3::{RapidSecrets, rapidhash_v3_seeded};
 use sagax_core::types::cmp_i64_f64;
-use sagax_core::{Dialect, ParamValue, Result, SagaxError, ScalarValue, StandardDialect};
+use sagax_core::{DataType, Dialect, ParamValue, Result, SagaxError, ScalarValue};
 use sagax_data::ChunkArena;
 use sagax_data::vector::{ColumnData, ColumnVector};
 use std::hash::{BuildHasher, RandomState};
@@ -49,11 +49,6 @@ fn canon_f64_bits(f: f64) -> u64 {
     } else {
         f.to_bits()
     }
-}
-
-fn standard_dialect_digest() -> sagax_core::Digest32 {
-    static DIGEST: OnceLock<sagax_core::Digest32> = OnceLock::new();
-    *DIGEST.get_or_init(|| StandardDialect::new().digest())
 }
 
 /// Hash of a string or bytes key, seeded once per process so that a client who controls the
@@ -185,7 +180,18 @@ impl PreparedInList {
     pub fn rebuild(&mut self, list_val: &ParamValue<'_>, dialect: &dyn Dialect) -> Result<()> {
         self.is_null_param = false;
         self.has_null = false;
-        self.use_fast_hash = dialect.digest() == standard_dialect_digest();
+        // The hashed probe is the engine's equality: it runs only where the dialect declares the
+        // engine's order for every type a list holds.
+        self.use_fast_hash = [
+            DataType::Bool,
+            DataType::Int64,
+            DataType::Float64,
+            DataType::Timestamp,
+            DataType::String,
+            DataType::Bytes,
+        ]
+        .iter()
+        .all(|t| dialect.engine_order(t));
         self.bool_mask = 0;
         self.other.clear();
         self.raw.clear();

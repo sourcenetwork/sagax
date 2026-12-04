@@ -42,7 +42,7 @@ fn reference_in(items: &[ScalarValue], probe: &ScalarValue, d: &dyn Dialect) -> 
     if saw_null { None } else { Some(false) }
 }
 
-/// `StandardDialect` under another digest, so `IN` takes the raw path.
+/// `StandardDialect` under another digest: it declares the engine's order, so `IN` takes the hashed path all the same.
 struct OtherDialect(StandardDialect);
 
 impl Dialect for OtherDialect {

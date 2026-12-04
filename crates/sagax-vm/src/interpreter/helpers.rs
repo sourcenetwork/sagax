@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use sagax_core::vector::ArgVec;
 use sagax_core::{DataType, Dialect, ParamValue, Result, ScalarValue};
 use sagax_data::vector::ColumnData;
 use sagax_data::{
@@ -255,6 +256,26 @@ pub(super) fn try_eval_native_multi_filter(
     true
 }
 
+/// Whether the dialect's order on `ty` is the engine's, so a primitive may replace its compare.
+#[inline]
+fn engine_ordered(dialect: &dyn Dialect, ty: &DataType) -> bool {
+    dialect.engine_order(ty)
+}
+
+/// [`engine_ordered`] for the type of an argument value; a NULL or a nested value has no claim.
+fn param_engine_ordered(dialect: &dyn Dialect, p: &ParamValue<'_>) -> bool {
+    let ty = match p {
+        ParamValue::Bool(_) => DataType::Bool,
+        ParamValue::Int64(_) => DataType::Int64,
+        ParamValue::Float64(_) => DataType::Float64,
+        ParamValue::Timestamp(_) => DataType::Timestamp,
+        ParamValue::String(_) => DataType::String,
+        ParamValue::Bytes(_) => DataType::Bytes,
+        _ => return true,
+    };
+    dialect.engine_order(&ty)
+}
+
 #[inline]
 pub(super) fn op_to_cmp_kind(op: BinaryOp) -> Option<CmpKind> {
     match op {
@@ -311,6 +332,7 @@ pub(super) fn try_eval_fused_filter_in_place(
     domain_len: usize,
     selection: &mut SelectionVector,
     form: Form,
+    dialect: &dyn Dialect,
     simd: &SimdTable,
     scratch: &mut FilterScratch,
 ) -> Result<bool> {
@@ -322,6 +344,12 @@ pub(super) fn try_eval_fused_filter_in_place(
     if matches!(param, ParamValue::Null) || matches!(col.data, ColumnData::Null) {
         selection.set_indices(&[]);
         return Ok(true);
+    }
+
+    // A dialect whose order is not the engine's on these types never gets a primitive: the part
+    // runs as an expression, which asks the dialect once per chunk.
+    if !engine_ordered(dialect, &col.data_type) || !param_engine_ordered(dialect, &param) {
+        return Ok(false);
     }
 
     if let (Some(a), Some(b)) = (
@@ -377,10 +405,27 @@ pub(super) fn eval_fused_col_cmp_param(
         return Ok(());
     }
 
-    if let (Some(a), Some(b)) = (
-        prims::Side::of_col(col, row_count),
-        prims::Side::of_param(param),
-    ) && prims::binary(a, op, b, row_count, view.selection, simd, bufs, dst)?
+    let engine = engine_ordered(dialect, &col.data_type) && param_engine_ordered(dialect, &param);
+    if engine
+        && let (Some(a), Some(b)) = (
+            prims::Side::of_col(col, row_count),
+            prims::Side::of_param(param),
+        )
+        && prims::binary(a, op, b, row_count, view.selection, simd, bufs, dst)?
+    {
+        return Ok(());
+    }
+    if !engine
+        && prims::dialect_binary(
+            prims::col_arg(col, row_count),
+            op,
+            Some(ArgVec::Param(param)),
+            row_count,
+            view.selection,
+            dialect,
+            bufs,
+            dst,
+        )?
     {
         return Ok(());
     }
@@ -414,10 +459,27 @@ pub(super) fn eval_binary_into(
 ) -> Result<()> {
     let row_count = view.row_count;
 
-    if let (Some(a), Some(b)) = (
-        prims::Side::of_operand(&l, row_count),
-        prims::Side::of_operand(&r, row_count),
-    ) && prims::binary(a, op, b, row_count, view.selection, simd, bufs, dst)?
+    let engine = engine_ordered(dialect, l.data_type()) && engine_ordered(dialect, r.data_type());
+    if engine
+        && let (Some(a), Some(b)) = (
+            prims::Side::of_operand(&l, row_count),
+            prims::Side::of_operand(&r, row_count),
+        )
+        && prims::binary(a, op, b, row_count, view.selection, simd, bufs, dst)?
+    {
+        return Ok(());
+    }
+    if !engine
+        && prims::dialect_binary(
+            prims::operand_arg(&l, row_count),
+            op,
+            prims::operand_arg(&r, row_count),
+            row_count,
+            view.selection,
+            dialect,
+            bufs,
+            dst,
+        )?
     {
         return Ok(());
     }

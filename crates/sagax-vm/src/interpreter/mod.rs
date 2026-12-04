@@ -206,6 +206,7 @@ pub fn eval_filter_stage_with_scratch(
                 chunk.row_count,
                 &mut chunk.selection,
                 form,
+                dialect,
                 simd,
                 scratch,
             )?

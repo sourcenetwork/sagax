@@ -65,6 +65,12 @@ pub use sagax_core::{
     SortDir, SourceId, SpillHandle, SpillStore, StandardDialect, UnlimitedLedger,
     default_encode_sort_key, f64_order_word, hash_bytes, hash_word, i64_order_word,
     sort_cmp_column, sort_cmp_column_scalar, std_func,
+    FuncMeta, HostStepId, IndexId, IndexSchema, JobNotifier, JsonValue, KeyBounds, KeyRanker,
+    KeyWriter, Ledger, MemoryCatalog, MemoryGrant, MemorySpillStore, NoopNotifier, NullOrder,
+    OpCounters, ParamValue, RankKind, Result, RunStats, SGAX_FORMAT_VERSION, SagaxError,
+    ScalarValue, ScanBound, ScanRange, SimdTier, SortDir, SourceId, SpillHandle, SpillStore,
+    StandardDialect, UnlimitedLedger, default_encode_sort_key, f64_order_word, i64_order_word,
+    check_engine_order, engine_equals, sort_cmp_column, sort_cmp_column_scalar, std_func,
 };
 pub use sagax_data::{
     CellRef, CheckedBatch, ChunkArena, ColumnBatch, ColumnBufferRef, ColumnData, ColumnVector,
@@ -86,7 +92,8 @@ pub use sagax_plan::{
     encode_plan,
 };
 pub use sagax_core::vector::{
-    BitsRef, CmpOut, NumIn, OverflowOp, PrimError, PrimErrorKind, Sel, SelOut, word_at,
+    ArgVec, BitsRef, ByteArena, CmpOut, ColRef, NumIn, OutSlots, OutVec, OverflowOp, PrimError,
+    PrimErrorKind, ScalarScratch, Sel, SelOut, word_at,
 };
 pub use sagax_simd::agg::{AggPrims, ExtF64, ExtI64, SumF64, SumInt, SumMixed};
 pub use sagax_simd::gate as simd_gate;

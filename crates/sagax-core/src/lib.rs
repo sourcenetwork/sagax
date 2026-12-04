@@ -17,8 +17,8 @@ pub use plugs::{
     CappedLedger, Catalog, CollectionSchema, CustomScalarFn, Dialect, FieldSchema, FuncMeta,
     IndexSchema, JobNotifier, KeyBounds, KeyRanker, KeyWriter, Ledger, MemoryCatalog, MemoryGrant,
     MemorySpillStore, NoopNotifier, OpCounters, RankKind, RunStats, ScanBound, ScanRange,
-    SpillHandle, SpillStore, StandardDialect, UnlimitedLedger, VectorAdapter,
-    default_encode_sort_key, f64_order_word, i64_order_word, sort_cmp_column,
+    SpillHandle, SpillStore, StandardDialect, UnlimitedLedger, VectorAdapter, check_engine_order,
+    default_encode_sort_key, engine_equals, f64_order_word, i64_order_word, sort_cmp_column,
     sort_cmp_column_scalar, std_func,
 };
 pub use types::{

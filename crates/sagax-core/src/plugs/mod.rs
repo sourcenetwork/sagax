@@ -10,7 +10,10 @@ use rapidhash::RapidHashMap;
 
 use crate::types::{CollectionId, DataType, FieldId, IndexId, JsonValue, NullOrder, SortDir};
 
-pub use dialect::{CustomScalarFn, Dialect, FuncMeta, StandardDialect, VectorAdapter, std_func};
+pub use dialect::{
+    CustomScalarFn, Dialect, FuncMeta, StandardDialect, VectorAdapter, check_engine_order,
+    engine_equals, std_func,
+};
 pub use runtime::{
     CappedLedger, JobNotifier, KeyBounds, Ledger, MemoryGrant, MemorySpillStore, NoopNotifier,
     OpCounters, RunStats, ScanBound, ScanRange, SpillHandle, SpillStore, UnlimitedLedger,

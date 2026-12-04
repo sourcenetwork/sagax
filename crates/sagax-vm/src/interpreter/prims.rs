@@ -7,8 +7,10 @@
 //! reference's rule, held by the primitives). A shape no primitive covers answers `false` and
 //! the caller runs its general path.
 
-use sagax_core::vector::{BitsRef, CmpOut, NumIn, Sel, SelOut, StringView};
-use sagax_core::{DataType, ParamValue, Result, SagaxError};
+use sagax_core::vector::{
+    ArgVec, BitsRef, CmpOut, ColRef, NumIn, ScalarScratch, Sel, SelOut, StringView,
+};
+use sagax_core::{DataType, Dialect, ParamValue, Result, SagaxError};
 use sagax_data::vector::ColumnData;
 use sagax_data::{ColumnVector, SelectionVector, ValidityBitmap};
 use sagax_plan::{BinaryOp, UnaryOp};
@@ -34,6 +36,10 @@ pub(super) enum Form {
 pub(super) struct PrimBufs {
     vals: Vec<u64>,
     valid: Vec<u64>,
+    /// Pooled buffers of the dialect's vector compare, kept for the whole run.
+    cmp_out: Vec<Option<core::cmp::Ordering>>,
+    eq_out: Vec<Option<bool>>,
+    scalar: ScalarScratch,
 }
 
 impl PrimBufs {
@@ -328,6 +334,96 @@ pub(super) fn unary(
         }
         _ => Ok(false),
     }
+}
+
+/// A column of the chunk as an argument of the dialect's vector compare, in place; `None` for a
+/// type the vector form cannot borrow (Bool is one byte per row until its bits land) or a
+/// validity shorter than `rows`.
+fn col_ref(c: &ColumnVector, rows: usize) -> Option<ColRef<'_>> {
+    let valid = bits_of(&c.validity, rows)?;
+    Some(match &c.data {
+        ColumnData::Int64(v) => ColRef::Int64(v.get(..rows)?, valid),
+        ColumnData::Timestamp(v) => ColRef::Timestamp(v.get(..rows)?, valid),
+        ColumnData::Float64(v) => ColRef::Float64(v.get(..rows)?, valid),
+        ColumnData::String(v) => ColRef::Str(v.get(..rows)?, valid),
+        ColumnData::Bytes(v) => ColRef::Bytes(v.get(..rows)?, valid),
+        _ => return None,
+    })
+}
+
+/// A column as an argument of [`dialect_binary`].
+pub(super) fn col_arg(c: &ColumnVector, rows: usize) -> Option<ArgVec<'_>> {
+    col_ref(c, rows).map(ArgVec::Col)
+}
+
+/// An operand as an argument of [`dialect_binary`].
+pub(super) fn operand_arg<'a>(o: &Operand<'a>, rows: usize) -> Option<ArgVec<'a>> {
+    match o {
+        Operand::Col(c) | Operand::Reg(c) => col_arg(c, rows),
+        Operand::Param(a, _) => Some(ArgVec::Param(a.value)),
+    }
+}
+
+/// Evaluate a compare `l op r` through the dialect's own order, once per chunk
+/// ([`Dialect::compare_vec`] and [`Dialect::equals_vec`]), for operands whose type the dialect
+/// does not order as the engine does. `Ok(false)` for an operator that is not a compare and for
+/// operands the vector form cannot borrow: `dst` is then untouched.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dialect_binary(
+    a: Option<ArgVec<'_>>,
+    op: BinaryOp,
+    b: Option<ArgVec<'_>>,
+    rows: usize,
+    selection: &SelectionVector,
+    dialect: &dyn Dialect,
+    bufs: &mut PrimBufs,
+    dst: &mut ColumnVector,
+) -> Result<bool> {
+    let (Some(a), Some(b)) = (a, b) else {
+        return Ok(false);
+    };
+    let Some(ck) = op_to_cmp_kind(op) else {
+        return Ok(false);
+    };
+    let sel = sel_of(selection, rows);
+    let words = rows.div_ceil(64);
+    bufs.vals.clear();
+    bufs.vals.resize(words, 0);
+    bufs.valid.clear();
+    bufs.valid.resize(words, 0);
+    let set = |vals: &mut [u64], valid: &mut [u64], row: usize, hit: bool| {
+        valid[row / 64] |= 1u64 << (row % 64);
+        vals[row / 64] |= u64::from(hit) << (row % 64);
+    };
+    if matches!(ck, CmpKind::Eq | CmpKind::Ne) {
+        let strict = matches!(op, BinaryOp::StrictEq | BinaryOp::StrictNe);
+        bufs.eq_out.clear();
+        bufs.eq_out.resize(rows, None);
+        dialect.equals_vec(&a, &b, !strict, sel, &mut bufs.scalar, &mut bufs.eq_out)?;
+        for (row, v) in bufs.eq_out.iter().enumerate() {
+            if let Some(eq) = *v {
+                set(&mut bufs.vals, &mut bufs.valid, row, eq == (ck == CmpKind::Eq));
+            }
+        }
+    } else {
+        bufs.cmp_out.clear();
+        bufs.cmp_out.resize(rows, None);
+        dialect.compare_vec(&a, &b, sel, &mut bufs.scalar, &mut bufs.cmp_out)?;
+        for (row, v) in bufs.cmp_out.iter().enumerate() {
+            if let Some(o) = *v {
+                let hit = match ck {
+                    CmpKind::Lt => o.is_lt(),
+                    CmpKind::Le => o.is_le(),
+                    CmpKind::Gt => o.is_gt(),
+                    _ => o.is_ge(),
+                };
+                set(&mut bufs.vals, &mut bufs.valid, row, hit);
+            }
+        }
+    }
+    begin(dst, &DataType::Bool);
+    store_bool(dst, &bufs.vals, &bufs.valid, rows)?;
+    Ok(true)
 }
 
 /// Evaluate `src LIKE pattern` over a String column into `dst` as a Bool column: a row is NULL

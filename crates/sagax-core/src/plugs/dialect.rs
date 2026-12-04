@@ -12,6 +12,7 @@ use crate::types::{
     CostClass, DataType, Digest32, FuncId, NullOrder, ParamValue, ScalarValue, SortDir,
     canon_f64_cmp, cmp_i64_f64,
 };
+use crate::vector::{ArgVec, Sel, ScalarScratch};
 
 /// Metadata describing a host dialect scalar/vector function.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,25 +125,71 @@ pub trait Dialect: Send + Sync {
 
     /// Compare two values for equality according to strict or coercing dialect rules.
     fn equals(&self, a: &ScalarValue, b: &ScalarValue, coerce: bool) -> Option<bool> {
-        if a.is_null() || b.is_null() {
-            return None;
+        engine_equals(a, b, coerce)
+    }
+
+    /// [`Dialect::compare`] over two vector arguments, once per chunk: `out[r]` is the order of
+    /// row `r` of `a` against row `r` of `b`, or `None` where the row is not selected or either
+    /// side is NULL. `out` has one slot per row of the chunk and every column argument must
+    /// cover that many rows.
+    ///
+    /// The default calls `compare` on borrowed values per selected row and allocates nothing
+    /// (`scratch` is the pooled buffer of a bits selection); a host overrides it to compare in
+    /// place.
+    fn compare_vec(
+        &self,
+        a: &ArgVec<'_>,
+        b: &ArgVec<'_>,
+        sel: Sel<'_>,
+        scratch: &mut ScalarScratch,
+        out: &mut [Option<Ordering>],
+    ) -> Result<()> {
+        let rows = out.len();
+        if !a.covers(rows) || !b.covers(rows) {
+            return Err(vector_shape_error());
         }
-        if !coerce {
-            return match (a, b) {
-                (ScalarValue::Int64(_), ScalarValue::Float64(_))
-                | (ScalarValue::Float64(_), ScalarValue::Int64(_)) => Some(false),
-                _ => Some(a.total_cmp(b) == Ordering::Equal),
-            };
-        }
-        match (a, b) {
-            (ScalarValue::Int64(x), ScalarValue::Float64(y)) => {
-                Some(cmp_i64_f64(*x, *y) == Ordering::Equal)
+        out.fill(None);
+        for &r in scratch.rows_of(sel, rows) {
+            let r = r as usize;
+            if r >= rows {
+                continue;
             }
-            (ScalarValue::Float64(x), ScalarValue::Int64(y)) => {
-                Some(cmp_i64_f64(*y, *x) == Ordering::Equal)
+            let (x, y) = (a.param_at(r)?, b.param_at(r)?);
+            if !x.is_null() && !y.is_null() {
+                out[r] = Some(self.compare(x, y));
             }
-            _ => Some(a.total_cmp(b) == Ordering::Equal),
         }
+        Ok(())
+    }
+
+    /// [`Dialect::equals`] over two vector arguments, once per chunk: `out[r]` is the answer for
+    /// row `r`, `None` where the row is not selected or `equals` answers NULL. Shapes as in
+    /// [`Dialect::compare_vec`].
+    ///
+    /// `equals` takes owned values, so the default builds one per selected String or Bytes row;
+    /// a host that cares overrides this method to compare in place.
+    fn equals_vec(
+        &self,
+        a: &ArgVec<'_>,
+        b: &ArgVec<'_>,
+        coerce: bool,
+        sel: Sel<'_>,
+        scratch: &mut ScalarScratch,
+        out: &mut [Option<bool>],
+    ) -> Result<()> {
+        let rows = out.len();
+        if !a.covers(rows) || !b.covers(rows) {
+            return Err(vector_shape_error());
+        }
+        out.fill(None);
+        for &r in scratch.rows_of(sel, rows) {
+            let r = r as usize;
+            if r >= rows {
+                continue;
+            }
+            out[r] = self.equals(&a.value_at(r)?, &b.value_at(r)?, coerce);
+        }
+        Ok(())
     }
 
     /// Encode a single value into order-preserving key bytes under `(dir, nulls)`.
@@ -163,6 +210,103 @@ pub trait Dialect: Send + Sync {
     fn map_error(&self, err: SagaxError) -> SagaxError {
         err
     }
+}
+
+fn vector_shape_error() -> SagaxError {
+    SagaxError::Execution("a vector operation received inputs of different lengths".to_owned())
+}
+
+/// The engine's equality of two non-vector values: NULL on either side is `None`; with `coerce`
+/// an Int64 and a Float64 compare exactly, without it they are never equal. This is the default
+/// [`Dialect::equals`], and the order [`check_engine_order`] holds a dialect to.
+pub fn engine_equals(a: &ScalarValue, b: &ScalarValue, coerce: bool) -> Option<bool> {
+    if a.is_null() || b.is_null() {
+        return None;
+    }
+    if !coerce {
+        return match (a, b) {
+            (ScalarValue::Int64(_), ScalarValue::Float64(_))
+            | (ScalarValue::Float64(_), ScalarValue::Int64(_)) => Some(false),
+            _ => Some(a.total_cmp(b) == Ordering::Equal),
+        };
+    }
+    match (a, b) {
+        (ScalarValue::Int64(x), ScalarValue::Float64(y)) => {
+            Some(cmp_i64_f64(*x, *y) == Ordering::Equal)
+        }
+        (ScalarValue::Float64(x), ScalarValue::Int64(y)) => {
+            Some(cmp_i64_f64(*y, *x) == Ordering::Equal)
+        }
+        _ => Some(a.total_cmp(b) == Ordering::Equal),
+    }
+}
+
+/// Values of `ty` that expose every place a compare can differ: signs of zero, NaN, infinities,
+/// the extremes, empty and prefix strings, and bytes at both ends of the range.
+fn engine_order_edges(ty: &DataType) -> Vec<ScalarValue> {
+    match ty {
+        DataType::Bool => vec![ScalarValue::Bool(false), ScalarValue::Bool(true)],
+        DataType::Int64 => [i64::MIN, -1, 0, 1, i64::MAX].map(ScalarValue::Int64).to_vec(),
+        DataType::Timestamp => [i64::MIN, -1, 0, 1, i64::MAX].map(ScalarValue::Timestamp).to_vec(),
+        DataType::Float64 => [
+            0.0,
+            -0.0,
+            f64::NAN,
+            -f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1.5,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+        ]
+        .map(ScalarValue::Float64)
+        .to_vec(),
+        DataType::String => ["", "a", "ab", "B", "\u{e9}", "abcdefghijklmn", "abcdefghijklmo"]
+            .map(|s| ScalarValue::String(s.to_owned()))
+            .to_vec(),
+        _ => {
+            let bytes: [&[u8]; 5] = [&[], &[0], &[0, 1], &[255], &[1; 14]];
+            bytes.map(|b| ScalarValue::Bytes(b.to_vec())).to_vec()
+        }
+    }
+}
+
+/// Check a dialect's [`Dialect::engine_order`] claim on an edge-value set: for every type it
+/// claims, its `compare`, `compare_scalar` and `equals` (strict and coercing) must equal the
+/// engine's on every pair. A host runs this in its own tests; a failure names the pair.
+pub fn check_engine_order(dialect: &dyn Dialect) -> Result<()> {
+    let types = [
+        DataType::Bool,
+        DataType::Int64,
+        DataType::Float64,
+        DataType::Timestamp,
+        DataType::String,
+        DataType::Bytes,
+    ];
+    for ty in types.iter().filter(|t| dialect.engine_order(t)) {
+        let edges = engine_order_edges(ty);
+        for x in &edges {
+            for y in &edges {
+                let wrong = |what: &str| {
+                    SagaxError::Execution(format!(
+                        "the dialect declares the engine's order for {ty:?} but its {what} of {x:?} and {y:?} differs"
+                    ))
+                };
+                if dialect.compare(x.as_param(), y.as_param()) != x.as_param().total_cmp(&y.as_param()) {
+                    return Err(wrong("compare"));
+                }
+                if dialect.compare_scalar(x, y) != x.total_cmp(y) {
+                    return Err(wrong("compare_scalar"));
+                }
+                for coerce in [false, true] {
+                    if dialect.equals(x, y, coerce) != engine_equals(x, y, coerce) {
+                        return Err(wrong("equality"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Adapter turning any single-row scalar function into a chunk-level vector evaluator.

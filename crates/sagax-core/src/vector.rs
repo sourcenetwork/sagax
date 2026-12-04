@@ -685,6 +685,14 @@ impl<'a> OutVec<'a> {
         }
     }
 
+    /// Narrow the writer to the first `rows` rows. A Bool slot holds whole words, so its extent
+    /// rounds up to a multiple of 64 until the chunk's row count is given here.
+    #[must_use]
+    pub fn with_rows(mut self, rows: usize) -> Self {
+        self.rows = self.rows.min(rows);
+        self
+    }
+
     /// Rows the writer holds.
     pub fn rows(&self) -> usize {
         self.rows

@@ -187,7 +187,7 @@ fn run(
             DataType::Bool => OutSlots::Bool(&mut b),
             _ => OutSlots::Str(&mut s),
         };
-        let mut out = OutVec::new(slots, &mut valid, &mut arena);
+        let mut out = OutVec::new(slots, &mut valid, &mut arena).with_rows(n);
         d.eval_columns(id, args, sel, &mut out, &mut scratch)?;
     }
     Ok((0..n)

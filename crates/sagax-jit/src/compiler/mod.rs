@@ -30,6 +30,9 @@ pub struct CompiledKernel {
     pub tag: CodeTag,
     /// Reloc-free, trap-free machine code bytes.
     pub code: Vec<u8>,
+    /// BLAKE3 digest of the Cranelift IR text handed to the code generator; set only by a
+    /// compiler built with [`JitCompiler::with_ir_digest`], `None` otherwise.
+    pub ir_digest: Option<[u8; 32]>,
 }
 
 /// Scalar column representation supported by [`KernelClass::MultiFilter`].
@@ -90,6 +93,7 @@ pub struct TaggedDecodeSpec {
 /// Native compiler wrapping an immutable `Send + Sync` Cranelift `TargetIsa`.
 pub struct JitCompiler {
     tag: CodeTag,
+    ir_digest: bool,
     #[cfg(feature = "jit")]
     isa: std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>,
 }
@@ -140,7 +144,11 @@ impl JitCompiler {
                 .collect::<Vec<_>>()
                 .join(",");
             let tag = CodeTag::current(&settings_str, &triple, &features);
-            Ok(Self { tag, isa })
+            Ok(Self {
+                tag,
+                ir_digest: false,
+                isa,
+            })
         }
         #[cfg(not(feature = "jit"))]
         {
@@ -148,6 +156,13 @@ impl JitCompiler {
                 "jit feature is disabled on this build".to_owned(),
             ))
         }
+    }
+
+    /// Make every kernel this compiler produces carry the digest of its IR (the codegen
+    /// digest test); the digest costs one IR print per compile, so production leaves it off.
+    pub fn with_ir_digest(mut self) -> Self {
+        self.ir_digest = true;
+        self
     }
 
     /// Return the process [`CodeTag`] stamped onto kernels produced by this compiler.
@@ -183,7 +198,11 @@ impl JitCompiler {
     pub(super) fn compile_and_verify(
         &self,
         mut ctx: cranelift_codegen::Context,
-    ) -> Result<Vec<u8>> {
+        class: KernelClass,
+    ) -> Result<CompiledKernel> {
+        let ir_digest = self
+            .ir_digest
+            .then(|| *blake3::hash(ctx.func.display().to_string().as_bytes()).as_bytes());
         let mut ctrl = cranelift_codegen::control::ControlPlane::default();
         let compiled = ctx
             .compile(&*self.isa, &mut ctrl)
@@ -203,6 +222,11 @@ impl JitCompiler {
             )));
         }
 
-        Ok(compiled.buffer.data().to_vec())
+        Ok(CompiledKernel {
+            class,
+            tag: self.tag.clone(),
+            code: compiled.buffer.data().to_vec(),
+            ir_digest,
+        })
     }
 }

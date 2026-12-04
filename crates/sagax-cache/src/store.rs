@@ -705,6 +705,7 @@ impl SegmentStore {
                             class: loc.kernel_class,
                             tag: loc.code_tag,
                             code,
+                            ir_digest: None,
                         },
                     });
                     used_carry += est;

@@ -211,12 +211,7 @@ pub(super) fn compile_key_hash_impl(
             b.finalize(compiler.isa.frontend_config());
         }
 
-        let code = compiler.compile_and_verify(ctx)?;
-        Ok(CompiledKernel {
-            class: KernelClass::KeyHash,
-            tag: compiler.tag().clone(),
-            code,
-        })
+        compiler.compile_and_verify(ctx, KernelClass::KeyHash)
     }
     #[cfg(not(feature = "jit"))]
     {

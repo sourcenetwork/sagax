@@ -362,12 +362,7 @@ pub(super) fn compile_multi_filter_impl(
             b.finalize(compiler.isa.frontend_config());
         }
 
-        let code = compiler.compile_and_verify(ctx)?;
-        Ok(CompiledKernel {
-            class: KernelClass::MultiFilter,
-            tag: compiler.tag().clone(),
-            code,
-        })
+        compiler.compile_and_verify(ctx, KernelClass::MultiFilter)
     }
     #[cfg(not(feature = "jit"))]
     {

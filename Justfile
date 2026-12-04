@@ -25,6 +25,11 @@ wasm:
     cargo check --target wasm32-unknown-unknown -p sagax --no-default-features
     RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_DIR=target/wasm-simd cargo clippy -p sagax-simd --all-targets --target wasm32-unknown-unknown -- -D warnings
 
+aarch64:
+    # blake3's build script compiles C for NEON and no aarch64 C cross compiler is installed; the variable skips it.
+    CARGO_FEATURE_NO_NEON=1 CARGO_TARGET_DIR=target/aarch64 cargo clippy -p sagax --target aarch64-unknown-linux-gnu -- -D warnings
+    CARGO_FEATURE_NO_NEON=1 CARGO_TARGET_DIR=target/aarch64 cargo clippy -p sagax-simd --all-targets --target aarch64-unknown-linux-gnu -- -D warnings
+
 tla:
     #!/usr/bin/env bash
     set -uo pipefail
@@ -91,4 +96,4 @@ no-arrow:
         exit 1
     fi
 
-gate: fmt clippy doc test wasm no-arrow
+gate: fmt clippy doc test wasm aarch64 no-arrow

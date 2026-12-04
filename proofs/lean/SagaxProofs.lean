@@ -23,3 +23,4 @@ import SagaxProofs.MixedCompare
 import SagaxProofs.KeyLoop
 import SagaxProofs.NativeRefCodec
 import SagaxProofs.TierSwitch
+import SagaxProofs.GroupTable

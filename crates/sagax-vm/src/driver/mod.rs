@@ -830,11 +830,10 @@ impl DriverCore<'_> {
             let params = self.params;
             let key_bounds = self.key_bounds.as_deref();
             let build = |out: &mut ScanRange| -> Result<()> {
-                *out = ScanRange {
-                    reverse,
-                    ..ScanRange::default()
-                };
+                out.reverse = reverse;
                 let (Some(index), Some((lo_p, hi_p))) = (index, bound_params) else {
+                    out.lower = sagax_core::ScanBound::Unbounded;
+                    out.upper = sagax_core::ScanBound::Unbounded;
                     return Ok(());
                 };
                 let lo_val = params[lo_p as usize];
@@ -852,12 +851,8 @@ impl DriverCore<'_> {
                         out,
                     );
                 }
-                if let ParamValue::Bytes(b) = lo_val {
-                    out.lower = sagax_core::ScanBound::Included(b.to_vec());
-                }
-                if let ParamValue::Bytes(b) = hi_val {
-                    out.upper = sagax_core::ScanBound::Included(b.to_vec());
-                }
+                refill_included(&mut out.lower, lo_val);
+                refill_included(&mut out.upper, hi_val);
                 Ok(())
             };
             match Arc::get_mut(&mut self.scratch.scan_range) {
@@ -872,4 +867,20 @@ impl DriverCore<'_> {
         }
         Ok(Arc::clone(&self.scratch.scan_range))
     }
+}
+
+/// Sets `bound` to the raw bytes of `value`, reusing the buffer it already holds.
+fn refill_included(bound: &mut sagax_core::ScanBound, value: ParamValue<'_>) {
+    use sagax_core::ScanBound;
+    let ParamValue::Bytes(b) = value else {
+        *bound = ScanBound::Unbounded;
+        return;
+    };
+    let mut buf = match core::mem::replace(bound, ScanBound::Unbounded) {
+        ScanBound::Included(v) | ScanBound::Excluded(v) => v,
+        ScanBound::Unbounded => Vec::new(),
+    };
+    buf.clear();
+    buf.extend_from_slice(b);
+    *bound = ScanBound::Included(buf);
 }

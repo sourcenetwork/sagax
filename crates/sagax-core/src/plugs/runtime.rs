@@ -541,8 +541,9 @@ pub trait KeyBounds: Send + Sync {
         Ok(range)
     }
 
-    /// Build composite key bounds into `out`. A host may override this to refill the buffers
-    /// of `out` instead of allocating a new range.
+    /// Build composite key bounds into `out`. `out` holds the range of an earlier scan, so an
+    /// override must write `lower`, `upper` and `reverse`; it may refill their buffers
+    /// instead of allocating a new range.
     #[allow(clippy::too_many_arguments)]
     fn build_composite_bounds_into(
         &self,

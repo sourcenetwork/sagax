@@ -71,7 +71,7 @@ another; specs are written ahead.
 | # | State | Commit | Numbers |
 |---|---|---|---|
 | 0 | done | 662b71d to 996e6c6 | Results fixed, not speed. In-repo benches on a loaded machine: all lines inside the run-to-run spread except `dfv_row_pages` at 1% and 10% selectivity, min 5 to 9% slower, cause not found; to be measured again on an idle machine before phase 1 numbers are read |
-| 1 | steps 1 to 5 done; 6 and 7 in work; 8 to 13 open | c3f32df to 8eb0f31 | "Phase 1, steps 1 to 5" below: every in-repo bench line faster or level under both builds; DefraDB row pages 24 to 25% faster |
+| 1 | steps 1 to 5 done; 6 and 7 in work; 8 to 13 open | c3f32df to 351cbc7 | "Phase 1, steps 1 to 5" below: the `scan_filter` and `workload_e2e` lines are faster or level under both builds; DefraDB row pages 24 to 25% faster. Not level: the comparison crate's top-k is 9.5% slower on one thread and 25% slower on 36 at 733a4f8 (cause found, fix in work), see "Every bench target at 733a4f8" |
 | 2 | spec written; waits for phase 1 | | |
 | 3 | spec written (with 2): bounded keys, ties settled on full values read in place, merge of per-worker parts | | |
 | 4 | spec written and decided | | |
@@ -115,6 +115,71 @@ this table. One regression was found and removed before this table was taken: si
 targets once per chunk had sent every appended value through a second type test, which cost the
 owned-row lines 5 to 8%; 27bcfde folds it back into one table. A lent batch whose columns carry
 validity still allocates per chunk (2 allocations at 4 pages, 16 at 32) until steps 10 and 12.
+
+### Every bench target at 733a4f8
+
+The table above covers two of the nine in-repo bench targets and not the comparison crate. The
+rest was measured after 733a4f8 was pushed, which is too late: a merge check now runs every
+in-repo target under both builds and the comparison crate's filter, group and top-k rows, base
+against tip, before a push. Same machine and method; base 5af86cb.
+
+Comparison crate, base against tip, 100M rows, sagax interpreter, two alternating runs per side,
+the median seconds of each run:
+
+| Query | Threads | Base | Tip | Change |
+|---|---:|---:|---:|---|
+| filter | 1 | 1.980, 1.970 | 1.884, 1.884 | 5% faster |
+| filter | 36 | 0.156, 0.144 | 0.139, 0.134 | faster, inside the spread of base |
+| groupby | 1 | 5.676, 5.848 | 5.903, 5.794 | level |
+| topk | 1 | 2.582, 2.547 | 2.821, 2.797 | 9.5% slower |
+| topk | 36 | 0.175, 0.176 | 0.228, 0.212 | 25% slower |
+
+Cause of the top-k rows, from CPU counters on a 20M-row top-k on one thread: the tip executes
+fewer instructions than base (47.78 against 48.19 billion) in more cycles (19.08 against 17.72
+billion), with 2,127 million loads blocked by a 4K address alias against 51 million on base. The
+top-k sink writes each row's key into a scratch buffer and then byte-compares it with the heap's
+worst key; on the tip the two buffers' addresses share their low 12 bits, so every row's compare
+waits for the store. No top-k code changed; the allocation order did. Base already pays about
+2.4 blocked store forwards per row for the same write-then-compare. Fix in work: a single
+fixed-width key is rejected in registers before any key byte is written (decision log).
+
+In-repo targets not in the table above (`analytics_ops`, `plan_cache`, `simd_kernels`,
+`sgax_persistence`, `phase0_derisking`; 5 interleaved rounds per side, both builds). Lines slower
+under both builds, each with its cause:
+
+| Line | Normal | Aligned | Cause |
+|---|---:|---:|---|
+| lower_verify_encode_simple, _medium_3pred, _complex_agg_topk | 1.07 to 1.11 | 1.08 to 1.12 | Real: the AND split lowered every filter part twice. Fixed at 351cbc7: 1.02, 1.03, 1.11 normal and 0.97, 1.04, 1.06 aligned on lines of 1 to 4 microseconds; instruction samples in lowering, verifying and encoding went from 934 (base) and 956 (733a4f8) to 867 |
+| e5_tier_Scalar and e5_tier_Sse2, all chunk sizes | 1.02 to 1.03 | 1.33 to 1.35 | Not a code change: the kernel's machine code is byte-identical in base and tip under both builds; only its address differs (offset within a 64-byte line: 0x30 against 0x20 normal, 0x00 against 0x20 aligned). At 351cbc7, which touches no kernel, the normal build reads 1.25 to 1.27 |
+| filter_i64_param_64k_host_simd | 1.13 | 1.05 | Same: `sagax-simd` is unchanged between base and tip |
+| cranelift_compile_fixed_decode_6cols, sgax_restart_recovery_and_verify_16_plans | 1.08 | 1.05 to 1.10 | `sagax-jit` unchanged; the whole target runs 0.2% more instructions (the double lowering above) in the same cycles (32.7M against 32.5 to 32.8M) |
+
+Other lines: `analytics_ops` reads 1.00 to 1.02 normal and 1.01 to 1.02 aligned on group, join,
+sort and top-k while executing 0.6% fewer instructions than base (6.194 against 6.233 billion);
+`engine_prepare_cold_miss_full_compile` reads 1.02 normal and 1.09 aligned at 351cbc7 on a line
+whose rounds spread 30%, with the whole target's instruction count equal to base within 0.001%.
+The two DFV row decode lines of `phase0_derisking` are faster under both builds (0.67 and 0.71
+normal, 0.74 and 0.76 aligned at 733a4f8; 0.79 and 0.82 normal, 0.75 and 0.74 aligned at 351cbc7,
+a commit that touches no decode code: the decode loop still moves with placement under the normal
+build). Its kernel lines read between 0.65 and 1.35 on unchanged code and say nothing about the
+change.
+
+What this is not: a line whose machine code is identical and which moves with its address is
+recorded, not explained away; the scalar and SSE2 filter kernels swing by a quarter with placement
+alone and that sensitivity is open. The join and sort rows of the comparison crate at 733a4f8 are
+not measured yet.
+
+Comparison crate at 733a4f8 on an idle machine, filter, group and top-k rows only, same settings
+as the baseline below:
+
+| Query | Threads | DataFusion (s) | sagax interpreter (s) | Ratio | sagax with native code loaded (s) | Ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| filter | 1 | 0.579 | 1.876 | 0.31x | 2.362 | 0.25x |
+| filter | 36 | 0.046 | 0.136 | 0.34x | 0.158 | 0.29x |
+| groupby | 1 | 0.732 | 5.828 | 0.13x | no kernel for this plan | |
+| groupby | 36 | 0.058 | 0.349 | 0.17x | no kernel for this plan | |
+| topk | 1 | 0.106 | 2.767 | 0.04x | no kernel for this plan | |
+| topk | 36 | 0.015 | 0.216 | 0.07x | no kernel for this plan | |
 
 Baseline, comparison crate at e1487f3 (phase 0 in, no speed work), 2026-12-04: 100M order rows,
 1M customer rows, pages of 8,192 rows, 5 samples per row, medians, release with lto, one codegen

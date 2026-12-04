@@ -276,4 +276,17 @@ mod tests {
             .unwrap();
         assert!(scratch.matches_program(&prog));
     }
+
+    #[test]
+    fn an_idle_scratch_holds_no_run_state() {
+        let mut scratch: Box<DriverScratch<'_>> = Box::default();
+        scratch.active_sink = Some(BlockingSinkState::TopK(
+            crate::blocking::BoundedTopK::new(1, 0),
+            Vec::new(),
+        ));
+        scratch.wait = PipeStageWait::WaitingPage;
+        let idle = scratch.into_idle();
+        assert!(idle.active_sink.is_none());
+        assert!(matches!(idle.wait, PipeStageWait::Idle));
+    }
 }

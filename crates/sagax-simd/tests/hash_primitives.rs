@@ -2,8 +2,8 @@
 //! slice offset, validity bit offset and selection shape.
 
 use sagax_core::{HASH_START, ScalarValue, SimdTier};
-use sagax_simd::hash::{RawView, ValidBits};
 use sagax_simd::SimdTable;
+use sagax_simd::hash::{RawView, ValidBits};
 
 struct Rng(u64);
 impl Rng {
@@ -99,7 +99,11 @@ fn fixed_width_primitives_equal_key_hash_in_every_tier() {
         let i64s: Vec<i64> = (0..len)
             .map(|_| {
                 let r = rng.next();
-                if r % 3 == 0 { I64_EDGES[(r >> 8) as usize % 8] } else { r as i64 }
+                if r % 3 == 0 {
+                    I64_EDGES[(r >> 8) as usize % 8]
+                } else {
+                    r as i64
+                }
             })
             .collect();
         let f64s: Vec<f64> = (0..len)
@@ -113,10 +117,21 @@ fn fixed_width_primitives_equal_key_hash_in_every_tier() {
             })
             .collect();
         let bools: Vec<u8> = (0..len).map(|_| (rng.next() & 1) as u8).collect();
-        let h0: Vec<u64> = (0..len).map(|_| if rng.next() % 5 == 0 { HASH_START } else { rng.next() }).collect();
+        let h0: Vec<u64> = (0..len)
+            .map(|_| {
+                if rng.next() % 5 == 0 {
+                    HASH_START
+                } else {
+                    rng.next()
+                }
+            })
+            .collect();
         let bits: Vec<u8> = (0..len / 8 + 3).map(|_| rng.next() as u8).collect();
         for bit_offset in [0usize, 1, 3, 7] {
-            let vb = ValidBits { bytes: &bits, bit_offset };
+            let vb = ValidBits {
+                bytes: &bits,
+                bit_offset,
+            };
             let is_valid = |i: usize| vb.get(i);
             for valid in [None, Some(vb)] {
                 let ok = |i: usize| valid.is_none() || is_valid(i);
@@ -125,16 +140,36 @@ fn fixed_width_primitives_equal_key_hash_in_every_tier() {
                     for t in &tables {
                         let mut h = h0.clone();
                         (t.hash_i64)(&i64s, valid, sel_ref, &mut h);
-                        assert_eq!(h, expect(len, &h0, &sel, ok, |i| ScalarValue::Int64(i64s[i])), "i64 {:?} len {len}", t.tier);
+                        assert_eq!(
+                            h,
+                            expect(len, &h0, &sel, ok, |i| ScalarValue::Int64(i64s[i])),
+                            "i64 {:?} len {len}",
+                            t.tier
+                        );
                         let mut h = h0.clone();
                         (t.hash_ts)(&i64s, valid, sel_ref, &mut h);
-                        assert_eq!(h, expect(len, &h0, &sel, ok, |i| ScalarValue::Timestamp(i64s[i])), "ts {:?} len {len}", t.tier);
+                        assert_eq!(
+                            h,
+                            expect(len, &h0, &sel, ok, |i| ScalarValue::Timestamp(i64s[i])),
+                            "ts {:?} len {len}",
+                            t.tier
+                        );
                         let mut h = h0.clone();
                         (t.hash_f64)(&f64s, valid, sel_ref, &mut h);
-                        assert_eq!(h, expect(len, &h0, &sel, ok, |i| ScalarValue::Float64(f64s[i])), "f64 {:?} len {len}", t.tier);
+                        assert_eq!(
+                            h,
+                            expect(len, &h0, &sel, ok, |i| ScalarValue::Float64(f64s[i])),
+                            "f64 {:?} len {len}",
+                            t.tier
+                        );
                         let mut h = h0.clone();
                         (t.hash_bool)(&bools, valid, sel_ref, &mut h);
-                        assert_eq!(h, expect(len, &h0, &sel, ok, |i| ScalarValue::Bool(bools[i] != 0)), "bool {:?} len {len}", t.tier);
+                        assert_eq!(
+                            h,
+                            expect(len, &h0, &sel, ok, |i| ScalarValue::Bool(bools[i] != 0)),
+                            "bool {:?} len {len}",
+                            t.tier
+                        );
                     }
                 }
             }
@@ -164,7 +199,10 @@ fn view_primitive_equals_key_hash_in_every_tier() {
         let h0: Vec<u64> = (0..len).map(|_| rng.next()).collect();
         let bits: Vec<u8> = (0..len / 8 + 3).map(|_| rng.next() as u8).collect();
         for bit_offset in [0usize, 5] {
-            let vb = ValidBits { bytes: &bits, bit_offset };
+            let vb = ValidBits {
+                bytes: &bits,
+                bit_offset,
+            };
             for valid in [None, Some(vb)] {
                 let ok = |i: usize| valid.is_none() || vb.get(i);
                 for sel in selections(len, &mut rng) {
@@ -172,9 +210,8 @@ fn view_primitive_equals_key_hash_in_every_tier() {
                         let mut h = h0.clone();
                         // SAFETY: every long view points into `owned`, which outlives the call.
                         unsafe { (t.hash_view)(&views, valid, sel.as_deref(), &mut h) };
-                        let want = expect(len, &h0, &sel, ok, |i| {
-                            ScalarValue::Bytes(owned[i].clone())
-                        });
+                        let want =
+                            expect(len, &h0, &sel, ok, |i| ScalarValue::Bytes(owned[i].clone()));
                         assert_eq!(h, want, "view {:?} len {len}", t.tier);
                     }
                 }

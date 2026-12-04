@@ -236,7 +236,9 @@ fn key_cells() -> Vec<ScalarValue> {
         ScalarValue::String("twelve bytes".to_owned()),
         ScalarValue::String("a string of more than sixteen bytes".to_owned()),
         ScalarValue::Bytes(b"abc".to_vec()),
-        ScalarValue::Bytes(vec![0, 0xff, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+        ScalarValue::Bytes(vec![
+            0, 0xff, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        ]),
         ScalarValue::List(vec![ScalarValue::Int64(3), ScalarValue::Null]),
         ScalarValue::List(vec![ScalarValue::Float64(3.0), ScalarValue::Null]),
         ScalarValue::FixedVector(vec![0.0, 1.5]),
@@ -277,8 +279,14 @@ fn key_hash_of_each_type_is_the_documented_word_mix() {
     let h = 0x1234_5678;
     assert_eq!(ScalarValue::Null.key_hash(h), hash_word(h, NULL_WORD));
     assert_eq!(ScalarValue::Bool(true).key_hash(h), hash_word(h, 1));
-    assert_eq!(ScalarValue::Int64(-5).key_hash(h), hash_word(h, (-5i64) as u64));
-    assert_eq!(ScalarValue::Timestamp(-5).key_hash(h), hash_word(h, (-5i64) as u64));
+    assert_eq!(
+        ScalarValue::Int64(-5).key_hash(h),
+        hash_word(h, (-5i64) as u64)
+    );
+    assert_eq!(
+        ScalarValue::Timestamp(-5).key_hash(h),
+        hash_word(h, (-5i64) as u64)
+    );
     assert_eq!(
         ScalarValue::String("abc".to_owned()).key_hash(h),
         hash_bytes(h, b"abc")

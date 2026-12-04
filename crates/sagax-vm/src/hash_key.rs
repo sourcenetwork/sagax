@@ -152,7 +152,11 @@ mod tests {
             let mut h = vec![7u64; n];
             hash_key_columns(&t, cols, Some(&sel), &mut h).expect("hash");
             for row in 0..n {
-                let want = if sel.contains(&(row as u16)) { fold(cols, row) } else { 7 };
+                let want = if sel.contains(&(row as u16)) {
+                    fold(cols, row)
+                } else {
+                    7
+                };
                 assert_eq!(h[row], want, "{:?} sel row {row}", t.tier);
             }
         }
@@ -160,7 +164,13 @@ mod tests {
 
     fn ints(n: i64) -> Vec<ScalarValue> {
         (0..n)
-            .map(|i| if i % 7 == 3 { ScalarValue::Null } else { ScalarValue::Int64(i * 31 - 50) })
+            .map(|i| {
+                if i % 7 == 3 {
+                    ScalarValue::Null
+                } else {
+                    ScalarValue::Int64(i * 31 - 50)
+                }
+            })
             .collect()
     }
 
@@ -168,7 +178,11 @@ mod tests {
         (0..n)
             .map(|i| match i % 9 {
                 4 => ScalarValue::Null,
-                k => ScalarValue::String(format!("customer-segment-{:0>w$}", i % 13, w = 2 * k as usize)),
+                k => ScalarValue::String(format!(
+                    "customer-segment-{:0>w$}",
+                    i % 13,
+                    w = 2 * k as usize
+                )),
             })
             .collect()
     }
@@ -204,13 +218,21 @@ mod tests {
         let bool_col = column(
             DataType::Bool,
             &(0..n)
-                .map(|i| if i % 4 == 0 { ScalarValue::Null } else { ScalarValue::Bool(i % 2 == 0) })
+                .map(|i| {
+                    if i % 4 == 0 {
+                        ScalarValue::Null
+                    } else {
+                        ScalarValue::Bool(i % 2 == 0)
+                    }
+                })
                 .collect::<Vec<_>>(),
             &mut a,
         );
         let ts_col = column(
             DataType::Timestamp,
-            &(0..n).map(|i| ScalarValue::Timestamp(i as i64 * 1000)).collect::<Vec<_>>(),
+            &(0..n)
+                .map(|i| ScalarValue::Timestamp(i as i64 * 1000))
+                .collect::<Vec<_>>(),
             &mut a,
         );
         let json_col = column(

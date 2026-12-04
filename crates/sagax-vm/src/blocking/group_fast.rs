@@ -7,8 +7,8 @@ use sagax_simd::agg::{SumF64, SumInt};
 
 use super::HashableKey;
 use super::acc::Accumulator;
-use crate::hash_key::valid_bits;
 use super::group::{ExternalHashGroupBy, GroupSlot};
+use crate::hash_key::valid_bits;
 
 /// A flat selection is the first `rows` rows of a column, which may hold more.
 fn head<'a, T>(vals: &'a [T], sel: Option<&[u16]>, rows: usize) -> &'a [T] {
@@ -163,7 +163,11 @@ impl<'l> ExternalHashGroupBy<'l> {
                 ColumnData::Float64(vals),
             ) => {
                 let mut st = SumF64 {
-                    sum: if *has_float { *float_sum } else { *int_sum as f64 },
+                    sum: if *has_float {
+                        *float_sum
+                    } else {
+                        *int_sum as f64
+                    },
                     count: 0,
                 };
                 (agg.sum_f64_reduce)(head(vals, sel, rows), valid, sel, &mut st);

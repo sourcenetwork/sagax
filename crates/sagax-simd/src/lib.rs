@@ -25,9 +25,9 @@ macro_rules! dispatch_cmp {
     };
 }
 
-pub mod agg;
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
+pub mod agg;
 pub mod hash;
 #[cfg(any(
     target_arch = "x86_64",

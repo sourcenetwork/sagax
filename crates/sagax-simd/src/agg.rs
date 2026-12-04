@@ -205,12 +205,7 @@ pub const SCALAR: AggPrims = AggPrims {
 
 /// Call `f(row)` for each selected valid row among `n`, in row order.
 #[inline(always)]
-fn rows(
-    n: usize,
-    valid: Option<ValidBits<'_>>,
-    sel: Option<&[u16]>,
-    mut f: impl FnMut(usize),
-) {
+fn rows(n: usize, valid: Option<ValidBits<'_>>, sel: Option<&[u16]>, mut f: impl FnMut(usize)) {
     match (sel, valid) {
         (None, None) => (0..n).for_each(f),
         (None, Some(v)) => (0..n).filter(|&i| v.get(i)).for_each(f),
@@ -485,7 +480,11 @@ pub fn ext_int_reduce<const MAX: bool>(
 
 #[inline(always)]
 fn ext_f64(st: &mut ExtF64, v: f64, max: bool) {
-    let want = if max { Ordering::Greater } else { Ordering::Less };
+    let want = if max {
+        Ordering::Greater
+    } else {
+        Ordering::Less
+    };
     if st.valid == 0 || canon_f64_cmp(v, st.val) == want {
         *st = ExtF64 { val: v, valid: 1 };
     }

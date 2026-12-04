@@ -560,7 +560,14 @@ unsafe fn cosine_f32_sse2(a: &[f32], b: &[f32]) -> f64 {
     }
 }
 
-crate::hash_drive::hash_entries!(mum_xor_sse2, hash_i64_entry, hash_f64_entry, hash_ts_entry, hash_bool_entry, hash_view_entry);
+crate::hash_drive::hash_entries!(
+    mum_xor_sse2,
+    hash_i64_entry,
+    hash_f64_entry,
+    hash_ts_entry,
+    hash_bool_entry,
+    hash_view_entry
+);
 
 /// `a[i] = mum_xor(a[i], b[i])`: the 64x64 to 128 bit product of each pair folded to 64 bits,
 /// from 32x32 to 64 bit partial products (`lo` is the low and `hi` the high word of the product).
@@ -588,7 +595,10 @@ unsafe fn mum_xor_sse2(a: &mut [u64], b: &[u64]) {
                 _mm_add_epi64(p11, _mm_srli_epi64::<32>(p01)),
                 _mm_add_epi64(_mm_srli_epi64::<32>(p10), _mm_srli_epi64::<32>(mid)),
             );
-            _mm_storeu_si128(a.as_mut_ptr().add(i).cast::<__m128i>(), _mm_xor_si128(lo, hi));
+            _mm_storeu_si128(
+                a.as_mut_ptr().add(i).cast::<__m128i>(),
+                _mm_xor_si128(lo, hi),
+            );
         }
         i += 2;
     }

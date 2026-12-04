@@ -84,7 +84,9 @@ fn every_tier_equals_the_plain_fold() {
                 let ints: Vec<i64> = (0..n + off).map(|_| word(&mut rng)).collect();
                 let flts: Vec<f64> = (0..n + off).map(|_| float(&mut rng)).collect();
                 let (ints, flts) = (&ints[off..], &flts[off..]);
-                let gids: Vec<u32> = (0..n).map(|_| (rng.next() % GROUPS as u64) as u32).collect();
+                let gids: Vec<u32> = (0..n)
+                    .map(|_| (rng.next() % GROUPS as u64) as u32)
+                    .collect();
                 let bytes: Vec<u8> = (0..n / 8 + 3).map(|_| rng.next() as u8).collect();
                 for bit_offset in [0usize, 3, 7] {
                     let vb = Some(ValidBits {
@@ -145,7 +147,10 @@ fn check_all(
     }
 
     // Float64 Sum: bit-equal to the sequential fold starting at the prior state.
-    let mut fs = SumF64 { sum: 0.25, count: 1 };
+    let mut fs = SumF64 {
+        sum: 0.25,
+        count: 1,
+    };
     (agg.sum_f64_reduce)(flts, valid, sel, &mut fs);
     let seq = rows.iter().fold(0.25f64, |a, &r| a + flts[r]);
     assert_eq!(fs.sum.to_bits(), seq.to_bits(), "sum_f64_reduce n {n}");
@@ -157,7 +162,11 @@ fn check_all(
             .iter()
             .filter(|&&r| gids[r] as usize == g)
             .fold(0.0f64, |a, &r| a + flts[r]);
-        assert_eq!(s.sum.to_bits(), w.to_bits(), "sum_f64_grouped n {n} group {g}");
+        assert_eq!(
+            s.sum.to_bits(),
+            w.to_bits(),
+            "sum_f64_grouped n {n} group {g}"
+        );
     }
 
     // Avg of Int64: f64 in row order.
@@ -172,7 +181,11 @@ fn check_all(
             .iter()
             .filter(|&&r| gids[r] as usize == g)
             .fold(0.0f64, |a, &r| a + ints[r] as f64);
-        assert_eq!(s.sum.to_bits(), w.to_bits(), "avg_int_grouped n {n} group {g}");
+        assert_eq!(
+            s.sum.to_bits(),
+            w.to_bits(),
+            "avg_int_grouped n {n} group {g}"
+        );
     }
 
     // Mixed Sum: both columns feed one state, Int64 first then Float64.
@@ -199,14 +212,19 @@ fn check_all(
             .collect();
         let f = in_g.iter().fold(0.0f64, |a, &r| a + ints[r] as f64);
         let f = in_g.iter().fold(f, |a, &r| a + flts[r]);
-        assert_eq!(s.float.to_bits(), f.to_bits(), "mixed grouped n {n} group {g}");
+        assert_eq!(
+            s.float.to_bits(),
+            f.to_bits(),
+            "mixed grouped n {n} group {g}"
+        );
         assert_eq!(s.has_float, u64::from(!in_g.is_empty()));
     }
 
     // Min and Max.
     for max in [false, true] {
         let pick_i = |it: &mut dyn Iterator<Item = usize>| {
-            it.map(|r| ints[r]).reduce(|a, b| if max { a.max(b) } else { a.min(b) })
+            it.map(|r| ints[r])
+                .reduce(|a, b| if max { a.max(b) } else { a.min(b) })
         };
         let mut e = ExtI64::default();
         if max {
@@ -215,7 +233,11 @@ fn check_all(
             (agg.min_int_reduce)(ints, valid, sel, &mut e);
         }
         let want = pick_i(&mut rows.iter().copied());
-        assert_eq!((e.valid == 1).then_some(e.val), want, "ext_int n {n} max {max}");
+        assert_eq!(
+            (e.valid == 1).then_some(e.val),
+            want,
+            "ext_int n {n} max {max}"
+        );
         let mut eg = vec![ExtI64::default(); GROUPS];
         if max {
             (agg.max_int_grouped)(ints, valid, sel, gids, &mut eg).expect("max_int_grouped");
@@ -224,7 +246,11 @@ fn check_all(
         }
         for (g, s) in eg.iter().enumerate() {
             let w = pick_i(&mut rows.iter().copied().filter(|&r| gids[r] as usize == g));
-            assert_eq!((s.valid == 1).then_some(s.val), w, "ext_int grouped group {g}");
+            assert_eq!(
+                (s.valid == 1).then_some(s.val),
+                w,
+                "ext_int grouped group {g}"
+            );
         }
 
         // Float64: the first of equal values wins under the canonical order.

@@ -116,7 +116,9 @@ pub fn hash_f64(vals: &[f64], valid: Option<ValidBits<'_>>, sel: Option<&[u16]>,
 
 /// Scalar `hash_bool`: a Bool column holds 0 or 1 per row.
 pub fn hash_bool(vals: &[u8], valid: Option<ValidBits<'_>>, sel: Option<&[u16]>, h: &mut [u64]) {
-    each_row(vals, valid, sel, h, |hh, v| hash_word(hh, u64::from(v != 0)));
+    each_row(vals, valid, sel, h, |hh, v| {
+        hash_word(hh, u64::from(v != 0))
+    });
 }
 
 /// Scalar `hash_view`.
@@ -130,5 +132,7 @@ pub unsafe fn hash_view(
     h: &mut [u64],
 ) {
     // SAFETY: the caller's contract is `RawView::bytes`'s.
-    each_row(vals, valid, sel, h, |hh, v| hash_bytes(hh, unsafe { v.bytes() }));
+    each_row(vals, valid, sel, h, |hh, v| {
+        hash_bytes(hh, unsafe { v.bytes() })
+    });
 }

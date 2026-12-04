@@ -31,11 +31,9 @@ impl Block {
     fn flush(&mut self, h: &mut [u64], mum: MumXor) {
         let n = self.n;
         self.n = 0;
-        let (Some(a), Some(b), Some(rows)) = (
-            self.a.get_mut(..n),
-            self.b.get(..n),
-            self.rows.get(..n),
-        ) else {
+        let (Some(a), Some(b), Some(rows)) =
+            (self.a.get_mut(..n), self.b.get(..n), self.rows.get(..n))
+        else {
             return;
         };
         // SAFETY: a SIMD kernel is passed only by the tier table built after feature detection.
@@ -53,11 +51,9 @@ impl Block {
             self.flush(h, mum);
         }
         let n = self.n;
-        if let (Some(r), Some(x), Some(y)) = (
-            self.rows.get_mut(n),
-            self.a.get_mut(n),
-            self.b.get_mut(n),
-        ) {
+        if let (Some(r), Some(x), Some(y)) =
+            (self.rows.get_mut(n), self.a.get_mut(n), self.b.get_mut(n))
+        {
             (*r, *x, *y) = (row, a, b);
             self.n += 1;
         }

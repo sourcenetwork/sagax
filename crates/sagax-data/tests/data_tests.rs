@@ -87,7 +87,9 @@ fn compaction_without_copy_moves_views_and_copies_no_value_byte() {
     }
     chunk.row_count = 6;
     chunk.selection = SelectionVector::new_flat(6);
-    chunk.selection.filter_in_place(|idx| idx == 1 || idx == 2 || idx == 5);
+    chunk
+        .selection
+        .filter_in_place(|idx| idx == 1 || idx == 2 || idx == 5);
 
     let mut pack = DataChunk::with_schema(&[DataType::Int64, DataType::String], 16);
     chunk.compact_into(&mut pack, false).unwrap();
@@ -106,7 +108,10 @@ fn compaction_without_copy_moves_views_and_copies_no_value_byte() {
     };
     for (d, s) in dst.iter().zip([1usize, 2, 5]) {
         // SAFETY: the source chunk's arena is alive.
-        assert_eq!(unsafe { d.as_bytes() }.as_ptr(), unsafe { src[s].as_bytes() }.as_ptr());
+        assert_eq!(
+            unsafe { d.as_bytes() }.as_ptr(),
+            unsafe { src[s].as_bytes() }.as_ptr()
+        );
         assert_eq!(unsafe { d.as_bytes() }, unsafe { src[s].as_bytes() });
     }
 }

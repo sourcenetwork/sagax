@@ -164,7 +164,9 @@ mod tests {
         let mut rng = Rng(0xdead_beef_cafe_f00d);
         let shapes: [(&str, fn(usize, &mut Rng) -> u64); 3] = [
             ("sequential", |i, _| i as u64),
-            ("clustered", |i, _| ((i as u64 / 64) << 32) | (i as u64 % 64)),
+            ("clustered", |i, _| {
+                ((i as u64 / 64) << 32) | (i as u64 % 64)
+            }),
             ("random", |_, r| r.next()),
         ];
         for (name, key) in shapes {
@@ -177,7 +179,14 @@ mod tests {
                     let mut h = HASH_START;
                     for c in 0..cols {
                         let k = key(i, &mut rng);
-                        h = hash_word(h, if c == 0 { k } else { k.rotate_left(17) ^ c as u64 });
+                        h = hash_word(
+                            h,
+                            if c == 0 {
+                                k
+                            } else {
+                                k.rotate_left(17) ^ c as u64
+                            },
+                        );
                     }
                     slots[(h & 0xfff) as usize] += 1;
                     tags[((h >> 56) as u8).max(1) as usize] += 1;
@@ -187,12 +196,28 @@ mod tests {
                 let max_slot = *slots.iter().max().unwrap_or(&0);
                 // mean 16 per slot, 6 sigma is 40 above it.
                 assert!(max_slot <= 16 + 40, "{name} x{cols}: slot {max_slot}");
-                let (tmax, tmin) = (*tags[2..].iter().max().unwrap_or(&0), *tags[2..].iter().min().unwrap_or(&0));
+                let (tmax, tmin) = (
+                    *tags[2..].iter().max().unwrap_or(&0),
+                    *tags[2..].iter().min().unwrap_or(&0),
+                );
                 // mean 257 per tag, 6 sigma is 96.
-                assert!(tmax <= 257 + 100 && tmin >= 257 - 100, "{name} x{cols}: tags {tmin}..{tmax}");
-                let (pmax, pmin) = (*parts.iter().max().unwrap_or(&0), *parts.iter().min().unwrap_or(&0));
-                assert!(pmax <= 256 + 100 && pmin >= 256 - 100, "{name} x{cols}: partitions {pmin}..{pmax}");
-                assert!(seen.len() >= N - 2, "{name} x{cols}: {} distinct of {N}", seen.len());
+                assert!(
+                    tmax <= 257 + 100 && tmin >= 257 - 100,
+                    "{name} x{cols}: tags {tmin}..{tmax}"
+                );
+                let (pmax, pmin) = (
+                    *parts.iter().max().unwrap_or(&0),
+                    *parts.iter().min().unwrap_or(&0),
+                );
+                assert!(
+                    pmax <= 256 + 100 && pmin >= 256 - 100,
+                    "{name} x{cols}: partitions {pmin}..{pmax}"
+                );
+                assert!(
+                    seen.len() >= N - 2,
+                    "{name} x{cols}: {} distinct of {N}",
+                    seen.len()
+                );
             }
         }
     }

@@ -13,7 +13,7 @@ pub mod record;
 pub mod sgax_file;
 pub mod store;
 
-pub use cache::{CacheJob, CacheMetrics, QueryCache};
+pub use cache::{CacheJob, CacheMetrics, JobStatus, QueryCache};
 pub use config::{CacheConfig, CacheConfigBuilder, DirCacheBuilder, MemCacheBuilder};
 pub use dissemination::{
     ArtifactOrigin, FnPlanCallback, PLAN_ARTIFACT_MAGIC, PLAN_ARTIFACT_VERSION, PlanArtifact,

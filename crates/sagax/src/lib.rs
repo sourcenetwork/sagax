@@ -51,7 +51,7 @@ pub use run::QueryRun;
 // Re-export core public APIs so host crates depend only on `sagax`.
 pub use sagax_cache as cache;
 pub use sagax_cache::{
-    ArtifactOrigin, CacheConfig, CacheMetrics, FileOps, FnPlanCallback, OsFileOps,
+    ArtifactOrigin, CacheConfig, CacheMetrics, JobStatus, FileOps, FnPlanCallback, OsFileOps,
     PLAN_ARTIFACT_MAGIC, PLAN_ARTIFACT_VERSION, PlanArtifact, PlanDisseminationCallback, PlanEvent,
     PlanEventKind, PlanRecord, SegmentHeader, SegmentRecord,
 };

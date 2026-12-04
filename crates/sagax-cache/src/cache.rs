@@ -30,19 +30,25 @@ use crate::record::{LoadedKernel, MappingRelease, PlanRecord, RecordPins, Segmen
 use crate::sgax_file::{FileOps, OsFileOps};
 use crate::store::{RecoveredRecord, SegmentStore};
 
+/// What a host reads to tell whether it runs the cache's jobs: queued work and the count of jobs
+/// run. The cache starts no thread, so nothing runs unless the host calls for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JobStatus {
+    /// Jobs waiting in the job queue (adds, checks, persists), not counting compile requests.
+    pub queued: usize,
+    /// Compile requests waiting for a job to pick the hottest.
+    pub compiles_waiting: usize,
+    /// Jobs run since the cache opened.
+    pub jobs_run: u64,
+    /// Jobs and compile requests dropped because their queue was full.
+    pub dropped: u64,
+}
+
 /// Bounded job unit queued onto the cache's lock-free `ArrayQueue`.
 #[derive(Debug)]
 pub enum CacheJob {
     /// Insert a newly lowered record into the shared index (trimming coldest records first).
     AddRecord(Arc<PlanRecord>),
-    /// Compile `record` to native machine code for the stages of its native plan (or lazily verify
-    /// its persisted code).
-    CompilePlan {
-        /// Target plan record.
-        record: Arc<PlanRecord>,
-        /// Scheduling priority (higher = hotter plan, compiled earlier).
-        priority: u64,
-    },
     /// Verify and load a recovered record's on-disk code.
     VerifyDiskCode(Arc<PlanRecord>),
     /// Recompile a recovered record whose persisted `CodeTag` no longer matches this binary/CPU.
@@ -98,8 +104,11 @@ pub struct QueryCache {
     config: CacheConfig,
     index: HopscotchMap<PlanKey, Arc<PlanRecord>, rapidhash::fast::GlobalState>,
     jobs: ArrayQueue<CacheJob>,
-    compile_busy: AtomicBool,
-    compile_heap: UnsafeCell<Vec<(u64, Arc<PlanRecord>)>>,
+    /// Compile requests, answered hottest first by the estimate read when a job picks; a queue of
+    /// their own so adds and checks never wait behind a scan of requests.
+    compile_requests: ArrayQueue<Arc<PlanRecord>>,
+    /// Jobs run since start; its parity is the turn that picks which queue a job tries first.
+    jobs_run: AtomicU64,
     release_queue: Arc<ArrayQueue<MappingRelease>>,
     notifier: Arc<dyn JobNotifier>,
     ledger: Arc<dyn Ledger>,
@@ -135,7 +144,6 @@ pub struct QueryCache {
 
 // SAFETY: Workers only touch wait-free `index.get`, lock-free `ArrayQueue`, and atomics.
 // `store` is accessed ONLY while holding `store_busy` via `compare_exchange(false, true, ...)`;
-// `compile_heap` is accessed ONLY while holding `compile_busy` via `compare_exchange`.
 unsafe impl Send for QueryCache {}
 unsafe impl Sync for QueryCache {}
 
@@ -189,8 +197,8 @@ impl QueryCache {
                 rapidhash::fast::GlobalState::default(),
             ),
             jobs,
-            compile_busy: AtomicBool::new(false),
-            compile_heap: UnsafeCell::new(Vec::new()),
+            compile_requests: ArrayQueue::new(config.job_queue_cap),
+            jobs_run: AtomicU64::new(0),
             release_queue,
             notifier,
             ledger,
@@ -382,16 +390,22 @@ impl QueryCache {
         if !record.try_claim_compile() {
             return false;
         }
-        let priority = record
-            .counts
-            .use_count
-            .load(Ordering::Relaxed)
-            .saturating_add(record.counts.rows_processed.load(Ordering::Relaxed));
-        let queued = self.push_job(CacheJob::CompilePlan { record, priority });
+        let queued = self.push_compile_request(record);
         if queued {
             self.notifier.nudge();
         }
         queued
+    }
+
+    /// Push a compile request, or when the queue is full count the drop and release the claim, so
+    /// a later run of the plan asks again. Every push into the compile queue goes through here.
+    fn push_compile_request(&self, record: Arc<PlanRecord>) -> bool {
+        let Err(dropped) = self.compile_requests.push(record) else {
+            return true;
+        };
+        self.dropped_jobs.fetch_add(1, Ordering::Relaxed);
+        dropped.release_compile_claim();
+        false
     }
 
     /// Queue a pass that drops the indexed records pinned to a dialect or layout snapshot other
@@ -430,6 +444,7 @@ impl QueryCache {
         let (t0, c0) = (self.started.elapsed(), cycles());
         let ran = self.run_one_job(compiler, expected_catalog_ver, dialect, layouts);
         if ran {
+            self.jobs_run.fetch_add(1, Ordering::Relaxed);
             self.epoch.fetch_add(1, Ordering::Relaxed);
             let ns = u64::try_from(self.started.elapsed().saturating_sub(t0).as_nanos())
                 .unwrap_or(u64::MAX);
@@ -511,7 +526,12 @@ impl QueryCache {
             return true;
         }
 
-        // 3. Pop queued jobs, prioritizing non-compile maintenance or hottest CompilePlan.
+        // 3. One queued job and one compile request, the queue tried first alternating by turn so
+        // neither starves the other.
+        let compile_first = self.jobs_run.load(Ordering::Relaxed) & 1 == 1;
+        if compile_first && self.run_compile_request(compiler) {
+            return true;
+        }
         if let Some(job) = self.jobs.pop() {
             match job {
                 CacheJob::AddRecord(rec) => {
@@ -530,69 +550,47 @@ impl QueryCache {
                 CacheJob::PersistAndLoad { record, kernel } => {
                     self.handle_persist_and_load(vec![(record, kernel)]);
                 }
-                CacheJob::CompilePlan { record, priority } => {
-                    self.run_prioritized_compile(priority, record, compiler);
-                }
             }
             return true;
         }
-
-        // 4. Drain any buffered prioritized compile queued during earlier bursts.
-        if self
-            .compile_busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            let next = unsafe { (&mut *self.compile_heap.get()).pop() };
-            self.compile_busy.store(false, Ordering::Release);
-            if let Some((_, rec)) = next {
-                self.handle_compile_job(rec, compiler);
-                return true;
-            }
-        }
-
-        false
+        !compile_first && self.run_compile_request(compiler)
     }
 
-    fn run_prioritized_compile(
-        &self,
-        priority: u64,
-        record: Arc<PlanRecord>,
-        compiler: Option<&JitCompiler>,
-    ) {
-        if self
-            .compile_busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            self.handle_compile_job(record, compiler);
-            return;
-        }
-        let heap = unsafe { &mut *self.compile_heap.get() };
-        heap.push((priority, record));
-        // Pull up to 16 immediately queued CompilePlan jobs to compile the hottest first.
-        for _ in 0..16 {
-            let Some(next) = self.jobs.pop() else {
+    /// Compile the hottest waiting request. Returns whether one was picked.
+    fn run_compile_request(&self, compiler: Option<&JitCompiler>) -> bool {
+        let Some(record) = self.pick_hottest() else {
+            return false;
+        };
+        self.handle_compile_job(record, compiler);
+        true
+    }
+
+    /// Take the waiting request with the largest estimate. The scan reads the queue's length,
+    /// pops that many requests one at a time, keeps the one with the largest estimate read now
+    /// and pushes every other back at once: it holds one request and allocates nothing. A
+    /// push-back that finds the queue full releases that record's claim and counts a drop.
+    fn pick_hottest(&self) -> Option<Arc<PlanRecord>> {
+        let mut best: Option<(u64, Arc<PlanRecord>)> = None;
+        for _ in 0..self.compile_requests.len() {
+            let Some(record) = self.compile_requests.pop() else {
                 break;
             };
-            match next {
-                CacheJob::CompilePlan {
-                    record: r,
-                    priority: p,
-                } => heap.push((p, r)),
-                other => {
-                    self.push_job(other);
-                    break;
+            // vertexia: ordered by the interpreter-time counter until the sampled estimate of a
+            // plan replaces it; a plan with no sample orders as the counter says.
+            let estimate = record.counts.interp_cost_ns.load(Ordering::Relaxed);
+            match best.take() {
+                Some((held, other)) if held >= estimate => {
+                    self.push_compile_request(record);
+                    best = Some((held, other));
                 }
+                Some((_, other)) => {
+                    self.push_compile_request(other);
+                    best = Some((estimate, record));
+                }
+                None => best = Some((estimate, record)),
             }
         }
-        heap.sort_by_key(|item| item.0);
-        let hottest = heap.pop();
-        self.compile_busy.store(false, Ordering::Release);
-
-        if let Some((_, rec)) = hottest {
-            self.handle_compile_job(rec, compiler);
-        }
+        best.map(|(_, record)| record)
     }
 
     /// Take the record under `key` out of the index and release what it was charged.
@@ -777,9 +775,9 @@ impl QueryCache {
             CacheJob::VerifyDiskCode(record) => {
                 record.verify_requested.store(false, Ordering::Release);
             }
-            CacheJob::CompilePlan { record, .. }
-            | CacheJob::RecompileStaleTag(record)
-            | CacheJob::PersistAndLoad { record, .. } => record.release_compile_claim(),
+            CacheJob::RecompileStaleTag(record) | CacheJob::PersistAndLoad { record, .. } => {
+                record.release_compile_claim();
+            }
             CacheJob::AddRecord(_) | CacheJob::EvictStalePins => {}
         }
         false
@@ -986,6 +984,17 @@ impl QueryCache {
         }
     }
 
+    /// The queues' lengths, the jobs run and the requests dropped: read-only loads. A host that sees
+    /// work queued while `jobs_run` does not move is not running jobs.
+    pub fn job_status(&self) -> JobStatus {
+        JobStatus {
+            queued: self.jobs.len(),
+            compiles_waiting: self.compile_requests.len(),
+            jobs_run: self.jobs_run.load(Ordering::Relaxed),
+            dropped: self.dropped_jobs.load(Ordering::Relaxed),
+        }
+    }
+
     /// Return current atomic metrics snapshot.
     pub fn metrics(&self) -> CacheMetrics {
         let mut avg = [0u64; KernelClass::COUNT];
@@ -1142,6 +1151,15 @@ mod tests {
         while cache.jobs.pop().is_some() {}
     }
 
+    /// Fill the compile queue with requests of records that hold no claim.
+    fn fill_compiles(cache: &QueryCache) {
+        while cache.compile_requests.push(record(b"filler")).is_ok() {}
+    }
+
+    fn drain_compiles(cache: &QueryCache) {
+        while cache.compile_requests.pop().is_some() {}
+    }
+
     fn one_stage_plan() -> NativePlan {
         NativePlan {
             entries: Box::new([NativeStage::new(0, KernelClass::MultiFilter)]),
@@ -1162,15 +1180,15 @@ mod tests {
         // A compile request.
         let rec = record(b"compile");
         rec.set_native_plan(one_stage_plan());
-        fill(&cache);
+        fill_compiles(&cache);
         assert!(!cache.request_compile(Arc::clone(&rec)));
         assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 1);
-        drain(&cache);
+        drain_compiles(&cache);
         assert!(
             cache.request_compile(Arc::clone(&rec)),
             "a later run must be able to ask again"
         );
-        drain(&cache);
+        drain_compiles(&cache);
 
         // A disk check.
         let rec = record(b"verify");
@@ -1298,5 +1316,102 @@ mod tests {
         if cycles() != 0 {
             assert!(cache.job_cycles.load(Ordering::Relaxed) > 0);
         }
+    }
+
+    /// A record with a one-stage plan that has run `cost` ns of interpreter time, requested.
+    fn requested(cache: &QueryCache, key: &[u8], cost: u64, use_count: u64) -> Arc<PlanRecord> {
+        let rec = record(key);
+        rec.set_native_plan(one_stage_plan());
+        rec.counts.interp_cost_ns.store(cost, Ordering::Relaxed);
+        rec.counts.use_count.store(use_count, Ordering::Relaxed);
+        assert!(rec.try_claim_compile());
+        assert!(cache.push_compile_request(Arc::clone(&rec)));
+        rec
+    }
+
+    #[test]
+    fn waiting_requests_are_compiled_in_order_of_their_current_estimates() {
+        let cache = small_cache();
+        // The frozen `use_count + rows_processed` of the old push would order these cold, warm,
+        // hot; their estimates order them hot, cold, warm.
+        let cold = requested(&cache, b"cold", 500, 9_000);
+        let warm = requested(&cache, b"warm", 100, 1_000);
+        let hot = requested(&cache, b"hot", 900, 1);
+        let mut order = Vec::new();
+        while let Some(rec) = cache.pick_hottest() {
+            order.push(if Arc::ptr_eq(&rec, &cold) {
+                "cold"
+            } else if Arc::ptr_eq(&rec, &warm) {
+                "warm"
+            } else {
+                assert!(Arc::ptr_eq(&rec, &hot));
+                "hot"
+            });
+        }
+        assert_eq!(order, ["hot", "cold", "warm"]);
+        assert!(!cache.run_compile_request(None), "the queue is empty");
+    }
+
+    #[test]
+    fn a_push_back_into_a_full_queue_releases_the_claim_counts_the_drop_and_a_later_run_asks_again() {
+        let cache = small_cache();
+        let first = requested(&cache, b"first", 10, 0);
+        let second = requested(&cache, b"second", 20, 0);
+        // A worker fills the queue while the scan holds one request: the push-back finds it full.
+        let held = cache.compile_requests.pop().unwrap();
+        fill_compiles(&cache);
+        assert!(cache.compile_requests.is_full());
+        assert!(!cache.push_compile_request(Arc::clone(&held)));
+        assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 1);
+        assert!(
+            held.try_claim_compile(),
+            "the drop released the claim, so the plan asks again"
+        );
+        drop((first, second));
+    }
+
+    #[test]
+    fn job_status_counts_queued_requests_and_moves_jobs_run() {
+        let cache = small_cache();
+        assert_eq!(cache.job_status(), JobStatus::default());
+        assert!(cache.submit_add(record(b"add")));
+        let _ = requested(&cache, b"asks", 1, 0);
+        let st = cache.job_status();
+        assert_eq!((st.queued, st.compiles_waiting, st.jobs_run), (1, 1, 0));
+        let (d, l) = (
+            Arc::new(StandardDialect::new()) as Arc<dyn Dialect>,
+            Arc::new(LayoutRegistry::new()),
+        );
+        // Turn 0 tries the job queue first, turn 1 the compile queue: both run, in that order.
+        assert!(cache.run_job(None, 1, &d, &l));
+        assert_eq!(cache.job_status().queued, 0);
+        assert_eq!(cache.job_status().compiles_waiting, 1);
+        assert!(cache.run_job(None, 1, &d, &l));
+        let st = cache.job_status();
+        assert_eq!((st.queued, st.compiles_waiting, st.jobs_run), (0, 0, 2));
+        assert!(!cache.run_job(None, 1, &d, &l));
+        assert_eq!(cache.job_status().jobs_run, 2, "no job ran, so the count stays");
+    }
+
+    #[test]
+    fn neither_queue_starves_the_other() {
+        let cache = small_cache();
+        let (d, l) = (
+            Arc::new(StandardDialect::new()) as Arc<dyn Dialect>,
+            Arc::new(LayoutRegistry::new()),
+        );
+        for i in 0..4u8 {
+            assert!(cache.submit_add(record(&[i])));
+            let _ = requested(&cache, &[b'r', i], 1, 0);
+        }
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            let before = cache.job_status();
+            assert!(cache.run_job(None, 1, &d, &l));
+            let after = cache.job_status();
+            seen.push(after.queued < before.queued);
+        }
+        // Alternating turns: a job from the job queue, then a compile request, and so on.
+        assert_eq!(seen, [true, false, true, false, true, false, true, false]);
     }
 }

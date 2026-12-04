@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use kovan::Atom;
 use sagax_cache::{
-    CacheConfig, CacheMetrics, FileOps, FnPlanCallback, LoadedKernel, PlanDisseminationCallback,
+    CacheConfig, CacheMetrics, JobStatus, FileOps, FnPlanCallback, LoadedKernel, PlanDisseminationCallback,
     PlanEvent, PlanRecord, QueryCache, RecordPins,
 };
 use sagax_core::{
@@ -117,6 +117,8 @@ pub struct EngineMetricsSnapshot {
     pub load_mode: LoadMode,
     /// Total shadow-mode mismatches detected (each disables that kernel's native slot).
     pub shadow_mismatches: u64,
+    /// The cache's job queues and the jobs run.
+    pub jobs: JobStatus,
 }
 
 pub(crate) struct EngineInner {
@@ -540,7 +542,15 @@ impl Engine {
             simd_tier: self.inner.simd.tier,
             load_mode: self.inner.cache.load_mode(),
             shadow_mismatches: self.inner.shadow_mismatches.load(Ordering::Relaxed),
+            jobs: self.inner.cache.job_status(),
         }
+    }
+
+    /// The cache's queue lengths, the jobs run and the requests dropped, as read-only loads. A host
+    /// that sees work queued while `jobs_run` does not move is not running jobs: sagax starts no
+    /// thread, timer or callback, and [`JobNotifier::nudge`] stays its only call to the host.
+    pub fn job_status(&self) -> JobStatus {
+        self.inner.cache.job_status()
     }
 
     /// Human-readable reason describing how the active executable [`LoadMode`] was chosen.

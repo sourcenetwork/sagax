@@ -191,7 +191,11 @@ pub struct PagePool {
     charged: usize,
     idle: usize,
     ledger: Option<Arc<dyn Ledger>>,
+    /// Charged bytes of buffers out with the run while this pool's arena is lent: they stay
+    /// charged if the lent arena is dropped instead of reclaimed.
+    lent_out: usize,
 }
+
 
 impl std::fmt::Debug for PagePool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -210,6 +214,7 @@ impl PagePool {
             charged: 0,
             idle: 0,
             ledger,
+            lent_out: 0,
         }
     }
 
@@ -368,7 +373,7 @@ impl PagePool {
 
 impl Drop for PagePool {
     fn drop(&mut self) {
-        self.release(self.charged);
+        self.release(self.charged.saturating_sub(self.lent_out));
     }
 }
 
@@ -470,11 +475,13 @@ impl<T> ChargedVec<T> {
 
 /// A run's memory: a [`ChunkArena`] over a [`PagePool`], plus the bytes currently out with the
 /// run. Lives in the worker scratch, so idle pages survive from one run to the next.
-#[derive(Debug)]
 pub struct RunMemory {
     arena: ChunkArena,
     held: usize,
     lent: bool,
+    /// The ledger the pool charges, kept so the charge of buffers still out can be carried over
+    /// if a lent arena is dropped.
+    ledger: Option<Arc<dyn Ledger>>,
 }
 
 impl Default for RunMemory {
@@ -483,7 +490,24 @@ impl Default for RunMemory {
             arena: ChunkArena::from_pool(PagePool::default()),
             held: 0,
             lent: false,
+            ledger: None,
         }
+    }
+}
+
+impl std::fmt::Debug for RunMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunMemory")
+            .field("arena", &self.arena)
+            .field("held", &self.held)
+            .field("lent", &self.lent)
+            .finish()
+    }
+}
+
+impl Drop for RunMemory {
+    fn drop(&mut self) {
+        self.forget_lost_arena();
     }
 }
 
@@ -493,14 +517,25 @@ impl RunMemory {
     /// only when it changes.
     pub fn bind(&mut self, ledger: &Arc<dyn Ledger>) -> Result<()> {
         self.forget_lost_arena();
-        self.arena.pool_mut().rebind(ledger)
+        self.arena.pool_mut().rebind(ledger)?;
+        if !self
+            .ledger
+            .as_ref()
+            .is_some_and(|l| std::ptr::addr_eq(Arc::as_ptr(l), Arc::as_ptr(ledger)))
+        {
+            self.ledger = Some(Arc::clone(ledger));
+        }
+        Ok(())
     }
 
-    /// An arena dropped while lent took the pool and its charge with it; start over empty.
+    /// An arena dropped while lent released its own blocks and idle pages with its pool; the
+    /// buffers still out stay charged, so start over with a pool that carries exactly that
+    /// charge, and returns them as before.
     fn forget_lost_arena(&mut self) {
         if std::mem::take(&mut self.lent) {
-            self.held = 0;
-            self.arena = ChunkArena::from_pool(PagePool::default());
+            let mut pool = PagePool::new(self.ledger.clone());
+            pool.charged = self.held;
+            self.arena = ChunkArena::from_pool(pool);
         }
     }
 
@@ -598,12 +633,14 @@ impl RunMemory {
             return Err(lent_out());
         }
         self.lent = true;
+        let pool = self.arena.pool_mut();
+        pool.lent_out = self.held;
         Ok(std::mem::take(&mut self.arena))
     }
 
     /// Take back a lent arena with every block it used returned to the pool, keeping the
     /// capacity of its block list. An arena that was not lent from here is an error. An arena
-    /// dropped instead of reclaimed releases its charge; the run starts over at the next bind.
+    /// dropped instead of reclaimed releases its own charge, not the buffers still out with the run, which the next bind or end of run settles.
     pub fn reclaim_arena(&mut self, mut arena: ChunkArena) -> Result<()> {
         if !self.lent {
             return Err(SagaxError::Execution(
@@ -611,6 +648,7 @@ impl RunMemory {
             ));
         }
         arena.release_blocks();
+        arena.pool_mut().lent_out = 0;
         self.arena = arena;
         self.lent = false;
         Ok(())
@@ -842,7 +880,7 @@ mod tests {
         arena.view(LONG).unwrap();
         assert!(c.used_bytes() > 0);
         drop(arena);
-        assert_eq!(c.used_bytes(), 0);
+        assert_eq!(c.used_bytes(), 2 << 20, "only the live buffer stays charged");
         assert!(mem.take_page(PAGE_MIN).is_err());
         drop(held);
         mem.end_run(usize::MAX);

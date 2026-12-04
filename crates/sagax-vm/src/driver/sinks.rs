@@ -690,9 +690,8 @@ pub(super) fn fill_meta_cols(
     base_col: usize,
     entries: &[RowEntry<'_>],
 ) -> Result<()> {
-    let bad_type = || {
-        SagaxError::Execution("a metadata column does not have its expected type".to_owned())
-    };
+    let bad_type =
+        || SagaxError::Execution("a metadata column does not have its expected type".to_owned());
     let Some([ids, deleted, versions]) = chunk.columns.get_mut(base_col..base_col + 3) else {
         return Err(bad_type());
     };

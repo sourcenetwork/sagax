@@ -264,7 +264,9 @@ impl<'p> DriverScratch<'p> {
             self.row_programs
                 .resize_with(program.pipelines.len(), PipeProgram::default);
         }
-        self.row_programs.iter_mut().for_each(PipeProgram::invalidate);
+        self.row_programs
+            .iter_mut()
+            .for_each(PipeProgram::invalidate);
         self.emit_row_buf.clear();
         self.sort_key_buf.clear();
         self.sort_tie_buf.clear();

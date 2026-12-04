@@ -96,8 +96,7 @@ impl PipeProgram {
         }
         self.built_for = None;
         self.cols.clear();
-        self.cols
-            .extend(slot_columns(projection.len(), pred, out));
+        self.cols.extend(slot_columns(projection.len(), pred, out));
         self.n_pred = slot_columns(projection.len(), pred, &[]).count();
         self.fids.clear();
         for &c in &self.cols {
@@ -107,7 +106,10 @@ impl PipeProgram {
         let n = self.fids.len();
         let mut flat = true;
         for &c in &self.cols {
-            flat &= columns.get(usize::from(c)).ok_or_else(slot_range)?.is_flat();
+            flat &= columns
+                .get(usize::from(c))
+                .ok_or_else(slot_range)?
+                .is_flat();
         }
         self.split = n > self.n_pred && !flat;
         if self.split {
@@ -134,11 +136,10 @@ impl PipeProgram {
         let want = slot_columns(projection.len(), pred, out);
         self.built_for == Some(digest)
             && self.cols.iter().copied().eq(want)
-            && program
-                .fields()
+            && program.fields().iter().copied().eq(self
+                .cols
                 .iter()
-                .copied()
-                .eq(self.cols.iter().filter_map(|&c| projection.get(usize::from(c)).copied()))
+                .filter_map(|&c| projection.get(usize::from(c)).copied()))
     }
 
     /// Forget what was built: the next `ensure_*` builds again.

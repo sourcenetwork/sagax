@@ -706,7 +706,8 @@ impl DriverCore<'_> {
                 let spec = self.layouts.get(layout_id).ok_or_else(|| {
                     SagaxError::Layout(format!("no layout registered for {:?}", layout_id))
                 })?;
-                let fb: &dyn FallbackDecoder = self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
+                let fb: &dyn FallbackDecoder =
+                    self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
                 {
                     let s = &mut *self.scratch;
                     let program = Self::row_program(&mut s.row_programs, pipe_idx)?;
@@ -747,7 +748,8 @@ impl DriverCore<'_> {
                     schema,
                     entries.len(),
                 );
-                let fb: &dyn FallbackDecoder = self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
+                let fb: &dyn FallbackDecoder =
+                    self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
                 let fb_before = self.scratch.decode_scratch.fallback_rows();
                 {
                     let s = &mut *self.scratch;
@@ -774,10 +776,7 @@ impl DriverCore<'_> {
     }
 
     /// The decode program slot of pipeline `pipe_idx`, sized when the run was prepared.
-    fn row_program(
-        programs: &mut [PipeProgram],
-        pipe_idx: usize,
-    ) -> Result<&mut PipeProgram> {
+    fn row_program(programs: &mut [PipeProgram], pipe_idx: usize) -> Result<&mut PipeProgram> {
         programs.get_mut(pipe_idx).ok_or_else(|| {
             SagaxError::Execution("the run has no decode program for this pipeline".to_owned())
         })

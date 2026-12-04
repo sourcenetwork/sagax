@@ -47,7 +47,11 @@ fn is_string(i: usize) -> bool {
 }
 
 fn ty(i: usize) -> DataType {
-    if is_string(i) { DataType::String } else { DataType::Int64 }
+    if is_string(i) {
+        DataType::String
+    } else {
+        DataType::Int64
+    }
 }
 
 fn value(i: usize, doc: usize) -> ScalarValue {
@@ -235,11 +239,20 @@ fn shape(n: usize, legacy: bool) {
     let few = once(4, true);
     let many = once(32, true);
     eprintln!("row decode f{n} legacy {legacy}: 4 pages = {few}, 32 pages = {many}");
-    assert_eq!(few, many, "f{n} legacy {legacy}: allocations must not grow with pages");
+    assert_eq!(
+        few, many,
+        "f{n} legacy {legacy}: allocations must not grow with pages"
+    );
     assert!(sink.rows > 0, "the filter keeps survivors");
-    assert_eq!(sink.arena_bytes, 0, "f{n} legacy {legacy}: the chunk arena stays empty");
+    assert_eq!(
+        sink.arena_bytes, 0,
+        "f{n} legacy {legacy}: the chunk arena stays empty"
+    );
     if legacy {
-        assert_eq!(many, 0, "f{n}: the legacy fallback path allocates nothing when warm");
+        assert_eq!(
+            many, 0,
+            "f{n}: the legacy fallback path allocates nothing when warm"
+        );
     }
 }
 

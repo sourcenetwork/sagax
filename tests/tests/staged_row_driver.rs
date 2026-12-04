@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use sagax::state::ExecutionKnobs;
+use sagax::ExecutionKnobs;
 use sagax::{
     BinaryOp, CacheConfig, CollectionId, CollectionSchema, DataType, Engine, Expr, FallbackDecoder,
     FieldEncoding, FieldId, FieldSchema, LayoutEncoder, LayoutEncoding, LayoutField, LayoutId,
@@ -38,14 +38,24 @@ fn spec(dfv: bool) -> LayoutSpec {
         encoding: enc,
     };
     let (int, string) = if dfv {
-        (FieldEncoding::DefraCborScalar, FieldEncoding::DefraCborScalar)
+        (
+            FieldEncoding::DefraCborScalar,
+            FieldEncoding::DefraCborScalar,
+        )
     } else {
-        (FieldEncoding::FixedI64Le, FieldEncoding::LengthPrefixedString)
+        (
+            FieldEncoding::FixedI64Le,
+            FieldEncoding::LengthPrefixedString,
+        )
     };
     LayoutSpec {
         id: LayoutId::CollectionValue(COLL),
         encoding: if dfv {
-            LayoutEncoding::DefraDfv1(vec!["age".to_owned(), "name".to_owned(), "score".to_owned()])
+            LayoutEncoding::DefraDfv1(vec![
+                "age".to_owned(),
+                "name".to_owned(),
+                "score".to_owned(),
+            ])
         } else {
             LayoutEncoding::FixedTuple
         },
@@ -86,7 +96,11 @@ impl FallbackDecoder for TruthFallback {
             .ok_or_else(|| sagax::SagaxError::Layout("unknown row".to_owned()))?;
         Ok(wanted
             .iter()
-            .map(|f| row.get(f.0 as usize - 1).cloned().unwrap_or(ScalarValue::Null))
+            .map(|f| {
+                row.get(f.0 as usize - 1)
+                    .cloned()
+                    .unwrap_or(ScalarValue::Null)
+            })
             .collect())
     }
 }
@@ -180,16 +194,16 @@ fn run(
 ) -> Vec<Row> {
     let mut ws = engine.workspace();
     {
-        let pb = ws.plan_builder(&[DataType::Int64, DataType::Int64]).unwrap();
+        let pb = ws
+            .plan_builder(&[DataType::Int64, DataType::Int64])
+            .unwrap();
         let _ = pb.finish_node(plan_root).unwrap();
     }
     let prepared = engine.prepare_workspace(&mut ws).unwrap();
     let params = [ParamValue::Int64(3), ParamValue::Int64(130)];
     let mut run = prepared.start_in_workspace(&mut ws, &params).unwrap();
-    let mut sink = MemoryRowSink {
-        yield_every,
-        ..MemoryRowSink::default()
-    };
+    let mut sink = MemoryRowSink::default();
+    sink.yield_every = yield_every;
     let mut fed = 0usize;
     let mut input: Option<RowPage<'_>> = None;
     loop {
@@ -372,7 +386,12 @@ fn meta_columns_follow_the_fields() {
                     },
                 ],
             }),
-            exprs: vec![Expr::Column(3), Expr::Column(4), Expr::Column(5), Expr::Column(1)],
+            exprs: vec![
+                Expr::Column(3),
+                Expr::Column(4),
+                Expr::Column(5),
+                Expr::Column(1),
+            ],
         };
         let expected: Vec<Row> = (0..40usize)
             .filter(|i| (*i as i64) % 5 >= 3 && (*i as u64) + 100 < 130)
@@ -387,7 +406,11 @@ fn meta_columns_follow_the_fields() {
             .collect();
         for cap in [1usize, 7, 1024] {
             let eng = engine(dfv, cap, None);
-            assert_eq!(run(&eng, &root, &pages, None), expected, "dfv {dfv} cap {cap}");
+            assert_eq!(
+                run(&eng, &root, &pages, None),
+                expected,
+                "dfv {dfv} cap {cap}"
+            );
         }
     }
 }
@@ -403,16 +426,16 @@ fn run_poisoned(
 ) -> Vec<Row> {
     let mut ws = engine.workspace();
     {
-        let pb = ws.plan_builder(&[DataType::Int64, DataType::Int64]).unwrap();
+        let pb = ws
+            .plan_builder(&[DataType::Int64, DataType::Int64])
+            .unwrap();
         let _ = pb.finish_node(plan_root).unwrap();
     }
     let prepared = engine.prepare_workspace(&mut ws).unwrap();
     let params = [ParamValue::Int64(3), ParamValue::Int64(130)];
     let mut run = prepared.start_in_workspace(&mut ws, &params).unwrap();
-    let mut sink = MemoryRowSink {
-        yield_every,
-        ..MemoryRowSink::default()
-    };
+    let mut sink = MemoryRowSink::default();
+    sink.yield_every = yield_every;
     let mut buf: Vec<Vec<u8>> = Vec::new();
     let mut id_buf: Vec<Vec<u8>> = Vec::new();
     let mut next = 0usize;
@@ -480,7 +503,11 @@ fn views_do_not_outlive_the_page() {
         let bytes = encode(dfv, &rows);
         let pages: Vec<Vec<Vec<u8>>> = bytes.chunks(10).map(<[Vec<u8>]>::to_vec).collect();
         let clean = paged(&bytes, 10);
-        for (root, ids) in [(plan(false), false), (plan(true), false), (id_plan.clone(), true)] {
+        for (root, ids) in [
+            (plan(false), false),
+            (plan(true), false),
+            (id_plan.clone(), true),
+        ] {
             for yield_every in [None, Some(3)] {
                 let eng = engine(dfv, 4, None);
                 let got = run_poisoned(&eng, &root, &pages, ids, yield_every);

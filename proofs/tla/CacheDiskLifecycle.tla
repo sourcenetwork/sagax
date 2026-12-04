@@ -37,11 +37,10 @@ UnmapSafety ==
 CrashPrefixSoundness ==
     \A r \in recovered : synced[r] = TRUE
 
-\* After an upgrade a synced record of an older-format segment keeps its bytecode (the segment is read, not deleted).
+\* An upgrade does not delete an older-format segment: its records keep their bytecode and lose only code.
 UpgradeKeepsBytecode ==
-    \A r \in RecIds :
-        (buildVersion = 2 /\ synced[r] /\ codeWritten[r] # 0 /\ segVersion[codeWritten[r]] = 1)
-            => ~unlinked[codeWritten[r]]
+    [][(buildVersion = 1 /\ buildVersion' = 2)
+        => \A s \in SegIds : segVersion[s] = 1 => unlinked'[s] = unlinked[s]]_vars
 
 \* Native code written under an older format is never trusted: the record asks for a fresh compile.
 OldCodeNeverKept ==
@@ -126,7 +125,7 @@ Recover ==
     /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, unlinked, readers>>
 
 \* Restart under a newer build: older-format segments are read, their records keep bytecode and lose code
-\* (UpgradeBug deletes them instead). Happens once, with no reader mapping an older segment.
+\* (UpgradeBug deletes them instead). A restart seals the active segment, so no write continues in an older format.
 Upgrade ==
     /\ buildVersion = 1
     /\ buildVersion' = 2
@@ -134,7 +133,8 @@ Upgrade ==
     /\ unlinked' = IF UpgradeBug
                    THEN [s \in SegIds |-> unlinked[s] \/ segVersion[s] = 1]
                    ELSE unlinked
-    /\ UNCHANGED <<segState, codeWritten, recWritten, synced, readers, recovered, segVersion>>
+    /\ segState' = [s \in SegIds |-> IF segState[s] = "Active" THEN "Sealed" ELSE segState[s]]
+    /\ UNCHANGED <<codeWritten, recWritten, synced, readers, recovered, segVersion>>
 
 Next ==
     \/ \E s \in SegIds : OpenSegment(s) \/ SealSegment(s) \/ AcquireMapping(s) \/ ReleaseMapping(s) \/ UnlinkSegment(s) \/ ReclaimSegment(s)

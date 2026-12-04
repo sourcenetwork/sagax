@@ -53,7 +53,9 @@ theorem tierSwitch_eq {S : Type} (steps : List (Stage S × Tier))
       fun q hq s => h q (List.mem_cons_of_mem _ hq) s
     have hrun : st.run t s = st.interp s := by
       cases t <;> simp [Stage.run, hp]
-    simp only [runInterp, List.map_cons, runSteps, hrun, Stage.run]
-    exact ih hrest (st.interp s)
+    calc runSteps ((st, t) :: rest) s = runSteps rest (st.run t s) := rfl
+      _ = runSteps rest (st.interp s) := by rw [hrun]
+      _ = runInterp rest (st.interp s) := ih hrest _
+      _ = runInterp ((st, t) :: rest) s := rfl
 
 end SagaxProofs.TierSwitch

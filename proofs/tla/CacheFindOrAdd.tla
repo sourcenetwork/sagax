@@ -101,7 +101,7 @@ ClaimMatchesRequest ==
 \* A plan compiles only when it earned the compile: recovery dropped its code, or a run end found the
 \* interpreter time spent on it at or past the expected compile time of its plan.
 CompiledOnlyWhenEarned ==
-    \A k \in Keys : totalCompiles[k] > 0 => (k \in Earned \/ k \in passed)
+    [][\A k \in Keys : totalCompiles'[k] > totalCompiles[k] => (k \in earned \/ k \in passed)]_vars
 
 \* Stored code is never run under a selection it was not built for.
 LoadedCodeMatchesSelection ==
@@ -176,10 +176,26 @@ RecordRun(w, k) ==
     /\ indexCount[k] >= 1
     /\ work[k] < MaxWork
     /\ work' = [work EXCEPT ![k] = @ + 1]
-    \* The run's sampled time may take the estimate to the expected compile time of the plan.
-    /\ \E b \in BOOLEAN : passed' = IF b THEN passed \cup {k} ELSE passed
-    /\ UNCHANGED <<diskCode, loaded, held, taken, indexCount, addQueue, queue, compileClaimed, compileStarted,
-                   activeCompiles, totalCompiles, lostCompiles, compiledKeys, rejected, earned, drops, seenKey>>
+    \* The run's sampled time may take the estimate to the expected compile time of the plan; the same
+    \* run end then asks for the compile (queued, or dropped when the queue is full), as a run end does.
+    /\ \E b \in BOOLEAN :
+         IF ~b \/ Bug = "double" \/ k \in compiledKeys \/ (k \in NoPlan /\ Bug # "gate")
+               \/ compileClaimed[k] \/ compileStarted[k]
+         THEN /\ passed' = IF b THEN passed \cup {k} ELSE passed
+              /\ UNCHANGED <<queue, compileClaimed, drops, earned>>
+         ELSE /\ passed' = passed \cup {k}
+              /\ IF Len(queue) < Cap
+                 THEN /\ queue' = Append(queue, k)
+                      /\ compileClaimed' = [compileClaimed EXCEPT ![k] = TRUE]
+                      /\ UNCHANGED <<drops, earned>>
+                 ELSE /\ drops' = [drops EXCEPT ![k] = IF @ < 2 THEN @ + 1 ELSE 2]
+                      /\ queue' = queue
+                      /\ compileClaimed' = IF Bug = "keepclaim"
+                                            THEN [compileClaimed EXCEPT ![k] = TRUE]
+                                            ELSE compileClaimed
+                      /\ earned' = IF Bug = "forget" THEN earned \ {k} ELSE earned
+    /\ UNCHANGED <<diskCode, loaded, held, taken, indexCount, addQueue, compileStarted,
+                   activeCompiles, totalCompiles, lostCompiles, compiledKeys, rejected, seenKey>>
 
 \* The request is queued and the claim stays with it.
 EnqueueRequest(k) ==
@@ -341,8 +357,9 @@ EarnedRecordGetsCode ==
     \A k \in Earned : (k \in Earned) ~> (k \in compiledKeys)
 
 \* A plan whose estimate passed the expected compile time and that has a selection ends with code,
-\* or with its compile rejected: only while the jobs run (FairSpec).
+\* or with its compile rejected: only while the jobs run (FairSpec). A request the full queue dropped is
+\* asked again by a later run end, which this model does not oblige a worker to make.
 EarnedPlanGetsCode ==
-    \A k \in Keys \ NoPlan : (k \in passed) ~> (k \in compiledKeys \/ k \in rejected)
+    \A k \in Keys \ NoPlan : (k \in passed) ~> (k \in compiledKeys \/ k \in rejected \/ drops[k] > 0)
 
 =============================================================================

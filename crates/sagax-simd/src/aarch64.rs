@@ -116,7 +116,9 @@ unsafe fn cmp2_i64_mask_neon(va: int64x2_t, vb: int64x2_t, op: CmpKind) -> u64 {
     let cmp = unsafe {
         match op {
             CmpKind::Eq => vceqq_s64(va, vb),
-            CmpKind::Ne => vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_s64(va, vb)))),
+            CmpKind::Ne => {
+                vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_s64(va, vb))))
+            }
             CmpKind::Lt => vcltq_s64(va, vb),
             CmpKind::Le => vcleq_s64(va, vb),
             CmpKind::Gt => vcgtq_s64(va, vb),

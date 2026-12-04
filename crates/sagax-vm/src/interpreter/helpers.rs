@@ -860,6 +860,8 @@ fn eval_fused_view_cmp(
     }
 }
 
+/// # Safety
+/// Both views must point at live backing memory for the duration of the call.
 pub(super) unsafe fn eval_view_cmp(a: &StringView, b: &StringView, op: BinaryOp) -> bool {
     match op {
         BinaryOp::Eq | BinaryOp::StrictEq => unsafe { a.eq_bytes(b) },

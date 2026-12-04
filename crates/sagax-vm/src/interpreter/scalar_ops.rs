@@ -161,6 +161,8 @@ pub(super) fn view_cmp_scalar(
             dst.validity.push(false);
             continue;
         }
+        // SAFETY: `view` belongs to `col`, whose backing memory is live for the evaluation, and
+        // `pview` borrows `pbytes`, which outlives the loop.
         let hit = unsafe {
             if param_left {
                 eval_view_cmp(&pview, view, op)

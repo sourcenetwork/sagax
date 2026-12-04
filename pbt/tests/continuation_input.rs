@@ -158,7 +158,7 @@ fn page_at_same_address_with_other_bytes_is_a_protocol_error() {
 }
 
 #[test]
-fn batch_with_reused_column_array_keeps_held_rows() {
+fn batch_with_swapped_column_buffers_is_a_protocol_error() {
     let a = OwnedColumns::from_rows(&long_rows('A', 12));
     let b = OwnedColumns::from_rows(&long_rows('B', 12));
     let host = SampleHost::new(long_rows('A', 1));
@@ -180,19 +180,18 @@ fn batch_with_reused_column_array_keeps_held_rows() {
         &mut sink,
     );
     assert!(matches!(r, Ok(Step::Yield)));
+    // The column array keeps its address while the buffers behind it change.
     refs.clone_from_slice(&refs_b);
-    for _ in 0..3 {
-        let r = d.resume(
-            Some(ResumeInput::Batch(ColumnBatch {
-                columns: &refs,
-                len: a.len,
-            })),
-            100,
-            &mut sink,
-        );
-        assert!(matches!(r, Ok(Step::Yield)), "{r:?}");
-    }
-    assert_eq!(firsts(&sink), rows_of(4, 'A'));
+    let r = d.resume(
+        Some(ResumeInput::Batch(ColumnBatch {
+            columns: &refs,
+            len: a.len,
+        })),
+        100,
+        &mut sink,
+    );
+    assert!(matches!(r, Err(sagax::SagaxError::Protocol(_))), "{r:?}");
+    assert_eq!(firsts(&sink), rows_of(1, 'A'));
 }
 
 #[test]

@@ -5,7 +5,7 @@ use sagax_data::layout::{LayoutEncoding, NoFallbackDecoder};
 use sagax_data::vector::ColumnData;
 use sagax_data::{DecodeTarget, FallbackDecoder, LayoutDecoder, LayoutId, RowEntry, RowPage};
 
-use super::cursor::{HeldChunk, InputCursor, InputId};
+use super::cursor::{HeldChunk, HeldSource, InputCursor, InputId};
 use super::place::place_dense_col;
 use super::pools::Slot;
 use super::sinks::{chunk_to_rows, fill_chunk_from_rows, fill_meta_cols};
@@ -240,7 +240,7 @@ impl DriverCore<'_> {
                 budget_left,
                 sink,
             )? {
-                self.hold_stopped_chunk(start, end, stages, Some(slice))?;
+                self.hold_stopped_chunk(start, end, stages, HeldSource::Page(slice));
                 return Ok(Some(step));
             }
         }
@@ -311,7 +311,7 @@ impl DriverCore<'_> {
             if let Some(step) =
                 self.run_chunk_through_stages(prog, Slot::Source, 0, true, budget_left, sink)?
             {
-                self.hold_stopped_chunk(start, end, stages, None)?;
+                self.hold_stopped_chunk(start, end, stages, HeldSource::Batch(&batch));
                 return Ok(Some(step));
             }
         }
@@ -442,7 +442,7 @@ impl DriverCore<'_> {
             if let Some(step) =
                 self.run_chunk_through_stages(prog, Slot::Source, 1, true, budget_left, sink)?
             {
-                self.hold_stopped_chunk(start, end, stages, None)?;
+                self.hold_stopped_chunk(start, end, stages, HeldSource::Batch(&batch));
                 return Ok(Some(step));
             }
         }

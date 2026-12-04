@@ -4,11 +4,13 @@
 //! The host keeps the page or batch it delivered and passes it again on every call until the
 //! driver asks for the next one, except on a call that answers a keyed lookup or a host step. The
 //! cursor records which input that is (by identity, never by content), how far it was admitted and
-//! the one chunk, if any, whose rows were only partly emitted. Plain fields: no allocation, no
-//! hashing, a handful of compares per call.
+//! the one chunk, if any, whose rows were only partly emitted. Plain fields: no hashing and no
+//! allocation on a warm run. A run that never stops inside an input pays a handful of compares per
+//! call; a held chunk adds one exact compare of the addresses and lengths its views point into
+//! (the held entries of a page, the column buffers of a batch), recorded once per stop.
 
 use sagax_core::{Result, SagaxError};
-use sagax_data::{ColumnBatch, RowEntry, RowPage};
+use sagax_data::{ColumnBatch, ColumnBufferRef, RowEntry, RowPage};
 
 use super::pools::Slot;
 use super::{DriverCore, PipeStageWait, ResumeInput};
@@ -71,18 +73,101 @@ pub(super) struct HeldChunk {
     pub(super) next_stage: usize,
     /// Position, in selection order, of the next row to emit.
     pub(super) emit_pos: usize,
-    /// [`entries_print`] of the page entries the chunk was decoded from, 0 for a batch.
-    pub(super) print: u64,
 }
 
-/// A sum over the key and value addresses and lengths of `entries`: equal when the host passes the
-/// same entries again, different when another page sits at the same address.
-pub(super) fn entries_print(entries: &[RowEntry<'_>]) -> u64 {
-    entries.iter().fold(0u64, |acc, e| {
-        acc.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(e.key.as_ptr() as u64 ^ ((e.key.len() as u64) << 48))
-            .wrapping_add(e.value.as_ptr() as u64 ^ ((e.value.len() as u64) << 48))
-    })
+/// The input a held chunk's views point into, seen through the addresses and lengths of the bytes
+/// behind them.
+#[derive(Clone, Copy)]
+pub(super) enum HeldSource<'a, 'b> {
+    /// The entries of the held chunk's rows.
+    Page(&'a [RowEntry<'b>]),
+    /// The whole batch: its columns are bound by buffer, not by row.
+    Batch(&'a ColumnBatch<'b>),
+}
+
+fn slice_words<T>(s: &[T], f: &mut impl FnMut(usize)) {
+    f(s.as_ptr() as usize);
+    f(s.len());
+}
+
+fn buffer_words(col: &ColumnBufferRef<'_>, f: &mut impl FnMut(usize)) {
+    match col {
+        ColumnBufferRef::Bool { bits, validity } => {
+            slice_words(bits, f);
+            slice_words(validity, f);
+        }
+        ColumnBufferRef::Int64 { values, validity }
+        | ColumnBufferRef::Timestamp { values, validity } => {
+            slice_words(values, f);
+            slice_words(validity, f);
+        }
+        ColumnBufferRef::Float64 { values, validity } => {
+            slice_words(values, f);
+            slice_words(validity, f);
+        }
+        ColumnBufferRef::Utf8 {
+            offsets,
+            data,
+            validity,
+        }
+        | ColumnBufferRef::Binary {
+            offsets,
+            data,
+            validity,
+        } => {
+            slice_words(offsets, f);
+            slice_words(data, f);
+            slice_words(validity, f);
+        }
+        ColumnBufferRef::FixedVector { data, validity, .. } => {
+            slice_words(data, f);
+            slice_words(validity, f);
+        }
+        ColumnBufferRef::Json { values, validity } => {
+            slice_words(values, f);
+            slice_words(validity, f);
+        }
+        ColumnBufferRef::Null { len } => f(*len),
+        ColumnBufferRef::List {
+            offsets,
+            child,
+            validity,
+        } => {
+            slice_words(offsets, f);
+            buffer_words(child, f);
+            slice_words(validity, f);
+        }
+    }
+}
+
+impl HeldSource<'_, '_> {
+    /// Feed `f` the address and length words that identify the bytes the held chunk points into.
+    fn words(self, f: &mut impl FnMut(usize)) {
+        match self {
+            Self::Page(entries) => {
+                for e in entries {
+                    slice_words(e.key, f);
+                    slice_words(e.value, f);
+                }
+            }
+            Self::Batch(b) => {
+                for (_, col) in b.columns {
+                    buffer_words(col, f);
+                }
+            }
+        }
+    }
+
+    /// Whether these words equal `stored`, exactly.
+    fn equals(self, stored: &[usize]) -> bool {
+        let mut i = 0;
+        let mut same = true;
+        self.words(&mut |w| {
+            same &= stored.get(i) == Some(&w);
+            i += 1;
+        });
+        same && i == stored.len()
+    }
 }
 
 /// Progress through the page or batch the driver is working on.
@@ -137,16 +222,24 @@ impl DriverCore<'_> {
                 Some(c) if c.id == id => {
                     if !c.rows_left() {
                         *input = None;
-                    } else if let (Some(h), Some(ResumeInput::Page(p))) = (&c.held, input.as_ref())
-                        && h.print != 0
-                        && p.entries
-                            .get(h.start..h.end)
-                            .is_none_or(|e| entries_print(e) != h.print)
-                    {
-                        return Err(SagaxError::Protocol(
-                            "resume was given a different page before the current one was finished"
-                                .to_owned(),
-                        ));
+                    } else if let (Some(h), Some(inp)) = (&c.held, input.as_ref()) {
+                        let same = match inp {
+                            ResumeInput::Page(p) => {
+                                p.entries.get(h.start..h.end).is_some_and(|e| {
+                                    HeldSource::Page(e).equals(&self.scratch.held_ident)
+                                })
+                            }
+                            ResumeInput::Batch(b) => {
+                                HeldSource::Batch(b).equals(&self.scratch.held_ident)
+                            }
+                            _ => true,
+                        };
+                        if !same {
+                            return Err(SagaxError::Protocol(
+                                "resume was given a different page before the current one was finished"
+                                    .to_owned(),
+                            ));
+                        }
                     }
                 }
                 _ => {
@@ -210,34 +303,31 @@ impl DriverCore<'_> {
         }
     }
 
-    /// Record the chunk `start..end` as held when its emission stopped inside it.
-    ///
-    /// The chunk's long string values are copied into its arena first, so no later call reads page
-    /// or batch bytes through it: the held chunk is sound even if the host swaps the input.
+    /// Record the chunk `start..end` as held when its emission stopped inside it, with the
+    /// identity of the bytes its views point into so the next call can verify the host passed the
+    /// same input.
     pub(super) fn hold_stopped_chunk(
         &mut self,
         start: usize,
         end: usize,
         stages: usize,
-        entries: Option<&[RowEntry<'_>]>,
-    ) -> Result<()> {
-        if let Some(p) = self.pending_hold.take() {
-            let pipe_idx = self.scratch.state.pipeline_idx;
-            self.scratch
-                .pools
-                .chunk(pipe_idx, p.slot)
-                .intern_selected_views(p.emit_pos)?;
-            if let Some(c) = self.cursor.as_mut() {
-                c.held = Some(HeldChunk {
-                    start,
-                    end,
-                    slot: p.slot,
-                    next_stage: stages,
-                    emit_pos: p.emit_pos,
-                    print: entries.map_or(0, entries_print),
-                });
-            }
+        source: HeldSource<'_, '_>,
+    ) {
+        if let Some(p) = self.pending_hold.take()
+            && let Some(c) = self.cursor.as_mut()
+        {
+            // vertexia: the pooled words are not charged to the ledger (4 words per held page row,
+            // a few per batch column); charge them with the other pooled scratch if that matters.
+            let words = &mut self.scratch.held_ident;
+            words.clear();
+            source.words(&mut |w| words.push(w));
+            c.held = Some(HeldChunk {
+                start,
+                end,
+                slot: p.slot,
+                next_stage: stages,
+                emit_pos: p.emit_pos,
+            });
         }
-        Ok(())
     }
 }

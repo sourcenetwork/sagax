@@ -28,6 +28,8 @@ pub struct DriverScratch {
     pub(super) param_cache: ParamCache,
     pub(super) buffers: Vec<Vec<Vec<ScalarValue>>>,
     pub(super) emit_row_buf: Vec<ScalarValue>,
+    /// Address and length words of the bytes a held chunk points into, refilled at each stop.
+    pub(super) held_ident: Vec<usize>,
     pub(super) staged_pred_cols: Vec<u16>,
     pub(super) staged_out_cols: Vec<u16>,
     pub(super) pred_fids: Vec<FieldId>,
@@ -74,6 +76,7 @@ impl Default for DriverScratch {
             param_cache: ParamCache::default(),
             buffers: Vec::new(),
             emit_row_buf: Vec::new(),
+            held_ident: Vec::new(),
             staged_pred_cols: Vec::new(),
             staged_out_cols: Vec::new(),
             pred_fids: Vec::new(),

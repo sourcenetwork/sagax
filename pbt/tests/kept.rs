@@ -128,9 +128,12 @@ mod store {
     use std::sync::Arc;
 
     use ephyra::{Config, Source};
-    use sagax::{CappedLedger, DataType, Ledger, MemorySpillStore, ScalarValue, SpillStore};
-    use sagax_data::DataChunk;
+    use sagax::{
+        CappedLedger, DataType, JsonValue, Ledger, MemorySpillStore, ScalarValue, SpillStore,
+        StringView,
+    };
     use sagax_data::kept::{AppendSrc, KeptConfig, KeptStore, RowAddr, RunMemory};
+    use sagax_data::{ColumnData, DataChunk};
     use sagax_pbt::check_source;
 
     /// A spill store that flips one byte of every read.
@@ -169,8 +172,15 @@ mod store {
             DataType::List(Box::new(DataType::Int64)),
             DataType::Float64,
             DataType::Timestamp,
+            DataType::FixedVector(3),
+            DataType::Json,
+            DataType::Tuple(vec![DataType::Int64, DataType::String]),
+            DataType::Null,
         ]
     }
+
+    /// Columns whose values may be out of line, which `reload` brings back from spill.
+    const BIG_COLS: [usize; 5] = [2, 3, 4, 8, 9];
 
     /// A value size drawn from empty, inline, heap and (rarely) out-of-line classes.
     fn size(g: &mut Source) -> usize {
@@ -178,6 +188,7 @@ mod store {
             0..=4 => g.int(0usize..=12),
             5..=17 => g.int(13usize..=3000),
             18 => g.int(3000usize..=70_000),
+            19 if g.bool_with(0.4) => g.int(70_000usize..=250_000),
             _ => g.int(262_145usize..=300_000),
         }
     }
@@ -190,6 +201,7 @@ mod store {
             .map(|i| char::from(b'a' + (i as u8).wrapping_add(seed) % 26))
             .collect();
         let list_len = g.int(0usize..=4);
+        let (json_text, tuple_text) = (text.clone(), text.clone());
         vec![
             if null(g) {
                 ScalarValue::Null
@@ -230,6 +242,28 @@ mod store {
             } else {
                 ScalarValue::Timestamp(g.int(-1_000_000i64..=1_000_000))
             },
+            if null(g) {
+                ScalarValue::Null
+            } else {
+                ScalarValue::FixedVector(vec![f32::from(g.int(-100i16..=100)) / 4.0; 3])
+            },
+            if null(g) {
+                ScalarValue::Null
+            } else {
+                ScalarValue::Json(JsonValue::Array(vec![
+                    JsonValue::Int(g.int(-9i64..=9)),
+                    JsonValue::String(json_text),
+                ]))
+            },
+            if null(g) {
+                ScalarValue::Null
+            } else {
+                ScalarValue::List(vec![
+                    ScalarValue::Int64(g.int(-9i64..=9)),
+                    ScalarValue::String(tuple_text),
+                ])
+            },
+            ScalarValue::Null,
         ]
     }
 
@@ -297,7 +331,7 @@ mod store {
             }
         }
         for a in addrs {
-            for col in [2, 3] {
+            for col in BIG_COLS {
                 s.load_large(*a, col, mem, sp).expect("load large");
             }
         }
@@ -312,7 +346,7 @@ mod store {
             let mut mem = RunMemory::default();
             mem.bind(&ledger).expect("bind");
             let sp = MemorySpillStore::default();
-            let rpp = g.int(1u16..=8);
+            let rpp = *g.pick(&[1u16, 2, 4, 8, 16, 32]);
             let budget = *g.pick(&[1usize << 20, 4 << 20, 32 << 20]);
             let mut s = KeptStore::new(
                 &schema(),
@@ -364,11 +398,24 @@ mod store {
                     let mut r = gen_row(g);
                     // Keep the page small: this property is about page bytes, not large values.
                     for v in &mut r {
-                        if let ScalarValue::String(s) = v {
-                            s.truncate(500)
-                        }
-                        if let ScalarValue::Bytes(b) = v {
-                            b.truncate(500)
+                        match v {
+                            ScalarValue::String(s) => s.truncate(500),
+                            ScalarValue::Bytes(b) => b.truncate(500),
+                            ScalarValue::Json(JsonValue::Array(a)) => {
+                                for j in a {
+                                    if let JsonValue::String(s) = j {
+                                        s.truncate(500);
+                                    }
+                                }
+                            }
+                            ScalarValue::List(l) => {
+                                for x in l {
+                                    if let ScalarValue::String(s) = x {
+                                        s.truncate(500);
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     r
@@ -414,5 +461,51 @@ mod store {
             Ok(())
         })
         .assert_passed();
+    }
+    /// A nested value past u32::MAX bytes is an error that names the 4 GiB limit, found by
+    /// measuring and never by copying: two 2 GiB views over one zeroed buffer, which the
+    /// allocator maps without touching.
+    #[test]
+    fn a_nested_value_past_4_gib_is_an_error_through_append_selected() {
+        let buf = vec![0u8; 1usize << 31];
+        let schema = vec![DataType::List(Box::new(DataType::Bytes))];
+        let row = vec![ScalarValue::List(vec![
+            ScalarValue::Bytes(Vec::new()),
+            ScalarValue::Bytes(Vec::new()),
+        ])];
+        let mut c = DataChunk::with_schema(&schema, 1);
+        let DataChunk { columns, arena, .. } = &mut c;
+        columns[0].push_scalar(&row[0], arena).expect("push");
+        c.row_count = 1;
+        c.selection.reset_flat(1);
+        let ColumnData::List { child, .. } = &mut c.columns[0].data else {
+            panic!("a list column");
+        };
+        // SAFETY: `buf` outlives the chunk and is never written.
+        let view = unsafe { StringView::from_borrowed(&buf) };
+        child.data = ColumnData::Bytes(vec![view, view]);
+        let ledger: Arc<dyn Ledger> = Arc::new(CappedLedger::new(64 * 1024 * 1024));
+        let mut mem = RunMemory::default();
+        mem.bind(&ledger).expect("bind");
+        let sp = MemorySpillStore::default();
+        let mut s = KeptStore::new(
+            &schema,
+            KeptConfig {
+                rows_per_page: 8,
+                budget: 8 << 20,
+                key_bound: 0,
+            },
+        )
+        .expect("store");
+        let src = AppendSrc {
+            chunk: &c,
+            from: 0,
+            cols: &[0],
+            keys: None,
+        };
+        let mut addrs = [RowAddr::new(0, 0)];
+        // SAFETY: the views point into `buf`, which is alive.
+        let e = unsafe { s.append_selected(&src, &mut mem, &sp, &mut addrs) }.expect_err("4 GiB");
+        assert!(e.to_string().contains("4 GiB"), "{e}");
     }
 }

@@ -12,12 +12,14 @@
 
 mod dissemination;
 pub mod engine;
+mod run;
 mod single_doc;
 
 pub use engine::{
-    Engine, Engine as SagaxEngine, EngineBuilder, EngineMetricsSnapshot, PreparedPlan, QueryRun,
+    Engine, Engine as SagaxEngine, EngineBuilder, EngineMetricsSnapshot, PreparedPlan,
     ShadowConfig, Workspace,
 };
+pub use run::QueryRun;
 
 // Re-export core public APIs so host crates depend only on `sagax`.
 pub use sagax_cache as cache;

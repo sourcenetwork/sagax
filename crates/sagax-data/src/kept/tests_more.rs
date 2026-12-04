@@ -73,6 +73,7 @@ fn the_nested_scratch_is_charged_to_the_ledger() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "values past 256 KiB are too slow under miri")]
 fn a_large_nested_value_is_measured_not_copied_and_still_round_trips() {
     let schema = [DataType::Json, DataType::Int64];
     let rows: Vec<_> = (0..3)
@@ -97,6 +98,7 @@ fn a_large_nested_value_is_measured_not_copied_and_still_round_trips() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "values past 256 KiB are too slow under miri")]
 fn a_large_nested_value_over_the_budget_goes_straight_to_spill() {
     let schema = [DataType::Json];
     let n = 3 * LARGE_MIN;
@@ -114,6 +116,7 @@ fn a_large_nested_value_over_the_budget_goes_straight_to_spill() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "values past 256 KiB are too slow under miri")]
 fn the_nested_scratch_is_bounded_by_heap_bytes_not_by_rows() {
     let schema = [DataType::Json];
     let rows: Vec<_> = (0..8).map(|i| vec![json_text(200_000, i)]).collect();
@@ -129,6 +132,7 @@ fn the_nested_scratch_is_bounded_by_heap_bytes_not_by_rows() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "values past 256 KiB are too slow under miri")]
 fn a_nested_value_past_4_gib_is_an_error_without_being_copied() {
     use crate::string_view::StringView;
     use crate::vector::ColumnData;
@@ -341,6 +345,7 @@ fn a_selected_position_past_a_column_is_an_error_for_every_copy_loop() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "values past 256 KiB are too slow under miri")]
 fn only_the_first_large_value_of_a_row_may_overrun_the_budget() {
     let schema = [DataType::String, DataType::String, DataType::String];
     let (budget, n) = (300_000, 298_000);
@@ -388,6 +393,7 @@ fn window_of(
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "values past 256 KiB are too slow under miri")]
 fn nested_and_string_values_of_mixed_sizes_across_a_page_boundary_in_one_window() {
     let sizes = [
         240_000, 240_000, 240_000, 240_000, 200_000, 5, 100_000, 240_000,
@@ -401,6 +407,7 @@ fn nested_and_string_values_of_mixed_sizes_across_a_page_boundary_in_one_window(
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "values past 256 KiB are too slow under miri")]
 fn a_large_nested_value_on_the_second_page_of_a_window_is_placed() {
     // The strings fill a page after four rows; the large nested values sit at positions 1 and 3
     // of the second page, so a window offset that is dropped finds the small values of rows 1
@@ -413,6 +420,7 @@ fn a_large_nested_value_on_the_second_page_of_a_window_is_placed() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "values past 256 KiB are too slow under miri")]
 fn a_row_wider_than_a_page_at_a_window_offset_gets_a_page_of_its_own_size() {
     // Five strings of 250 KB take 1.25 MB, more than the page maximum, and sit at offset 1.
     let schema = [const { DataType::String }; 5];

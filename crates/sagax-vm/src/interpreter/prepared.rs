@@ -3,8 +3,11 @@
 use rapidhash::RapidHashSet;
 use sagax_core::types::{canon_f64_cmp, cmp_i64_f64};
 use sagax_core::{Dialect, Result, SagaxError, ScalarValue, StandardDialect};
+use sagax_data::ChunkArena;
 use sagax_plan::reference::like_match;
 use std::sync::OnceLock;
+
+use super::pool::ExprPool;
 
 /// Reusable scratch buffers avoiding per-chunk heap allocations during filter/expression passes.
 #[derive(Debug, Default)]
@@ -15,8 +18,10 @@ pub struct FilterScratch {
     pub bitmap_words: Vec<u64>,
     /// Byte mask written by native JIT `MultiFilter` kernels.
     pub native_mask: Vec<u8>,
-    /// Cached active-row bitset for sparse expression evaluation.
-    pub active_bitmap: Vec<u64>,
+    /// Pooled registers of every Filter and Project expression of the program.
+    pub pool: ExprPool,
+    /// Arena for strings a predicate computes; reset per predicate.
+    pub arena: ChunkArena,
     /// Reusable vector buffer for `Dialect::eval_vector` outputs.
     pub eval_vec_out: Vec<ScalarValue>,
 }
@@ -27,7 +32,6 @@ impl FilterScratch {
         self.indices.clear();
         self.bitmap_words.clear();
         self.native_mask.clear();
-        self.active_bitmap.clear();
         self.eval_vec_out.clear();
     }
 }

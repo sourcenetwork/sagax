@@ -5,57 +5,58 @@ use sagax_data::vector::ColumnData;
 use sagax_data::{ChunkArena, ColumnVector, DataChunk, SelectionVector};
 use sagax_plan::reference::{eval_agg_values, eval_distance};
 use sagax_plan::{BinaryOp, DistanceMetric, TimeUnit};
-use sagax_simd::SimdTable;
 
-use super::eval::{eval_expr_chunk_with_tables, eval_expr_view_with_tables};
+use super::eval::{Env, eval_nested};
 use super::helpers::{EvalView, is_row_active};
+use super::pool::{RegFile, begin};
 use super::prepared::PreparedParamTables;
 use crate::bytecode::{ExprCode, RegId, RegInst};
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn eval_extended_inst(
     inst: &RegInst,
     expr: &ExprCode,
-    regs: &mut [ColumnVector],
-    view: &EvalView<'_>,
-    active_bmp: Option<&[u64]>,
-    params: &[ScalarValue],
-    dialect: &dyn Dialect,
-    simd: &SimdTable,
+    rf: &RegFile<'_>,
+    env: &Env<'_, '_>,
     scratch_arena: &mut ChunkArena,
-    copy_loaded_views: bool,
     tables: &mut PreparedParamTables,
+    out_col: &mut ColumnVector,
 ) -> Result<()> {
+    let view = env.view;
     let row_count = view.row_count;
+    let active_bmp = env.active;
+    let params = env.params;
+    let dialect = env.dialect;
+    let simd = env.simd;
+    let copy_loaded_views = env.intern_views;
     match inst {
         RegInst::CallDialect {
-            dst,
+            dst: _,
             func,
             args,
             ret_type,
             ..
         } => {
-            regs[dst.0 as usize] = eval_call_dialect_vec(
+            eval_call_dialect_vec(
                 dialect,
                 *func,
                 args,
                 ret_type,
-                regs,
+                rf,
                 view,
                 active_bmp,
                 scratch_arena,
+                out_col,
             )?;
         }
         RegInst::Case {
-            dst,
+            dst: _,
             arms,
             else_expr,
             ret_type,
         } => {
             let mut cond_vecs = Vec::with_capacity(arms.len());
             for (w, _) in arms {
-                let mut sub_bmp = Vec::new();
-                cond_vecs.push(eval_expr_view_with_tables(
+                cond_vecs.push(eval_nested(
                     w,
                     view,
                     params,
@@ -64,7 +65,6 @@ pub(super) fn eval_extended_inst(
                     scratch_arena,
                     copy_loaded_views,
                     tables,
-                    &mut sub_bmp,
                 )?);
             }
             let mut undecided: Vec<u16> = (0..row_count)
@@ -91,8 +91,7 @@ pub(super) fn eval_extended_inst(
                 } else {
                     let mut arm_sel = SelectionVector::new_flat(row_count);
                     arm_sel.set_indices(&arm_rows);
-                    let mut sub_bmp = Vec::new();
-                    val_vecs.push(Some(eval_expr_view_with_tables(
+                    val_vecs.push(Some(eval_nested(
                         t,
                         &view.with_selection(&arm_sel),
                         params,
@@ -101,7 +100,6 @@ pub(super) fn eval_extended_inst(
                         scratch_arena,
                         copy_loaded_views,
                         tables,
-                        &mut sub_bmp,
                     )?));
                 }
             }
@@ -110,8 +108,7 @@ pub(super) fn eval_extended_inst(
             } else {
                 let mut else_sel = SelectionVector::new_flat(row_count);
                 else_sel.set_indices(&undecided);
-                let mut sub_bmp = Vec::new();
-                Some(eval_expr_view_with_tables(
+                Some(eval_nested(
                     else_expr,
                     &view.with_selection(&else_sel),
                     params,
@@ -120,10 +117,10 @@ pub(super) fn eval_extended_inst(
                     scratch_arena,
                     copy_loaded_views,
                     tables,
-                    &mut sub_bmp,
                 )?)
             };
-            let mut out = ColumnVector::with_capacity(ret_type.clone(), row_count);
+            begin(out_col, ret_type);
+            let out = &mut *out_col;
             for (row, arm_opt) in taken_arm.iter().enumerate().take(row_count) {
                 if !is_row_active(active_bmp, row_count, row) {
                     out.push_null();
@@ -143,15 +140,14 @@ pub(super) fn eval_extended_inst(
                 };
                 out.push_scalar(&val, scratch_arena)?;
             }
-            regs[dst.0 as usize] = out;
         }
         RegInst::LogicLazy {
-            dst,
+            dst: _,
             is_and,
             left,
             right,
         } => {
-            let l = &regs[left.0 as usize];
+            let l = rf.col(*left);
             let mut need_rhs = Vec::new();
             for row in 0..row_count {
                 if !is_row_active(active_bmp, row_count, row) {
@@ -169,8 +165,7 @@ pub(super) fn eval_extended_inst(
             } else {
                 let mut sub_sel = SelectionVector::new_flat(row_count);
                 sub_sel.set_indices(&need_rhs);
-                let mut sub_bmp = Vec::new();
-                Some(eval_expr_view_with_tables(
+                Some(eval_nested(
                     right,
                     &view.with_selection(&sub_sel),
                     params,
@@ -179,10 +174,10 @@ pub(super) fn eval_extended_inst(
                     scratch_arena,
                     copy_loaded_views,
                     tables,
-                    &mut sub_bmp,
                 )?)
             };
-            let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
+            begin(out_col, &DataType::Bool);
+            let out = &mut *out_col;
             for row in 0..row_count {
                 if !is_row_active(active_bmp, row_count, row) {
                     out.push_null();
@@ -223,7 +218,6 @@ pub(super) fn eval_extended_inst(
                     }
                 }
             }
-            regs[dst.0 as usize] = out;
         }
         RegInst::ListAgg {
             dst,
@@ -231,9 +225,10 @@ pub(super) fn eval_extended_inst(
             kind,
             inner_col,
         } => {
-            let s = &regs[src.0 as usize];
+            let s = rf.col(*src);
             let out_ty = expr.reg_types[dst.0 as usize].clone();
-            let mut out = ColumnVector::with_capacity(out_ty, row_count);
+            begin(out_col, &out_ty);
+            let out = &mut *out_col;
             for row in 0..row_count {
                 if !is_row_active(active_bmp, row_count, row) {
                     out.push_null();
@@ -269,16 +264,16 @@ pub(super) fn eval_extended_inst(
                     other => return Err(SagaxError::Execution(format!("ListAgg on {other:?}"))),
                 }
             }
-            regs[dst.0 as usize] = out;
         }
         RegInst::ListPred {
-            dst,
+            dst: _,
             kind,
             src,
             item_expr,
         } => {
-            let s = &regs[src.0 as usize];
-            let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
+            let s = rf.col(*src);
+            begin(out_col, &DataType::Bool);
+            let out = &mut *out_col;
             for row in 0..row_count {
                 if !is_row_active(active_bmp, row_count, row) {
                     out.push_null();
@@ -297,17 +292,15 @@ pub(super) fn eval_extended_inst(
                         }
                         sub_chunk.row_count = items.len();
                         sub_chunk.selection.reset_flat(items.len());
-                        let mut sub_bmp = Vec::new();
-                        let pred_res = eval_expr_chunk_with_tables(
+                        let pred_res = eval_nested(
                             item_expr,
-                            &sub_chunk,
+                            &EvalView::from_chunk(&sub_chunk),
                             params,
                             dialect,
                             simd,
                             scratch_arena,
                             false,
                             tables,
-                            &mut sub_bmp,
                         )?;
                         let mut any_true = false;
                         let mut any_false = false;
@@ -361,17 +354,17 @@ pub(super) fn eval_extended_inst(
                     other => return Err(SagaxError::Execution(format!("ListPred on {other:?}"))),
                 }
             }
-            regs[dst.0 as usize] = out;
         }
         RegInst::Distance {
-            dst,
+            dst: _,
             metric,
             left,
             right,
         } => {
-            let l = &regs[left.0 as usize];
-            let r = &regs[right.0 as usize];
-            let mut out = ColumnVector::with_capacity(DataType::Float64, row_count);
+            let l = rf.col(*left);
+            let r = rf.col(*right);
+            begin(out_col, &DataType::Float64);
+            let out = &mut *out_col;
             match (&l.data, &r.data) {
                 (
                     ColumnData::FixedVector { dim: dl, data: la },
@@ -419,16 +412,16 @@ pub(super) fn eval_extended_inst(
                     }
                 }
             }
-            regs[dst.0 as usize] = out;
         }
         RegInst::TupleCmp {
-            dst,
+            dst: _,
             op,
             left,
             right,
             orders,
         } => {
-            let mut out = ColumnVector::with_capacity(DataType::Bool, row_count);
+            begin(out_col, &DataType::Bool);
+            let out = &mut *out_col;
             for row in 0..row_count {
                 if !is_row_active(active_bmp, row_count, row) {
                     out.push_null();
@@ -436,8 +429,8 @@ pub(super) fn eval_extended_inst(
                 }
                 let mut decided = None;
                 for (i, (lr, rr)) in left.iter().zip(right.iter()).enumerate() {
-                    let lv = unsafe { regs[lr.0 as usize].get_scalar(row) };
-                    let rv = unsafe { regs[rr.0 as usize].get_scalar(row) };
+                    let lv = unsafe { rf.col(*lr).get_scalar(row) };
+                    let rv = unsafe { rf.col(*rr).get_scalar(row) };
                     let (dir, nulls) = orders
                         .get(i)
                         .copied()
@@ -480,15 +473,14 @@ pub(super) fn eval_extended_inst(
                 });
                 out.push_scalar(&final_val, scratch_arena)?;
             }
-            regs[dst.0 as usize] = out;
         }
         RegInst::TimeBucket {
-            dst,
+            dst: _,
             src,
             unit,
             width_param,
         } => {
-            let s = &regs[src.0 as usize];
+            let s = rf.col(*src);
             let w = match params[*width_param as usize] {
                 ScalarValue::Int64(v) if v > 0 => v,
                 _ => {
@@ -509,7 +501,8 @@ pub(super) fn eval_extended_inst(
             let step = unit_ns
                 .checked_mul(w)
                 .ok_or_else(|| SagaxError::Execution("TimeBucket width overflow".to_owned()))?;
-            let mut out = ColumnVector::with_capacity(DataType::Timestamp, row_count);
+            begin(out_col, &DataType::Timestamp);
+            let out = &mut *out_col;
             for row in 0..row_count {
                 if !is_row_active(active_bmp, row_count, row) {
                     out.push_null();
@@ -528,7 +521,6 @@ pub(super) fn eval_extended_inst(
                     }
                 }
             }
-            regs[dst.0 as usize] = out;
         }
         _ => unreachable!(),
     }
@@ -541,15 +533,16 @@ fn eval_call_dialect_vec(
     func: FuncId,
     args: &[RegId],
     ret_type: &DataType,
-    regs: &[ColumnVector],
+    rf: &RegFile<'_>,
     view: &EvalView<'_>,
     active_bmp: Option<&[u64]>,
     scratch_arena: &mut ChunkArena,
-) -> Result<ColumnVector> {
+    out: &mut ColumnVector,
+) -> Result<()> {
     let row_count = view.row_count;
     let mut arg_cols: Vec<Vec<ScalarValue>> = vec![vec![ScalarValue::Null; row_count]; args.len()];
     for (a_idx, ar) in args.iter().enumerate() {
-        let reg = &regs[ar.0 as usize];
+        let reg = rf.col(*ar);
         for (row, dst_slot) in arg_cols[a_idx].iter_mut().enumerate().take(row_count) {
             if is_row_active(active_bmp, row_count, row) {
                 *dst_slot = unsafe { reg.get_scalar(row) };
@@ -569,7 +562,7 @@ fn eval_call_dialect_vec(
     let mut vec_out = Vec::with_capacity(row_count);
     dialect.eval_vector(func, &col_refs, row_count, sel_opt, &mut vec_out)?;
 
-    let mut out = ColumnVector::with_capacity(ret_type.clone(), row_count);
+    begin(out, ret_type);
     for (row, val) in vec_out.into_iter().take(row_count).enumerate() {
         if !is_row_active(active_bmp, row_count, row) {
             out.push_null();
@@ -580,5 +573,5 @@ fn eval_call_dialect_vec(
     while out.len() < row_count {
         out.push_null();
     }
-    Ok(out)
+    Ok(())
 }

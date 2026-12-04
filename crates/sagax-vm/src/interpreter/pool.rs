@@ -1,0 +1,195 @@
+//! Pooled storage and operand views for the register interpreter.
+//!
+//! A register that only loads a column or an argument owns no storage: it records where the
+//! value lives and readers borrow it ([`Operand`]). Only computed registers use a pooled
+//! [`ColumnVector`], kept per expression for the whole run (cleared and resized, never rebuilt).
+
+use std::borrow::Cow;
+
+use sagax_core::{DataType, ScalarValue};
+use sagax_data::vector::ColumnData;
+use sagax_data::{ColumnVector, ValidityBitmap};
+
+use crate::bytecode::{BytecodeProgram, ExprCode, RegId, StageOp};
+
+/// Where a register's value lives during one evaluation.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum RegKind {
+    /// Computed (or broadcast on demand): the pooled column of the same index.
+    Reg,
+    /// A column of the evaluated chunk, borrowed.
+    Col(u16),
+    /// An argument, borrowed.
+    Param(u16),
+}
+
+/// A borrowed operand of a binary operation.
+#[derive(Clone, Copy)]
+pub(super) enum Operand<'a> {
+    /// A column of the evaluated chunk.
+    Col(&'a ColumnVector),
+    /// A computed register.
+    Reg(&'a ColumnVector),
+    /// An argument and its declared type: every row reads the same value.
+    Param(&'a ScalarValue, &'a DataType),
+}
+
+impl<'a> Operand<'a> {
+    /// The backing column, or `None` for an argument.
+    #[inline]
+    pub(super) fn vector(&self) -> Option<&'a ColumnVector> {
+        match self {
+            Self::Col(c) | Self::Reg(c) => Some(c),
+            Self::Param(..) => None,
+        }
+    }
+
+    /// Declared type of the operand.
+    #[inline]
+    pub(super) fn data_type(&self) -> &'a DataType {
+        match self {
+            Self::Col(c) | Self::Reg(c) => &c.data_type,
+            Self::Param(_, ty) => ty,
+        }
+    }
+
+    /// Value at `row`; an argument is borrowed, a column row is read out.
+    #[inline]
+    pub(super) fn at(&self, row: usize) -> Cow<'a, ScalarValue> {
+        match self {
+            // SAFETY: the evaluated chunk's views stay live for the whole evaluation.
+            Self::Col(c) | Self::Reg(c) => Cow::Owned(unsafe { c.get_scalar(row) }),
+            Self::Param(p, _) => Cow::Borrowed(p),
+        }
+    }
+}
+
+/// Read access to the registers of one evaluation.
+#[derive(Clone, Copy)]
+pub(super) struct RegFile<'a> {
+    pub(super) pool: &'a [ColumnVector],
+    pub(super) kinds: &'a [RegKind],
+    pub(super) cols: &'a [ColumnVector],
+    pub(super) params: &'a [ScalarValue],
+    pub(super) types: &'a [DataType],
+}
+
+impl<'a> RegFile<'a> {
+    /// Column holding register `r` (an argument register must have been broadcast first).
+    #[inline]
+    pub(super) fn col(&self, r: RegId) -> &'a ColumnVector {
+        match self.kinds[r.0 as usize] {
+            RegKind::Col(c) => &self.cols[c as usize],
+            _ => &self.pool[r.0 as usize],
+        }
+    }
+
+    /// Borrowed operand for register `r`.
+    #[inline]
+    pub(super) fn operand(&self, r: RegId) -> Operand<'a> {
+        match self.kinds[r.0 as usize] {
+            RegKind::Col(c) => Operand::Col(&self.cols[c as usize]),
+            RegKind::Reg => Operand::Reg(&self.pool[r.0 as usize]),
+            RegKind::Param(p) => {
+                Operand::Param(&self.params[p as usize], &self.types[r.0 as usize])
+            }
+        }
+    }
+}
+
+/// An empty column that owns no storage, left in a pool slot while its register is written.
+pub(super) fn placeholder() -> ColumnVector {
+    ColumnVector {
+        data_type: DataType::Null,
+        data: ColumnData::Null,
+        validity: ValidityBitmap::default(),
+    }
+}
+
+/// Clear `col` for a result of type `ty`, rebuilding it only when its type differs.
+#[inline]
+pub(super) fn begin(col: &mut ColumnVector, ty: &DataType) {
+    if col.data_type == *ty {
+        col.clear();
+    } else {
+        *col = ColumnVector::with_capacity(ty.clone(), 0);
+    }
+}
+
+/// Pooled storage for evaluating one expression: its computed registers, the Bool register a
+/// filter reads, and the buffers the kernels use. Every buffer keeps its capacity across chunks.
+#[derive(Debug)]
+pub struct ExprScratch {
+    pub(super) regs: Vec<ColumnVector>,
+    pub(super) kinds: Vec<RegKind>,
+    pub(super) active: Vec<u64>,
+    pub(super) matched: Vec<u16>,
+    pub(super) result: ColumnVector,
+}
+
+impl Default for ExprScratch {
+    fn default() -> Self {
+        Self {
+            regs: Vec::new(),
+            kinds: Vec::new(),
+            active: Vec::new(),
+            matched: Vec::new(),
+            result: placeholder(),
+        }
+    }
+}
+
+impl ExprScratch {
+    /// Shape the registers for `expr`: one pooled column per register, rebuilt only when its type
+    /// differs from the declared one. Every register starts as computed.
+    pub(super) fn fit(&mut self, expr: &ExprCode) {
+        self.regs.truncate(expr.reg_types.len());
+        for (i, ty) in expr.reg_types.iter().enumerate() {
+            match self.regs.get_mut(i) {
+                Some(c) if c.data_type == *ty => {}
+                Some(c) => *c = ColumnVector::with_capacity(ty.clone(), 0),
+                None => self.regs.push(ColumnVector::with_capacity(ty.clone(), 0)),
+            }
+        }
+        self.kinds.clear();
+        self.kinds.resize(expr.reg_types.len(), RegKind::Reg);
+    }
+}
+
+/// Pooled [`ExprScratch`] for every expression of a program, indexed by operator and position.
+#[derive(Debug, Default)]
+pub struct ExprPool {
+    ops: Vec<Vec<ExprScratch>>,
+}
+
+impl ExprPool {
+    /// Storage for the `n` expressions of operator `op_index`, grown on first use.
+    pub fn exprs(&mut self, op_index: u16, n: usize) -> &mut [ExprScratch] {
+        let op = op_index as usize;
+        if self.ops.len() <= op {
+            self.ops.resize_with(op + 1, Vec::new);
+        }
+        let slots = &mut self.ops[op];
+        if slots.len() != n {
+            slots.resize_with(n, ExprScratch::default);
+        }
+        slots
+    }
+
+    /// Size the storage of every Filter and Project expression of `program` once.
+    pub fn size_for(&mut self, program: &BytecodeProgram) {
+        for stage in program.pipelines.iter().flat_map(|p| &p.stages) {
+            let (op_index, exprs) = match stage {
+                StageOp::Filter {
+                    op_index,
+                    predicates,
+                } => (*op_index, predicates),
+                StageOp::Project { op_index, exprs } => (*op_index, exprs),
+                _ => continue,
+            };
+            for (slot, expr) in self.exprs(op_index, exprs.len()).iter_mut().zip(exprs) {
+                slot.fit(expr);
+            }
+        }
+    }
+}

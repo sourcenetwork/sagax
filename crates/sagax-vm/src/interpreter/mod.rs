@@ -11,13 +11,16 @@ use crate::state::PipelineState;
 mod eval;
 mod eval_ext;
 mod helpers;
+mod pool;
 mod prepared;
+mod scalar_ops;
 
-pub use eval::{eval_expr_chunk, eval_expr_chunk_in_arena};
+pub use eval::{eval_expr_chunk, eval_expr_chunk_in_arena, eval_expr_into};
 pub use helpers::eval_expr_into_arena;
+pub use pool::{ExprPool, ExprScratch};
 pub use prepared::{FilterScratch, PreparedParamTables};
 
-use eval::eval_expr_chunk_with_tables;
+use eval::eval_pred_into;
 use helpers::{
     commit_bitmap_selection, should_use_bitmap, try_eval_fused_filter_in_place,
     try_eval_native_multi_filter,
@@ -143,17 +146,17 @@ pub fn eval_filter_stage_with_scratch(
         };
 
         if !fast_handled {
-            let mut arena = sagax_data::ChunkArena::default();
-            let res_vec = eval_expr_chunk_with_tables(
+            scratch.arena.reset();
+            let slot = &mut scratch.pool.exprs(op_index, predicates.len())[pred_idx];
+            let res_vec = eval_pred_into(
                 pred,
                 chunk,
                 params,
                 dialect,
                 simd,
-                &mut arena,
-                false,
+                slot,
                 tables,
-                &mut scratch.active_bitmap,
+                &mut scratch.arena,
             )?;
             let ColumnData::Bool(bools) = &res_vec.data else {
                 return Err(SagaxError::Execution(

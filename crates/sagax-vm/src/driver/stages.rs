@@ -14,7 +14,9 @@ use super::{
     emit_one_slice,
 };
 use crate::bytecode::{BytecodeProgram, PipelineSink, RegInst, StageOp};
-use crate::interpreter::{eval_expr_chunk_in_arena, eval_filter_stage_with_scratch};
+use crate::interpreter::{
+    eval_expr_chunk_in_arena, eval_expr_into, eval_filter_stage_with_scratch,
+};
 
 impl DriverCore {
     /// Run the chunk held in pool slot `cur` through stages `start_stage..`, then into the sink.
@@ -109,20 +111,26 @@ impl DriverCore {
                             self.scratch.proj_forward[ci] = true;
                         }
                     }
+                    let slots = self
+                        .scratch
+                        .filter_scratch
+                        .pool
+                        .exprs(*op_index, exprs.len());
                     for (ci, expr) in exprs.iter().enumerate() {
                         if self.scratch.proj_forward[ci] {
                             continue;
                         }
-                        // vertexia: the interpreter returns a fresh column per computed expression; it
-                        // writes into this pooled column once `eval_expr_into` exists.
-                        next.columns[ci] = eval_expr_chunk_in_arena(
+                        eval_expr_into(
                             expr,
                             chunk,
                             &self.scratch.params,
                             &*self.dialect,
                             &self.simd,
+                            &mut slots[ci],
+                            &mut self.scratch.param_tables,
                             &mut next.arena,
                             re_intern,
+                            &mut next.columns[ci],
                         )?;
                     }
                     for (ci, expr) in exprs.iter().enumerate() {

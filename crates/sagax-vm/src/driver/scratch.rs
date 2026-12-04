@@ -154,6 +154,7 @@ impl DriverScratch {
         if self.last_program_ptr != prog_ptr || !self.matches_program(program) {
             self.last_program_ptr = prog_ptr;
             (self.pools, self.stage_schema) = ChunkPools::for_program(program);
+            self.filter_scratch.pool.size_for(program);
             self.proj_arcs.clear();
             for pipe in &program.pipelines {
                 let arc = if pipe_fields(pipe).is_empty() {

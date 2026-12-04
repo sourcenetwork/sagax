@@ -1,0 +1,331 @@
+//! Dedicated integration binary asserting that a warm Filter and a Project with computed
+//! columns allocate the same number of times for 4 pages as for 32 pages, so evaluating
+//! expressions allocates nothing per chunk or per row, and that the emitted values equal the
+//! reference evaluator's. Covers DFV row pages and a lent `ColumnBatch`.
+mod common;
+
+use core::alloc::{GlobalAlloc, Layout};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::alloc::System;
+use std::sync::Arc;
+
+use sagax::{
+    BinaryOp, CacheConfig, CollectionId, CollectionSchema, ColumnBatch, ColumnBufferRef, DataChunk,
+    DataType, Engine, Expr, FieldEncoding, FieldId, FieldSchema, LayoutEncoder, LayoutEncoding,
+    LayoutField, LayoutId, LayoutRegistry, LayoutSpec, MemoryCatalog, MemoryRowSink, ParamValue,
+    PlanNode, PlanSpec, ReferenceEvaluator, ResumeInput, RowEntry, RowPage, RowSink, ScalarValue,
+    SinkStatus, StandardDialect, Step,
+};
+
+struct CountingAlloc;
+
+static COUNTING: AtomicBool = AtomicBool::new(false);
+static ALLOC_OPS: AtomicU64 = AtomicU64::new(0);
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if COUNTING.load(Ordering::Relaxed) {
+            ALLOC_OPS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+const PAGE_DOCS: usize = 256;
+const DOCS: CollectionId = CollectionId(9);
+const FIELDS: [FieldId; 3] = [FieldId(1), FieldId(2), FieldId(3)];
+
+#[derive(Default)]
+struct ChunkSink {
+    rows: u64,
+}
+
+impl RowSink for ChunkSink {
+    fn emit_chunk(&mut self, chunk: &DataChunk) -> sagax::Result<Option<usize>> {
+        let n = chunk.selection.len();
+        self.rows += n as u64;
+        Ok(Some(n))
+    }
+
+    fn emit_row(&mut self, _row: &[ScalarValue]) -> sagax::Result<SinkStatus> {
+        self.rows += 1;
+        Ok(SinkStatus::Ok)
+    }
+}
+
+/// Short names stay inline in a view; long ones live in the page.
+fn name(i: usize) -> String {
+    if i.is_multiple_of(2) {
+        format!("doc-{i:03}")
+    } else {
+        format!("document-number-{i:04}")
+    }
+}
+
+fn doc(i: usize) -> Vec<ScalarValue> {
+    vec![
+        ScalarValue::Int64(i as i64 % 4),
+        ScalarValue::Int64(i as i64),
+        ScalarValue::String(name(i)),
+    ]
+}
+
+fn schema(id: u32, tag: u32, name: &str, ty: DataType) -> (FieldSchema, LayoutField) {
+    (
+        FieldSchema {
+            id: FieldId(id),
+            name: name.to_owned(),
+            data_type: ty.clone(),
+            nullable: true,
+        },
+        LayoutField {
+            field_id: FieldId(id),
+            wire_tag: tag,
+            data_type: ty,
+            encoding: FieldEncoding::DefraCborScalar,
+        },
+    )
+}
+
+fn col(c: u16) -> Expr {
+    Expr::Column(c)
+}
+
+fn bin(op: BinaryOp, l: Expr, r: Expr) -> Expr {
+    Expr::Binary {
+        op,
+        left: Box::new(l),
+        right: Box::new(r),
+    }
+}
+
+/// Filter `age >= $0 AND name >= $1`, then forward `name` and compute `score + age` and
+/// `score * $2`.
+fn plan() -> PlanNode {
+    PlanNode::Project {
+        input: Box::new(PlanNode::Filter {
+            input: Box::new(PlanNode::Scan {
+                collection: DOCS,
+                projection: FIELDS.to_vec(),
+                reverse: false,
+                include_meta: false,
+            }),
+            predicates: vec![
+                bin(BinaryOp::Ge, col(0), Expr::Param(0)),
+                bin(BinaryOp::Ge, col(2), Expr::Param(1)),
+            ],
+        }),
+        exprs: vec![
+            col(2),
+            bin(BinaryOp::Add, col(1), col(0)),
+            bin(BinaryOp::Mul, col(1), Expr::Param(2)),
+        ],
+    }
+}
+
+fn param_types() -> Vec<DataType> {
+    vec![DataType::Int64, DataType::String, DataType::Int64]
+}
+
+fn engine(layout: &LayoutSpec, fields: Vec<FieldSchema>) -> Engine {
+    let mut catalog = MemoryCatalog::new(1);
+    catalog.insert_collection(CollectionSchema {
+        id: DOCS,
+        name: "Docs".to_owned(),
+        fields,
+    });
+    let mut layouts = LayoutRegistry::new();
+    layouts.register(layout.clone());
+    Engine::builder()
+        .catalog(Arc::new(catalog))
+        .dialect(Arc::new(StandardDialect::new()))
+        .layouts(Arc::new(layouts))
+        .cache(
+            CacheConfig::memory()
+                .max_memory(4 * 1024 * 1024)
+                .build()
+                .unwrap(),
+        )
+        .compile_threshold_ns(u64::MAX)
+        .build()
+        .unwrap()
+}
+
+fn reference(pages: usize, params: &[ParamValue<'_>]) -> Vec<Vec<ScalarValue>> {
+    let mut host = common::FixtureHost::default();
+    host.col_schemas.insert(DOCS, FIELDS.to_vec());
+    host.collections.insert(
+        DOCS,
+        (0..pages * PAGE_DOCS).map(|i| doc(i % PAGE_DOCS)).collect(),
+    );
+    let spec = PlanSpec {
+        param_types: param_types(),
+        root: plan(),
+    };
+    ReferenceEvaluator::new(&StandardDialect::new(), &host)
+        .eval(&spec, params, None)
+        .unwrap()
+}
+
+#[test]
+fn warm_filter_and_computed_project_allocation_count_does_not_grow_with_pages() {
+    let (age_schema, age_layout) = schema(1, 1, "age", DataType::Int64);
+    let (score_schema, score_layout) = schema(2, 2, "score", DataType::Int64);
+    let (name_schema, name_layout) = schema(3, 3, "name", DataType::String);
+    let layout = LayoutSpec {
+        id: LayoutId::CollectionValue(DOCS),
+        encoding: LayoutEncoding::DefraDfv1(vec![
+            "age".to_owned(),
+            "score".to_owned(),
+            "name".to_owned(),
+        ]),
+        fields: vec![age_layout, score_layout, name_layout],
+    };
+    let engine = engine(&layout, vec![age_schema, score_schema, name_schema]);
+
+    let encoded: Vec<Vec<u8>> = (0..PAGE_DOCS)
+        .map(|i| {
+            let mut raw = Vec::new();
+            LayoutEncoder::encode_row(&layout, &doc(i), &mut raw).unwrap();
+            raw
+        })
+        .collect();
+    let entries: Vec<RowEntry<'_>> = encoded
+        .iter()
+        .enumerate()
+        .map(|(i, raw)| RowEntry {
+            key: &[],
+            value: raw,
+            doc_id: None,
+            deleted: false,
+            version: i as u64 + 1,
+        })
+        .collect();
+
+    let max = 32 * PAGE_DOCS;
+    let ages: Vec<i64> = (0..max).map(|i| (i % PAGE_DOCS) as i64 % 4).collect();
+    let scores: Vec<i64> = (0..max).map(|i| (i % PAGE_DOCS) as i64).collect();
+    let mut offsets = vec![0i32];
+    let mut bytes = Vec::new();
+    for i in 0..max {
+        bytes.extend_from_slice(name(i % PAGE_DOCS).as_bytes());
+        offsets.push(bytes.len() as i32);
+    }
+    let cols = [
+        (
+            FIELDS[0],
+            ColumnBufferRef::Int64 {
+                values: &ages,
+                validity: &[],
+            },
+        ),
+        (
+            FIELDS[1],
+            ColumnBufferRef::Int64 {
+                values: &scores,
+                validity: &[],
+            },
+        ),
+        (
+            FIELDS[2],
+            ColumnBufferRef::Utf8 {
+                offsets: &offsets,
+                data: &bytes,
+                validity: &[],
+            },
+        ),
+    ];
+
+    let plan_root = plan();
+    let mut ws = engine.workspace();
+    {
+        let pb = ws.plan_builder(&param_types()).unwrap();
+        let _ = pb.finish_node(&plan_root).unwrap();
+    }
+    let _ = engine.prepare_workspace(&mut ws).unwrap();
+    while engine.run_job() {}
+
+    let params = [
+        ParamValue::Int64(2),
+        ParamValue::String("doc-100"),
+        ParamValue::Int64(3),
+    ];
+    let mut chunk_sink = ChunkSink::default();
+    let mut mem_sink = MemoryRowSink::default();
+    let mut run_pages =
+        |pages: usize, count: bool, lent: bool, collect: bool| -> (u64, Vec<Vec<ScalarValue>>) {
+            let pb = ws.plan_builder(&param_types()).unwrap();
+            let _ = pb.finish_node(&plan_root).unwrap();
+            let mut prepared = engine.prepare_workspace(&mut ws).unwrap();
+            let mut run = prepared.start_in_workspace(&mut ws, &params).unwrap();
+            let sink: &mut dyn RowSink = if collect {
+                &mut mem_sink
+            } else {
+                &mut chunk_sink
+            };
+            ALLOC_OPS.store(0, Ordering::SeqCst);
+            COUNTING.store(count, Ordering::SeqCst);
+            let mut fed = 0usize;
+            let mut inp = None;
+            loop {
+                match run.resume(inp.take(), 1 << 20, &mut *sink).unwrap() {
+                    Step::NeedPage(_) if lent => {
+                        let len = if fed == 0 { pages * PAGE_DOCS } else { 0 };
+                        fed += 1;
+                        inp = Some(ResumeInput::Batch(ColumnBatch {
+                            columns: &cols,
+                            len,
+                        }));
+                    }
+                    Step::NeedPage(_) => {
+                        let page: &[RowEntry<'_>] = if fed < pages { &entries } else { &[] };
+                        fed += 1;
+                        inp = Some(ResumeInput::Page(RowPage {
+                            page_id: fed as u64,
+                            entries: page,
+                        }));
+                    }
+                    Step::Yield => {}
+                    Step::Done => break,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            COUNTING.store(false, Ordering::SeqCst);
+            run.recycle_into(&mut ws);
+            let ops = ALLOC_OPS.load(Ordering::SeqCst);
+            (ops, core::mem::take(&mut mem_sink.rows))
+        };
+
+    // Values first: both inputs equal the reference evaluator, in order.
+    for lent in [false, true] {
+        let (_, got) = run_pages(3, false, lent, true);
+        assert!(!got.is_empty());
+        assert_eq!(
+            got,
+            reference(3, &params),
+            "lent = {lent}: rows differ from the reference evaluator"
+        );
+    }
+
+    for lent in [false, true] {
+        // Warm-up runs size every pooled buffer for the largest input.
+        for _ in 0..3 {
+            run_pages(32, false, lent, false);
+        }
+        let (few, _) = run_pages(4, true, lent, false);
+        let (many, _) = run_pages(32, true, lent, false);
+        eprintln!("lent = {lent}: allocation ops 4 pages = {few}, 32 pages = {many}");
+        assert_eq!(few, 0, "lent = {lent}: a warm run must not allocate");
+        assert_eq!(
+            few, many,
+            "lent = {lent}: allocations must not grow with pages"
+        );
+    }
+}

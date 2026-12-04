@@ -87,6 +87,13 @@ impl ValidityBitmap {
         self.all_valid = len == 0;
     }
 
+    /// Copy `other` into `self`, reusing this bitmap's word buffer.
+    pub fn copy_from(&mut self, other: &Self) {
+        self.words.clone_from(&other.words);
+        self.len = other.len;
+        self.all_valid = other.all_valid;
+    }
+
     /// Clear to zero rows while retaining buffer capacity.
     pub fn clear(&mut self) {
         self.words.clear();

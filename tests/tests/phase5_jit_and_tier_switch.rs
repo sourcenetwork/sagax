@@ -449,8 +449,6 @@ fn host_protocol_error_is_not_a_shadow_mismatch() {
     );
     assert!(matches!(r, Err(sagax::SagaxError::Protocol(_))), "{r:?}");
     assert_eq!(eng.metrics().shadow_mismatches, before);
-    // The run's blocking states borrow the plan until it is dropped.
-    drop(run);
     assert!(prep.has_native_code(), "native stays enabled");
 }
 

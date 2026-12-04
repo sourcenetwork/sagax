@@ -471,6 +471,25 @@ fn a_spilled_join_drain_is_charged_and_resumes_where_it_stopped() {
 }
 
 #[test]
+fn a_spilled_join_stopped_by_a_full_sink_mid_partition_resumes_without_loss() {
+    let host = host(400);
+    for k in [1, 5, 37, 120, 333] {
+        let cfg = Cfg {
+            soft_spill: 64,
+            owned: true,
+            full_at: Some(k),
+            ..Cfg::new(10)
+        };
+        let (_, rows) = run_with(&join_plan(), &[], &host, cfg);
+        assert_eq!(
+            sorted(rows),
+            sorted(reference(&join_plan(), &host)),
+            "full_at {k}"
+        );
+    }
+}
+
+#[test]
 fn a_buffer_feeding_later_stages_is_drained_a_chunk_at_a_time() {
     let host = host(400);
     let plan = project_over(group_node());

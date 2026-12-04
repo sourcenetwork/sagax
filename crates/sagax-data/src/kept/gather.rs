@@ -1,10 +1,9 @@
 //! `KeptStore::gather`: rebuild a [`DataChunk`] from row addresses.
 //!
 //! Fixed values are copied; a string longer than 12 bytes becomes a [`StringView`] over the page
-//! heap or the large value, so no value byte is copied. The views are valid while the page and
-//! large value stay in memory: a released page stays until the store's fence, but a page that is
-//! spilled frees its memory at once, so the caller must not hold a chunk gathered from a page
-//! when it spills that page. The column type is matched once per column.
+//! heap or the large value, so no value byte is copied. That makes `gather` unsafe: the views
+//! carry no lifetime, so the caller upholds the hold rule on the function. The column type is
+//! matched once per column.
 
 use sagax_core::{Result, SagaxError, ScalarValue};
 
@@ -21,7 +20,12 @@ impl KeptStore {
     /// taking the kept columns `cols` as the chunk's columns. `out` is reset, keeping its
     /// buffers when its schema already matches. Every page must be in memory and every large
     /// value read back; a released or spilled page is an error.
-    pub fn gather(&self, addrs: &[RowAddr], cols: &[usize], out: &mut DataChunk) -> Result<()> {
+    ///
+    /// # Safety
+    /// A string longer than 12 bytes in `out` is a view into page memory, not a copy. The caller
+    /// must not read `out` (nor any chunk derived from it that still holds those views) after a
+    /// page it was gathered from is spilled, the store is dropped, or the run's memory ends.
+    pub unsafe fn gather(&self, addrs: &[RowAddr], cols: &[usize], out: &mut DataChunk) -> Result<()> {
         if addrs.len() > DEFAULT_CHUNK_CAP {
             return Err(SagaxError::Execution(
                 "a chunk holds at most 1,024 rows".to_owned(),

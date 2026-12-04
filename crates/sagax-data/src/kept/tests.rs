@@ -190,7 +190,8 @@ pub(super) fn append_all(
 pub(super) fn gather(s: &KeptStore, addrs: &[RowAddr]) -> Vec<Vec<ScalarValue>> {
     let cols: Vec<usize> = (0..s.width()).collect();
     let mut out = DataChunk::empty();
-    s.gather(addrs, &cols, &mut out).unwrap();
+    // SAFETY: the rows are read right here, before the store or its pages change.
+    unsafe { s.gather(addrs, &cols, &mut out) }.unwrap();
     rows_of(&out)
 }
 
@@ -362,7 +363,8 @@ fn spill_page_then_read_page_gives_the_same_bytes_and_cells() {
     assert_eq!(s.held(), 0);
     assert!(s.cell(addrs[0], 0).is_err());
     let mut out = DataChunk::empty();
-    assert!(s.gather(&addrs, &[0], &mut out).is_err());
+    // SAFETY: the call fails, so `out` holds no view.
+    assert!(unsafe { s.gather(&addrs, &[0], &mut out) }.is_err());
     for p in 0..s.page_count() {
         s.read_page(p, &mut mem, &sp).unwrap();
     }
@@ -411,7 +413,8 @@ fn the_fence_frees_a_released_page_and_refuses_reads_of_it() {
     assert!(s.is_released(0));
     assert!(s.held() < held);
     let mut out = DataChunk::empty();
-    assert!(s.gather(&addrs[..2], &[0], &mut out).is_err());
+    // SAFETY: the call fails, so `out` holds no view.
+    assert!(unsafe { s.gather(&addrs[..2], &[0], &mut out) }.is_err());
     assert!(s.cell(addrs[0], 0).is_err());
     assert!(s.release_page(0, &mut mem).is_err());
     assert_eq!(gather(&s, &addrs[2..]), rows[2..]);
@@ -599,7 +602,8 @@ fn bad_input_is_an_error() {
     }
     let mut out = DataChunk::empty();
     let many = vec![RowAddr::new(0, 0); 1025];
-    assert!(s.gather(&many, &[0], &mut out).is_err());
+    // SAFETY: the call fails, so `out` holds no view.
+    assert!(unsafe { s.gather(&many, &[0], &mut out) }.is_err());
     assert!(
         KeptStore::new(
             &schema,
@@ -654,7 +658,8 @@ fn a_damaged_spilled_page_is_an_error_never_a_panic() {
                 }
             }
             let mut out = DataChunk::empty();
-            let _ = s.gather(&addrs, &[0, 1, 2], &mut out);
+            // SAFETY: `out` is dropped unread.
+            let _ = unsafe { s.gather(&addrs, &[0, 1, 2], &mut out) };
         } else {
             assert!(s.is_spilled(0), "a failed read leaves the page in spill");
         }

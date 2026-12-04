@@ -300,9 +300,11 @@ fn gather_checks_every_address_before_it_reads_a_slot() {
     let mut out = DataChunk::empty();
     // A slot at or past the page's rows, and a page that does not exist, are errors.
     let past = RowAddr::new(1, 2);
-    assert!(s.gather(&[addrs[0], past], &cols, &mut out).is_err());
+    // SAFETY: the call fails, so `out` holds no view.
+    assert!(unsafe { s.gather(&[addrs[0], past], &cols, &mut out) }.is_err());
     let gone = RowAddr::new(9, 0);
-    assert!(s.gather(&[addrs[0], gone], &cols, &mut out).is_err());
+    // SAFETY: the call fails, so `out` holds no view.
+    assert!(unsafe { s.gather(&[addrs[0], gone], &cols, &mut out) }.is_err());
     // Rows from two pages in an interleaved order resolve each time the page changes.
     let mixed = [addrs[5], addrs[0], addrs[4], addrs[1]];
     let want: Vec<_> = [5, 0, 4, 1].iter().map(|&i| rows[i].clone()).collect();
@@ -310,7 +312,8 @@ fn gather_checks_every_address_before_it_reads_a_slot() {
     assert!(gather(&s, &[]).is_empty());
     // A spilled page is an error for the whole gather.
     s.spill_page(0, &mut mem, &sp).unwrap();
-    assert!(s.gather(&addrs, &cols, &mut out).is_err());
+    // SAFETY: the call fails, so `out` holds no view.
+    assert!(unsafe { s.gather(&addrs, &cols, &mut out) }.is_err());
 }
 
 #[test]
@@ -438,4 +441,52 @@ fn a_row_wider_than_a_page_at_a_window_offset_gets_a_page_of_its_own_size() {
     let addrs = append_all(&mut s, &c, &mut mem, &sp);
     assert_eq!(gather(&s, &addrs), rows);
     assert!(s.held() > super::PAGE_MAX);
+}
+
+fn long_rows(tags: &[char]) -> Vec<Vec<ScalarValue>> {
+    tags.iter()
+        .map(|t| vec![ScalarValue::String(text(40, *t as u8))])
+        .collect()
+}
+
+#[test]
+fn a_gathered_chunk_read_before_the_store_is_dropped_is_sound() {
+    let schema = [DataType::String];
+    let rows = long_rows(&['A']);
+    let c = build(&schema, &rows);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(8, 1 << 20)).unwrap();
+    let addrs = append_all(&mut s, &c, &mut mem, &sp);
+    assert_eq!(gather(&s, &addrs), rows);
+    drop(s);
+}
+
+#[test]
+fn a_gathered_chunk_read_before_its_page_is_spilled_and_the_run_ends_is_sound() {
+    let schema = [DataType::String];
+    let rows = long_rows(&['A']);
+    let c = build(&schema, &rows);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(8, 1 << 20)).unwrap();
+    let addrs = append_all(&mut s, &c, &mut mem, &sp);
+    assert_eq!(gather(&s, &addrs), rows);
+    s.spill_page(addrs[0].page(), &mut mem, &sp).unwrap();
+    mem.end_run(0);
+}
+
+#[test]
+fn a_gathered_chunk_read_before_a_spill_and_an_append_is_sound() {
+    let schema = [DataType::String];
+    let (a, b) = (long_rows(&['A']), long_rows(&['B']));
+    let (ca, cb) = (build(&schema, &a), build(&schema, &b));
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(8, 1 << 20)).unwrap();
+    let aa = append_all(&mut s, &ca, &mut mem, &sp);
+    assert_eq!(gather(&s, &aa), a);
+    s.spill_page(aa[0].page(), &mut mem, &sp).unwrap();
+    let ab = append_all(&mut s, &cb, &mut mem, &sp);
+    assert_eq!(gather(&s, &ab), b);
 }

@@ -8,6 +8,7 @@ pub mod blocking;
 pub mod bytecode;
 pub mod driver;
 pub mod handle;
+mod hash_key;
 pub mod interpreter;
 pub mod lower;
 pub mod state;

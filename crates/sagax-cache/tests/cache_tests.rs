@@ -566,6 +566,7 @@ fn dir_config(dir: &Path) -> CacheConfig {
         .segment_size(32 * 1024)
         .max_bytes(4 * 32 * 1024)
         .max_memory(1024 * 1024)
+        .job_queue_cap(16)
         .build()
         .unwrap()
 }
@@ -596,6 +597,9 @@ fn a_segment_with_more_stale_records_than_the_queue_holds_leaves_every_one_earne
 
     // Recovery hands over every record before the queued requests run, so only the queue's
     // capacity of them is queued and the rest are dropped and counted.
+    for _ in 0..recs.len() {
+        assert!(cache.run_job(Some(&comp), 1, &dialect, &layouts));
+    }
     let metrics = cache.metrics();
     assert_eq!(metrics.stale_tag_recompiles, 20);
     assert_eq!(metrics.dropped_jobs, 20 - 16);

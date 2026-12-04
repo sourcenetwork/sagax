@@ -527,6 +527,39 @@ pub fn drive_column_batch(
     }
 }
 
+/// Execute a `QueryRun` over lent zero-copy `ColumnBatch` pages: page `req.cursor` of `pages`
+/// (columns, row count) is lent when it exists, otherwise the empty end-of-input is sent.
+pub fn drive_column_batches(
+    run: &mut sagax::QueryRun,
+    pages: &[(&[(FieldId, ColumnBufferRef<'_>)], usize)],
+) -> (u64, u64) {
+    let mut sink = CountingSink::default();
+    let mut input: Option<sagax::ResumeInput<'_>> = None;
+    loop {
+        match run
+            .resume(input.take(), 1_000_000, &mut sink)
+            .expect("resume column run")
+        {
+            Step::NeedPage(req) => {
+                input = Some(
+                    match usize::try_from(req.cursor).ok().and_then(|i| pages.get(i)) {
+                        Some(&(columns, len)) if len > 0 => {
+                            sagax::ResumeInput::Batch(sagax::ColumnBatch { columns, len })
+                        }
+                        _ => sagax::ResumeInput::DecodedRows {
+                            rows: Vec::new(),
+                            eof: true,
+                        },
+                    },
+                );
+            }
+            Step::Yield => {}
+            Step::Done => return (sink.count, sink.checksum),
+            other => panic!("unexpected step in bench column driver: {other:?}"),
+        }
+    }
+}
+
 /// Drive a standalone `PipelineDriver` over `DecodedRows` pages of `page_size`.
 pub fn drive_decoded_pages(
     driver: &mut PipelineDriver,

@@ -265,10 +265,14 @@ fn prop_decode_equals_reference_for_any_layout_target_wanted_fields_and_damaged_
                     }
                 }
                 // The reference decodes every wanted field of every row; staged stops at the
-                // survivors for the later stage, so only an error of the first stage must agree.
-                (Err(_), Err(_)) => {}
-                (Err(e), Ok(_)) if stage1 == wanted.len() || fallback.is_none() => {
+                // survivors for the later stage, so a later-stage error may be missing, but a
+                // staged error the reference does not have is never right.
+                (Err(e), Ok(_)) => {
                     return Err(format!("kind {kind} staged failed alone: {e}"));
+                }
+                // With one stage the two run the same rows in the same order: same text.
+                (Err(a), Err(b)) if stage1 == wanted.len() && a != b => {
+                    return Err(format!("kind {kind} staged error {a:?} reference {b:?}"));
                 }
                 (Ok(()), Err(e)) if fallback.is_some() => {
                     return Err(format!("kind {kind} reference failed with a fallback: {e}"));

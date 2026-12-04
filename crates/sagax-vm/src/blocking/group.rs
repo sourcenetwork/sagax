@@ -1,7 +1,7 @@
 //! Open-addressed external hash aggregation with full `Ledger` accounting,
 //! 16-partition hash spill, incremental finalize cursor, and native key hashing.
 
-use std::sync::Arc;
+use crate::handle::Shared;
 
 use sagax_core::{
     AggregateKind, Dialect, Ledger, Result, SagaxError, ScalarValue, SpillHandle, SpillStore,
@@ -30,12 +30,12 @@ pub(super) struct GroupSlot {
 }
 
 /// External open-addressed hash aggregation storing paged group keys and member rows.
-pub struct ExternalHashGroupBy {
+pub struct ExternalHashGroupBy<'l> {
     pub(super) agg_kinds: Vec<AggregateKind>,
     pub(super) keep_members: bool,
     is_ungrouped: bool,
-    pub(super) ledger: Arc<dyn Ledger>,
-    spill: Arc<dyn SpillStore>,
+    pub(super) ledger: Shared<'l, dyn Ledger>,
+    spill: Shared<'l, dyn SpillStore>,
     pub(super) held_bytes: usize,
     pub(super) peak_held_bytes: usize,
     spill_bytes: u64,
@@ -47,14 +47,14 @@ pub struct ExternalHashGroupBy {
     partition_spills: Vec<Option<SpillHandle>>,
 }
 
-impl ExternalHashGroupBy {
+impl<'l> ExternalHashGroupBy<'l> {
     /// Construct a new grouped/ungrouped aggregator.
     pub fn new(
         agg_kinds: Vec<AggregateKind>,
         keep_members: bool,
         is_ungrouped: bool,
-        ledger: Arc<dyn Ledger>,
-        spill: Arc<dyn SpillStore>,
+        ledger: Shared<'l, dyn Ledger>,
+        spill: Shared<'l, dyn SpillStore>,
         soft_budget: usize,
     ) -> Self {
         let initial_slot_bytes = 64 * core::mem::size_of::<Option<usize>>();
@@ -373,7 +373,7 @@ impl ExternalHashGroupBy {
     }
 
     /// Convert aggregator into an incremental finalize cursor yielding `budget_rows` groups at a time.
-    pub fn into_cursor(mut self) -> Result<GroupFinalizeCursor> {
+    pub fn into_cursor(mut self) -> Result<GroupFinalizeCursor<'l>> {
         if self.partition_mode {
             self.spill_all_groups()?;
         }
@@ -381,8 +381,8 @@ impl ExternalHashGroupBy {
             agg_kinds: core::mem::take(&mut self.agg_kinds),
             keep_members: self.keep_members,
             is_ungrouped: self.is_ungrouped,
-            ledger: Arc::clone(&self.ledger),
-            spill: Arc::clone(&self.spill),
+            ledger: self.ledger.clone(),
+            spill: self.spill.clone(),
             held_bytes: core::mem::take(&mut self.held_bytes),
             spill_bytes: self.spill_bytes,
             peak_held_bytes: self.peak_held_bytes,
@@ -406,7 +406,7 @@ impl ExternalHashGroupBy {
     }
 }
 
-impl Drop for ExternalHashGroupBy {
+impl Drop for ExternalHashGroupBy<'_> {
     fn drop(&mut self) {
         for h in self.partition_spills.iter_mut().filter_map(Option::take) {
             self.spill.drop_spill(h);
@@ -416,12 +416,12 @@ impl Drop for ExternalHashGroupBy {
 }
 
 /// Incremental finalize cursor emitting finalized group rows partition by partition.
-pub struct GroupFinalizeCursor {
+pub struct GroupFinalizeCursor<'l> {
     agg_kinds: Vec<AggregateKind>,
     keep_members: bool,
     is_ungrouped: bool,
-    ledger: Arc<dyn Ledger>,
-    spill: Arc<dyn SpillStore>,
+    ledger: Shared<'l, dyn Ledger>,
+    spill: Shared<'l, dyn SpillStore>,
     held_bytes: usize,
     spill_bytes: u64,
     peak_held_bytes: usize,
@@ -435,7 +435,7 @@ pub struct GroupFinalizeCursor {
     emitted_any: bool,
 }
 
-impl GroupFinalizeCursor {
+impl<'l> GroupFinalizeCursor<'l> {
     /// Total spill bytes produced during aggregation.
     pub fn spill_bytes(&self) -> u64 {
         self.spill_bytes
@@ -663,7 +663,7 @@ impl GroupFinalizeCursor {
     }
 }
 
-impl Drop for GroupFinalizeCursor {
+impl Drop for GroupFinalizeCursor<'_> {
     fn drop(&mut self) {
         for h in self.partition_spills.iter_mut().filter_map(Option::take) {
             self.spill.drop_spill(h);

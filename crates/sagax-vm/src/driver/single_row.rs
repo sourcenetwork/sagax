@@ -65,7 +65,7 @@ pub fn eval_single_row_filter(
     fallback: Option<&dyn FallbackDecoder>,
     simd: &SimdTable,
     knobs: ExecutionKnobs,
-    scratch: &mut DriverScratch,
+    scratch: &mut DriverScratch<'_>,
 ) -> Result<Option<bool>> {
     if !supports_single_row_fast_path(program) {
         return Ok(None);

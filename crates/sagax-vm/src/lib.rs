@@ -7,6 +7,7 @@
 pub mod blocking;
 pub mod bytecode;
 pub mod driver;
+pub mod handle;
 pub mod interpreter;
 pub mod lower;
 pub mod state;
@@ -20,6 +21,7 @@ pub use driver::{
     DocIdSink, DriverEnv, DriverScratch, HostStepRequest, KeySink, KeysRequest, MemoryRowSink,
     PageRequest, PipelineDriver, ResumeInput, RowSink, SinkStatus, Step, eval_single_row_filter,
 };
+pub use handle::Shared;
 pub use lower::PlanLowerer;
 pub use state::{NativeHooks, PipelineState};
 pub use verifier::BytecodeVerifier;

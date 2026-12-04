@@ -3,6 +3,8 @@
 use core::cmp::Ordering;
 use std::sync::Arc;
 
+use crate::handle::Shared;
+
 use rapidhash::{RapidHashMap, RapidHashSet};
 use sagax_core::{Ledger, MemorySpillStore, Result, ScalarValue, SpillStore, UnlimitedLedger};
 use sagax_plan::SetOpKind;
@@ -14,28 +16,28 @@ const EMPTY_SLOT: (u8, u32) = (0, u32::MAX);
 
 /// Built-once hash join table storing contiguous rows with a flat open-addressed `(tag, row_idx)`
 /// directory and automatic 16-partition Grace-hash spill fallback on tight memory budgets.
-pub struct HashJoinTable {
+pub struct HashJoinTable<'l> {
     rows: Vec<Vec<ScalarValue>>,
     keys: Vec<HashableKey>,
     hashes: Vec<u64>,
     slots: Vec<(u8, u32)>,
     mask: usize,
     matched_right: Vec<bool>,
-    ledger: Arc<dyn Ledger>,
-    spill: Arc<dyn SpillStore>,
+    ledger: Shared<'l, dyn Ledger>,
+    spill: Shared<'l, dyn SpillStore>,
     soft_budget: usize,
     held_bytes: usize,
     peak_held_bytes: usize,
     right_width: usize,
-    spiller: Option<HashJoinSpiller>,
+    spiller: Option<HashJoinSpiller<'l>>,
 }
 
-impl HashJoinTable {
+impl<'l> HashJoinTable<'l> {
     /// Create an unspilled hash join build buffer charging `ledger`.
-    pub fn new(ledger: Arc<dyn Ledger>, right_width: usize) -> Self {
+    pub fn new(ledger: Shared<'l, dyn Ledger>, right_width: usize) -> Self {
         Self::new_with_spill(
             ledger,
-            Arc::new(MemorySpillStore::new()),
+            Shared::owned(Arc::new(MemorySpillStore::new())),
             usize::MAX,
             right_width,
         )
@@ -43,8 +45,8 @@ impl HashJoinTable {
 
     /// Create a hash join build buffer supporting partitioned spill above `soft_budget`.
     pub fn new_with_spill(
-        ledger: Arc<dyn Ledger>,
-        spill: Arc<dyn SpillStore>,
+        ledger: Shared<'l, dyn Ledger>,
+        spill: Shared<'l, dyn SpillStore>,
         soft_budget: usize,
         right_width: usize,
     ) -> Self {
@@ -122,7 +124,7 @@ impl HashJoinTable {
     }
 
     fn transition_to_spill(&mut self) -> Result<()> {
-        let mut sp = HashJoinSpiller::new(Arc::clone(&self.spill));
+        let mut sp = HashJoinSpiller::new(self.spill.clone());
         let rows = core::mem::take(&mut self.rows);
         let keys = core::mem::take(&mut self.keys);
         let hashes = core::mem::take(&mut self.hashes);
@@ -193,7 +195,7 @@ impl HashJoinTable {
     pub fn take_spilled_partition(
         &mut self,
         part: usize,
-    ) -> Result<Option<(HashJoinTable, Vec<(Vec<ScalarValue>, Vec<ScalarValue>)>)>> {
+    ) -> Result<Option<(HashJoinTable<'l>, Vec<(Vec<ScalarValue>, Vec<ScalarValue>)>)>> {
         let Some(sp) = &mut self.spiller else {
             return Ok(None);
         };
@@ -201,8 +203,8 @@ impl HashJoinTable {
             return Ok(None);
         };
         let mut local = HashJoinTable::new_with_spill(
-            Arc::new(UnlimitedLedger::new()),
-            Arc::clone(&self.spill),
+            Shared::owned(Arc::new(UnlimitedLedger::new())),
+            self.spill.clone(),
             usize::MAX,
             self.right_width,
         );
@@ -299,7 +301,7 @@ impl HashJoinTable {
     }
 }
 
-impl Drop for HashJoinTable {
+impl Drop for HashJoinTable<'_> {
     fn drop(&mut self) {
         self.release_held();
     }
@@ -325,7 +327,7 @@ fn keys_equal(a: &[ScalarValue], b: &[ScalarValue]) -> bool {
 pub type SortedNestEntries = RapidHashMap<HashableKey, Vec<(Vec<u8>, Vec<ScalarValue>)>>;
 
 /// Nested join child collector grouped by parent join key with `Ledger` accounting.
-pub struct NestJoinState {
+pub struct NestJoinState<'l> {
     /// Collected child rows per key.
     pub children: RapidHashMap<HashableKey, Vec<Vec<ScalarValue>>>,
     /// Optional child sort keys `(dir, nulls)` + pre-encoded key bytes.
@@ -334,25 +336,25 @@ pub struct NestJoinState {
     pub child_limit: Option<usize>,
     /// Optional per-parent offset.
     pub child_offset: usize,
-    ledger: Arc<dyn Ledger>,
+    ledger: Shared<'l, dyn Ledger>,
     held_bytes: usize,
     peak_held_bytes: usize,
 }
 
-impl Default for NestJoinState {
+impl Default for NestJoinState<'static> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl NestJoinState {
+impl<'l> NestJoinState<'l> {
     /// Create empty nest join state using `UnlimitedLedger`.
     pub fn new() -> Self {
-        Self::new_with_ledger(Arc::new(UnlimitedLedger::new()))
+        Self::new_with_ledger(Shared::owned(Arc::new(UnlimitedLedger::new())))
     }
 
     /// Create empty nest join state charging child allocations to `ledger`.
-    pub fn new_with_ledger(ledger: Arc<dyn Ledger>) -> Self {
+    pub fn new_with_ledger(ledger: Shared<'l, dyn Ledger>) -> Self {
         Self {
             children: RapidHashMap::default(),
             sorted_entries: RapidHashMap::default(),
@@ -412,7 +414,7 @@ impl NestJoinState {
     }
 }
 
-impl Drop for NestJoinState {
+impl Drop for NestJoinState<'_> {
     fn drop(&mut self) {
         if self.held_bytes > 0 {
             self.ledger.release(self.held_bytes);
@@ -422,23 +424,23 @@ impl Drop for NestJoinState {
 }
 
 /// Blocking duplicate eliminator preserving arrival order with `Ledger` accounting.
-pub struct DistinctState {
+pub struct DistinctState<'l> {
     seen: RapidHashSet<HashableKey>,
     rows: Vec<Vec<ScalarValue>>,
     key_cols: Vec<u16>,
-    ledger: Arc<dyn Ledger>,
+    ledger: Shared<'l, dyn Ledger>,
     held_bytes: usize,
     peak_held_bytes: usize,
 }
 
-impl DistinctState {
+impl<'l> DistinctState<'l> {
     /// Create a distinct state using `UnlimitedLedger`.
     pub fn new(key_cols: Vec<u16>) -> Self {
-        Self::new_with_ledger(key_cols, Arc::new(UnlimitedLedger::new()))
+        Self::new_with_ledger(key_cols, Shared::owned(Arc::new(UnlimitedLedger::new())))
     }
 
     /// Create a distinct state deduplicating by `key_cols` (empty = whole row), charged to `ledger`.
-    pub fn new_with_ledger(key_cols: Vec<u16>, ledger: Arc<dyn Ledger>) -> Self {
+    pub fn new_with_ledger(key_cols: Vec<u16>, ledger: Shared<'l, dyn Ledger>) -> Self {
         Self {
             seen: RapidHashSet::default(),
             rows: Vec::new(),
@@ -488,7 +490,7 @@ impl DistinctState {
     }
 }
 
-impl Drop for DistinctState {
+impl Drop for DistinctState<'_> {
     fn drop(&mut self) {
         if self.held_bytes > 0 {
             self.ledger.release(self.held_bytes);
@@ -498,28 +500,28 @@ impl Drop for DistinctState {
 }
 
 /// Set operation accumulator (`Union`, `UnionAll`, `Intersect`, `Except`) with `Ledger` accounting.
-pub struct SetOpState {
+pub struct SetOpState<'l> {
     left: Vec<Vec<ScalarValue>>,
     right: Vec<Vec<ScalarValue>>,
-    ledger: Arc<dyn Ledger>,
+    ledger: Shared<'l, dyn Ledger>,
     held_bytes: usize,
     peak_held_bytes: usize,
 }
 
-impl Default for SetOpState {
+impl Default for SetOpState<'static> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl SetOpState {
+impl<'l> SetOpState<'l> {
     /// Create empty set op state using `UnlimitedLedger`.
     pub fn new() -> Self {
-        Self::new_with_ledger(Arc::new(UnlimitedLedger::new()))
+        Self::new_with_ledger(Shared::owned(Arc::new(UnlimitedLedger::new())))
     }
 
     /// Create empty set op state charging rows to `ledger`.
-    pub fn new_with_ledger(ledger: Arc<dyn Ledger>) -> Self {
+    pub fn new_with_ledger(ledger: Shared<'l, dyn Ledger>) -> Self {
         Self {
             left: Vec::new(),
             right: Vec::new(),
@@ -602,7 +604,7 @@ impl SetOpState {
     }
 }
 
-impl Drop for SetOpState {
+impl Drop for SetOpState<'_> {
     fn drop(&mut self) {
         if self.held_bytes > 0 {
             self.ledger.release(self.held_bytes);
@@ -612,28 +614,28 @@ impl Drop for SetOpState {
 }
 
 /// Reciprocal Rank Fusion accumulator across two ranked input pipelines with `Ledger` accounting.
-pub struct RankFusionState {
+pub struct RankFusionState<'l> {
     left: Vec<Vec<ScalarValue>>,
     right: Vec<Vec<ScalarValue>>,
-    ledger: Arc<dyn Ledger>,
+    ledger: Shared<'l, dyn Ledger>,
     held_bytes: usize,
     peak_held_bytes: usize,
 }
 
-impl Default for RankFusionState {
+impl Default for RankFusionState<'static> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl RankFusionState {
+impl<'l> RankFusionState<'l> {
     /// Create empty rank fusion state using `UnlimitedLedger`.
     pub fn new() -> Self {
-        Self::new_with_ledger(Arc::new(UnlimitedLedger::new()))
+        Self::new_with_ledger(Shared::owned(Arc::new(UnlimitedLedger::new())))
     }
 
     /// Create empty rank fusion state charging rows to `ledger`.
-    pub fn new_with_ledger(ledger: Arc<dyn Ledger>) -> Self {
+    pub fn new_with_ledger(ledger: Shared<'l, dyn Ledger>) -> Self {
         Self {
             left: Vec::new(),
             right: Vec::new(),
@@ -728,7 +730,7 @@ impl RankFusionState {
     }
 }
 
-impl Drop for RankFusionState {
+impl Drop for RankFusionState<'_> {
     fn drop(&mut self) {
         if self.held_bytes > 0 {
             self.ledger.release(self.held_bytes);

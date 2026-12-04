@@ -7,7 +7,7 @@ use super::HashableKey;
 use super::acc::Accumulator;
 use super::group::{ExternalHashGroupBy, GroupSlot};
 
-impl ExternalHashGroupBy {
+impl<'l> ExternalHashGroupBy<'l> {
     /// Vectorized zero-allocation fast path for ungrouped aggregates (`keep_members == false`).
     pub fn push_ungrouped_chunk(
         &mut self,

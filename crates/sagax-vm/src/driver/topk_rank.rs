@@ -21,8 +21,8 @@ pub(super) fn rank_kind(data: &ColumnData) -> Option<RankKind> {
     }
 }
 
-struct Ranked<'a> {
-    topk: &'a mut BoundedTopK,
+struct Ranked<'a, 'l> {
+    topk: &'a mut BoundedTopK<'l>,
     chunk: &'a DataChunk,
     kind: RankKind,
     dir: SortDir,
@@ -39,7 +39,7 @@ fn reject_from(gate: TopKGate) -> u128 {
     }
 }
 
-impl Ranked<'_> {
+impl Ranked<'_, '_> {
     /// Encode and push one row that passed the rank test; returns the refreshed gate.
     #[inline(never)]
     fn admit(
@@ -117,7 +117,7 @@ impl Ranked<'_> {
 
 /// Feed one chunk into a bounded top-k whose only key is `col`, a fixed-width column of `kind`.
 pub(super) fn feed_ranked(
-    topk: &mut BoundedTopK,
+    topk: &mut BoundedTopK<'_>,
     chunk: &DataChunk,
     col: &ColumnVector,
     kind: RankKind,

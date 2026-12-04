@@ -7,15 +7,19 @@ use sagax_data::{DataChunk, DecodeScratch};
 use sagax_simd::SimdTable;
 
 use super::pools::{ChunkPools, schemas_match};
-use super::{BlockingSinkState, PipeStageWait};
 use super::sinks::JoinScratch;
+use super::{BlockingSinkState, PipeStageWait};
 use crate::bytecode::{BytecodeProgram, PipelineCode, PipelineSource};
 use crate::interpreter::{FilterScratch, ParamCache, PreparedParamTables};
 use crate::state::{ExecutionKnobs, NativeHooks, PipelineState};
 
 /// Reusable scratch state carried across queries via `Workspace` to avoid per-hit heap allocations.
+///
+/// Fields typed by `'p` are run state: `active_sink` and `wait`. An idle scratch (typed
+/// `'static`, as the workspace keeps it) holds none of them; [`DriverScratch::clear_run`] resets
+/// every one and is the only way a scratch becomes idle.
 #[derive(Debug)]
-pub struct DriverScratch {
+pub struct DriverScratch<'p> {
     pub(super) chunk: DataChunk,
     pub(super) pools: ChunkPools,
     pub(super) stage_schema: Vec<Vec<Arc<[DataType]>>>,
@@ -57,12 +61,12 @@ pub struct DriverScratch {
     /// Vector kernels of the current run, copied from the engine in place at `prepare_for_run`.
     pub(super) simd: SimdTable,
     /// Blocking sink state of the current pipeline; empty between runs.
-    pub(super) active_sink: Option<BlockingSinkState>,
+    pub(super) active_sink: Option<BlockingSinkState<'p>>,
     /// What the driver waits on next; `Idle` between runs.
-    pub(super) wait: PipeStageWait,
+    pub(super) wait: PipeStageWait<'p>,
 }
 
-impl Default for DriverScratch {
+impl Default for DriverScratch<'_> {
     fn default() -> Self {
         Self {
             chunk: DataChunk::empty(),
@@ -108,7 +112,29 @@ impl Default for DriverScratch {
     }
 }
 
-impl DriverScratch {
+impl DriverScratch<'static> {
+    /// Retype an idle scratch for a run over data of `'p`.
+    pub(super) fn for_run<'p>(self: Box<Self>) -> Box<DriverScratch<'p>> {
+        debug_assert!(self.active_sink.is_none() && matches!(self.wait, PipeStageWait::Idle));
+        self
+    }
+}
+
+impl<'p> DriverScratch<'p> {
+    /// Reset every field typed by `'p`, dropping what a run left in them.
+    pub(super) fn clear_run(&mut self) {
+        self.active_sink = None;
+        self.wait = PipeStageWait::Idle;
+    }
+
+    /// End a run: clear its state and retype the box as idle.
+    pub(super) fn into_idle(mut self: Box<Self>) -> Box<DriverScratch<'static>> {
+        self.clear_run();
+        // SAFETY: only the lifetime parameter changes, so the layout is identical; every field typed
+        // by `'p` was just cleared, so nothing in the box refers to data of `'p`.
+        unsafe { Box::from_raw(Box::into_raw(self).cast()) }
+    }
+
     /// Reset and validate parameters/buffers for executing `program` in place without freeing buffers.
     pub(super) fn prepare_for_run(
         &mut self,
@@ -138,8 +164,7 @@ impl DriverScratch {
         }
         self.param_cache.reset(params.len());
         self.simd = simd;
-        self.active_sink = None;
-        self.wait = PipeStageWait::Idle;
+        self.clear_run();
 
         self.state.reset_for_program(program.num_ops, knobs, native);
         self.param_tables.clear();

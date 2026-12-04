@@ -5,6 +5,8 @@ use core::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 
+use crate::handle::Shared;
+
 use sagax_core::{Ledger, RankKind, Result, ScalarValue, SpillHandle, SpillStore, UnlimitedLedger};
 
 use super::{KeyedRow, deserialize_keyed_row, read_u32, row_approx_bytes, serialize_keyed_row};
@@ -13,9 +15,9 @@ const SPILL_READ_CHUNK: usize = 256 * 1024;
 
 /// External sorter supporting `Ledger` accounting, `SpillStore` k-way merge,
 /// full-key tiebreaking over prefixed sort keys, and streaming `prefix_sorted_len` group flushes.
-pub struct ExternalSort {
-    ledger: Arc<dyn Ledger>,
-    spill: Arc<dyn SpillStore>,
+pub struct ExternalSort<'l> {
+    ledger: Shared<'l, dyn Ledger>,
+    spill: Shared<'l, dyn SpillStore>,
     soft_budget_bytes: usize,
     held_bytes: usize,
     peak_held_bytes: usize,
@@ -27,11 +29,11 @@ pub struct ExternalSort {
     completed_groups: VecDeque<Vec<ScalarValue>>,
 }
 
-impl ExternalSort {
+impl<'l> ExternalSort<'l> {
     /// Create a new external sorter charging every buffered row to `ledger`.
     pub fn new(
-        ledger: Arc<dyn Ledger>,
-        spill: Arc<dyn SpillStore>,
+        ledger: Shared<'l, dyn Ledger>,
+        spill: Shared<'l, dyn SpillStore>,
         soft_budget_bytes: usize,
     ) -> Self {
         Self {
@@ -168,7 +170,7 @@ impl ExternalSort {
     }
 
     /// Convert this sorter into a streaming k-way merge cursor releasing memory gradually.
-    pub fn into_cursor(mut self) -> Result<SortMergeCursor> {
+    pub fn into_cursor(mut self) -> Result<SortMergeCursor<'l>> {
         if self.has_prefix_groups && self.spilled_runs.is_empty() {
             self.flush_prefix_group()?;
         } else {
@@ -177,8 +179,8 @@ impl ExternalSort {
 
         let spill_bytes = self.spill_bytes;
         let peak_held_bytes = self.peak_held_bytes;
-        let ledger = Arc::clone(&self.ledger);
-        let spill = Arc::clone(&self.spill);
+        let ledger = self.ledger.clone();
+        let spill = self.spill.clone();
         let held_bytes = core::mem::take(&mut self.held_bytes);
         let completed_groups = core::mem::take(&mut self.completed_groups);
         let in_mem = core::mem::take(&mut self.rows);
@@ -215,7 +217,7 @@ impl ExternalSort {
             streams.push(RunStream::Memory(in_mem.into_iter()));
         }
         for h in handles {
-            streams.push(RunStream::Spill(SpillRunReader::new(Arc::clone(&spill), h)));
+            streams.push(RunStream::Spill(SpillRunReader::new(spill.clone(), h)));
         }
 
         let mut heap = BinaryHeap::with_capacity(streams.len());
@@ -249,7 +251,7 @@ impl ExternalSort {
     }
 }
 
-impl Drop for ExternalSort {
+impl Drop for ExternalSort<'_> {
     fn drop(&mut self) {
         for h in self.spilled_runs.drain(..) {
             self.spill.drop_spill(h);
@@ -261,8 +263,8 @@ impl Drop for ExternalSort {
     }
 }
 
-struct SpillRunReader {
-    spill: Arc<dyn SpillStore>,
+struct SpillRunReader<'l> {
+    spill: Shared<'l, dyn SpillStore>,
     handle: Option<SpillHandle>,
     offset: u64,
     buf: Vec<u8>,
@@ -270,8 +272,8 @@ struct SpillRunReader {
     eof: bool,
 }
 
-impl SpillRunReader {
-    fn new(spill: Arc<dyn SpillStore>, handle: SpillHandle) -> Self {
+impl<'l> SpillRunReader<'l> {
+    fn new(spill: Shared<'l, dyn SpillStore>, handle: SpillHandle) -> Self {
         Self {
             spill,
             handle: Some(handle),
@@ -322,7 +324,7 @@ impl SpillRunReader {
     }
 }
 
-impl Drop for SpillRunReader {
+impl Drop for SpillRunReader<'_> {
     fn drop(&mut self) {
         if let Some(h) = self.handle.take() {
             self.spill.drop_spill(h);
@@ -330,12 +332,12 @@ impl Drop for SpillRunReader {
     }
 }
 
-enum RunStream {
+enum RunStream<'l> {
     Memory(std::vec::IntoIter<KeyedRow>),
-    Spill(SpillRunReader),
+    Spill(SpillRunReader<'l>),
 }
 
-impl RunStream {
+impl<'l> RunStream<'l> {
     fn next_row(&mut self) -> Result<Option<KeyedRow>> {
         match self {
             Self::Memory(it) => Ok(it.next()),
@@ -367,19 +369,19 @@ impl Ord for MergeEntry {
 }
 
 /// Incremental resumable cursor yielding sorted rows in bounded batches.
-pub struct SortMergeCursor {
-    ledger: Arc<dyn Ledger>,
+pub struct SortMergeCursor<'l> {
+    ledger: Shared<'l, dyn Ledger>,
     held_bytes: usize,
     spill_bytes: u64,
     peak_held_bytes: usize,
     prefix_ready: VecDeque<Vec<ScalarValue>>,
     in_mem_only: Option<std::vec::IntoIter<KeyedRow>>,
-    streams: Vec<RunStream>,
+    streams: Vec<RunStream<'l>>,
     heap: BinaryHeap<MergeEntry>,
     skip: usize,
 }
 
-impl SortMergeCursor {
+impl<'l> SortMergeCursor<'l> {
     /// Drop the first `rows` sorted rows instead of emitting them (an `OFFSET`).
     pub fn with_skip(mut self, rows: usize) -> Self {
         self.skip = rows;
@@ -451,19 +453,19 @@ impl SortMergeCursor {
     }
 }
 
-impl Drop for SortMergeCursor {
+impl Drop for SortMergeCursor<'_> {
     fn drop(&mut self) {
         self.release_held();
     }
 }
 
 /// Bounded top-k sort holding at most `limit + offset` rows in a max-heap, charged to [`Ledger`].
-pub struct BoundedTopK {
+pub struct BoundedTopK<'l> {
     cap: usize,
     offset: usize,
     heap: BinaryHeap<TopKEntry>,
     seq: u64,
-    ledger: Arc<dyn Ledger>,
+    ledger: Shared<'l, dyn Ledger>,
     held_bytes: usize,
     peak_held_bytes: usize,
 }
@@ -538,14 +540,18 @@ impl Ord for TopKEntry {
     }
 }
 
-impl BoundedTopK {
+impl<'l> BoundedTopK<'l> {
     /// Create a bounded top-k heap using `UnlimitedLedger`.
     pub fn new(limit: usize, offset: usize) -> Self {
-        Self::new_with_ledger(limit, offset, Arc::new(UnlimitedLedger::new()))
+        Self::new_with_ledger(
+            limit,
+            offset,
+            Shared::owned(Arc::new(UnlimitedLedger::new())),
+        )
     }
 
     /// Create a bounded top-k heap keeping `limit` rows after `offset`, charged to `ledger`.
-    pub fn new_with_ledger(limit: usize, offset: usize, ledger: Arc<dyn Ledger>) -> Self {
+    pub fn new_with_ledger(limit: usize, offset: usize, ledger: Shared<'l, dyn Ledger>) -> Self {
         let cap = limit.saturating_add(offset);
         Self {
             cap,
@@ -694,7 +700,7 @@ impl BoundedTopK {
     }
 }
 
-impl Drop for BoundedTopK {
+impl Drop for BoundedTopK<'_> {
     fn drop(&mut self) {
         if self.held_bytes > 0 {
             self.ledger.release(self.held_bytes);

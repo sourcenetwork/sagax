@@ -523,7 +523,7 @@ pub struct WorkspaceMetrics {
 pub struct Workspace {
     plan_scratch: Vec<u8>,
     key_scratch: Vec<u8>,
-    pub(super) scratch: Option<Box<DriverScratch>>,
+    pub(super) scratch: Option<Box<DriverScratch<'static>>>,
     hits: u64,
     misses: u64,
     _not_send: PhantomData<*mut ()>,
@@ -634,7 +634,7 @@ pub(crate) fn start_run<'p>(
     engine: &'p EngineInner,
     record: &'p mut Arc<PlanRecord>,
     params: &'p [ParamValue<'p>],
-    scratch: Box<DriverScratch>,
+    scratch: Box<DriverScratch<'static>>,
 ) -> Result<QueryRun<'p>> {
     settle_record(engine, record);
     let record: &'p Arc<PlanRecord> = record;

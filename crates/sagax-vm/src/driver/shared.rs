@@ -1,43 +1,20 @@
 //! The shared plugs and program a driver reads, owned (one `Arc` each) or borrowed from a holder
 //! that outlives the run, so a run started from a held plan clones none of them for the driver
-//! itself (a blocking state still takes its own ledger and spill handles).
+//! itself.
 
 use std::collections::VecDeque;
-use std::ops::Deref;
 use std::sync::Arc;
 
 use sagax_core::{Dialect, KeyBounds, Ledger, ParamValue, Result, SpillStore};
 use sagax_data::{FallbackDecoder, LayoutRegistry};
 use sagax_simd::SimdTable;
 
+use crate::handle::Shared;
+
 use super::{DriverCore, DriverScratch, PipelineDriver};
 use crate::blocking::{RankFusionState, SetOpState};
 use crate::bytecode::BytecodeProgram;
 use crate::state::{ExecutionKnobs, NativeHooks};
-
-/// One shared value a driver reads: it owns an `Arc`, or borrows the `Arc` of a holder.
-pub(crate) enum Shared<'e, T: ?Sized> {
-    Owned(Arc<T>),
-    Borrowed(&'e Arc<T>),
-}
-
-impl<T: ?Sized> Shared<'_, T> {
-    /// The underlying `Arc`, for a blocking state that must own a handle.
-    pub(crate) fn arc(&self) -> &Arc<T> {
-        match self {
-            Self::Owned(a) => a,
-            Self::Borrowed(a) => a,
-        }
-    }
-}
-
-impl<T: ?Sized> Deref for Shared<'_, T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        self.arc()
-    }
-}
 
 /// The program and plugs one driver runs against. Build it with [`DriverEnv::owned`] to hand the
 /// driver its own handles, or [`DriverEnv::borrowed`] to read the holder's without a clone.
@@ -63,13 +40,13 @@ impl DriverEnv<'static> {
         spill: Arc<dyn SpillStore>,
     ) -> Self {
         Self {
-            program: Shared::Owned(program),
-            dialect: Shared::Owned(dialect),
-            layouts: Shared::Owned(layouts),
-            fallback: fallback.map(Shared::Owned),
-            key_bounds: key_bounds.map(Shared::Owned),
-            ledger: Shared::Owned(ledger),
-            spill: Shared::Owned(spill),
+            program: Shared::owned(program),
+            dialect: Shared::owned(dialect),
+            layouts: Shared::owned(layouts),
+            fallback: fallback.map(Shared::owned),
+            key_bounds: key_bounds.map(Shared::owned),
+            ledger: Shared::owned(ledger),
+            spill: Shared::owned(spill),
         }
     }
 }
@@ -86,13 +63,13 @@ impl<'e> DriverEnv<'e> {
         spill: &'e Arc<dyn SpillStore>,
     ) -> Self {
         Self {
-            program: Shared::Borrowed(program),
-            dialect: Shared::Borrowed(dialect),
-            layouts: Shared::Borrowed(layouts),
-            fallback: fallback.map(Shared::Borrowed),
-            key_bounds: key_bounds.map(Shared::Borrowed),
-            ledger: Shared::Borrowed(ledger),
-            spill: Shared::Borrowed(spill),
+            program: Shared::borrowed(program),
+            dialect: Shared::borrowed(dialect),
+            layouts: Shared::borrowed(layouts),
+            fallback: fallback.map(Shared::borrowed),
+            key_bounds: key_bounds.map(Shared::borrowed),
+            ledger: Shared::borrowed(ledger),
+            spill: Shared::borrowed(spill),
         }
     }
 }
@@ -107,7 +84,7 @@ impl<'p> PipelineDriver<'p> {
         knobs: ExecutionKnobs,
         native: NativeHooks,
         soft_spill_budget: usize,
-        mut scratch: Box<DriverScratch>,
+        scratch: Box<DriverScratch<'static>>,
     ) -> Result<Self> {
         let DriverEnv {
             program,
@@ -118,15 +95,16 @@ impl<'p> PipelineDriver<'p> {
             ledger,
             spill,
         } = env;
+        let mut scratch = scratch.for_run();
         scratch.prepare_for_run(&program, params, knobs, native, simd)?;
 
         let join_tables = (0..program.num_join_tables).map(|_| None).collect();
         let nest_states = (0..program.num_nest_states).map(|_| None).collect();
         let set_states = (0..program.num_set_states)
-            .map(|_| Some(SetOpState::new_with_ledger(Arc::clone(ledger.arc()))))
+            .map(|_| Some(SetOpState::new_with_ledger(ledger.clone())))
             .collect();
         let rf_states = (0..program.num_rf_states)
-            .map(|_| Some(RankFusionState::new_with_ledger(Arc::clone(ledger.arc()))))
+            .map(|_| Some(RankFusionState::new_with_ledger(ledger.clone())))
             .collect();
 
         let core = DriverCore {

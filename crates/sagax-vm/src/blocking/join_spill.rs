@@ -1,6 +1,6 @@
 //! Partitioned disk-spill helper for Grace-hash [`super::join::HashJoinTable`].
 
-use std::sync::Arc;
+use crate::handle::Shared;
 
 use sagax_core::{Result, SagaxError, ScalarValue, SpillHandle, SpillStore};
 
@@ -9,8 +9,8 @@ use super::{read_scalar, read_u32, write_scalar};
 pub(super) const JOIN_NUM_PARTS: usize = 16;
 const SPILL_READ_CHUNK: usize = 256 * 1024;
 
-pub(super) struct HashJoinSpiller {
-    spill: Arc<dyn SpillStore>,
+pub(super) struct HashJoinSpiller<'l> {
+    spill: Shared<'l, dyn SpillStore>,
     spill_bytes: u64,
     build_parts: Vec<Option<SpillHandle>>,
     probe_parts: Vec<Option<SpillHandle>>,
@@ -18,8 +18,8 @@ pub(super) struct HashJoinSpiller {
     null_probe: Option<SpillHandle>,
 }
 
-impl HashJoinSpiller {
-    pub(super) fn new(spill: Arc<dyn SpillStore>) -> Self {
+impl<'l> HashJoinSpiller<'l> {
+    pub(super) fn new(spill: Shared<'l, dyn SpillStore>) -> Self {
         Self {
             spill,
             spill_bytes: 0,
@@ -148,7 +148,7 @@ impl HashJoinSpiller {
     }
 }
 
-impl Drop for HashJoinSpiller {
+impl Drop for HashJoinSpiller<'_> {
     fn drop(&mut self) {
         if let Some(h) = self.null_right.take() {
             self.spill.drop_spill(h);

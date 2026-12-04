@@ -27,9 +27,9 @@ use sagax_data::{FallbackDecoder, LayoutRegistry};
 use sagax_plan::{JoinKind, SinkMode};
 use sagax_simd::SimdTable;
 
+use crate::handle::Shared;
 pub use scratch::DriverScratch;
 pub use shared::DriverEnv;
-use shared::Shared;
 pub use single_row::eval_single_row_filter;
 use types::emit_one_slice;
 pub use types::{
@@ -44,7 +44,7 @@ use crate::blocking::{
 use crate::bytecode::{BytecodeProgram, PipelineSink, PipelineSource};
 use crate::state::{ExecutionKnobs, NativeHooks};
 
-pub(super) enum PipeStageWait {
+pub(super) enum PipeStageWait<'p> {
     Idle,
     WaitingPage,
     WaitingIndexDocs {
@@ -79,32 +79,32 @@ pub(super) enum PipeStageWait {
     FinishingPipeline,
     FinalizingSort {
         buf_id: u16,
-        cursor: SortMergeCursor,
+        cursor: SortMergeCursor<'p>,
     },
     FinalizingAggregate {
         buf_id: u16,
-        cursor: GroupFinalizeCursor,
+        cursor: GroupFinalizeCursor<'p>,
     },
 }
 
 /// A spilled Grace join partition read back: its build table, its probe rows and how many of
 /// them were probed.
-pub(super) struct SpilledPartition {
-    table: HashJoinTable,
+pub(super) struct SpilledPartition<'p> {
+    table: HashJoinTable<'p>,
     probe: Vec<(Vec<ScalarValue>, Vec<ScalarValue>)>,
     probed: usize,
 }
 
-pub(super) enum BlockingSinkState {
-    Sort(ExternalSort, Vec<(SortDir, NullOrder)>, u16),
-    TopK(BoundedTopK, Vec<(SortDir, NullOrder)>),
+pub(super) enum BlockingSinkState<'p> {
+    Sort(ExternalSort<'p>, Vec<(SortDir, NullOrder)>, u16),
+    TopK(BoundedTopK<'p>, Vec<(SortDir, NullOrder)>),
     /// A `TopK` without a limit: a spilling sort, `offset` rows dropped at the merge, and a
     /// running arrival number appended to the tie key so equal keys keep input order.
-    TopKUnlimited(ExternalSort, Vec<(SortDir, NullOrder)>, usize, u64),
-    Aggregate(ExternalHashGroupBy),
-    HashBuild(HashJoinTable),
-    NestChild(NestJoinState, bool, Option<usize>, usize),
-    Distinct(DistinctState),
+    TopKUnlimited(ExternalSort<'p>, Vec<(SortDir, NullOrder)>, usize, u64),
+    Aggregate(ExternalHashGroupBy<'p>),
+    HashBuild(HashJoinTable<'p>),
+    NestChild(NestJoinState<'p>, bool, Option<usize>, usize),
+    Distinct(DistinctState<'p>),
 }
 
 /// Resumable pipeline state machine executing a [`BytecodeProgram`] over pages and budgets.
@@ -126,11 +126,11 @@ pub(super) struct DriverCore<'p> {
     pub(super) key_bounds: Option<Shared<'p, dyn KeyBounds>>,
     pub(super) ledger: Shared<'p, dyn Ledger>,
     pub(super) spill: Shared<'p, dyn SpillStore>,
-    pub(super) scratch: Box<DriverScratch>,
-    pub(super) join_tables: Vec<Option<HashJoinTable>>,
-    pub(super) nest_states: Vec<Option<NestJoinState>>,
-    pub(super) set_states: Vec<Option<SetOpState>>,
-    pub(super) rf_states: Vec<Option<RankFusionState>>,
+    pub(super) scratch: Box<DriverScratch<'p>>,
+    pub(super) join_tables: Vec<Option<HashJoinTable<'p>>>,
+    pub(super) nest_states: Vec<Option<NestJoinState<'p>>>,
+    pub(super) set_states: Vec<Option<SetOpState<'p>>>,
+    pub(super) rf_states: Vec<Option<RankFusionState<'p>>>,
     pub(super) source_eof: bool,
     pub(super) page_cursor: u64,
     pub(super) scan_rows_seen: usize,
@@ -144,12 +144,12 @@ pub(super) struct DriverCore<'p> {
     pub(super) soft_spill_budget: usize,
     pub(super) spilled_join_part: usize,
     /// The spilled join partition being probed, with the probe rows done so far.
-    pub(super) spilled_join_open: Option<SpilledPartition>,
+    pub(super) spilled_join_open: Option<SpilledPartition<'p>>,
     pub(super) spilled_join_nulls_done: bool,
     pub(super) right_outer_drained: bool,
 }
 
-impl core::fmt::Debug for PipeStageWait {
+impl core::fmt::Debug for PipeStageWait<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Idle => f.write_str("Idle"),
@@ -174,7 +174,7 @@ impl core::fmt::Debug for PipeStageWait {
     }
 }
 
-impl core::fmt::Debug for BlockingSinkState {
+impl core::fmt::Debug for BlockingSinkState<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("BlockingSinkState")
     }
@@ -228,7 +228,7 @@ impl<'p> PipelineDriver<'p> {
         knobs: ExecutionKnobs,
         native: NativeHooks,
         soft_spill_budget: usize,
-        scratch: Box<DriverScratch>,
+        scratch: Box<DriverScratch<'static>>,
     ) -> Result<Self> {
         let env = DriverEnv::owned(
             program, dialect, layouts, fallback, key_bounds, ledger, spill,
@@ -237,12 +237,9 @@ impl<'p> PipelineDriver<'p> {
     }
 
     /// Recover the reusable [`DriverScratch`] back into a worker workspace after completion.
-    pub fn into_scratch(self) -> Box<DriverScratch> {
-        let mut scratch = self.core.scratch;
+    pub fn into_scratch(self) -> Box<DriverScratch<'static>> {
         // An abandoned run releases its blocking state (and ledger charges) here, not at the next run.
-        scratch.active_sink = None;
-        scratch.wait = PipeStageWait::Idle;
-        scratch
+        self.core.scratch.into_idle()
     }
 
     /// Swap native kernel hooks at a step boundary (for mid-query tier switching).

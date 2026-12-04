@@ -422,7 +422,7 @@ fn cosine_f32_wasm(a: &[f32], b: &[f32]) -> f64 {
     }
 }
 
-crate::hash::hash_entries!(mum_xor_wasm, hash_i64_entry, hash_f64_entry, hash_ts_entry, hash_bool_entry, hash_view_entry);
+crate::hash_drive::hash_entries!(mum_xor_wasm, hash_i64_entry, hash_f64_entry, hash_ts_entry, hash_bool_entry, hash_view_entry);
 
 /// `a[i] = mum_xor(a[i], b[i])`: the 64x64 to 128 bit product of each pair folded to 64 bits,
 /// from 32x32 to 64 bit partial products.

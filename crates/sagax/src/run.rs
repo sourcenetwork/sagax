@@ -36,6 +36,25 @@ pub(crate) struct ShadowRecorder {
     pub(crate) native_rows: Vec<Vec<ScalarValue>>,
     /// Whether the last step asked for new input, so a page or batch now is a new one.
     pub(crate) expect_new: bool,
+    /// Identity of the page or batch last recorded, so only that very input counts as the same.
+    pub(crate) last_id: Option<InputIdent>,
+}
+
+/// Where a page or batch lives and how long it is: kind, address, length and a page id or column
+/// count. Compared, never dereferenced.
+pub(crate) type InputIdent = (u8, usize, usize, u64);
+
+fn input_ident(inp: &ResumeInput<'_>) -> Option<InputIdent> {
+    match inp {
+        ResumeInput::Page(p) => Some((0, p.entries.as_ptr() as usize, p.entries.len(), p.page_id)),
+        ResumeInput::Batch(b) => Some((
+            1,
+            b.columns.as_ptr() as usize,
+            b.len,
+            b.columns.len() as u64,
+        )),
+        _ => None,
+    }
 }
 
 struct ShadowSinkProxy<'a> {
@@ -110,14 +129,17 @@ impl QueryRun<'_> {
         }
 
         if let Some(rec) = &mut self.shadow {
+            let ident = input.as_ref().and_then(input_ident);
             let owned_inp = input.as_ref().map(|inp| {
-                let is_input = matches!(inp, ResumeInput::Page(_) | ResumeInput::Batch(_));
-                if is_input && !rec.expect_new {
+                if ident.is_some() && !rec.expect_new && ident == rec.last_id {
                     OwnedShadowInput::Same
                 } else {
                     snapshot_resume_input(inp)
                 }
             });
+            if ident.is_some() {
+                rec.last_id = ident;
+            }
             rec.inputs.push((owned_inp, budget_rows));
         }
 

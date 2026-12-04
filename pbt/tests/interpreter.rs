@@ -98,13 +98,41 @@ fn gen_int(g: &mut Source, depth: u32) -> Expr {
     }
 }
 
-/// A `CASE` of one to three arms whose conditions and values may fail, so a nested expression
-/// that ran for a row its parent did not select would show as an error the reference lacks.
+/// A `CASE` of one to three arms whose conditions and values may fail. Often the first arm takes
+/// the rows where `c0 = p0` and a later condition divides by `c0 - p0`, which is zero exactly on
+/// those rows, so a condition run over a row an earlier arm decided shows as an error the
+/// reference lacks.
 fn gen_case(g: &mut Source, depth: u32, value: fn(&mut Source, u32) -> Expr) -> Expr {
+    let mut when_then: Vec<(Expr, Expr)> = (0..g.int(1usize..=3))
+        .map(|_| (gen_bool(g, depth), value(g, depth)))
+        .collect();
+    if g.bool_with(0.4) {
+        let first = Expr::Binary {
+            op: BinaryOp::Eq,
+            left: Box::new(Expr::Column(0)),
+            right: Box::new(Expr::Param(0)),
+        };
+        let divisor = Expr::Binary {
+            op: BinaryOp::Sub,
+            left: Box::new(Expr::Column(0)),
+            right: Box::new(Expr::Param(0)),
+        };
+        let later = Expr::Binary {
+            op: BinaryOp::Gt,
+            left: Box::new(Expr::Binary {
+                op: BinaryOp::Div,
+                left: Box::new(Expr::Param(0)),
+                right: Box::new(divisor),
+            }),
+            right: Box::new(Expr::Param(0)),
+        };
+        when_then.truncate(1);
+        let v = value(g, depth);
+        when_then[0].0 = first;
+        when_then.push((later, v));
+    }
     Expr::Case {
-        when_then: (0..g.int(1usize..=3))
-            .map(|_| (gen_bool(g, depth), value(g, depth)))
-            .collect(),
+        when_then,
         else_expr: Box::new(value(g, depth)),
     }
 }

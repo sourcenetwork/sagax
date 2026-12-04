@@ -155,7 +155,7 @@ fn check_all(
     };
     (agg.sum_f64_reduce)(flts, valid, sel, &mut fs);
     let seq = rows.iter().fold(0.25f64, |a, &r| a + flts[r]);
-    assert_eq!(fs.sum.to_bits(), seq.to_bits(), "sum_f64_reduce n {n}");
+    assert_eq!(bits(fs.sum), bits(seq), "sum_f64_reduce n {n}");
     assert_eq!(fs.count, 1 + rows.len() as u64);
     let mut fg = vec![SumF64::default(); GROUPS];
     (agg.sum_f64_grouped)(flts, valid, sel, gids, &mut fg).expect("sum_f64_grouped");
@@ -164,18 +164,14 @@ fn check_all(
             .iter()
             .filter(|&&r| gids[r] as usize == g)
             .fold(0.0f64, |a, &r| a + flts[r]);
-        assert_eq!(
-            s.sum.to_bits(),
-            w.to_bits(),
-            "sum_f64_grouped n {n} group {g}"
-        );
+        assert_eq!(bits(s.sum), bits(w), "sum_f64_grouped n {n} group {g}");
     }
 
     // Avg of Int64: f64 in row order.
     let mut av = SumF64::default();
     (agg.avg_int_reduce)(ints, valid, sel, &mut av);
     let seq = rows.iter().fold(0.0f64, |a, &r| a + ints[r] as f64);
-    assert_eq!(av.sum.to_bits(), seq.to_bits(), "avg_int_reduce n {n}");
+    assert_eq!(bits(av.sum), bits(seq), "avg_int_reduce n {n}");
     let mut ag = vec![SumF64::default(); GROUPS];
     (agg.avg_int_grouped)(ints, valid, sel, gids, &mut ag).expect("avg_int_grouped");
     for (g, s) in ag.iter().enumerate() {
@@ -183,11 +179,7 @@ fn check_all(
             .iter()
             .filter(|&&r| gids[r] as usize == g)
             .fold(0.0f64, |a, &r| a + ints[r] as f64);
-        assert_eq!(
-            s.sum.to_bits(),
-            w.to_bits(),
-            "avg_int_grouped n {n} group {g}"
-        );
+        assert_eq!(bits(s.sum), bits(w), "avg_int_grouped n {n} group {g}");
     }
 
     // Mixed Sum: both columns feed one state, Int64 first then Float64.
@@ -196,7 +188,7 @@ fn check_all(
     (agg.sum_mixed_f64_reduce)(flts, valid, sel, &mut mx);
     let mut fl = rows.iter().fold(0.0f64, |a, &r| a + ints[r] as f64);
     fl = rows.iter().fold(fl, |a, &r| a + flts[r]);
-    assert_eq!(mx.float.to_bits(), fl.to_bits(), "mixed float n {n}");
+    assert_eq!(bits(mx.float), bits(fl), "mixed float n {n}");
     assert_eq!(
         mx.int_total(),
         rows.iter().map(|&r| i128::from(ints[r])).sum::<i128>()
@@ -214,11 +206,7 @@ fn check_all(
             .collect();
         let f = in_g.iter().fold(0.0f64, |a, &r| a + ints[r] as f64);
         let f = in_g.iter().fold(f, |a, &r| a + flts[r]);
-        assert_eq!(
-            s.float.to_bits(),
-            f.to_bits(),
-            "mixed grouped n {n} group {g}"
-        );
+        assert_eq!(bits(s.float), bits(f), "mixed grouped n {n} group {g}");
         assert_eq!(s.has_float, u64::from(!in_g.is_empty()));
     }
 
@@ -334,6 +322,16 @@ fn a_float_sum_adds_in_row_order_not_pairwise() {
     for tbl in tables() {
         let mut st = SumF64::default();
         (tbl.agg.sum_f64_reduce)(&vals, None, None, &mut st);
-        assert_eq!(st.sum.to_bits(), seq.to_bits(), "tier {:?}", tbl.tier);
+        assert_eq!(bits(st.sum), bits(seq), "tier {:?}", tbl.tier);
+    }
+}
+
+/// The bits of a sum with every NaN folded to one: which NaN a float add returns is the
+/// hardware's choice, so only "is NaN" is compared.
+fn bits(x: f64) -> u64 {
+    if x.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        x.to_bits()
     }
 }

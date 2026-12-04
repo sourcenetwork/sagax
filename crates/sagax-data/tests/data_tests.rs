@@ -108,11 +108,12 @@ fn compaction_without_copy_moves_views_and_copies_no_value_byte() {
     };
     for (d, s) in dst.iter().zip([1usize, 2, 5]) {
         // SAFETY: the source chunk's arena is alive.
-        assert_eq!(
-            unsafe { d.as_bytes() }.as_ptr(),
-            unsafe { src[s].as_bytes() }.as_ptr()
-        );
-        assert_eq!(unsafe { d.as_bytes() }, unsafe { src[s].as_bytes() });
+        let (db, sb) = unsafe { (d.as_bytes(), src[s].as_bytes()) };
+        assert_eq!(db, sb);
+        // A long value keeps pointing at the source's bytes; an inline one lives in its view.
+        if sb.len() > 12 {
+            assert_eq!(db.as_ptr(), sb.as_ptr());
+        }
     }
 }
 

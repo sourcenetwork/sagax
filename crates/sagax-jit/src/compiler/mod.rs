@@ -7,6 +7,8 @@ mod filter_loop;
 mod hash;
 #[cfg(feature = "jit")]
 mod layout_walk;
+#[cfg(feature = "jit")]
+mod place;
 
 use sagax_core::{Result, SagaxError};
 pub use sagax_data::native::KernelClass;
@@ -151,6 +153,10 @@ impl JitCompiler {
             // binaries run cleanly anywhere at any ASLR/virtual address on the architecture.
             flag_builder
                 .set("is_pic", "true")
+                .map_err(|e| SagaxError::JitRejected(e.to_string()))?;
+            // The block offsets `place` reads to keep loop jumps off 32-byte boundaries.
+            flag_builder
+                .set("machine_code_cfg_info", "true")
                 .map_err(|e| SagaxError::JitRejected(e.to_string()))?;
             let flags = settings::Flags::new(flag_builder);
             let isa_builder = cranelift_native::builder_with_options(false)
@@ -298,7 +304,7 @@ impl JitCompiler {
         let mut code = Vec::new();
         let mut entries = Vec::with_capacity(stages.len());
         for (op_index, class, ctx) in stages {
-            let bytes = self.compile_function(ctx)?;
+            let bytes = self.compile_function(ctx, false)?;
             code.resize(code.len().next_multiple_of(16), 0);
             let offset = u32::try_from(code.len())
                 .map_err(|_| SagaxError::JitRejected("the native code is too large".to_owned()))?;
@@ -322,7 +328,8 @@ impl JitCompiler {
         ctx: cranelift_codegen::Context,
         class: KernelClass,
     ) -> Result<CompiledKernel> {
-        let code = self.compile_function(ctx)?;
+        // Only the filter kernel is placed: its loop is the one the erratum hits.
+        let code = self.compile_function(ctx, class == KernelClass::MultiFilter)?;
         Ok(CompiledKernel {
             class,
             tag: self.tag.clone(),
@@ -330,9 +337,15 @@ impl JitCompiler {
         })
     }
 
-    /// Compile one function and reject it if it lists a relocation or a trap site.
+    /// Compile one function and reject it if it lists a relocation or a trap site. With `place`
+    /// the code is prefixed with no-ops so its loop jumps avoid 32-byte boundaries (see the
+    /// `place` module); the entry point stays offset 0, the prefix runs as no-ops.
     #[cfg(feature = "jit")]
-    fn compile_function(&self, mut ctx: cranelift_codegen::Context) -> Result<Vec<u8>> {
+    fn compile_function(
+        &self,
+        mut ctx: cranelift_codegen::Context,
+        place: bool,
+    ) -> Result<Vec<u8>> {
         IR_DIGEST.with(|c| {
             if let Some(prev) = c.get() {
                 let this = *blake3::hash(ctx.func.display().to_string().as_bytes()).as_bytes();
@@ -366,7 +379,17 @@ impl JitCompiler {
                 compiled.buffer.traps().len()
             )));
         }
-        Ok(compiled.buffer.data().to_vec())
+        let code = compiled.buffer.data().to_vec();
+        if !place {
+            return Ok(code);
+        }
+        // The kernels placed emit no constant pool, so no shift needs an alignment.
+        Ok(place::place_loops(
+            code,
+            &compiled.bb_starts,
+            &compiled.bb_edges,
+            1,
+        ))
     }
 }
 

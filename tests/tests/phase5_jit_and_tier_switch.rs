@@ -12,6 +12,13 @@ use sagax::{
 fn tier_switch_setup(
     params: &[ParamValue<'_>],
 ) -> (common::TestFixture, Engine, Vec<u8>, Vec<Vec<ScalarValue>>) {
+    tier_switch_setup_with(params, sagax::ExecutionKnobs::default())
+}
+
+fn tier_switch_setup_with(
+    params: &[ParamValue<'_>],
+    knobs: sagax::ExecutionKnobs,
+) -> (common::TestFixture, Engine, Vec<u8>, Vec<Vec<ScalarValue>>) {
     let fx = common::TestFixture::build(20);
     let eng = Engine::builder()
         .catalog(Arc::clone(&fx.catalog) as Arc<dyn sagax::Catalog>)
@@ -26,6 +33,7 @@ fn tier_switch_setup(
         .compile_threshold_ns(1)
         .force_jit_multi_filter(true)
         .shadow(ShadowConfig { sample_every: 1 })
+        .knobs(knobs)
         .build()
         .unwrap();
 
@@ -436,6 +444,112 @@ fn host_protocol_error_is_not_a_shadow_mismatch() {
     // The run's blocking states borrow the plan until it is dropped.
     drop(run);
     assert!(prep.has_native_code(), "native stays enabled");
+}
+
+/// A budget stop in the middle of a page, then a host contract error, then the right page: the
+/// run completes and the error is neither a shadow mismatch nor the end of native code.
+fn protocol_error_then_retry(wrong: Option<u64>) {
+    let params = [
+        ParamValue::Int64(0),
+        ParamValue::Float64(1e9),
+        ParamValue::Bool(true),
+        ParamValue::String("US"),
+    ];
+    // Chunks of 4 rows, so a budget of 4 stops the run in the middle of the page.
+    let knobs = sagax::ExecutionKnobs {
+        chunk_cap: 4,
+        ..sagax::ExecutionKnobs::default()
+    };
+    let (fx, eng, bytes, _) = tier_switch_setup_with(&params, knobs);
+    let mut ws = eng.workspace();
+    let _ = eng.prepare(&mut ws, &bytes).unwrap();
+    while eng.run_job() {}
+    let entries: Vec<RowEntry<'_>> = fx
+        .dfv_user_blobs
+        .iter()
+        .map(|b| RowEntry {
+            key: b"k",
+            value: b,
+            doc_id: Some(b"d"),
+            deleted: false,
+            version: 1,
+        })
+        .collect();
+    let page = |page_id| {
+        ResumeInput::Page(RowPage {
+            page_id,
+            entries: &entries,
+        })
+    };
+    let end = || ResumeInput::DecodedRows {
+        rows: Vec::new(),
+        eof: true,
+    };
+    let prep = eng.prepare(&mut ws, &bytes).unwrap();
+    let mut warm = prep.start_in_workspace(&mut ws, &params).unwrap();
+    let mut warm_sink = MemoryRowSink::default();
+    assert!(matches!(
+        warm.resume(None, 64, &mut warm_sink).unwrap(),
+        Step::NeedPage(_)
+    ));
+    assert!(matches!(
+        warm.resume(Some(page(1)), 64, &mut warm_sink).unwrap(),
+        Step::NeedPage(_)
+    ));
+    assert!(matches!(
+        warm.resume(Some(end()), 64, &mut warm_sink).unwrap(),
+        Step::Done
+    ));
+    warm.recycle_into(&mut ws);
+    while eng.run_job() {}
+    assert!(prep.has_native_code());
+    let before = eng.metrics().shadow_mismatches;
+
+    let mut run = prep.start_in_workspace(&mut ws, &params).unwrap();
+    let mut sink = MemoryRowSink::default();
+    assert!(matches!(
+        run.resume(None, 4, &mut sink).unwrap(),
+        Step::NeedPage(_)
+    ));
+    assert!(matches!(
+        run.resume(Some(page(1)), 4, &mut sink).unwrap(),
+        Step::Yield
+    ));
+    let bad = run.resume(wrong.map(page), 4, &mut sink);
+    assert!(matches!(bad, Err(sagax::SagaxError::Protocol(_))), "{bad:?}");
+    let mut done = false;
+    for _ in 0..100 {
+        match run.resume(Some(page(1)), 4, &mut sink).unwrap() {
+            Step::Yield => {}
+            Step::NeedPage(_) => {
+                assert!(matches!(
+                    run.resume(Some(end()), 4, &mut sink).unwrap(),
+                    Step::Done
+                ));
+                done = true;
+                break;
+            }
+            Step::Done => {
+                done = true;
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(done, "the run finishes after the retry");
+    assert_eq!(eng.metrics().shadow_mismatches, before);
+    assert!(prep.has_native_code(), "native stays enabled");
+    run.recycle_into(&mut ws);
+}
+
+#[test]
+fn protocol_error_for_no_input_then_retry_is_not_a_shadow_mismatch() {
+    protocol_error_then_retry(None);
+}
+
+#[test]
+fn protocol_error_for_another_page_then_retry_is_not_a_shadow_mismatch() {
+    protocol_error_then_retry(Some(2));
 }
 
 struct NullFallback;

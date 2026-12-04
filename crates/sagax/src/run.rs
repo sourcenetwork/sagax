@@ -184,8 +184,11 @@ impl QueryRun<'_> {
         let step = match res {
             Ok(s) => s,
             Err(e) => {
-                // A host contract error is not a native divergence: the replay would not see it.
-                if self.shadow.is_some() && !matches!(e, SagaxError::Protocol(_)) {
+                // A host contract error is not a native divergence, and the host may retry with
+                // the right input, which the recorded inputs no longer replay: drop the sample.
+                if matches!(e, SagaxError::Protocol(_)) {
+                    self.shadow = None;
+                } else if self.shadow.is_some() {
                     self.verify_shadow_result(true);
                 }
                 return Err(e);

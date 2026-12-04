@@ -1,4 +1,9 @@
 //! x86_64 AVX2 256-bit SIMD primitive implementations.
+//!
+//! Every entry function here is reachable only through the table built by [`avx2_table`], and
+//! `SimdTable::detect` and `SimdTable::for_tier` build that table only after
+//! `is_x86_feature_detected!` confirms the AVX2 features, so the `#[target_feature]` kernels
+//! never run on a CPU without them.
 
 use core::arch::x86_64::*;
 
@@ -7,7 +12,7 @@ use sagax_core::{Result, SagaxError, SimdTier};
 use crate::{CmpKind, SimdTable, scalar};
 
 /// Construct the AVX2 primitive table with all primitives vectorized.
-pub fn avx2_table() -> SimdTable {
+pub(crate) fn avx2_table() -> SimdTable {
     SimdTable {
         tier: SimdTier::Avx2,
         add_i64: add_i64_entry,
@@ -42,63 +47,83 @@ pub fn avx2_table() -> SimdTable {
 }
 
 fn add_i64_entry(a: &[i64], b: &[i64], out: &mut [i64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { add_i64_avx2(a, b, out) }
 }
 fn sub_i64_entry(a: &[i64], b: &[i64], out: &mut [i64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { sub_i64_avx2(a, b, out) }
 }
 fn mul_i64_entry(a: &[i64], b: &[i64], out: &mut [i64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { mul_i64_avx2(a, b, out) }
 }
 fn checked_add_i64_entry(a: &[i64], b: &[i64], out: &mut [i64]) -> Result<()> {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { checked_add_i64_avx2(a, b, out) }
 }
 fn checked_sub_i64_entry(a: &[i64], b: &[i64], out: &mut [i64]) -> Result<()> {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { checked_sub_i64_avx2(a, b, out) }
 }
 fn add_f64_entry(a: &[f64], b: &[f64], out: &mut [f64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { add_f64_avx2(a, b, out) }
 }
 fn sub_f64_entry(a: &[f64], b: &[f64], out: &mut [f64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { sub_f64_avx2(a, b, out) }
 }
 fn mul_f64_entry(a: &[f64], b: &[f64], out: &mut [f64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { mul_f64_avx2(a, b, out) }
 }
 fn filter_i64_param_entry(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Vec<u16>) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { dispatch_cmp!(op, filter_i64_param_avx2(vals, param, out_idx)) }
 }
 fn filter_f64_param_entry(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Vec<u16>) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { dispatch_cmp!(op, filter_f64_param_avx2(vals, param, out_idx)) }
 }
 fn filter_i64_param_bitmap_entry(vals: &[i64], op: CmpKind, param: i64, out_words: &mut [u64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { dispatch_cmp!(op, filter_i64_param_bitmap_avx2(vals, param, out_words)) }
 }
 fn filter_f64_param_bitmap_entry(vals: &[f64], op: CmpKind, param: f64, out_words: &mut [u64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { dispatch_cmp!(op, filter_f64_param_bitmap_avx2(vals, param, out_words)) }
 }
 fn filter_i64_col_entry(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { dispatch_cmp!(op, filter_i64_col_avx2(a, b, out_idx)) }
 }
 fn filter_f64_col_entry(a: &[f64], op: CmpKind, b: &[f64], out_idx: &mut Vec<u16>) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { dispatch_cmp!(op, filter_f64_col_avx2(a, b, out_idx)) }
 }
 fn bitmap_and_entry(dst: &mut [u64], src: &[u64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { bitmap_and_avx2(dst, src) }
 }
 fn bitmap_or_entry(dst: &mut [u64], src: &[u64]) {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { bitmap_or_avx2(dst, src) }
 }
 fn sum_i64_entry(vals: &[i64]) -> i64 {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { sum_i64_avx2(vals) }
 }
 fn min_i64_entry(vals: &[i64]) -> Option<i64> {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { min_i64_avx2(vals) }
 }
 fn max_i64_entry(vals: &[i64]) -> Option<i64> {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { max_i64_avx2(vals) }
 }
 fn sum_f64_entry(vals: &[f64]) -> f64 {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { sum_f64_avx2(vals) }
 }
 fn min_f64_entry(vals: &[f64]) -> Option<f64> {
@@ -108,12 +133,15 @@ fn max_f64_entry(vals: &[f64]) -> Option<f64> {
     scalar::max_f64(vals)
 }
 fn dot_f32_entry(a: &[f32], b: &[f32]) -> f64 {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { dot_f32_avx2(a, b) }
 }
 fn euclidean_f32_entry(a: &[f32], b: &[f32]) -> f64 {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { euclidean_f32_avx2(a, b) }
 }
 fn cosine_f32_entry(a: &[f32], b: &[f32]) -> f64 {
+    // SAFETY: reached only through the table; see the module invariant.
     unsafe { cosine_f32_avx2(a, b) }
 }
 

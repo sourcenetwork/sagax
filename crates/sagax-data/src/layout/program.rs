@@ -8,8 +8,9 @@
 //! name (or tag) so the compare, not the bucket, decides a match.
 //!
 //! Contract P (views into a lent page): a view built from a `RowEntry` points into bytes the host
-//! lent for the current `resume`; no view into a lent page is read after that `resume` returns,
-//! and every holder that outlives it copies first.
+//! lent for the current `resume` and for every later `resume` that is passed the same page; no
+//! view into a lent page is read once the host may have rewritten it, and every holder that
+//! outlives it copies first (`RowPage`, `proofs/tla/RowViewLifetime.tla`).
 
 use sagax_core::{FieldId, Result, SagaxError};
 

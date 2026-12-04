@@ -65,7 +65,9 @@ impl StringView {
     ///
     /// # Safety
     /// If `bytes.len() > 12`, `bytes` must remain alive and immutable at the same memory
-    /// address for as long as this [`StringView`] is dereferenced.
+    /// address for as long as this [`StringView`] is dereferenced. A view of a lent page is
+    /// dereferenced only while the host keeps the page (contract P, [`crate::input::RowPage`]):
+    /// every holder that outlives it copies the bytes first.
     #[inline]
     pub unsafe fn from_borrowed(bytes: &[u8]) -> Self {
         debug_assert!(bytes.len() <= u32::MAX as usize);

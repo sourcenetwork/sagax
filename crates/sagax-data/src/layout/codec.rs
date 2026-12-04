@@ -444,8 +444,8 @@ fn decode_string_slice(
     }
     match &mut col.data {
         ColumnData::String(dst) => {
-            // SAFETY: payload borrows from the host RowPage which outlives the chunk step;
-            // long views are interned into dst.arena on compaction or pipeline handoff.
+            // SAFETY: contract P (layout/program.rs): the bytes are the page lent to this resume;
+            // every holder that outlives it copies.
             put_miss(dst, &mut col.validity, at, unsafe {
                 StringView::from_borrowed(payload)
             })?;
@@ -465,6 +465,7 @@ fn decode_bytes_slice(
 ) -> Miss<()> {
     match &mut col.data {
         ColumnData::Bytes(dst) => {
+            // SAFETY: as for the string column above (contract P, layout/program.rs).
             put_miss(dst, &mut col.validity, at, unsafe {
                 StringView::from_borrowed(payload)
             })?;

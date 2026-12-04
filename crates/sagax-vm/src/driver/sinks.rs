@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use sagax_core::{DataType, Dialect, NullOrder, Result, SagaxError, ScalarValue, SortDir};
 use sagax_data::vector::ColumnData;
-use sagax_data::{ChunkArena, ColumnVector, DataChunk, SortKeyEncoder};
+use sagax_data::{ChunkArena, ColumnVector, DataChunk, RowEntry, SortKeyEncoder, StringView};
 use sagax_plan::{JoinKind, UnnestMode};
 use sagax_simd::SimdTable;
 
@@ -680,22 +680,50 @@ pub(super) fn unnest_col_type(mode: UnnestMode, ty: &DataType) -> Cow<'_, DataTy
     unnest_output_type(mode, ty).unwrap_or(Cow::Borrowed(ty))
 }
 
+/// Fill the three metadata columns at `base_col` (document id, deleted flag, version) with one
+/// value per entry. The id column holds views of the entries' bytes, never a copy.
+///
+/// Contract P (layout/program.rs): the views point into the page lent to this `resume`; every
+/// holder that outlives it copies first.
 pub(super) fn fill_meta_cols(
     chunk: &mut DataChunk,
     base_col: usize,
-    entries: &[sagax_data::RowEntry<'_>],
+    entries: &[RowEntry<'_>],
 ) -> Result<()> {
-    chunk.columns[base_col].clear();
-    chunk.columns[base_col + 1].clear();
-    chunk.columns[base_col + 2].clear();
+    let bad_type = || {
+        SagaxError::Execution("a metadata column does not have its expected type".to_owned())
+    };
+    let Some([ids, deleted, versions]) = chunk.columns.get_mut(base_col..base_col + 3) else {
+        return Err(bad_type());
+    };
+    ids.clear();
+    deleted.clear();
+    versions.clear();
+    let (ColumnData::Bytes(id_views), ColumnData::Bool(flags), ColumnData::Int64(vers)) =
+        (&mut ids.data, &mut deleted.data, &mut versions.data)
+    else {
+        return Err(bad_type());
+    };
+    id_views.reserve(entries.len());
+    flags.reserve(entries.len());
     for entry in entries {
-        let doc_id = entry.doc_id.unwrap_or(&[]);
-        chunk.columns[base_col]
-            .push_scalar(&ScalarValue::Bytes(doc_id.to_vec()), &mut chunk.arena)?;
-        chunk.columns[base_col + 1]
-            .push_scalar(&ScalarValue::Bool(entry.deleted), &mut chunk.arena)?;
-        chunk.columns[base_col + 2]
-            .push_scalar(&ScalarValue::Int64(entry.version as i64), &mut chunk.arena)?;
+        let id = entry.doc_id.unwrap_or(&[]);
+        if u32::try_from(id.len()).is_err() {
+            return Err(SagaxError::Layout(
+                "a document id is longer than 4 GiB".to_owned(),
+            ));
+        }
+        // SAFETY: contract P (layout/program.rs): the bytes are the page lent to this resume; every holder
+        // that outlives it copies.
+        id_views.push(unsafe { StringView::from_borrowed(id) });
+        flags.push(u8::from(entry.deleted));
+    }
+    // SAFETY: `clear` above made the buffer owned; no lent buffer is written per value.
+    let owned = unsafe { vers.vec_mut() };
+    owned.reserve(entries.len());
+    owned.extend(entries.iter().map(|e| e.version as i64));
+    for col in [ids, deleted, versions] {
+        col.validity.resize(entries.len(), true);
     }
     Ok(())
 }
@@ -723,6 +751,9 @@ pub(super) fn rows_to_chunk(rows: &[Vec<ScalarValue>], schema: &[DataType]) -> R
     Ok(chunk)
 }
 
+/// The selected rows of `chunk` as owned values: the holder that outlives a page (pending rows,
+/// kept rows, blocking sinks, index keys) takes its rows through here, so no view of a lent page
+/// is kept (contract P, layout/program.rs).
 pub(super) fn chunk_to_rows(chunk: &DataChunk) -> Vec<Vec<ScalarValue>> {
     chunk_to_rows_range(chunk, 0)
 }

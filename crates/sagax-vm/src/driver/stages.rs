@@ -515,6 +515,7 @@ impl DriverCore<'_> {
                 );
                 self.scratch.pack_active = true;
             }
+            // Contract P (layout/program.rs): the pack outlives the page, so its views are copied.
             src.compact_into(pack, true)?;
             if pack.row_count >= cap {
                 self.flush_packed_blocking_chunk(prog)?;
@@ -574,6 +575,7 @@ impl DriverCore<'_> {
                 });
             }
         } else {
+            // Contract P (layout/program.rs): pending rows outlive the call, so they own their values.
             self.scratch.wait = PipeStageWait::DrainingEmit {
                 pending_rows: chunk_to_rows_range(chunk, pos),
                 offset: 0,

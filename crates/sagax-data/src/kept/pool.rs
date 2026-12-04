@@ -8,6 +8,7 @@
 
 use std::mem::size_of;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sagax_core::{Ledger, Result, SagaxError};
 
@@ -33,6 +34,8 @@ pub struct PageBuf {
     words: Vec<u64>,
     bytes: usize,
     pooled: bool,
+    /// The pool that created it, so a page of another pool is refused on return.
+    owner: u64,
 }
 
 impl PageBuf {
@@ -191,11 +194,15 @@ pub struct PagePool {
     charged: usize,
     idle: usize,
     ledger: Option<Arc<dyn Ledger>>,
+    /// Identity stamped on every buffer this pool creates; 0 until the first one, so a pool that
+    /// never allocates (the placeholder left while an arena is lent) touches no shared counter.
+    id: u64,
     /// Charged bytes of buffers out with the run while this pool's arena is lent: they stay
     /// charged if the lent arena is dropped instead of reclaimed.
     lent_out: usize,
 }
 
+static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
 impl std::fmt::Debug for PagePool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -214,6 +221,7 @@ impl PagePool {
             charged: 0,
             idle: 0,
             ledger,
+            id: 0,
             lent_out: 0,
         }
     }
@@ -269,11 +277,15 @@ impl PagePool {
             self.release(bytes);
             return Err(alloc_failed(bytes));
         };
+        if self.id == 0 {
+            self.id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+        }
         self.charged += bytes;
         Ok(PageBuf {
             words,
             bytes,
             pooled,
+            owner: self.id,
         })
     }
 
@@ -303,6 +315,11 @@ impl PagePool {
     /// its charge released. A buffer this pool did not create is an error: an exact one whose
     /// charge is missing, or a pooled one that would put more idle bytes than the pool charged.
     pub fn give_page(&mut self, p: PageBuf) -> Result<()> {
+        if p.owner != self.id {
+            return Err(SagaxError::Execution(
+                "a memory page was returned to a pool that did not create it".to_owned(),
+            ));
+        }
         if p.pooled {
             if self.idle.saturating_add(p.len_bytes()) > self.charged {
                 return Err(out_of_balance());
@@ -479,9 +496,10 @@ pub struct RunMemory {
     arena: ChunkArena,
     held: usize,
     lent: bool,
-    /// The ledger the pool charges, kept so the charge of buffers still out can be carried over
-    /// if a lent arena is dropped.
+    /// The ledger the pool charges and the pool's identity as of the last lend, kept so the
+    /// charge of buffers still out can be carried over if a lent arena is dropped.
     ledger: Option<Arc<dyn Ledger>>,
+    pool_id: u64,
 }
 
 impl Default for RunMemory {
@@ -491,6 +509,7 @@ impl Default for RunMemory {
             held: 0,
             lent: false,
             ledger: None,
+            pool_id: 0,
         }
     }
 }
@@ -530,11 +549,12 @@ impl RunMemory {
 
     /// An arena dropped while lent released its own blocks and idle pages with its pool; the
     /// buffers still out stay charged, so start over with a pool that carries exactly that
-    /// charge, and returns them as before.
+    /// charge and the identity of the lost pool, and returns them as before.
     fn forget_lost_arena(&mut self) {
         if std::mem::take(&mut self.lent) {
             let mut pool = PagePool::new(self.ledger.clone());
             pool.charged = self.held;
+            pool.id = self.pool_id;
             self.arena = ChunkArena::from_pool(pool);
         }
     }
@@ -635,6 +655,7 @@ impl RunMemory {
         self.lent = true;
         let pool = self.arena.pool_mut();
         pool.lent_out = self.held;
+        self.pool_id = pool.id;
         Ok(std::mem::take(&mut self.arena))
     }
 

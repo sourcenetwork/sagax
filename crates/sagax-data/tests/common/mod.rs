@@ -38,12 +38,15 @@ impl Ledger for Live {
     }
 }
 
+/// The read length a patch applies to, and the (offset, bytes) rewrites.
+pub type Patch = (usize, Vec<(usize, Vec<u8>)>);
+
 /// Spill slots as plain vectors. `patch` rewrites bytes of a read that starts at offset 0 and
 /// asks for exactly `len` bytes: (len, [(at, bytes)]).
 #[derive(Default)]
 pub struct Plain {
     slots: Mutex<Vec<Option<Vec<u8>>>>,
-    pub patch: Mutex<Option<(usize, Vec<(usize, Vec<u8>)>)>>,
+    pub patch: Mutex<Option<Patch>>,
 }
 
 impl SpillStore for Plain {

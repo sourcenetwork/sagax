@@ -154,7 +154,7 @@ fn a_failed_join_probe_key_returns_the_lent_arena() {
     println!("run 1 outcomes: {outcomes:?}");
     println!("run 1 rows: {rows:?}");
 
-    let (outcomes2, rows2) = one_run(&eng, &mut ws, &[good.clone()]);
+    let (outcomes2, rows2) = one_run(&eng, &mut ws, std::slice::from_ref(&good));
     println!("run 2 (same workspace) outcomes: {outcomes2:?}");
     println!("run 2 rows: {rows2:?}");
 

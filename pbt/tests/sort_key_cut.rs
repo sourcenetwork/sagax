@@ -19,6 +19,7 @@ enum Kind {
     Bool,
     Int64,
     Float64,
+    Numeric,
     Timestamp,
     String,
     Bytes,
@@ -27,10 +28,11 @@ enum Kind {
     FixedVector,
 }
 
-const KINDS: [Kind; 9] = [
+const KINDS: [Kind; 10] = [
     Kind::Bool,
     Kind::Int64,
     Kind::Float64,
+    Kind::Numeric,
     Kind::Timestamp,
     Kind::String,
     Kind::Bytes,
@@ -75,6 +77,43 @@ fn gen_json(g: &mut Source, depth: usize) -> JsonValue {
     }
 }
 
+/// An Int64 or a Float64 drawn from values that are equal across the two types or sit at
+/// the edge of f64 precision, so a column of these mixes both kinds.
+fn gen_numeric(g: &mut Source) -> ScalarValue {
+    const TWO53: i64 = 1 << 53;
+    if g.bool() {
+        ScalarValue::Int64(*g.pick(&[
+            i64::MIN,
+            -1,
+            0,
+            1,
+            2,
+            TWO53,
+            TWO53 + 1,
+            i64::MAX - 1,
+            i64::MAX,
+        ]))
+    } else {
+        ScalarValue::Float64(*g.pick(&[
+            f64::NEG_INFINITY,
+            -9_223_372_036_854_775_808.0,
+            -1.0,
+            -0.5,
+            -0.0,
+            0.0,
+            0.5,
+            1.0,
+            2.0,
+            TWO53 as f64,
+            (TWO53 + 2) as f64,
+            9_223_372_036_854_775_808.0,
+            1e30,
+            f64::INFINITY,
+            f64::NAN,
+        ]))
+    }
+}
+
 fn gen_value(g: &mut Source, kind: Kind) -> ScalarValue {
     if g.bool_with(0.15) {
         return ScalarValue::Null;
@@ -87,15 +126,17 @@ fn gen_value(g: &mut Source, kind: Kind) -> ScalarValue {
         } else {
             *g.pick(&[-1e30, -0.5, -0.0, 0.0, 0.25, 0.5, 3.0, 1e30])
         }),
+        Kind::Numeric => gen_numeric(g),
         Kind::Timestamp => ScalarValue::Timestamp(*g.pick(&[i64::MIN, -1, 0, 1, i64::MAX])),
         Kind::String => ScalarValue::String(gen_string(g)),
         Kind::Bytes => ScalarValue::Bytes(gen_bytes(g)),
         Kind::Json => ScalarValue::Json(gen_json(g, 2)),
         Kind::List => ScalarValue::List(
             (0..g.index(8))
-                .map(|_| match g.index(3) {
+                .map(|_| match g.index(4) {
                     0 => ScalarValue::Null,
                     1 => ScalarValue::Int64(*g.pick(&[-1, 0, 1])),
+                    2 => gen_numeric(g),
                     _ => ScalarValue::String(gen_string(g)),
                 })
                 .collect(),
@@ -258,14 +299,34 @@ fn prop_full_width_key_order_equals_column_order_and_is_prefix_free() {
     .assert_passed();
 }
 
+/// Order of two numbers by exact integer arithmetic, written without `cmp_i64_f64`: an
+/// integer part in i128 first, then the sign of the fraction. NaN sorts last, -0.0 equals 0.
+fn numeric_oracle(a: &ScalarValue, b: &ScalarValue) -> Ordering {
+    // (class, integer part, fraction sign): -1 below all, 1 above all (infinities, NaN last).
+    fn key(v: &ScalarValue) -> (i8, i128, i8) {
+        match v {
+            ScalarValue::Int64(i) => (0, i128::from(*i), 0),
+            ScalarValue::Float64(f) if f.is_nan() => (2, 0, 0),
+            ScalarValue::Float64(f) if *f == f64::INFINITY => (1, 0, 0),
+            ScalarValue::Float64(f) if *f == f64::NEG_INFINITY => (-1, 0, 0),
+            ScalarValue::Float64(f) => {
+                let fl = f.floor();
+                (0, fl as i128, i8::from(*f > fl))
+            }
+            other => panic!("not a number: {other:?}"),
+        }
+    }
+    key(a).cmp(&key(b))
+}
+
 #[test]
-fn prop_param_total_cmp_equals_scalar_total_cmp() {
-    check_source(&Config::default().tests(300), |g: &mut Source| {
-        let kind = *g.pick(&KINDS);
-        let (a, b) = (gen_value(g, kind), gen_value(g, kind));
+fn prop_numeric_total_cmp_matches_the_exact_oracle() {
+    check_source(&Config::default().tests(400), |g: &mut Source| {
+        let (a, b) = (gen_numeric(g), gen_numeric(g));
+        let want = numeric_oracle(&a, &b);
         let (pa, pb): (ParamValue<'_>, ParamValue<'_>) = (a.as_param(), b.as_param());
-        if pa.total_cmp(&pb) != a.total_cmp(&b) {
-            return Err(format!("{a:?} vs {b:?}"));
+        if pa.total_cmp(&pb) != want || a.total_cmp(&b) != want {
+            return Err(format!("{a:?} vs {b:?}: want {want:?}"));
         }
         Ok(())
     })

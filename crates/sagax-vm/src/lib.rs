@@ -9,6 +9,7 @@ pub mod bytecode;
 pub mod driver;
 pub mod gate;
 pub mod handle;
+mod group_table;
 mod hash_key;
 pub mod interpreter;
 pub mod lower;

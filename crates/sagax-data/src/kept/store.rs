@@ -351,6 +351,11 @@ impl KeptStore {
     /// list, tuple) has no borrowed form; read it with [`KeptStore::owned`].
     pub fn cell(&self, addr: RowAddr, col: usize) -> Result<CellRef<'_>> {
         let kc = self.col(col)?;
+        if kc.kind.is_region() {
+            return Err(SagaxError::Execution(
+                "a kept state region is read as bytes, not as a value".to_owned(),
+            ));
+        }
         let (p, slot) = self.locate(addr)?;
         if !self.is_valid(p, kc, slot)? {
             return Ok(CellRef::Null);

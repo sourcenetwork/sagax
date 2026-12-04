@@ -289,6 +289,20 @@ impl PagePool {
         })
     }
 
+    /// Whether the ledger would grant `bytes` more now, idle buffers counted as free since a
+    /// refusal frees them. A read of the ledger: nothing is reserved or allocated.
+    pub fn would_fit(&self, bytes: usize) -> bool {
+        match &self.ledger {
+            Some(l) => l.limit_bytes().is_none_or(|limit| {
+                l.used_bytes()
+                    .saturating_sub(self.idle)
+                    .saturating_add(bytes)
+                    <= limit
+            }),
+            None => true,
+        }
+    }
+
     /// A buffer of at least `min_bytes`, rounded up to a power of two class. An idle buffer of
     /// the class is reused and already charged; a miss charges the ledger first. Above
     /// [`PAGE_MAX`] this is [`PagePool::take_exact`].
@@ -574,6 +588,11 @@ impl RunMemory {
     /// The pool, for inspection. While the arena is lent this is an empty placeholder.
     pub fn pool(&self) -> &PagePool {
         self.arena.pool()
+    }
+
+    /// Whether the ledger would grant `bytes` more now, without reserving anything.
+    pub fn would_fit(&self, bytes: usize) -> bool {
+        self.pool().would_fit(bytes)
     }
 
     /// A page of at least `min_bytes`: the pool first (already charged), else the ledger is

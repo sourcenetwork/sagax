@@ -18,7 +18,7 @@ use crate::state::{ExecutionKnobs, NativeHooks, PipelineState};
 ///
 /// Fields typed by `'p` are run state: `active_sink`, `wait` and `spilled_join_open`; the input
 /// cursor and the held chunk are run state too, kept here so the run's own size stays small. An idle scratch (typed
-/// `'static`, as the workspace keeps it) holds none of them; [`DriverScratch::clear_run`] resets
+/// `'static`, as the workspace keeps it) holds none of them; `clear_run` resets
 /// every one and is the only way a scratch becomes idle.
 #[derive(Debug)]
 pub struct DriverScratch<'p> {

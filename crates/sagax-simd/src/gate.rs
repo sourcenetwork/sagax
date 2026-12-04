@@ -8,7 +8,7 @@
 //! The table below starts empty: nothing is measured yet, so every tier body is on and no
 //! crossover is entered.
 
-use sagax_core::SimdTier;
+use sagax_core::{CostClass, SimdTier};
 
 use crate::prim::PrimTable;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -100,6 +100,47 @@ pub(crate) fn pick(tier: SimdTier, simd: PrimTable) -> PrimTable {
     }
 }
 
+/// The cost of one row of each dialect cost class, relative to a cheap one, used to weigh the
+/// rows a filter part drops when the parts are reordered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CostWeights {
+    /// A cheap part.
+    pub cheap: f64,
+    /// A medium part.
+    pub medium: f64,
+    /// An expensive part.
+    pub expensive: f64,
+}
+
+/// The weights of every tier until a microbench entry gives one its own.
+pub const DEFAULT_WEIGHTS: CostWeights = CostWeights {
+    cheap: 1.0,
+    medium: 4.0,
+    expensive: 16.0,
+};
+
+/// Every measured per-tier weight. Empty: nothing is measured yet, so every tier holds
+/// [`DEFAULT_WEIGHTS`] and no part order changes.
+pub const WEIGHTS: &[(SimdTier, CostWeights)] = &[];
+
+/// The weights of `tier`.
+pub fn cost_weights(tier: SimdTier) -> CostWeights {
+    WEIGHTS
+        .iter()
+        .find(|(t, _)| *t == tier)
+        .map_or(DEFAULT_WEIGHTS, |(_, w)| *w)
+}
+
+/// The weight of one row of `class` on `tier`.
+pub fn cost_weight(tier: SimdTier, class: CostClass) -> f64 {
+    let w = cost_weights(tier);
+    match class {
+        CostClass::Cheap => w.cheap,
+        CostClass::Medium => w.medium,
+        CostClass::Expensive => w.expensive,
+    }
+}
+
 /// The measured bitmap crossover of `prim` on `tier`, `None` when none was entered.
 pub fn bitmap_crossover(tier: SimdTier, prim: Prim) -> Option<f64> {
     entry(tier, prim).and_then(|e| e.bitmap_crossover)
@@ -114,6 +155,15 @@ mod tests {
         assert!(ci_tested(SimdTier::Sse2) && ci_tested(SimdTier::Avx2) && ci_tested(SimdTier::Neon));
         assert!(!ci_tested(SimdTier::Avx512) && !ci_tested(SimdTier::Simd128));
         assert!(on_this_target(SimdTier::Scalar));
+    }
+
+    #[test]
+    fn weights_hold_one_four_sixteen_until_measured() {
+        for tier in [SimdTier::Scalar, SimdTier::Avx2, SimdTier::Neon] {
+            assert_eq!(cost_weight(tier, CostClass::Cheap), 1.0);
+            assert_eq!(cost_weight(tier, CostClass::Medium), 4.0);
+            assert_eq!(cost_weight(tier, CostClass::Expensive), 16.0);
+        }
     }
 
     #[test]

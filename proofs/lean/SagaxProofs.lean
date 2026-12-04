@@ -16,3 +16,4 @@ import SagaxProofs.FilterLoop
 import SagaxProofs.KeptStore
 import SagaxProofs.SelectionForms
 import SagaxProofs.Primitives
+import SagaxProofs.Conjunction

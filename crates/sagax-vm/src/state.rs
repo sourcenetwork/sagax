@@ -65,9 +65,11 @@ pub struct ExecutionKnobs {
     pub chunk_cap: usize,
     /// Selectivity fraction below which sparse chunks are compacted before costly operators.
     pub compact_threshold: f64,
-    /// Selectivity fraction above which bitmap selection mode is preferred.
+    /// Test override of the form choice: at 1.0 or above with `selection_mode` `Indices`, every
+    /// filter part writes indices. Below 1.0 it forces nothing; the gate's measured crossovers
+    /// choose the form per part and chunk.
     pub bitmap_threshold: f64,
-    /// Preferred selection mode hint.
+    /// Test override of the form choice: `Bitmap` makes every filter part but the last write bits.
     pub selection_mode: SelectionMode,
 }
 
@@ -95,6 +97,9 @@ pub struct PipelineState {
     pub filter_drops: Vec<Vec<u64>>,
     /// Per-predicate evaluation counts used for selectivity weighting and telemetry.
     pub filter_evals: Vec<Vec<u64>>,
+    /// Share of the chunk that entered each filter part (by position) in the previous chunk; the
+    /// form of the next chunk's part is chosen from it. Zero until a chunk has run.
+    pub filter_shares: Vec<Vec<f64>>,
     /// Most recent observed selectivity (`rows_out / rows_in`) per operator slot.
     pub filter_last_selectivity: Vec<f64>,
     /// Execution tuning knobs.
@@ -133,6 +138,7 @@ impl PipelineState {
             filter_orders: vec![Vec::new(); n],
             filter_drops: vec![Vec::new(); n],
             filter_evals: vec![Vec::new(); n],
+            filter_shares: vec![Vec::new(); n],
             filter_last_selectivity: vec![1.0; n],
             knobs,
             native,
@@ -180,6 +186,7 @@ impl PipelineState {
         reset_nested_vec(&mut self.filter_orders, n);
         reset_nested_vec(&mut self.filter_drops, n);
         reset_nested_vec(&mut self.filter_evals, n);
+        reset_nested_vec(&mut self.filter_shares, n);
         self.filter_last_selectivity.clear();
         self.filter_last_selectivity.resize(n, 1.0);
     }

@@ -1,13 +1,18 @@
 //! The shared plugs and program a driver reads, owned (one `Arc` each) or borrowed from a holder
 //! that outlives the run, so a run started from a held plan writes no reference count.
 
+use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use sagax_core::{Dialect, KeyBounds, Ledger, SpillStore};
+use sagax_core::{Dialect, KeyBounds, Ledger, ParamValue, Result, SpillStore};
 use sagax_data::{FallbackDecoder, LayoutRegistry};
+use sagax_simd::SimdTable;
 
+use super::{DriverCore, DriverScratch, PipelineDriver};
+use crate::blocking::{RankFusionState, SetOpState};
 use crate::bytecode::BytecodeProgram;
+use crate::state::{ExecutionKnobs, NativeHooks};
 
 /// One shared value a driver reads: it owns an `Arc`, or borrows the `Arc` of a holder.
 pub(crate) enum Shared<'e, T: ?Sized> {
@@ -88,5 +93,68 @@ impl<'e> DriverEnv<'e> {
             ledger: Shared::Borrowed(ledger),
             spill: Shared::Borrowed(spill),
         }
+    }
+}
+
+impl<'p> PipelineDriver<'p> {
+    /// Construct a driver reading `env` (see [`DriverEnv::borrowed`] for a run that writes no
+    /// reference count) and reusing worker-owned [`DriverScratch`].
+    pub fn with_env(
+        env: DriverEnv<'p>,
+        params: &'p [ParamValue<'p>],
+        simd: SimdTable,
+        knobs: ExecutionKnobs,
+        native: NativeHooks,
+        soft_spill_budget: usize,
+        mut scratch: Box<DriverScratch>,
+    ) -> Result<Self> {
+        let DriverEnv {
+            program,
+            dialect,
+            layouts,
+            fallback,
+            key_bounds,
+            ledger,
+            spill,
+        } = env;
+        scratch.prepare_for_run(&program, params, knobs, native, simd)?;
+
+        let join_tables = (0..program.num_join_tables).map(|_| None).collect();
+        let nest_states = (0..program.num_nest_states).map(|_| None).collect();
+        let set_states = (0..program.num_set_states)
+            .map(|_| Some(SetOpState::new_with_ledger(Arc::clone(ledger.arc()))))
+            .collect();
+        let rf_states = (0..program.num_rf_states)
+            .map(|_| Some(RankFusionState::new_with_ledger(Arc::clone(ledger.arc()))))
+            .collect();
+
+        let core = DriverCore {
+            params,
+            dialect,
+            layouts,
+            fallback,
+            key_bounds,
+            ledger,
+            spill,
+            scratch,
+            join_tables,
+            nest_states,
+            set_states,
+            rf_states,
+            source_eof: false,
+            page_cursor: 0,
+            scan_rows_seen: 0,
+            pending_chunks: VecDeque::new(),
+            cursor: None,
+            pending_hold: None,
+            limit_seen: 0,
+            limit_emitted: 0,
+            soft_spill_budget,
+            spilled_join_part: 0,
+            spilled_join_open: None,
+            spilled_join_nulls_done: false,
+            right_outer_drained: false,
+        };
+        Ok(Self { program, core })
     }
 }

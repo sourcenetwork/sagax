@@ -3,8 +3,10 @@
 //!
 //! Invariants: the framing is matched once per chunk and each arm is its own row loop; the walk
 //! checks every frame to the end of the row (a row's validity never depends on which fields are
-//! wanted) while matching stops once every wanted field is found; a row reaches the fallback at
-//! most once per chunk, as a whole; flat columns are sized to the chunk and written at their row, the rest append in row
+//! wanted) while matching stops once every wanted field is found; a row reaches the fallback once
+//! per selection position, as a whole (once per row for `All` and `AtSelectedRows`, where a row
+//! has one position; a `Dense` selection naming a row twice calls it twice, as the reference
+//! does); flat columns are sized to the chunk and written at their row, the rest append in row
 //! order.
 
 use sagax_core::{Result, SagaxError};
@@ -462,14 +464,17 @@ impl LayoutDecoder {
     /// `i` holds slot `i`.
     ///
     /// [`Stage::First`] frames every selected row once, converts the first-stage slots and sends
-    /// each row that missed to `fallback` once, asking for every slot of the program. A program
+    /// each row that missed to `fallback` once per selection position, asking for every slot of
+    /// the program. A program
     /// with a second stage needs [`Stage::Second`] to follow with a selection of rows the first
     /// stage framed; it converts the remaining slots from the slot table with no re-walk, and a
     /// row that misses there is fallback-decoded as a whole. A two-stage program needs flat
     /// columns and a target whose destination row is its page row (`All` or `AtSelectedRows`);
     /// a one-stage program accepts any column and any target. `table` holds the framing between
     /// the stages: [`Stage::Second`] fails unless `table` was filled by a first stage of the same
-    /// program over the same page.
+    /// program (layout, first stage length and wanted fields) over a page of the same row count.
+    /// The table does not identify the page itself: the caller passes the first stage's page and
+    /// entries again, and a different page of the same length is read through the recorded ranges.
     #[allow(clippy::too_many_arguments)]
     pub fn decode_staged<'p>(
         program: &DecodeProgram,

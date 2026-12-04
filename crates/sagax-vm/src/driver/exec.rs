@@ -6,7 +6,7 @@ use sagax_core::{NullOrder, Result, SagaxError, ScalarValue, SortDir};
 use sagax_plan::JoinKind;
 
 use super::pools::Slot;
-use super::sinks::{eval_hash_join_over_table, schema_for_pipeline};
+use super::sinks::eval_hash_join_over_table;
 use super::{BlockingSinkState, DriverCore, PipeStageWait, RowSink, Step};
 use crate::blocking::{
     BoundedTopK, DistinctState, ExternalHashGroupBy, ExternalSort, HashJoinTable, NestJoinState,
@@ -271,7 +271,6 @@ impl DriverCore {
             return Ok(None);
         }
         let mut found = None;
-        let mut cur_schema = pipe.source.schema().to_vec();
         for (stage_idx, stage) in pipe.stages.iter().enumerate() {
             if let StageOp::HashJoinProbe {
                 op_index,
@@ -282,7 +281,8 @@ impl DriverCore {
                 ..
             } = stage
             {
-                let lw = cur_schema.len();
+                // The pooled input schema of the probe: the probe's left side.
+                let left_schema = Arc::clone(&self.scratch.stage_schema[pipe_idx][stage_idx]);
                 found = Some((
                     stage_idx,
                     *op_index,
@@ -290,17 +290,17 @@ impl DriverCore {
                     on_filter.clone(),
                     right_schema.clone(),
                     *kind,
-                    lw,
+                    left_schema,
                 ));
                 break;
             }
-            cur_schema = schema_for_pipeline(pipe, stage_idx + 1);
         }
-        let Some((stage_idx, op_index, table_id, on_filter, right_schema, kind, left_width)) =
+        let Some((stage_idx, op_index, table_id, on_filter, right_schema, kind, left_schema)) =
             found
         else {
             return Ok(None);
         };
+        let left_width = left_schema.len();
 
         let is_spilled = self.join_tables[table_id as usize]
             .as_ref()
@@ -318,8 +318,6 @@ impl DriverCore {
                     tbl.take_spilled_partition(p)?
                 };
                 if let Some((mut local_tbl, probe_rows)) = taken {
-                    let mut left_schema = cur_schema.clone();
-                    left_schema.truncate(left_width);
                     let (mut out_rows, hits, misses) = eval_hash_join_over_table(
                         &mut local_tbl,
                         &probe_rows,

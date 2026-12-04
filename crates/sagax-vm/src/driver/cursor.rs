@@ -8,7 +8,7 @@
 //! hashing, a handful of compares per call.
 
 use sagax_core::{Result, SagaxError};
-use sagax_data::{ColumnBatch, RowPage};
+use sagax_data::{ColumnBatch, RowEntry, RowPage};
 
 use super::pools::Slot;
 use super::{DriverCore, PipeStageWait, ResumeInput};
@@ -71,6 +71,18 @@ pub(super) struct HeldChunk {
     pub(super) next_stage: usize,
     /// Position, in selection order, of the next row to emit.
     pub(super) emit_pos: usize,
+    /// [`entries_print`] of the page entries the chunk was decoded from, 0 for a batch.
+    pub(super) print: u64,
+}
+
+/// A sum over the key and value addresses and lengths of `entries`: equal when the host passes the
+/// same entries again, different when another page sits at the same address.
+pub(super) fn entries_print(entries: &[RowEntry<'_>]) -> u64 {
+    entries.iter().fold(0u64, |acc, e| {
+        acc.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(e.key.as_ptr() as u64 ^ ((e.key.len() as u64) << 48))
+            .wrapping_add(e.value.as_ptr() as u64 ^ ((e.value.len() as u64) << 48))
+    })
 }
 
 /// Progress through the page or batch the driver is working on.
@@ -121,9 +133,20 @@ impl DriverCore<'_> {
         }
         match input.as_ref().map(InputId::of) {
             Some(Some(id)) => match &self.cursor {
+                None if self.at_run_start() => return Ok(true),
                 Some(c) if c.id == id => {
                     if !c.rows_left() {
                         *input = None;
+                    } else if let (Some(h), Some(ResumeInput::Page(p))) = (&c.held, input.as_ref())
+                        && h.print != 0
+                        && p.entries
+                            .get(h.start..h.end)
+                            .is_none_or(|e| entries_print(e) != h.print)
+                    {
+                        return Err(SagaxError::Protocol(
+                            "resume was given a different page before the current one was finished"
+                                .to_owned(),
+                        ));
                     }
                 }
                 _ => {
@@ -143,6 +166,12 @@ impl DriverCore<'_> {
             }
         }
         Ok(false)
+    }
+
+    /// Whether no page was requested or delivered yet in this run, so the first input opens the
+    /// cursor as if a page request were outstanding.
+    fn at_run_start(&self) -> bool {
+        self.scratch.state.pipeline_idx == 0 && self.page_cursor == 0 && self.cursor.is_none()
     }
 
     /// Whether the current input still has rows to admit or emit.
@@ -182,17 +211,33 @@ impl DriverCore<'_> {
     }
 
     /// Record the chunk `start..end` as held when its emission stopped inside it.
-    pub(super) fn hold_stopped_chunk(&mut self, start: usize, end: usize, stages: usize) {
-        if let Some(p) = self.pending_hold.take()
-            && let Some(c) = self.cursor.as_mut()
-        {
-            c.held = Some(HeldChunk {
-                start,
-                end,
-                slot: p.slot,
-                next_stage: stages,
-                emit_pos: p.emit_pos,
-            });
+    ///
+    /// The chunk's long string values are copied into its arena first, so no later call reads page
+    /// or batch bytes through it: the held chunk is sound even if the host swaps the input.
+    pub(super) fn hold_stopped_chunk(
+        &mut self,
+        start: usize,
+        end: usize,
+        stages: usize,
+        entries: Option<&[RowEntry<'_>]>,
+    ) -> Result<()> {
+        if let Some(p) = self.pending_hold.take() {
+            let pipe_idx = self.scratch.state.pipeline_idx;
+            self.scratch
+                .pools
+                .chunk(pipe_idx, p.slot)
+                .intern_selected_views(p.emit_pos)?;
+            if let Some(c) = self.cursor.as_mut() {
+                c.held = Some(HeldChunk {
+                    start,
+                    end,
+                    slot: p.slot,
+                    next_stage: stages,
+                    emit_pos: p.emit_pos,
+                    print: entries.map_or(0, entries_print),
+                });
+            }
         }
+        Ok(())
     }
 }

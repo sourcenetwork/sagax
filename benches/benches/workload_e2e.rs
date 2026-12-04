@@ -101,42 +101,17 @@ fn main() {
         id: CollectionId(1),
         name: "events".to_owned(),
         fields: vec![
-            FieldSchema {
-                id: FieldId(0),
-                name: "id".to_owned(),
-                data_type: DataType::Int64,
-                nullable: false,
-            },
-            FieldSchema {
-                id: FieldId(1),
-                name: "grp".to_owned(),
-                data_type: DataType::Int64,
-                nullable: false,
-            },
-            FieldSchema {
-                id: FieldId(2),
-                name: "val".to_owned(),
-                data_type: DataType::Int64,
-                nullable: false,
-            },
+            FieldSchema { id: FieldId(0), name: "id".to_owned(), data_type: DataType::Int64, nullable: false },
+            FieldSchema { id: FieldId(1), name: "grp".to_owned(), data_type: DataType::Int64, nullable: false },
+            FieldSchema { id: FieldId(2), name: "val".to_owned(), data_type: DataType::Int64, nullable: false },
         ],
     });
     cat.insert_collection(CollectionSchema {
         id: CollectionId(2),
         name: "dim".to_owned(),
         fields: vec![
-            FieldSchema {
-                id: FieldId(10),
-                name: "grp".to_owned(),
-                data_type: DataType::Int64,
-                nullable: false,
-            },
-            FieldSchema {
-                id: FieldId(11),
-                name: "weight".to_owned(),
-                data_type: DataType::Int64,
-                nullable: false,
-            },
+            FieldSchema { id: FieldId(10), name: "grp".to_owned(), data_type: DataType::Int64, nullable: false },
+            FieldSchema { id: FieldId(11), name: "weight".to_owned(), data_type: DataType::Int64, nullable: false },
         ],
     });
 
@@ -231,16 +206,8 @@ fn main() {
             }),
             group_by: vec![Expr::Column(1)],
             aggs: vec![
-                AggSpec {
-                    kind: AggregateKind::Count,
-                    expr: None,
-                    filter: None,
-                },
-                AggSpec {
-                    kind: AggregateKind::Sum,
-                    expr: Some(Expr::Column(2)),
-                    filter: None,
-                },
+                AggSpec { kind: AggregateKind::Count, expr: None, filter: None },
+                AggSpec { kind: AggregateKind::Sum, expr: Some(Expr::Column(2)), filter: None },
             ],
             keep_group_members: false,
         },
@@ -336,20 +303,8 @@ fn main() {
     let c0 = [1i64];
     let c2 = [42i64];
     let cols = [
-        (
-            FieldId(0),
-            ColumnBufferRef::Int64 {
-                values: &c0,
-                validity: &[],
-            },
-        ),
-        (
-            FieldId(2),
-            ColumnBufferRef::Int64 {
-                values: &c2,
-                validity: &[],
-            },
-        ),
+        (FieldId(0), ColumnBufferRef::Int64 { values: &c0, validity: &[] }),
+        (FieldId(2), ColumnBufferRef::Int64 { values: &c2, validity: &[] }),
     ];
     let p_hot = [ParamValue::Int64(18)];
     let mut hot_sink = CountingSink::default();
@@ -359,19 +314,17 @@ fn main() {
         let _ = pb.finish_node(&hot_root).expect("finish");
         let mut prep = engine.prepare_workspace(&mut ws).expect("prep");
         let mut run = prep.start_in_workspace(&mut ws, &p_hot).expect("start");
-        let mut fed = false;
-        let mut current: Option<ColumnBatch<'_>> = None;
+        let mut inp = Some(ResumeInput::Batch(ColumnBatch {
+            columns: &cols,
+            len: 1,
+        }));
         loop {
-            match run
-                .resume(current.map(ResumeInput::Batch), 64, &mut hot_sink)
-                .expect("resume")
-            {
+            match run.resume(inp.take(), 64, &mut hot_sink).expect("resume") {
                 Step::NeedPage(_) => {
-                    current = Some(ColumnBatch {
-                        columns: &cols,
-                        len: usize::from(!fed),
+                    inp = Some(ResumeInput::DecodedRows {
+                        rows: Vec::new(),
+                        eof: true,
                     });
-                    fed = true;
                 }
                 Step::Yield => {}
                 Step::Done => break,

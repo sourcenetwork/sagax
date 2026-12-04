@@ -732,7 +732,7 @@ impl DriverCore<'_> {
                     ..
                 } => {
                     if let Some(inp) = input.take() {
-                        match self.process_source_input(prog, inp, false, &mut budget_left, sink)? {
+                        match self.process_source_input(prog, inp, fresh, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
                                 if self.can_finish()
@@ -744,6 +744,14 @@ impl DriverCore<'_> {
                                 continue;
                             }
                         }
+                    }
+                    if self.can_finish() {
+                        if let Some(step) =
+                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                        {
+                            return Ok(step);
+                        }
+                        continue;
                     }
                     let range = self.page_range(None, None, *reverse)?;
                     let cursor = self.page_cursor;
@@ -769,7 +777,7 @@ impl DriverCore<'_> {
                     ..
                 } => {
                     if let Some(inp) = input.take() {
-                        match self.process_source_input(prog, inp, false, &mut budget_left, sink)? {
+                        match self.process_source_input(prog, inp, fresh, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
                                 if self.can_finish()
@@ -781,6 +789,14 @@ impl DriverCore<'_> {
                                 continue;
                             }
                         }
+                    }
+                    if self.can_finish() {
+                        if let Some(step) =
+                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                        {
+                            return Ok(step);
+                        }
+                        continue;
                     }
                     let range = self.page_range(Some(*index), *bound_params, *reverse)?;
                     let cursor = self.page_cursor;
@@ -800,7 +816,7 @@ impl DriverCore<'_> {
                 }
                 PipelineSource::HostSource { source_id, .. } => {
                     if let Some(inp) = input.take() {
-                        match self.process_source_input(prog, inp, false, &mut budget_left, sink)? {
+                        match self.process_source_input(prog, inp, fresh, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
                                 if self.can_finish()
@@ -812,6 +828,14 @@ impl DriverCore<'_> {
                                 continue;
                             }
                         }
+                    }
+                    if self.can_finish() {
+                        if let Some(step) =
+                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                        {
+                            return Ok(step);
+                        }
+                        continue;
                     }
                     let range = self.page_range(None, None, false)?;
                     let cursor = self.page_cursor;
@@ -831,7 +855,7 @@ impl DriverCore<'_> {
                 }
                 PipelineSource::KeptInput { .. } => {
                     if let Some(inp) = input.take() {
-                        match self.process_source_input(prog, inp, false, &mut budget_left, sink)? {
+                        match self.process_source_input(prog, inp, fresh, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
                                 if self.can_finish()
@@ -843,6 +867,14 @@ impl DriverCore<'_> {
                                 continue;
                             }
                         }
+                    }
+                    if self.can_finish() {
+                        if let Some(step) =
+                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                        {
+                            return Ok(step);
+                        }
+                        continue;
                     }
                     let range = self.page_range(None, None, false)?;
                     let cursor = self.page_cursor;

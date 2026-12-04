@@ -112,6 +112,37 @@ pub struct ColumnVector {
 }
 
 impl ColumnVector {
+    /// Copy the value at `i` into `arena` when it is a long view into borrowed bytes.
+    fn intern_view_at(&mut self, i: usize, arena: &mut ChunkArena) -> Result<()> {
+        if !self.validity.is_valid(i) {
+            return Ok(());
+        }
+        match &mut self.data {
+            ColumnData::String(v) | ColumnData::Bytes(v) => {
+                if let Some(view) = v.get_mut(i)
+                    && !view.is_inline()
+                {
+                    // SAFETY: the view was valid when the chunk was filled and the page or batch
+                    // is still alive: interning runs in the call that stopped the chunk.
+                    let bytes = unsafe { view.as_bytes() };
+                    let copy = arena.try_alloc_bytes(bytes)?;
+                    // SAFETY: arena blocks stay put until `reset`, which the chunk's reuse performs.
+                    *view = unsafe { StringView::from_borrowed(copy) };
+                }
+            }
+            ColumnData::List { offsets, child, .. } => {
+                let (Some(&lo), Some(&hi)) = (offsets.get(i), offsets.get(i + 1)) else {
+                    return Ok(());
+                };
+                for j in lo as usize..hi as usize {
+                    child.intern_view_at(j, arena)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Create an empty [`ColumnVector`] matching `data_type` with reserved `cap` rows.
     pub fn with_capacity(data_type: DataType, cap: usize) -> Self {
         let data = match &data_type {
@@ -716,6 +747,19 @@ impl DataChunk {
     #[inline]
     pub fn active_len(&self) -> usize {
         self.selection.len()
+    }
+
+    /// Copy the long string and bytes values of the selected rows from position `from` on into the
+    /// chunk arena, so the chunk no longer refers to the page or batch bytes it was bound to.
+    /// Unselected and null slots may hold stale pointers and are not read.
+    pub fn intern_selected_views(&mut self, from: usize) -> Result<()> {
+        for pos in from..self.selection.len() {
+            let phys = self.selection.get(pos) as usize;
+            for col in &mut self.columns {
+                col.intern_view_at(phys, &mut self.arena)?;
+            }
+        }
+        Ok(())
     }
 
     /// Compact selected rows from `self` into `dst`, moving 16-byte string views without copying

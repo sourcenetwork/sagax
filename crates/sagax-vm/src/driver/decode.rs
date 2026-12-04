@@ -240,7 +240,7 @@ impl DriverCore<'_> {
                 budget_left,
                 sink,
             )? {
-                self.hold_stopped_chunk(start, end, stages);
+                self.hold_stopped_chunk(start, end, stages, Some(slice))?;
                 return Ok(Some(step));
             }
         }
@@ -311,7 +311,7 @@ impl DriverCore<'_> {
             if let Some(step) =
                 self.run_chunk_through_stages(prog, Slot::Source, 0, true, budget_left, sink)?
             {
-                self.hold_stopped_chunk(start, end, stages);
+                self.hold_stopped_chunk(start, end, stages, None)?;
                 return Ok(Some(step));
             }
         }
@@ -442,7 +442,7 @@ impl DriverCore<'_> {
             if let Some(step) =
                 self.run_chunk_through_stages(prog, Slot::Source, 1, true, budget_left, sink)?
             {
-                self.hold_stopped_chunk(start, end, stages);
+                self.hold_stopped_chunk(start, end, stages, None)?;
                 return Ok(Some(step));
             }
         }

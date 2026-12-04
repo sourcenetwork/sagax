@@ -458,13 +458,13 @@ impl<'l> GroupFinalizeCursor<'l> {
         while emitted < budget_rows {
             if !self.partition_mode {
                 if let Some(grp) = self.in_mem_groups.next() {
-                    out.push(finalize_group(grp, &self.pages, self.keep_members));
+                    out.push(finalize_group(grp, &self.pages, self.keep_members)?);
                     emitted += 1;
                     self.emitted_any = true;
                     continue;
                 }
                 if !self.emitted_any && self.is_ungrouped {
-                    out.push(ungrouped_empty_row(&self.agg_kinds, self.keep_members));
+                    out.push(ungrouped_empty_row(&self.agg_kinds, self.keep_members)?);
                     self.emitted_any = true;
                 }
                 self.release_held();
@@ -476,7 +476,7 @@ impl<'l> GroupFinalizeCursor<'l> {
                     grp,
                     &self.cur_partition_pages,
                     self.keep_members,
-                ));
+                )?);
                 emitted += 1;
                 self.emitted_any = true;
                 continue;
@@ -484,7 +484,7 @@ impl<'l> GroupFinalizeCursor<'l> {
 
             if !self.load_next_partition(dialect)? {
                 if !self.emitted_any && self.is_ungrouped {
-                    out.push(ungrouped_empty_row(&self.agg_kinds, self.keep_members));
+                    out.push(ungrouped_empty_row(&self.agg_kinds, self.keep_members)?);
                     self.emitted_any = true;
                 }
                 self.release_held();
@@ -690,10 +690,10 @@ fn finalize_group(
     grp: GroupSlot,
     pages: &[Vec<Vec<ScalarValue>>],
     keep_members: bool,
-) -> Vec<ScalarValue> {
+) -> Result<Vec<ScalarValue>> {
     let mut row = grp.key.0;
     for acc in grp.accs {
-        row.push(acc.finalize());
+        row.push(acc.finalize()?);
     }
     if keep_members {
         let members: Vec<ScalarValue> = grp
@@ -705,16 +705,16 @@ fn finalize_group(
             .collect();
         row.push(ScalarValue::List(members));
     }
-    row
+    Ok(row)
 }
 
-fn ungrouped_empty_row(kinds: &[AggregateKind], keep_members: bool) -> Vec<ScalarValue> {
+fn ungrouped_empty_row(kinds: &[AggregateKind], keep_members: bool) -> Result<Vec<ScalarValue>> {
     let mut row = Vec::with_capacity(kinds.len() + usize::from(keep_members));
     for &kind in kinds {
-        row.push(Accumulator::new(kind).finalize());
+        row.push(Accumulator::new(kind).finalize()?);
     }
     if keep_members {
         row.push(ScalarValue::List(Vec::new()));
     }
-    row
+    Ok(row)
 }

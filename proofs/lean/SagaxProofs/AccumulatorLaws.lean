@@ -164,4 +164,41 @@ theorem mem_distinctUnion {α : Type} [BEq α] [LawfulBEq α] (x : α) (a b : Li
         · exact Or.inl (Or.inl rfl)
         · exact Or.inr htl
 
+/-! ## Int64 sum: the range check is on the final total (D:37)
+
+The Int64 `Sum` accumulates exactly (an i128 in Rust: fewer than 2^64 values of 64 bits cannot
+overflow it) and checks the total against the Int64 range once, at the end. The check therefore
+answers the same for every order and every split of the values.
+-/
+
+/-- Exact sum of the Int64 values, in list order. -/
+def isum : List Int -> Int
+  | [] => 0
+  | x :: xs => x + isum xs
+
+/-- The Int64 range. -/
+def fitsI64 (n : Int) : Prop := -9223372036854775808 <= n /\ n < 9223372036854775808
+
+theorem isum_perm {l1 l2 : List Int} (h : l1.Perm l2) : isum l1 = isum l2 := by
+  induction h with
+  | nil => rfl
+  | cons x _ ih => simp only [isum, ih]
+  | swap x y l => simp only [isum]; omega
+  | trans _ _ ih1 ih2 => exact ih1.trans ih2
+
+theorem isum_append (xs ys : List Int) : isum (xs ++ ys) = isum xs + isum ys := by
+  induction xs with
+  | nil => simp [isum]
+  | cons x xs ih => simp only [List.cons_append, isum, ih]; omega
+
+/-- Reordering the values never changes whether the total fits Int64. -/
+theorem sum_range_check_order_free {l1 l2 : List Int} (h : l1.Perm l2) :
+    fitsI64 (isum l1) <-> fitsI64 (isum l2) := by
+  rw [isum_perm h]
+
+/-- Splitting the values into runs (partial sums merged by exact addition) never changes it either. -/
+theorem sum_range_check_split (xs ys : List Int) :
+    fitsI64 (isum (xs ++ ys)) <-> fitsI64 (isum xs + isum ys) := by
+  rw [isum_append]
+
 end SagaxProofs.AccumulatorLaws

@@ -12,7 +12,9 @@ pub(super) enum Accumulator {
     Count(i64),
     CountDistinct(RapidHashSet<HashableKey>),
     Sum {
-        int_sum: i64,
+        /// Exact running total of the Int64 values; the range check runs once, on the final total
+        /// (fewer than 2^64 values of 64 bits cannot overflow an i128).
+        int_sum: i128,
         float_sum: f64,
         has_float: bool,
         count: usize,
@@ -65,9 +67,7 @@ impl Accumulator {
                 *count += 1;
                 match val {
                     ScalarValue::Int64(i) if !*has_float => {
-                        *int_sum = int_sum
-                            .checked_add(*i)
-                            .ok_or_else(|| SagaxError::Execution("sum overflow".to_owned()))?;
+                        *int_sum += i128::from(*i);
                     }
                     ScalarValue::Int64(i) => *float_sum += *i as f64,
                     ScalarValue::Float64(f) => {
@@ -153,9 +153,7 @@ impl Accumulator {
                     }
                     *float_sum += if bhf { bf } else { bi as f64 };
                 } else {
-                    *int_sum = int_sum
-                        .checked_add(bi)
-                        .ok_or_else(|| SagaxError::Execution("sum overflow".to_owned()))?;
+                    *int_sum += bi;
                 }
             }
             (Self::Avg { sum, count }, Self::Avg { sum: bs, count: bc }) => {
@@ -182,8 +180,9 @@ impl Accumulator {
         Ok(added)
     }
 
-    pub(super) fn finalize(self) -> ScalarValue {
-        match self {
+    /// The final value; an Int64 sum whose total is outside Int64 is an error, however the values were ordered.
+    pub(super) fn finalize(self) -> Result<ScalarValue> {
+        Ok(match self {
             Self::Count(c) => ScalarValue::Int64(c),
             Self::CountDistinct(set) => ScalarValue::Int64(set.len() as i64),
             Self::Sum {
@@ -197,7 +196,10 @@ impl Accumulator {
                 } else if has_float {
                     ScalarValue::Float64(float_sum)
                 } else {
-                    ScalarValue::Int64(int_sum)
+                    ScalarValue::Int64(
+                        i64::try_from(int_sum)
+                            .map_err(|_| SagaxError::Execution("sum overflow".to_owned()))?,
+                    )
                 }
             }
             Self::Avg { sum, count } => {
@@ -208,7 +210,7 @@ impl Accumulator {
                 }
             }
             Self::Min(b) | Self::Max(b) => b.unwrap_or(ScalarValue::Null),
-        }
+        })
     }
 
     pub(super) fn serialize(&self, out: &mut Vec<u8>) {
@@ -292,14 +294,14 @@ impl Accumulator {
                     .ok_or_else(|| SagaxError::Spill("EOF sum hf".to_owned()))?
                     != 0;
                 *pos += 1;
-                let is = i64::from_le_bytes(
+                let is = i128::from_le_bytes(
                     bytes
-                        .get(*pos..*pos + 8)
+                        .get(*pos..*pos + 16)
                         .ok_or_else(|| SagaxError::Spill("EOF sum i".to_owned()))?
                         .try_into()
                         .unwrap(),
                 );
-                *pos += 8;
+                *pos += 16;
                 let fs = f64::from_le_bytes(
                     bytes
                         .get(*pos..*pos + 8)
@@ -368,5 +370,53 @@ impl Accumulator {
             }
             _ => Err(SagaxError::Spill(format!("bad acc tag {tag}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sagax_core::StandardDialect;
+
+    fn sum_of(vals: &[i64], split: usize) -> Result<ScalarValue> {
+        let d = StandardDialect::new();
+        let (mut a, mut b) = (
+            Accumulator::new(AggregateKind::Sum),
+            Accumulator::new(AggregateKind::Sum),
+        );
+        for v in &vals[..split] {
+            a.update(&ScalarValue::Int64(*v), &d)?;
+        }
+        for v in &vals[split..] {
+            b.update(&ScalarValue::Int64(*v), &d)?;
+        }
+        // A spilled partial sum comes back through the serialized form.
+        let mut bytes = Vec::new();
+        b.serialize(&mut bytes);
+        let b = Accumulator::deserialize(&bytes, &mut 0)?;
+        a.merge_from(b, &d)?;
+        a.finalize()
+    }
+
+    #[test]
+    fn running_total_may_leave_i64_and_come_back() {
+        let vals = [i64::MAX, 5, i64::MIN, -3, 1];
+        for split in 0..=vals.len() {
+            assert_eq!(sum_of(&vals, split).unwrap(), ScalarValue::Int64(2));
+        }
+        let rev = [1, -3, i64::MIN, 5, i64::MAX];
+        for split in 0..=rev.len() {
+            assert_eq!(sum_of(&rev, split).unwrap(), ScalarValue::Int64(2));
+        }
+    }
+
+    #[test]
+    fn final_total_outside_i64_fails_for_every_split() {
+        let vals = [i64::MAX, 1, -2, 5, 0];
+        for split in 0..=vals.len() {
+            assert!(sum_of(&vals, split).is_err());
+        }
+        let vals = [i64::MIN, -1];
+        assert!(sum_of(&vals, 1).is_err());
     }
 }

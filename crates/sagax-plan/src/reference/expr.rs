@@ -609,13 +609,15 @@ pub fn eval_agg_values(
                 }
                 Ok(ScalarValue::Float64(s))
             } else {
-                let mut s = 0i64;
+                // The total is exact (an i128) and is range checked once, so the answer does not
+                // depend on the row order.
+                let mut s = 0i128;
                 for v in vals {
-                    s = s
-                        .checked_add(expect_i64(&v)?)
-                        .ok_or_else(|| SagaxError::Execution("sum overflow".to_owned()))?;
+                    s += i128::from(expect_i64(&v)?);
                 }
-                Ok(ScalarValue::Int64(s))
+                i64::try_from(s)
+                    .map(ScalarValue::Int64)
+                    .map_err(|_| SagaxError::Execution("sum overflow".to_owned()))
             }
         }
         AggregateKind::Avg => {
@@ -690,5 +692,46 @@ impl core::hash::Hash for KeyWrap {
         H: core::hash::Hasher,
     {
         self.0.hash_into(state);
+    }
+}
+
+#[cfg(test)]
+mod sum_tests {
+    use super::*;
+    use sagax_core::StandardDialect;
+
+    fn permutations(items: &mut Vec<i64>, k: usize, out: &mut Vec<Vec<i64>>) {
+        if k == items.len() {
+            out.push(items.clone());
+            return;
+        }
+        for i in k..items.len() {
+            items.swap(k, i);
+            permutations(items, k + 1, out);
+            items.swap(k, i);
+        }
+    }
+
+    fn sum(vals: &[i64]) -> Result<ScalarValue> {
+        let vals = vals.iter().map(|v| ScalarValue::Int64(*v)).collect();
+        eval_agg_values(AggregateKind::Sum, &StandardDialect::new(), vals)
+    }
+
+    #[test]
+    fn int_sum_that_leaves_i64_and_comes_back_gives_the_total() {
+        let mut all = Vec::new();
+        permutations(&mut vec![i64::MAX, 5, i64::MIN, -3, 1], 0, &mut all);
+        for p in all {
+            assert_eq!(sum(&p).unwrap(), ScalarValue::Int64(2), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn int_sum_outside_i64_fails_in_every_order() {
+        let mut all = Vec::new();
+        permutations(&mut vec![i64::MAX, 1, -2, 5, 0], 0, &mut all);
+        for p in all {
+            assert!(sum(&p).is_err(), "{p:?}");
+        }
     }
 }

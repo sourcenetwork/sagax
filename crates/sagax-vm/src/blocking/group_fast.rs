@@ -1,6 +1,6 @@
 //! Fast borrowed-key and vectorized ungrouped paths for [`ExternalHashGroupBy`].
 
-use sagax_core::{Dialect, Result, SagaxError, ScalarValue};
+use sagax_core::{Dialect, Result, ScalarValue};
 use sagax_data::{ColumnData, ColumnVector, DataChunk};
 
 use super::HashableKey;
@@ -108,12 +108,9 @@ impl<'l> ExternalHashGroupBy<'l> {
                 && matches!(&col.data, ColumnData::Int64(_)) =>
             {
                 if let ColumnData::Int64(vals) = &col.data {
-                    let mut local = i128::from(*int_sum);
                     for &v in &vals[..chunk.row_count] {
-                        local += i128::from(v);
+                        *int_sum += i128::from(v);
                     }
-                    *int_sum = i64::try_from(local)
-                        .map_err(|_| SagaxError::Execution("sum overflow".to_owned()))?;
                     *count += chunk.row_count;
                 }
                 Ok(true)

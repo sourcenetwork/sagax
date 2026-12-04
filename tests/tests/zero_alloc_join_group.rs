@@ -252,11 +252,31 @@ fn warm_join_allocations_do_not_grow_with_probe_pages_over_row_pages() {
         let mut ws = engine.workspace();
         let mut sink = ChunkSink::default();
         for _ in 0..5 {
-            run_pages(&engine, &mut ws, &root, &pages, 2 * PROBE_PAGES, false, &mut sink);
+            run_pages(
+                &engine,
+                &mut ws,
+                &root,
+                &pages,
+                2 * PROBE_PAGES,
+                false,
+                &mut sink,
+            );
         }
         sink.rows = 0;
-        let few = run_pages(&engine, &mut ws, &root, &pages, PROBE_PAGES, true, &mut sink);
-        assert_eq!(sink.rows, (PROBE_PAGES * PAGE_DOCS) as u64, "{name}: one match per probe row");
+        let few = run_pages(
+            &engine,
+            &mut ws,
+            &root,
+            &pages,
+            PROBE_PAGES,
+            true,
+            &mut sink,
+        );
+        assert_eq!(
+            sink.rows,
+            (PROBE_PAGES * PAGE_DOCS) as u64,
+            "{name}: one match per probe row"
+        );
         sink.rows = 0;
         let many = run_pages(
             &engine,
@@ -416,11 +436,31 @@ fn warm_join_allocations_do_not_grow_with_probe_batches_over_lent_batches() {
         let mut ws = engine.workspace();
         let mut sink = ChunkSink::default();
         for _ in 0..5 {
-            run_batches(&engine, &mut ws, &root, &batches, 2 * PROBE_PAGES, false, &mut sink);
+            run_batches(
+                &engine,
+                &mut ws,
+                &root,
+                &batches,
+                2 * PROBE_PAGES,
+                false,
+                &mut sink,
+            );
         }
         sink.rows = 0;
-        let few = run_batches(&engine, &mut ws, &root, &batches, PROBE_PAGES, true, &mut sink);
-        assert_eq!(sink.rows, (PROBE_PAGES * PAGE_DOCS) as u64, "{name}: one match per probe row");
+        let few = run_batches(
+            &engine,
+            &mut ws,
+            &root,
+            &batches,
+            PROBE_PAGES,
+            true,
+            &mut sink,
+        );
+        assert_eq!(
+            sink.rows,
+            (PROBE_PAGES * PAGE_DOCS) as u64,
+            "{name}: one match per probe row"
+        );
         sink.rows = 0;
         let many = run_batches(
             &engine,

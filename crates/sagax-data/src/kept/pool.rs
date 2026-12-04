@@ -18,41 +18,44 @@ pub const PAGE_MIN: usize = 4 * 1024;
 /// Largest pooled buffer in bytes; a larger request is an exact buffer that is never pooled.
 pub const PAGE_MAX: usize = 1024 * 1024;
 
-/// An 8-byte aligned buffer that never moves or reallocates once created.
+/// An 8-byte aligned buffer that never moves or reallocates once created. Its bytes start
+/// uninitialized and are only ever exposed through [`PageBuf::write_at`], by raw pointer, so a
+/// view of an earlier write is never invalidated by a later one.
 #[derive(Debug)]
 pub struct PageBuf {
-    words: Box<[u64]>,
+    /// Holds the allocation only; its length stays 0 so no `&mut` over the page is ever formed.
+    words: Vec<u64>,
+    bytes: usize,
     pooled: bool,
 }
 
 impl PageBuf {
     /// Length in bytes (a multiple of 8).
     pub fn len_bytes(&self) -> usize {
-        self.words.len() * 8
+        self.bytes
     }
 
-    /// The buffer as 8-byte words.
-    pub fn words(&self) -> &[u64] {
-        &self.words
+    /// Address of the first byte, for identity checks.
+    pub fn as_ptr(&self) -> *const u8 {
+        self.words.as_ptr().cast::<u8>()
     }
 
-    /// The buffer as mutable 8-byte words.
-    pub fn words_mut(&mut self) -> &mut [u64] {
-        &mut self.words
-    }
-
-    /// The buffer as bytes.
-    pub fn as_bytes(&self) -> &[u8] {
-        // SAFETY: u64 has no padding, every byte is a valid u8, u8 needs alignment 1, and the
-        // length is that of the existing slice in bytes.
-        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.len_bytes()) }
-    }
-
-    /// The buffer as mutable bytes.
-    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: as `as_bytes`; the borrow is exclusive because `self` is.
+    /// Copy `src` to byte offset `at` and return the address of the copy, which stays valid until
+    /// the buffer is dropped. A write past the end is an error.
+    pub fn write_at(&mut self, at: usize, src: &[u8]) -> Result<*const u8> {
+        let end = at.checked_add(src.len()).filter(|&e| e <= self.bytes);
+        let Some(_) = end else {
+            return Err(SagaxError::Execution(
+                "a value does not fit the memory page it was given".to_owned(),
+            ));
+        };
+        // SAFETY: `at + src.len() <= bytes <= capacity * 8`, so the destination lies inside the
+        // allocation; `src` is a separate live slice, so the ranges cannot overlap. The pointer
+        // comes from the Vec's own allocation pointer, never from a reference over the page.
         unsafe {
-            std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<u8>(), self.len_bytes())
+            let dst = self.words.as_mut_ptr().cast::<u8>().add(at);
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+            Ok(dst)
         }
     }
 }
@@ -61,11 +64,20 @@ fn class_of(min_bytes: usize) -> usize {
     min_bytes.max(PAGE_MIN).next_power_of_two()
 }
 
-fn exhausted(requested: usize) -> SagaxError {
-    SagaxError::MemoryBudgetExceeded {
-        requested,
-        available: 0,
-    }
+fn alloc_failed(bytes: usize) -> SagaxError {
+    SagaxError::Execution(format!(
+        "the system could not allocate {bytes} bytes for this query"
+    ))
+}
+
+fn too_large() -> SagaxError {
+    SagaxError::Execution("a requested memory size is too large".to_owned())
+}
+
+fn lent_out() -> SagaxError {
+    SagaxError::Execution(
+        "the run memory is in use and cannot be used until it is returned".to_owned(),
+    )
 }
 
 /// Free buffers by size class, with the bytes charged for every buffer the pool created.
@@ -122,18 +134,27 @@ impl PagePool {
         }
     }
 
+    /// Drop `bytes` from the charge and release them; a charge smaller than `bytes` means the
+    /// caller returned something this pool never created, which is an error, not a wrap.
+    fn uncharge(&mut self, bytes: usize) -> Result<()> {
+        self.charged = self.charged.checked_sub(bytes).ok_or_else(|| {
+            SagaxError::Execution("memory accounting is out of balance".to_owned())
+        })?;
+        self.release(bytes);
+        Ok(())
+    }
+
     fn allocate(&mut self, bytes: usize, pooled: bool) -> Result<PageBuf> {
-        let n = bytes / 8;
         self.reserve(bytes)?;
         let mut words = Vec::new();
-        if words.try_reserve_exact(n).is_err() {
+        if words.try_reserve_exact(bytes / 8).is_err() {
             self.release(bytes);
-            return Err(exhausted(bytes));
+            return Err(alloc_failed(bytes));
         }
-        words.resize(n, 0u64);
         self.charged += bytes;
         Ok(PageBuf {
-            words: words.into_boxed_slice(),
+            words,
+            bytes,
             pooled,
         })
     }
@@ -156,25 +177,38 @@ impl PagePool {
     /// A buffer of exactly `bytes` rounded up to 8, charged first and never pooled. A ledger
     /// refusal is returned as the error.
     pub fn take_exact(&mut self, bytes: usize) -> Result<PageBuf> {
-        let rounded = bytes.checked_add(7).ok_or_else(|| exhausted(bytes))? & !7;
+        let rounded = bytes.checked_add(7).ok_or_else(too_large)? & !7;
         self.allocate(rounded, false)
     }
 
     /// Return a buffer: a pooled one goes idle with no ledger write, an exact one is freed and
-    /// its charge released.
-    pub fn give_page(&mut self, p: PageBuf) {
+    /// its charge released. An exact buffer this pool did not create is an error.
+    pub fn give_page(&mut self, p: PageBuf) -> Result<()> {
+        if p.pooled {
+            self.idle += p.len_bytes();
+            self.free.push(p);
+            Ok(())
+        } else {
+            self.uncharge(p.len_bytes())
+        }
+    }
+
+    /// `give_page` for a buffer this pool created, as an arena's blocks are: the charge covers it,
+    /// so no error is possible.
+    pub(crate) fn give_back(&mut self, p: PageBuf) {
         if p.pooled {
             self.idle += p.len_bytes();
             self.free.push(p);
         } else {
             let bytes = p.len_bytes();
-            self.charged -= bytes;
+            debug_assert!(self.charged >= bytes);
+            self.charged = self.charged.saturating_sub(bytes);
             self.release(bytes);
         }
     }
 
     /// Free idle buffers, newest first, until at most `retain` bytes stay idle, with one ledger
-    /// release.
+    /// release. Idle bytes are always part of the charge, so the subtraction cannot underflow.
     pub fn release_excess(&mut self, retain: usize) {
         let mut freed = 0;
         while self.idle > retain
@@ -184,39 +218,31 @@ impl PagePool {
             self.idle -= bytes;
             freed += bytes;
         }
-        self.charged -= freed;
+        debug_assert!(self.charged >= freed);
+        self.charged = self.charged.saturating_sub(freed);
         self.release(freed);
     }
 
     /// Move the pool to `ledger`: idle buffers are freed and released to the old ledger, and
     /// buffers still out are reserved on the new one before the old one is released. On a
-    /// refusal the pool keeps its old ledger.
-    pub fn rebind(&mut self, ledger: Arc<dyn Ledger>) -> Result<()> {
+    /// refusal the pool keeps its old ledger. Binding the ledger it already has does nothing and
+    /// touches no shared state.
+    pub fn rebind(&mut self, ledger: &Arc<dyn Ledger>) -> Result<()> {
         if self
             .ledger
             .as_ref()
-            .is_some_and(|l| std::ptr::addr_eq(Arc::as_ptr(l), Arc::as_ptr(&ledger)))
+            .is_some_and(|l| std::ptr::addr_eq(Arc::as_ptr(l), Arc::as_ptr(ledger)))
         {
             return Ok(());
         }
-        let idle = self.idle;
-        let out = self.charged - idle;
+        let out = self.charged - self.idle;
         ledger.try_reserve(out)?;
         self.free.clear();
         self.idle = 0;
         self.release(self.charged);
         self.charged = out;
-        self.ledger = Some(ledger);
+        self.ledger = Some(Arc::clone(ledger));
         Ok(())
-    }
-
-    fn absorb(&mut self, other: PagePool) {
-        let mut other = other;
-        self.charged += other.charged;
-        self.idle += other.idle;
-        self.free.append(&mut other.free);
-        // The charge now belongs to `self`; `other` must not release it.
-        other.charged = 0;
     }
 }
 
@@ -226,19 +252,82 @@ impl Drop for PagePool {
     }
 }
 
-/// A run's memory: a [`PagePool`] plus the bytes currently out with the run. Lives in the worker
-/// scratch, so idle pages survive from one run to the next.
-#[derive(Debug, Default)]
+/// A vector whose capacity is charged through [`RunMemory::reserve_vec`], remembering how many
+/// bytes that was so [`RunMemory::release_vec`] releases exactly them.
+#[derive(Debug)]
+pub struct ChargedVec<T> {
+    v: Vec<T>,
+    charged: usize,
+}
+
+impl<T> Default for ChargedVec<T> {
+    fn default() -> Self {
+        Self {
+            v: Vec::new(),
+            charged: 0,
+        }
+    }
+}
+
+impl<T> ChargedVec<T> {
+    /// The elements.
+    pub fn as_slice(&self) -> &[T] {
+        &self.v
+    }
+
+    /// Append `x` if the charged capacity has room, else hand it back so the caller reserves
+    /// first. It never grows the vector.
+    pub fn push(&mut self, x: T) -> std::result::Result<(), T> {
+        if self.v.len() < self.v.capacity() {
+            self.v.push(x);
+            Ok(())
+        } else {
+            Err(x)
+        }
+    }
+}
+
+/// A run's memory: a [`ChunkArena`] over a [`PagePool`], plus the bytes currently out with the
+/// run. Lives in the worker scratch, so idle pages survive from one run to the next.
+#[derive(Debug)]
 pub struct RunMemory {
-    pool: PagePool,
+    arena: ChunkArena,
     held: usize,
+    lent: bool,
+}
+
+impl Default for RunMemory {
+    fn default() -> Self {
+        Self {
+            arena: ChunkArena::from_pool(PagePool::default()),
+            held: 0,
+            lent: false,
+        }
+    }
 }
 
 impl RunMemory {
     /// Start a run under `ledger`. A pool last used with another ledger releases its idle pages
-    /// to that one (one write) and moves buffers still out onto the new one.
+    /// to that one (one write) and moves buffers still out onto the new one. The ledger is cloned
+    /// only when it changes.
     pub fn bind(&mut self, ledger: &Arc<dyn Ledger>) -> Result<()> {
-        self.pool.rebind(Arc::clone(ledger))
+        self.forget_lost_arena();
+        self.arena.pool_mut().rebind(ledger)
+    }
+
+    /// An arena dropped while lent took the pool and its charge with it; start over empty.
+    fn forget_lost_arena(&mut self) {
+        if std::mem::take(&mut self.lent) {
+            self.held = 0;
+            self.arena = ChunkArena::from_pool(PagePool::default());
+        }
+    }
+
+    fn pool_mut(&mut self) -> Result<&mut PagePool> {
+        if self.lent {
+            return Err(lent_out());
+        }
+        Ok(self.arena.pool_mut())
     }
 
     /// Bytes currently out with the run.
@@ -246,15 +335,15 @@ impl RunMemory {
         self.held
     }
 
-    /// The pool, for inspection.
+    /// The pool, for inspection. While the arena is lent this is an empty placeholder.
     pub fn pool(&self) -> &PagePool {
-        &self.pool
+        self.arena.pool()
     }
 
     /// A page of at least `min_bytes`: the pool first (already charged), else the ledger is
     /// charged and one is allocated.
     pub fn take_page(&mut self, min_bytes: usize) -> Result<PageBuf> {
-        let p = self.pool.take_page(min_bytes)?;
+        let p = self.pool_mut()?.take_page(min_bytes)?;
         self.held += p.len_bytes();
         Ok(p)
     }
@@ -262,67 +351,88 @@ impl RunMemory {
     /// One large value's buffer of exactly `bytes` rounded up to 8, never pooled. A ledger
     /// refusal is the error.
     pub fn take_exact(&mut self, bytes: usize) -> Result<PageBuf> {
-        let p = self.pool.take_exact(bytes)?;
+        let p = self.pool_mut()?.take_exact(bytes)?;
         self.held += p.len_bytes();
         Ok(p)
     }
 
     /// Give a page back: pooled with no ledger write, or released when it was exact.
-    pub fn give_page(&mut self, p: PageBuf) {
-        self.held = self.held.saturating_sub(p.len_bytes());
-        self.pool.give_page(p);
+    pub fn give_page(&mut self, p: PageBuf) -> Result<()> {
+        let bytes = p.len_bytes();
+        self.pool_mut()?.give_page(p)?;
+        self.held = self.held.saturating_sub(bytes);
+        Ok(())
     }
 
     /// Make room for `extra` more elements in `v`, charging the capacity delta before the vector
     /// grows. Pair with [`RunMemory::release_vec`].
-    pub fn reserve_vec<T>(&mut self, v: &mut Vec<T>, extra: usize) -> Result<()> {
-        let need = v.len().checked_add(extra).ok_or_else(|| exhausted(extra))?;
-        if need <= v.capacity() {
+    pub fn reserve_vec<T>(&mut self, v: &mut ChargedVec<T>, extra: usize) -> Result<()> {
+        let need = v.v.len().checked_add(extra).ok_or_else(too_large)?;
+        if need <= v.v.capacity() {
             return Ok(());
         }
-        let delta = (need - v.capacity())
+        let delta = (need - v.v.capacity())
             .checked_mul(size_of::<T>())
-            .ok_or_else(|| exhausted(extra))?;
-        self.pool.reserve(delta)?;
-        if v.try_reserve_exact(need - v.len()).is_err() {
-            self.pool.release(delta);
-            return Err(exhausted(delta));
+            .ok_or_else(too_large)?;
+        let pool = self.pool_mut()?;
+        pool.reserve(delta)?;
+        if v.v.try_reserve_exact(need - v.v.len()).is_err() {
+            pool.release(delta);
+            return Err(alloc_failed(delta));
         }
-        self.pool.charged += delta;
+        pool.charged += delta;
+        v.charged += delta;
         self.held += delta;
         Ok(())
     }
 
-    /// Drop a vector grown with [`RunMemory::reserve_vec`] and release its charged capacity.
-    pub fn release_vec<T>(&mut self, v: Vec<T>) {
-        let bytes = v.capacity() * size_of::<T>();
+    /// Drop a vector grown with [`RunMemory::reserve_vec`] and release the bytes charged for it.
+    pub fn release_vec<T>(&mut self, v: ChargedVec<T>) -> Result<()> {
+        let bytes = v.charged;
         drop(v);
+        self.pool_mut()?.uncharge(bytes)?;
         self.held = self.held.saturating_sub(bytes);
-        self.pool.charged = self.pool.charged.saturating_sub(bytes);
-        self.pool.release(bytes);
+        Ok(())
     }
 
     /// End a run: buffers still out are written off (their charge released), and idle pages
     /// beyond `retain` bytes are freed, in one ledger release.
     pub fn end_run(&mut self, retain: usize) {
+        self.forget_lost_arena();
         let lost = std::mem::take(&mut self.held);
-        self.pool.charged -= lost.min(self.pool.charged);
-        self.pool.release(lost);
-        self.pool.release_excess(retain);
+        let pool = self.arena.pool_mut();
+        // A write-off beyond the charge cannot happen while `held` only counts buffers this
+        // pool created; the clamp keeps a broken count from wrapping the charge.
+        let lost = lost.min(pool.charged - pool.idle);
+        pool.charged -= lost;
+        pool.release(lost);
+        pool.release_excess(retain);
     }
 
-    /// An arena that takes its blocks from this run's pool. Hand it back with
-    /// [`RunMemory::reclaim_arena`].
-    pub fn lend_arena(&mut self) -> ChunkArena {
-        let placeholder = PagePool::new(self.pool.ledger.clone());
-        ChunkArena::from_pool(std::mem::replace(&mut self.pool, placeholder))
+    /// Lend the run's arena: it takes its blocks from this run's pool and charges the run's
+    /// ledger, and no ledger or shared state is touched to lend it. Hand it back with
+    /// [`RunMemory::reclaim_arena`]. Page calls fail while it is lent.
+    pub fn lend_arena(&mut self) -> Result<ChunkArena> {
+        if self.lent {
+            return Err(lent_out());
+        }
+        self.lent = true;
+        Ok(std::mem::take(&mut self.arena))
     }
 
-    /// Take back a lent arena's pool with every block it used returned to it. An arena dropped
-    /// instead of reclaimed releases its charge; the run only loses the retained pages.
-    pub fn reclaim_arena(&mut self, arena: ChunkArena) {
-        let placeholder = std::mem::replace(&mut self.pool, arena.into_pool());
-        self.pool.absorb(placeholder);
+    /// Take back a lent arena with every block it used returned to the pool, keeping the
+    /// capacity of its block list. An arena that was not lent from here is an error. An arena
+    /// dropped instead of reclaimed releases its charge; the run starts over at the next bind.
+    pub fn reclaim_arena(&mut self, mut arena: ChunkArena) -> Result<()> {
+        if !self.lent {
+            return Err(SagaxError::Execution(
+                "the arena was not lent by this run memory".to_owned(),
+            ));
+        }
+        arena.release_blocks();
+        self.arena = arena;
+        self.lent = false;
+        Ok(())
     }
 }
 
@@ -347,7 +457,10 @@ mod tests {
             self.calls.fetch_add(1, Ordering::Relaxed);
             let used = self.used.load(Ordering::Relaxed);
             if self.limit.is_some_and(|l| used + bytes > l) {
-                return Err(exhausted(bytes));
+                return Err(SagaxError::MemoryBudgetExceeded {
+                    requested: bytes,
+                    available: self.limit.map_or(0, |l| l.saturating_sub(used)),
+                });
             }
             self.used.fetch_add(bytes, Ordering::Relaxed);
             Ok(())
@@ -381,17 +494,21 @@ mod tests {
     }
 
     const LONG: &[u8] = b"a value well past the twelve byte inline limit";
+    static BIG: [u8; 40_000] = [7; 40_000];
 
-    /// One run's worth of arena work: `chunks` chunks of `rows` long values each.
+    /// One run's worth of arena work as the driver does it: every chunk lends the arena, stores
+    /// `rows` long values plus three that together span several blocks, and hands it back.
     fn run(mem: &mut RunMemory, chunks: usize, rows: usize) {
-        let mut arena = mem.lend_arena();
         for _ in 0..chunks {
+            let mut arena = mem.lend_arena().unwrap();
             for _ in 0..rows {
                 crate::StringView::from_arena(LONG, &mut arena).unwrap();
             }
-            arena.reset();
+            for _ in 0..3 {
+                crate::StringView::from_arena(&BIG, &mut arena).unwrap();
+            }
+            mem.reclaim_arena(arena).unwrap();
         }
-        mem.reclaim_arena(arena);
         mem.end_run(usize::MAX);
     }
 
@@ -399,7 +516,7 @@ mod tests {
     fn warm_run_ledger_calls_do_not_grow_with_rows_or_chunks() {
         let c = counting(None);
         let mut mem = bound(&c);
-        run(&mut mem, 1, 4);
+        run(&mut mem, 1, 1_000);
         let warm = |mem: &mut RunMemory, chunks, rows| {
             let before = c.calls.load(Ordering::Relaxed);
             run(mem, chunks, rows);
@@ -416,13 +533,13 @@ mod tests {
         let mut mem = bound(&c);
         let a = mem.take_page(10_000).unwrap();
         assert_eq!(a.len_bytes(), 16 * 1024);
-        let ptr = a.words().as_ptr();
-        mem.give_page(a);
+        let ptr = a.as_ptr();
+        mem.give_page(a).unwrap();
         mem.end_run(usize::MAX);
         let (calls, used) = (c.calls.load(Ordering::Relaxed), c.used_bytes());
         let b = mem.take_page(9_000).unwrap();
-        assert_eq!(b.words().as_ptr(), ptr);
-        mem.give_page(b);
+        assert_eq!(b.as_ptr(), ptr);
+        mem.give_page(b).unwrap();
         mem.end_run(usize::MAX);
         assert_eq!(c.calls.load(Ordering::Relaxed), calls);
         assert_eq!(c.used_bytes(), used);
@@ -433,7 +550,7 @@ mod tests {
         let c = counting(None);
         let mut mem = bound(&c);
         let pages: Vec<_> = (0..4).map(|_| mem.take_page(PAGE_MIN).unwrap()).collect();
-        pages.into_iter().for_each(|p| mem.give_page(p));
+        pages.into_iter().for_each(|p| mem.give_page(p).unwrap());
         let calls = c.calls.load(Ordering::Relaxed);
         mem.end_run(2 * PAGE_MIN);
         assert_eq!(c.calls.load(Ordering::Relaxed), calls + 1);
@@ -448,7 +565,7 @@ mod tests {
         let (old, new) = (counting(None), counting(None));
         let mut mem = bound(&old);
         let p = mem.take_page(PAGE_MIN).unwrap();
-        mem.give_page(p);
+        mem.give_page(p).unwrap();
         mem.end_run(usize::MAX);
         assert_eq!(old.used_bytes(), PAGE_MIN);
         mem.bind(&as_ledger(&new)).unwrap();
@@ -456,7 +573,7 @@ mod tests {
         let p = mem.take_page(PAGE_MIN).unwrap();
         assert_eq!(new.used_bytes(), PAGE_MIN);
         assert_eq!(old.used_bytes(), 0);
-        mem.give_page(p);
+        mem.give_page(p).unwrap();
         drop(mem);
         assert_eq!(new.used_bytes(), 0);
     }
@@ -473,7 +590,7 @@ mod tests {
             Err(SagaxError::MemoryBudgetExceeded { requested: 64, .. })
         ));
         assert_eq!(c.used_bytes(), 64);
-        mem.give_page(p);
+        mem.give_page(p).unwrap();
         assert_eq!(c.used_bytes(), 0);
         assert!(mem.take_exact(usize::MAX).is_err());
         assert_eq!(mem.take_exact(0).unwrap().len_bytes(), 0);
@@ -485,7 +602,7 @@ mod tests {
         let mut mem = bound(&c);
         let p = mem.take_page(PAGE_MAX + 1).unwrap();
         assert_eq!(p.len_bytes(), PAGE_MAX + 8);
-        mem.give_page(p);
+        mem.give_page(p).unwrap();
         assert_eq!(c.used_bytes(), 0);
         assert_eq!(mem.pool().idle_bytes(), 0);
     }
@@ -497,19 +614,19 @@ mod tests {
         let p = mem.take_page(PAGE_MIN).unwrap();
         assert!(mem.take_page(PAGE_MIN).is_err());
         assert_eq!(c.used_bytes(), PAGE_MIN);
-        mem.give_page(p);
+        mem.give_page(p).unwrap();
     }
 
     #[test]
     fn reserve_vec_charges_the_capacity_delta_before_growth() {
         let c = counting(Some(80));
         let mut mem = bound(&c);
-        let mut v: Vec<u64> = Vec::new();
+        let mut v: ChargedVec<u64> = ChargedVec::default();
         mem.reserve_vec(&mut v, 10).unwrap();
-        assert_eq!(c.used_bytes(), v.capacity() * 8);
+        assert_eq!(c.used_bytes(), v.v.capacity() * 8);
         assert!(mem.reserve_vec(&mut v, 100).is_err());
-        assert_eq!(c.used_bytes(), v.capacity() * 8);
-        mem.release_vec(v);
+        assert_eq!(c.used_bytes(), v.v.capacity() * 8);
+        mem.release_vec(v).unwrap();
         assert_eq!(c.used_bytes(), 0);
     }
 
@@ -524,18 +641,113 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_lent_arena_releases_its_charge() {
+    fn a_dropped_lent_arena_releases_its_charge_and_the_next_run_starts_clean() {
         let c = counting(None);
         let mut mem = bound(&c);
-        let mut arena = mem.lend_arena();
+        let held = mem.take_exact(2 << 20).unwrap();
+        let mut arena = mem.lend_arena().unwrap();
         crate::StringView::from_arena(LONG, &mut arena).unwrap();
         assert!(c.used_bytes() > 0);
         drop(arena);
         assert_eq!(c.used_bytes(), 0);
-        let mut arena = mem.lend_arena();
+        assert!(mem.take_page(PAGE_MIN).is_err());
+        drop(held);
+        mem.end_run(usize::MAX);
+        assert_eq!(c.used_bytes(), 0);
+        mem.bind(&as_ledger(&c)).unwrap();
+        let mut arena = mem.lend_arena().unwrap();
         crate::StringView::from_arena(LONG, &mut arena).unwrap();
+        mem.reclaim_arena(arena).unwrap();
+        mem.end_run(usize::MAX);
         assert!(c.used_bytes() > 0);
-        mem.reclaim_arena(arena);
+        drop(mem);
+        assert_eq!(c.used_bytes(), 0);
+    }
+
+    #[test]
+    fn page_calls_while_the_arena_is_lent_fail_and_corrupt_nothing() {
+        let c = counting(None);
+        let mut mem = bound(&c);
+        let big = mem.take_exact(2 << 20).unwrap();
+        let used = c.used_bytes();
+        let arena = mem.lend_arena().unwrap();
+        assert!(mem.lend_arena().is_err());
+        assert!(mem.take_page(PAGE_MIN).is_err());
+        assert!(mem.give_page(big).is_err());
+        assert_eq!(c.used_bytes(), used);
+        mem.reclaim_arena(arena).unwrap();
+        assert_eq!(c.used_bytes(), used);
+        assert!(mem.reclaim_arena(ChunkArena::default()).is_err());
+        mem.end_run(usize::MAX);
+        assert_eq!(c.used_bytes(), 0);
+    }
+
+    #[test]
+    fn giving_back_a_buffer_the_pool_never_made_is_an_error() {
+        let mut other = PagePool::default();
+        let p = other.take_exact(64).unwrap();
+        let mut pool = PagePool::default();
+        assert!(pool.give_page(p).is_err());
+        assert_eq!(pool.charged(), 0);
+    }
+
+    #[test]
+    fn a_rebind_with_a_buffer_out_moves_its_charge_to_the_new_ledger() {
+        let (old, new) = (counting(None), counting(None));
+        let mut mem = bound(&old);
+        let out = mem.take_page(PAGE_MIN).unwrap();
+        let idle = mem.take_page(2 * PAGE_MIN).unwrap();
+        mem.give_page(idle).unwrap();
+        mem.bind(&as_ledger(&new)).unwrap();
+        assert_eq!(new.used_bytes(), PAGE_MIN);
+        assert_eq!(old.used_bytes(), 0);
+        mem.give_page(out).unwrap();
+        mem.end_run(usize::MAX);
+        assert_eq!(new.used_bytes(), PAGE_MIN);
+        drop(mem);
+        assert_eq!(new.used_bytes(), 0);
+    }
+
+    #[test]
+    fn a_vector_releases_only_what_was_charged_for_it() {
+        let c = counting(None);
+        let mut mem = bound(&c);
+        let mut v: ChargedVec<u64> = ChargedVec::default();
+        mem.reserve_vec(&mut v, 4).unwrap();
+        for i in 0..4 {
+            assert!(v.push(i).is_ok());
+        }
+        assert_eq!(v.push(9), Err(9));
+        assert_eq!(v.as_slice(), &[0, 1, 2, 3]);
+        assert_eq!(c.used_bytes(), 32);
+        mem.release_vec(v).unwrap();
+        assert_eq!(c.used_bytes(), 0);
+    }
+
+    #[test]
+    fn size_failures_are_not_reported_as_a_budget_number() {
+        let c = counting(None);
+        let mut mem = bound(&c);
+        assert!(matches!(
+            mem.take_exact(usize::MAX),
+            Err(SagaxError::Execution(_))
+        ));
+        assert!(matches!(
+            mem.take_exact(usize::MAX - 16),
+            Err(SagaxError::Execution(_))
+        ));
+        assert_eq!(c.used_bytes(), 0);
+    }
+
+    #[test]
+    fn an_earlier_view_stays_readable_after_later_writes_to_its_block() {
+        let mut arena = ChunkArena::default();
+        let first = crate::StringView::from_arena(LONG, &mut arena).unwrap();
+        for _ in 0..100 {
+            crate::StringView::from_arena(&BIG[..100], &mut arena).unwrap();
+        }
+        // SAFETY: the arena is alive and not reset.
+        assert_eq!(unsafe { first.as_bytes() }, LONG);
     }
 
     #[test]
@@ -546,7 +758,7 @@ mod tests {
             let mut mem = RunMemory::default();
             mem.bind(&l).unwrap();
             let p = mem.take_page(PAGE_MIN).unwrap();
-            mem.give_page(p);
+            mem.give_page(p).unwrap();
             drop(mem);
             assert_eq!(l.used_bytes(), 0);
         }

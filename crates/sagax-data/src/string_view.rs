@@ -317,17 +317,24 @@ impl ChunkArena {
         }
     }
 
-    /// Return every block to the pool and hand the pool back.
-    pub(crate) fn into_pool(mut self) -> PagePool {
+    /// Return every block to the pool, keeping the capacity of the block list.
+    pub(crate) fn release_blocks(&mut self) {
         for b in self.blocks.drain(..) {
-            self.pool.give_page(b.buf);
+            self.pool.give_back(b.buf);
         }
-        self.pool
+    }
+
+    pub(crate) fn pool(&self) -> &PagePool {
+        &self.pool
+    }
+
+    pub(crate) fn pool_mut(&mut self) -> &mut PagePool {
+        &mut self.pool
     }
 
     /// Attach or replace the memory accounting [`Ledger`] on this arena.
     pub fn set_ledger(&mut self, ledger: Arc<dyn Ledger>) -> Result<()> {
-        self.pool.rebind(ledger)
+        self.pool.rebind(&ledger)
     }
 
     /// Clear all existing blocks while keeping the first block's capacity for reuse.
@@ -336,7 +343,7 @@ impl ChunkArena {
             return;
         }
         for b in self.blocks.drain(1..) {
-            self.pool.give_page(b.buf);
+            self.pool.give_back(b.buf);
         }
         self.blocks[0].used = 0;
         self.pool.release_excess(self.retain);
@@ -359,11 +366,12 @@ impl ChunkArena {
                 "the arena has no block to write into".to_owned(),
             ));
         };
-        let start = block.used;
-        let dst = &mut block.buf.as_bytes_mut()[start..start + need];
-        dst.copy_from_slice(bytes);
+        let ptr = block.buf.write_at(block.used, bytes)?;
         block.used += need;
-        Ok(&*dst)
+        // SAFETY: `write_at` initialized `need` bytes at `ptr` inside a page that never moves and
+        // is not written again over this range until `reset` or drop; the slice borrows `self`,
+        // so neither can happen while it lives.
+        Ok(unsafe { std::slice::from_raw_parts(ptr, need) })
     }
 
     /// Whether any byte was allocated since the last [`ChunkArena::reset`], so a view of this

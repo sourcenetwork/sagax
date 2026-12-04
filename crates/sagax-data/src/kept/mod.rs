@@ -6,4 +6,4 @@
 
 mod pool;
 
-pub use pool::{PAGE_MAX, PAGE_MIN, PageBuf, PagePool, RunMemory};
+pub use pool::{ChargedVec, PAGE_MAX, PAGE_MIN, PageBuf, PagePool, RunMemory};

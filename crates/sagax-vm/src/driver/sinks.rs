@@ -52,17 +52,18 @@ fn borrow_or_eval_col<'a>(
 }
 
 impl DriverCore<'_> {
-    /// Feed `chunk` to the blocking sink, evaluating its expressions into an arena lent from the
-    /// run's page pool and handed back afterwards, so a chunk allocates and charges nothing warm.
+    /// Feed `chunk` to the blocking sink, evaluating its expressions into the run's arena, lent
+    /// for the chunk and handed back afterwards. Lending touches no ledger and the block list keeps
+    /// its capacity, so a warm chunk allocates and charges nothing.
     pub(super) fn feed_blocking_sink_inner(
         &mut self,
         chunk: &DataChunk,
         pipe_sink: &PipelineSink,
     ) -> Result<()> {
-        let mut arena = self.scratch.mem.lend_arena();
+        let mut arena = self.scratch.mem.lend_arena()?;
         let res = self.feed_blocking_sink_in(chunk, pipe_sink, &mut arena);
-        self.scratch.mem.reclaim_arena(arena);
-        res
+        let back = self.scratch.mem.reclaim_arena(arena);
+        res.and(back)
     }
 
     fn feed_blocking_sink_in(

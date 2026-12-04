@@ -245,7 +245,7 @@ impl DriverCore<'_> {
                 } => {
                     let chunk = self.scratch.pools.chunk(pipe_idx, cur);
                     let rows_in = chunk.active_len();
-                    let mut eval_arena = self.scratch.mem.lend_arena();
+                    let mut eval_arena = self.scratch.mem.lend_arena()?;
                     let mut eval_keys = Vec::with_capacity(left_keys.len());
                     for lk in left_keys {
                         eval_keys.push(eval_expr_chunk_with_tables(
@@ -270,7 +270,7 @@ impl DriverCore<'_> {
                         probe_pairs.push((key, lrow));
                     }
                     drop(eval_keys);
-                    self.scratch.mem.reclaim_arena(eval_arena);
+                    self.scratch.mem.reclaim_arena(eval_arena)?;
 
                     let left_schema: Vec<DataType> =
                         chunk.columns.iter().map(|c| c.data_type.clone()).collect();
@@ -295,7 +295,7 @@ impl DriverCore<'_> {
                         return Ok(None);
                     }
 
-                    let mut join_arena = self.scratch.mem.lend_arena();
+                    let mut join_arena = self.scratch.mem.lend_arena()?;
                     let joined = eval_hash_join_over_table(
                         table,
                         &probe_pairs,
@@ -310,7 +310,7 @@ impl DriverCore<'_> {
                         &mut self.scratch.join,
                         &mut join_arena,
                     );
-                    self.scratch.mem.reclaim_arena(join_arena);
+                    self.scratch.mem.reclaim_arena(join_arena)?;
                     let (hits, misses) = joined?;
                     let out_rows = core::mem::take(&mut self.scratch.join.out_rows);
                     self.scratch.state.record_probe(*op_index, hits, misses);

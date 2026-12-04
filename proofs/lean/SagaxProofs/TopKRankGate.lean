@@ -13,6 +13,9 @@ key order of `SortKeyOrder.lean`:
 2. `rank_cmp_eq_keyCmp`: for a single column it is the compare of the encoded keys.
 3. `gate_admits_iff_key_less`: the gate admits exactly when the key compare is `.lt`.
 4. `gate_keeps_topk`: a rejected candidate is not strictly before the maximum kept row.
+
+With M = 2^64, `rankOf` is `KeyRanker`. That `i64_order_word` and `f64_order_word` meet `hw`,
+together with the encoder's `EncOK`, is tested in `pbt/tests/sort_keys.rs`, not proved.
 -/
 
 namespace SagaxProofs.TopKRankGate
@@ -122,21 +125,18 @@ theorem gate_rejects_tie {cmpV : V → V → Ordering} {enc : V → List UInt8}
   refine ⟨by unfold gateAdmits; omega, ?_⟩
   rw [← rank_cmp_eq_keyCmp h W hW word M hM hw s c w, htie, cmpNat_self]
 
-/-- A rejected candidate is not strictly before the maximum kept row `w`; with `colCmp`
-transitivity (`htrans`, from a total preorder `cmpV`), it is not strictly before any kept row. -/
+/-- A rejected candidate is not strictly before the maximum kept row `w`, nor before any kept
+row: the ranks carry the order, so no transitivity hypothesis is needed. -/
 theorem gate_keeps_topk (cmpV : V → V → Ordering) (word : V → Nat) (M : Nat)
     (hM : ∀ x, word x < M) (hw : ∀ x y, cmpNat (word x) (word y) = cmpV x y)
     (s : Spec) (kept : List (Option V)) (w c : Option V)
     (hmax : ∀ x ∈ kept, colCmp cmpV s x w ≠ .gt)
-    (htrans : ∀ a b d, colCmp cmpV s a b = .lt → colCmp cmpV s b d ≠ .gt →
-      colCmp cmpV s a d = .lt)
     (hrej : ¬ gateAdmits word M s c w) :
     colCmp cmpV s c w ≠ .lt ∧ ∀ x ∈ kept, colCmp cmpV s c x ≠ .lt := by
-  have hnl : colCmp cmpV s c w ≠ .lt := by
-    intro hl
-    apply hrej
-    unfold gateAdmits
-    have := rankOf_cmp_eq_colCmp cmpV word M hM hw s c w
-    rw [hl] at this
-    exact (cmpNat_lt_iff _ _).1 this
-  refine ⟨hnl, fun x hx hl => hnl (htrans _ _ _ hl (hmax x hx))⟩
+  have hr := fun a b => rankOf_cmp_eq_colCmp cmpV word M hM hw s a b
+  unfold gateAdmits at hrej
+  refine ⟨fun hl => hrej ((cmpNat_lt_iff _ _).1 (by rw [hr]; exact hl)), fun x hx hl => ?_⟩
+  have h1 := (cmpNat_lt_iff _ _).1 (by rw [hr]; exact hl)
+  have h2 : ¬ rankOf word M s w < rankOf word M s x := fun h =>
+    hmax x hx (by rw [← hr]; simp [cmpNat, h, Nat.lt_asymm h])
+  omega

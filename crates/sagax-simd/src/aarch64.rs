@@ -38,11 +38,11 @@ pub fn neon_table() -> SimdTable {
         dot_f32: dot_f32_neon,
         euclidean_f32: euclidean_f32_neon,
         cosine_f32: cosine_f32_neon,
-        hash_i64: scalar::hash_i64,
-        hash_f64: scalar::hash_f64,
-        hash_ts: scalar::hash_ts,
-        hash_bool: scalar::hash_bool,
-        hash_view: scalar::hash_view,
+        hash_i64: hash_i64_entry,
+        hash_f64: hash_f64_entry,
+        hash_ts: hash_ts_entry,
+        hash_bool: hash_bool_entry,
+        hash_view: hash_view_entry,
     }
 }
 
@@ -445,5 +445,44 @@ fn cosine_f32_neon(a: &[f32], b: &[f32]) -> f64 {
         1.0
     } else {
         1.0 - (s_dot / denom)
+    }
+}
+
+crate::hash::hash_entries!(mum_xor_neon, hash_i64_entry, hash_f64_entry, hash_ts_entry, hash_bool_entry, hash_view_entry);
+
+/// `a[i] = mum_xor(a[i], b[i])`: the 64x64 to 128 bit product of each pair folded to 64 bits,
+/// from 32x32 to 64 bit partial products.
+///
+/// # Safety
+/// Always safe on aarch64 (NEON is baseline); `unsafe` only to match the shared kernel type.
+unsafe fn mum_xor_neon(a: &mut [u64], b: &[u64]) {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 2 <= n {
+        unsafe {
+            let va = vld1q_u64(a.as_ptr().add(i));
+            let vb = vld1q_u64(b.as_ptr().add(i));
+            let mask = vdupq_n_u64(0xffff_ffff);
+            let (a_lo, a_hi) = (vmovn_u64(va), vshrn_n_u64::<32>(va));
+            let (b_lo, b_hi) = (vmovn_u64(vb), vshrn_n_u64::<32>(vb));
+            let p00 = vmull_u32(a_lo, b_lo);
+            let p01 = vmull_u32(a_lo, b_hi);
+            let p10 = vmull_u32(a_hi, b_lo);
+            let p11 = vmull_u32(a_hi, b_hi);
+            let mid = vaddq_u64(
+                vaddq_u64(vshrq_n_u64::<32>(p00), vandq_u64(p01, mask)),
+                vandq_u64(p10, mask),
+            );
+            let lo = vaddq_u64(p00, vshlq_n_u64::<32>(vaddq_u64(p01, p10)));
+            let hi = vaddq_u64(
+                vaddq_u64(p11, vshrq_n_u64::<32>(p01)),
+                vaddq_u64(vshrq_n_u64::<32>(p10), vshrq_n_u64::<32>(mid)),
+            );
+            vst1q_u64(a.as_mut_ptr().add(i), veorq_u64(lo, hi));
+        }
+        i += 2;
+    }
+    for (x, &y) in a[i..n].iter_mut().zip(&b[i..n]) {
+        *x = sagax_core::hash::mum_xor(*x, y);
     }
 }

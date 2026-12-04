@@ -43,11 +43,11 @@ pub(crate) fn avx512_table() -> SimdTable {
         dot_f32: dot_f32_entry,
         euclidean_f32: euclidean_f32_entry,
         cosine_f32: cosine_f32_entry,
-        hash_i64: scalar::hash_i64,
-        hash_f64: scalar::hash_f64,
-        hash_ts: scalar::hash_ts,
-        hash_bool: scalar::hash_bool,
-        hash_view: scalar::hash_view,
+        hash_i64: hash_i64_entry,
+        hash_f64: hash_f64_entry,
+        hash_ts: hash_ts_entry,
+        hash_bool: hash_bool_entry,
+        hash_view: hash_view_entry,
     }
 }
 
@@ -710,5 +710,42 @@ unsafe fn cosine_f32_avx512(a: &[f32], b: &[f32]) -> f64 {
         1.0
     } else {
         1.0 - (s_dot / denom)
+    }
+}
+
+crate::hash::hash_entries!(mum_xor_avx512, hash_i64_entry, hash_f64_entry, hash_ts_entry, hash_bool_entry, hash_view_entry);
+
+/// `a[i] = mum_xor(a[i], b[i])`: the 64x64 to 128 bit product of each pair folded to 64 bits,
+/// from 32x32 to 64 bit partial products (`lo` is the low and `hi` the high word of the product).
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn mum_xor_avx512(a: &mut [u64], b: &[u64]) {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        unsafe {
+            let va = _mm512_loadu_si512(a.as_ptr().add(i).cast::<__m512i>());
+            let vb = _mm512_loadu_si512(b.as_ptr().add(i).cast::<__m512i>());
+            let mask = _mm512_set1_epi64(0xffff_ffff);
+            let a_hi = _mm512_srli_epi64::<32>(va);
+            let b_hi = _mm512_srli_epi64::<32>(vb);
+            let p00 = _mm512_mul_epu32(va, vb);
+            let p01 = _mm512_mul_epu32(va, b_hi);
+            let p10 = _mm512_mul_epu32(a_hi, vb);
+            let p11 = _mm512_mul_epu32(a_hi, b_hi);
+            let mid = _mm512_add_epi64(
+                _mm512_add_epi64(_mm512_srli_epi64::<32>(p00), _mm512_and_si512(p01, mask)),
+                _mm512_and_si512(p10, mask),
+            );
+            let lo = _mm512_add_epi64(p00, _mm512_slli_epi64::<32>(_mm512_add_epi64(p01, p10)));
+            let hi = _mm512_add_epi64(
+                _mm512_add_epi64(p11, _mm512_srli_epi64::<32>(p01)),
+                _mm512_add_epi64(_mm512_srli_epi64::<32>(p10), _mm512_srli_epi64::<32>(mid)),
+            );
+            _mm512_storeu_si512(a.as_mut_ptr().add(i).cast::<__m512i>(), _mm512_xor_si512(lo, hi));
+        }
+        i += 8;
+    }
+    for (x, &y) in a[i..n].iter_mut().zip(&b[i..n]) {
+        *x = sagax_core::hash::mum_xor(*x, y);
     }
 }

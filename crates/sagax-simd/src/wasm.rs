@@ -38,11 +38,11 @@ pub fn simd128_table() -> SimdTable {
         dot_f32: dot_f32_wasm,
         euclidean_f32: euclidean_f32_wasm,
         cosine_f32: cosine_f32_wasm,
-        hash_i64: scalar::hash_i64,
-        hash_f64: scalar::hash_f64,
-        hash_ts: scalar::hash_ts,
-        hash_bool: scalar::hash_bool,
-        hash_view: scalar::hash_view,
+        hash_i64: hash_i64_entry,
+        hash_f64: hash_f64_entry,
+        hash_ts: hash_ts_entry,
+        hash_bool: hash_bool_entry,
+        hash_view: hash_view_entry,
     }
 }
 
@@ -484,5 +484,46 @@ fn cosine_f32_wasm(a: &[f32], b: &[f32]) -> f64 {
         1.0
     } else {
         1.0 - (s_dot / denom)
+    }
+}
+
+crate::hash::hash_entries!(mum_xor_wasm, hash_i64_entry, hash_f64_entry, hash_ts_entry, hash_bool_entry, hash_view_entry);
+
+/// `a[i] = mum_xor(a[i], b[i])`: the 64x64 to 128 bit product of each pair folded to 64 bits,
+/// from 32x32 to 64 bit partial products.
+///
+/// # Safety
+/// Always safe where `simd128` is compiled in; `unsafe` only to match the shared kernel type.
+unsafe fn mum_xor_wasm(a: &mut [u64], b: &[u64]) {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 2 <= n {
+        unsafe {
+            let va = v128_load(a.as_ptr().add(i).cast::<v128>());
+            let vb = v128_load(b.as_ptr().add(i).cast::<v128>());
+            let mask = u64x2_splat(0xffff_ffff);
+            let a_lo = i32x4_shuffle::<0, 2, 0, 2>(va, va);
+            let a_hi = i32x4_shuffle::<1, 3, 1, 3>(va, va);
+            let b_lo = i32x4_shuffle::<0, 2, 0, 2>(vb, vb);
+            let b_hi = i32x4_shuffle::<1, 3, 1, 3>(vb, vb);
+            let p00 = u64x2_extmul_low_u32x4(a_lo, b_lo);
+            let p01 = u64x2_extmul_low_u32x4(a_lo, b_hi);
+            let p10 = u64x2_extmul_low_u32x4(a_hi, b_lo);
+            let p11 = u64x2_extmul_low_u32x4(a_hi, b_hi);
+            let mid = i64x2_add(
+                i64x2_add(u64x2_shr(p00, 32), v128_and(p01, mask)),
+                v128_and(p10, mask),
+            );
+            let lo = i64x2_add(p00, u64x2_shl(i64x2_add(p01, p10), 32));
+            let hi = i64x2_add(
+                i64x2_add(p11, u64x2_shr(p01, 32)),
+                i64x2_add(u64x2_shr(p10, 32), u64x2_shr(mid, 32)),
+            );
+            v128_store(a.as_mut_ptr().add(i).cast::<v128>(), v128_xor(lo, hi));
+        }
+        i += 2;
+    }
+    for (x, &y) in a[i..n].iter_mut().zip(&b[i..n]) {
+        *x = sagax_core::hash::mum_xor(*x, y);
     }
 }

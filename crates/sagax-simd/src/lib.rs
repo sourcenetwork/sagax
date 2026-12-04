@@ -28,6 +28,12 @@ macro_rules! dispatch_cmp {
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
 pub mod hash;
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+pub(crate) mod hash_drive;
 pub mod scalar;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub mod wasm;

@@ -52,6 +52,7 @@ pub use sagax_cache::{
     PlanEventKind, PlanRecord, SegmentHeader, SegmentRecord,
 };
 pub use sagax_core::{
+    HASH_SECRETS, HASH_SEED, HASH_START, NULL_WORD, hash_bytes, hash_word,
     AggregateKind, BYTECODE_VERSION, CODEGEN_EPOCH, CappedLedger, Catalog, CollectionId,
     CollectionSchema, CostClass, DataType, Dialect, Digest32, FieldId, FieldSchema, FuncId,
     FuncMeta, HostStepId, IndexId, IndexSchema, JobNotifier, JsonValue, KeyBounds, KeyRanker,
@@ -80,6 +81,7 @@ pub use sagax_plan::{
     SortKeySpec, TimeUnit, TypeChecker, TypedPlanInfo, UnaryOp, UnnestMode, decode_plan,
     encode_plan,
 };
+pub use sagax_simd::hash::{RawView, ValidBits};
 pub use sagax_simd::{CmpKind, SimdTable};
 pub use sagax_vm::{
     BytecodeProgram, BytecodeVerifier, DocIdSink, DriverEnv, DriverScratch, HostStepRequest,

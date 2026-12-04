@@ -1,7 +1,7 @@
 //! Real-life vector primitive benchmarks comparing scalar vs detected host CPU SIMD tier
 //! (SSE2 / AVX2 / AVX-512 / NEON / wasm32 SIMD128).
 
-use sagax::{CmpKind, SimdTable, SimdTier};
+use sagax::{CmpKind, RawView, SimdTable, SimdTier, ValidBits};
 use sagax_benches::{FastRng, run_bench};
 
 fn main() {
@@ -92,5 +92,82 @@ fn main() {
             }
             acc.to_bits()
         });
+    }
+
+    hash_lines(len, &mut rng);
+}
+
+/// One microbench line per hash primitive and tier the machine has: 64k rows, no selection, all
+/// valid (`valid10` adds a validity bitmap with 10 percent nulls at bit offset 3). Views are
+/// 8 to 40 bytes, so inline, short out-of-line and long values all appear.
+fn hash_lines(len: usize, rng: &mut FastRng) {
+    let words: Vec<i64> = (0..len).map(|_| rng.bound(1_000_000) as i64).collect();
+    let floats: Vec<f64> = words.iter().map(|&w| w as f64 * 0.5).collect();
+    let bools: Vec<u8> = (0..len).map(|_| rng.bound(2) as u8).collect();
+    let strings: Vec<Vec<u8>> = (0..len)
+        .map(|i| format!("key-{:0>width$}", i % 4096, width = 4 + rng.bound(32)).into_bytes())
+        .collect();
+    let views: Vec<RawView> = strings
+        .iter()
+        .map(|s| {
+            let mut raw = [0u8; 16];
+            raw[..4].copy_from_slice(&(s.len() as u32).to_ne_bytes());
+            if s.len() <= 12 {
+                raw[4..4 + s.len()].copy_from_slice(s);
+            } else {
+                raw[4..8].copy_from_slice(&s[..4]);
+                raw[8..].copy_from_slice(&(s.as_ptr() as usize).to_ne_bytes());
+            }
+            RawView(raw)
+        })
+        .collect();
+    let valid_bytes: Vec<u8> = (0..len / 8 + 2)
+        .map(|_| (0..8).fold(0u8, |b, k| b | (u8::from(rng.bound(10) != 0) << k)))
+        .collect();
+    let valid = ValidBits {
+        bytes: &valid_bytes,
+        bit_offset: 3,
+    };
+    let mut h = vec![0u64; len];
+    for tier in [
+        SimdTier::Scalar,
+        SimdTier::Sse2,
+        SimdTier::Avx2,
+        SimdTier::Avx512,
+        SimdTier::Neon,
+        SimdTier::Simd128,
+    ] {
+        let Some(tbl) = SimdTable::for_tier(tier) else {
+            continue;
+        };
+        let label = format!("{tier:?}").to_lowercase();
+        for (vname, v) in [("", None), ("_valid10", Some(valid))] {
+            let n: &'static str = Box::leak(format!("hash_i64_64k{vname}_{label}").into_boxed_str());
+            run_bench(n, len as u64, 50, 200, 20, || {
+                (tbl.hash_i64)(&words, v, None, &mut h);
+                h[len / 2]
+            });
+            let n: &'static str = Box::leak(format!("hash_f64_64k{vname}_{label}").into_boxed_str());
+            run_bench(n, len as u64, 50, 200, 20, || {
+                (tbl.hash_f64)(&floats, v, None, &mut h);
+                h[len / 2]
+            });
+            let n: &'static str = Box::leak(format!("hash_ts_64k{vname}_{label}").into_boxed_str());
+            run_bench(n, len as u64, 50, 200, 20, || {
+                (tbl.hash_ts)(&words, v, None, &mut h);
+                h[len / 2]
+            });
+            let n: &'static str = Box::leak(format!("hash_bool_64k{vname}_{label}").into_boxed_str());
+            run_bench(n, len as u64, 50, 200, 20, || {
+                (tbl.hash_bool)(&bools, v, None, &mut h);
+                h[len / 2]
+            });
+            let n: &'static str = Box::leak(format!("hash_view_64k{vname}_{label}").into_boxed_str());
+            run_bench(n, len as u64, 50, 200, 20, || {
+                // SAFETY: every long view points into `strings`, which outlives the run.
+                unsafe { (tbl.hash_view)(&views, v, None, &mut h) };
+                h[len / 2]
+            });
+        }
     }
 }

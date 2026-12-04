@@ -43,11 +43,11 @@ pub(crate) fn avx2_table() -> SimdTable {
         dot_f32: dot_f32_entry,
         euclidean_f32: euclidean_f32_entry,
         cosine_f32: cosine_f32_entry,
-        hash_i64: scalar::hash_i64,
-        hash_f64: scalar::hash_f64,
-        hash_ts: scalar::hash_ts,
-        hash_bool: scalar::hash_bool,
-        hash_view: scalar::hash_view,
+        hash_i64: hash_i64_entry,
+        hash_f64: hash_f64_entry,
+        hash_ts: hash_ts_entry,
+        hash_bool: hash_bool_entry,
+        hash_view: hash_view_entry,
     }
 }
 
@@ -731,5 +731,42 @@ unsafe fn cosine_f32_avx2(a: &[f32], b: &[f32]) -> f64 {
         1.0
     } else {
         1.0 - (s_dot / denom)
+    }
+}
+
+crate::hash::hash_entries!(mum_xor_avx2, hash_i64_entry, hash_f64_entry, hash_ts_entry, hash_bool_entry, hash_view_entry);
+
+/// `a[i] = mum_xor(a[i], b[i])`: the 64x64 to 128 bit product of each pair folded to 64 bits,
+/// from 32x32 to 64 bit partial products (`lo` is the low and `hi` the high word of the product).
+#[target_feature(enable = "avx2")]
+unsafe fn mum_xor_avx2(a: &mut [u64], b: &[u64]) {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 4 <= n {
+        unsafe {
+            let va = _mm256_loadu_si256(a.as_ptr().add(i).cast::<__m256i>());
+            let vb = _mm256_loadu_si256(b.as_ptr().add(i).cast::<__m256i>());
+            let mask = _mm256_set1_epi64x(0xffff_ffff);
+            let a_hi = _mm256_srli_epi64::<32>(va);
+            let b_hi = _mm256_srli_epi64::<32>(vb);
+            let p00 = _mm256_mul_epu32(va, vb);
+            let p01 = _mm256_mul_epu32(va, b_hi);
+            let p10 = _mm256_mul_epu32(a_hi, vb);
+            let p11 = _mm256_mul_epu32(a_hi, b_hi);
+            let mid = _mm256_add_epi64(
+                _mm256_add_epi64(_mm256_srli_epi64::<32>(p00), _mm256_and_si256(p01, mask)),
+                _mm256_and_si256(p10, mask),
+            );
+            let lo = _mm256_add_epi64(p00, _mm256_slli_epi64::<32>(_mm256_add_epi64(p01, p10)));
+            let hi = _mm256_add_epi64(
+                _mm256_add_epi64(p11, _mm256_srli_epi64::<32>(p01)),
+                _mm256_add_epi64(_mm256_srli_epi64::<32>(p10), _mm256_srli_epi64::<32>(mid)),
+            );
+            _mm256_storeu_si256(a.as_mut_ptr().add(i).cast::<__m256i>(), _mm256_xor_si256(lo, hi));
+        }
+        i += 4;
+    }
+    for (x, &y) in a[i..n].iter_mut().zip(&b[i..n]) {
+        *x = sagax_core::hash::mum_xor(*x, y);
     }
 }

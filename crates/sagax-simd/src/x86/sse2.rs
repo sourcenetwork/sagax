@@ -43,11 +43,11 @@ pub(crate) fn sse2_table() -> SimdTable {
         dot_f32: dot_f32_entry,
         euclidean_f32: euclidean_f32_entry,
         cosine_f32: cosine_f32_entry,
-        hash_i64: scalar::hash_i64,
-        hash_f64: scalar::hash_f64,
-        hash_ts: scalar::hash_ts,
-        hash_bool: scalar::hash_bool,
-        hash_view: scalar::hash_view,
+        hash_i64: hash_i64_entry,
+        hash_f64: hash_f64_entry,
+        hash_ts: hash_ts_entry,
+        hash_bool: hash_bool_entry,
+        hash_view: hash_view_entry,
     }
 }
 
@@ -702,5 +702,42 @@ unsafe fn cosine_f32_sse2(a: &[f32], b: &[f32]) -> f64 {
         1.0
     } else {
         1.0 - (s_dot / denom)
+    }
+}
+
+crate::hash::hash_entries!(mum_xor_sse2, hash_i64_entry, hash_f64_entry, hash_ts_entry, hash_bool_entry, hash_view_entry);
+
+/// `a[i] = mum_xor(a[i], b[i])`: the 64x64 to 128 bit product of each pair folded to 64 bits,
+/// from 32x32 to 64 bit partial products (`lo` is the low and `hi` the high word of the product).
+#[target_feature(enable = "sse2")]
+unsafe fn mum_xor_sse2(a: &mut [u64], b: &[u64]) {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 2 <= n {
+        unsafe {
+            let va = _mm_loadu_si128(a.as_ptr().add(i).cast::<__m128i>());
+            let vb = _mm_loadu_si128(b.as_ptr().add(i).cast::<__m128i>());
+            let mask = _mm_set1_epi64x(0xffff_ffff);
+            let a_hi = _mm_srli_epi64::<32>(va);
+            let b_hi = _mm_srli_epi64::<32>(vb);
+            let p00 = _mm_mul_epu32(va, vb);
+            let p01 = _mm_mul_epu32(va, b_hi);
+            let p10 = _mm_mul_epu32(a_hi, vb);
+            let p11 = _mm_mul_epu32(a_hi, b_hi);
+            let mid = _mm_add_epi64(
+                _mm_add_epi64(_mm_srli_epi64::<32>(p00), _mm_and_si128(p01, mask)),
+                _mm_and_si128(p10, mask),
+            );
+            let lo = _mm_add_epi64(p00, _mm_slli_epi64::<32>(_mm_add_epi64(p01, p10)));
+            let hi = _mm_add_epi64(
+                _mm_add_epi64(p11, _mm_srli_epi64::<32>(p01)),
+                _mm_add_epi64(_mm_srli_epi64::<32>(p10), _mm_srli_epi64::<32>(mid)),
+            );
+            _mm_storeu_si128(a.as_mut_ptr().add(i).cast::<__m128i>(), _mm_xor_si128(lo, hi));
+        }
+        i += 2;
+    }
+    for (x, &y) in a[i..n].iter_mut().zip(&b[i..n]) {
+        *x = sagax_core::hash::mum_xor(*x, y);
     }
 }

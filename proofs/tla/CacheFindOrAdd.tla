@@ -1,28 +1,48 @@
 --------------------------- MODULE CacheFindOrAdd ---------------------------
 EXTENDS Naturals, Sequences
 
-CONSTANTS Workers, Keys, InjectBug
+\* Bug is "none" for the real protocol. Each red config injects one bug:
+\*   "double"    a request ignores the claim and the compile gate (a plan compiles twice);
+\*   "keepclaim" a request the full queue drops keeps its claim (the plan never asks again);
+\*   "forget"    a request the full queue drops clears the record's earned mark.
+CONSTANTS Workers, Keys, Bug, Cap, Earned, MaxWork
 
 VARIABLES
     indexCount,      \* [Keys -> 0..2] live index entries per PlanKey (register_or_get)
     addQueue,        \* sequence of PlanKeys submitted for background lowered event
+    queue,           \* sequence of Keys: compile requests waiting in the bounded job queue
     compileClaimed,  \* [Keys -> BOOLEAN] try_claim_compile flag on canonical record
     compileStarted,  \* [Keys -> BOOLEAN] try_start_compile gate before JIT invoke
-    activeCompiles,  \* [Keys -> 0..2] compiles currently queued/running
+    activeCompiles,  \* [Keys -> 0..2] compiles currently running
     totalCompiles,   \* [Keys -> 0..2] total JIT compiler invocations per key
+    lostCompiles,    \* [Keys -> 0..1] compiles whose persist push the full queue dropped
     compiledKeys,    \* subset of Keys whose native slot is published
+    rejected,        \* subset of Keys whose compile the relocation and trap check rejected
+    earned,          \* subset of Keys that recovery dropped code from and that still have none
+    drops,           \* [Keys -> 0..2] request drops counted per key, saturating at 2
+    work,            \* [Keys -> 0..MaxWork] run counts a worker added to the record
     seenKey          \* [Workers -> {0} \cup Keys] last prepared canonical key per worker
 
-vars == <<indexCount, addQueue, compileClaimed, compileStarted, activeCompiles, totalCompiles, compiledKeys, seenKey>>
+vars == <<indexCount, addQueue, queue, compileClaimed, compileStarted, activeCompiles,
+          totalCompiles, lostCompiles, compiledKeys, rejected, earned, drops, work, seenKey>>
+
+QueuedKeys == {queue[i] : i \in 1..Len(queue)}
 
 TypeOK ==
     /\ indexCount \in [Keys -> 0..2]
     /\ addQueue \in Seq(Keys)
+    /\ queue \in Seq(Keys)
+    /\ Len(queue) <= Cap
     /\ compileClaimed \in [Keys -> BOOLEAN]
     /\ compileStarted \in [Keys -> BOOLEAN]
     /\ activeCompiles \in [Keys -> 0..2]
     /\ totalCompiles \in [Keys -> 0..2]
+    /\ lostCompiles \in [Keys -> 0..1]
     /\ compiledKeys \subseteq Keys
+    /\ rejected \subseteq Keys
+    /\ earned \subseteq Keys
+    /\ drops \in [Keys -> 0..2]
+    /\ work \in [Keys -> 0..MaxWork]
     /\ seenKey \in [Workers -> ({0} \cup Keys)]
 
 NoDuplicateEntries ==
@@ -31,20 +51,37 @@ NoDuplicateEntries ==
 SingleCompileInFlight ==
     \A k \in Keys : activeCompiles[k] <= 1
 
+\* A compile whose result a dropped push lost does not count: the plan asks and compiles again.
 SingleCompileAcrossWorkers ==
-    \A k \in Keys : totalCompiles[k] <= 1
+    \A k \in Keys : totalCompiles[k] <= lostCompiles[k] + 1
 
 ReaderSeesValidRecord ==
     \A w \in Workers : seenKey[w] # 0 => indexCount[seenKey[w]] = 1
 
+\* A claim is set exactly while the key is queued, compiling, published or rejected: a request the
+\* queue drops releases it, and a rejected compile keeps it.
+ClaimMatchesRequest ==
+    \A k \in Keys :
+        compileClaimed[k] <=>
+            (k \in QueuedKeys \/ activeCompiles[k] > 0 \/ k \in compiledKeys \/ k \in rejected)
+
+\* A worker's run-end write to the record only adds to its run counts.
+WorkMonotone == [][\A k \in Keys : work'[k] >= work[k]]_vars
+
 Init ==
-    /\ indexCount = [k \in Keys |-> 0]
+    /\ indexCount = [k \in Keys |-> IF k \in Earned THEN 1 ELSE 0]
     /\ addQueue = <<>>
+    /\ queue = <<>>
     /\ compileClaimed = [k \in Keys |-> FALSE]
     /\ compileStarted = [k \in Keys |-> FALSE]
     /\ activeCompiles = [k \in Keys |-> 0]
     /\ totalCompiles = [k \in Keys |-> 0]
+    /\ lostCompiles = [k \in Keys |-> 0]
     /\ compiledKeys = {}
+    /\ rejected = {}
+    /\ earned = Earned
+    /\ drops = [k \in Keys |-> 0]
+    /\ work = [k \in Keys |-> 0]
     /\ seenKey = [w \in Workers |-> 0]
 
 \* Worker prepares key: lookup hit, or prepare_miss calling synchronous register_or_get.
@@ -52,41 +89,82 @@ WorkerLookupOrPrepare(w, k) ==
     IF indexCount[k] >= 1
     THEN
         /\ seenKey' = [seenKey EXCEPT ![w] = k]
-        /\ UNCHANGED <<indexCount, addQueue, compileClaimed, compileStarted, activeCompiles, totalCompiles, compiledKeys>>
+        /\ UNCHANGED <<indexCount, addQueue, queue, compileClaimed, compileStarted, activeCompiles,
+                       totalCompiles, lostCompiles, compiledKeys, rejected, earned, drops, work>>
     ELSE
         /\ Len(addQueue) < 3
-        /\ IF InjectBug
+        /\ IF Bug = "double"
            THEN indexCount' = [indexCount EXCEPT ![k] = @ + 1]
            ELSE indexCount' = [indexCount EXCEPT ![k] = 1]
         /\ addQueue' = Append(addQueue, k)
         /\ seenKey' = [seenKey EXCEPT ![w] = k]
-        /\ UNCHANGED <<compileClaimed, compileStarted, activeCompiles, totalCompiles, compiledKeys>>
+        /\ UNCHANGED <<queue, compileClaimed, compileStarted, activeCompiles, totalCompiles,
+                       lostCompiles, compiledKeys, rejected, earned, drops, work>>
 
 \* Background job pops AddRecord and maintains memory bound idempotently.
 RunAdd ==
     /\ Len(addQueue) > 0
-    /\ LET k == Head(addQueue) IN
-       /\ addQueue' = Tail(addQueue)
-       /\ UNCHANGED <<indexCount, compileClaimed, compileStarted, activeCompiles, totalCompiles, compiledKeys, seenKey>>
+    /\ addQueue' = Tail(addQueue)
+    /\ UNCHANGED <<indexCount, queue, compileClaimed, compileStarted, activeCompiles, totalCompiles,
+                   lostCompiles, compiledKeys, rejected, earned, drops, work, seenKey>>
 
-\* Worker hot-path tries to claim the single in-flight compile slot on canonical record.
-RequestCompile(w, k) ==
+\* A worker's run end adds the run's counts to the record: with the claim and the push, the only
+\* write a worker makes to shared memory.
+RecordRun(w, k) ==
     /\ seenKey[w] = k
     /\ indexCount[k] >= 1
+    /\ work[k] < MaxWork
+    /\ work' = [work EXCEPT ![k] = @ + 1]
+    /\ UNCHANGED <<indexCount, addQueue, queue, compileClaimed, compileStarted, activeCompiles,
+                   totalCompiles, lostCompiles, compiledKeys, rejected, earned, drops, seenKey>>
+
+\* The request is queued and the claim stays with it.
+EnqueueRequest(k) ==
+    /\ queue' = Append(queue, k)
+    /\ compileClaimed' = [compileClaimed EXCEPT ![k] = TRUE]
+    /\ UNCHANGED <<drops, earned>>
+
+\* The queue is full: the drop is counted and the claim released so a later run asks again, and an
+\* earned record stays earned.
+DropRequest(k) ==
+    /\ drops' = [drops EXCEPT ![k] = IF @ < 2 THEN @ + 1 ELSE 2]
+    /\ queue' = queue
+    /\ compileClaimed' = IF Bug = "keepclaim"
+                         THEN [compileClaimed EXCEPT ![k] = TRUE]
+                         ELSE compileClaimed
+    /\ earned' = IF Bug = "forget" THEN earned \ {k} ELSE earned
+
+\* Worker hot-path tries to claim the single in-flight compile slot on canonical record. An earned
+\* record asks at any worker's run end, without the estimate test.
+RequestCompile(w, k) ==
+    /\ \/ seenKey[w] = k
+       \/ k \in earned
+    /\ indexCount[k] >= 1
     /\ k \notin compiledKeys
-    /\ IF InjectBug
+    /\ IF Bug = "double"
        THEN
            /\ totalCompiles[k] < 2
-           /\ activeCompiles' = [activeCompiles EXCEPT ![k] = @ + 1]
-           /\ compileClaimed' = [compileClaimed EXCEPT ![k] = TRUE]
-           /\ UNCHANGED compileStarted
+           /\ EnqueueRequest(k)
        ELSE
            /\ ~compileClaimed[k]
            /\ ~compileStarted[k]
-           /\ compileClaimed' = [compileClaimed EXCEPT ![k] = TRUE]
-           /\ compileStarted' = [compileStarted EXCEPT ![k] = TRUE]
-           /\ activeCompiles' = [activeCompiles EXCEPT ![k] = @ + 1]
-    /\ UNCHANGED <<indexCount, addQueue, totalCompiles, compiledKeys, seenKey>>
+           /\ IF Len(queue) < Cap THEN EnqueueRequest(k) ELSE DropRequest(k)
+    /\ UNCHANGED <<indexCount, addQueue, compileStarted, activeCompiles, totalCompiles,
+                   lostCompiles, compiledKeys, rejected, work, seenKey>>
+
+\* Background job pops the request at the head and takes the compile gate.
+StartCompile(k) ==
+    /\ Len(queue) > 0
+    /\ Head(queue) = k
+    /\ totalCompiles[k] + activeCompiles[k] < 2
+    /\ queue' = Tail(queue)
+    /\ activeCompiles' = [activeCompiles EXCEPT ![k] = @ + 1]
+    /\ IF Bug = "double"
+       THEN UNCHANGED compileStarted
+       ELSE /\ ~compileStarted[k]
+            /\ compileStarted' = [compileStarted EXCEPT ![k] = TRUE]
+    /\ UNCHANGED <<indexCount, addQueue, compileClaimed, totalCompiles, lostCompiles, compiledKeys,
+                   rejected, earned, drops, work, seenKey>>
 
 \* Background job runs JIT compile (exactly once due to compileStarted) and publishes native_slot.
 FinishCompile(k) ==
@@ -95,14 +173,58 @@ FinishCompile(k) ==
     /\ activeCompiles' = [activeCompiles EXCEPT ![k] = @ - 1]
     /\ totalCompiles' = [totalCompiles EXCEPT ![k] = @ + 1]
     /\ compiledKeys' = compiledKeys \cup {k}
-    /\ UNCHANGED <<indexCount, addQueue, compileClaimed, compileStarted, seenKey>>
+    /\ earned' = earned \ {k}
+    /\ UNCHANGED <<indexCount, addQueue, queue, compileClaimed, compileStarted, lostCompiles,
+                   rejected, drops, work, seenKey>>
+
+\* The relocation and trap check rejects the kernel: the plan stays interpreted and keeps its
+\* claim. A key whose code recovery dropped is one this build can compile, so it is not rejected.
+RejectCompile(k) ==
+    /\ activeCompiles[k] > 0
+    /\ totalCompiles[k] < 2
+    /\ k \notin Earned
+    /\ activeCompiles' = [activeCompiles EXCEPT ![k] = @ - 1]
+    /\ totalCompiles' = [totalCompiles EXCEPT ![k] = @ + 1]
+    /\ rejected' = rejected \cup {k}
+    /\ UNCHANGED <<indexCount, addQueue, queue, compileClaimed, compileStarted, lostCompiles,
+                   compiledKeys, earned, drops, work, seenKey>>
+
+\* The full queue drops the persist push of a finished compile: the code is lost, the claim and
+\* the compile gate are cleared, and the plan asks again.
+DropPersist(k) ==
+    /\ activeCompiles[k] > 0
+    /\ totalCompiles[k] < 2
+    /\ lostCompiles[k] < 1
+    /\ Len(queue) = Cap
+    /\ activeCompiles' = [activeCompiles EXCEPT ![k] = @ - 1]
+    /\ totalCompiles' = [totalCompiles EXCEPT ![k] = @ + 1]
+    /\ lostCompiles' = [lostCompiles EXCEPT ![k] = @ + 1]
+    /\ compileClaimed' = [compileClaimed EXCEPT ![k] = FALSE]
+    /\ compileStarted' = [compileStarted EXCEPT ![k] = FALSE]
+    /\ UNCHANGED <<indexCount, addQueue, queue, compiledKeys, rejected, earned, drops, work, seenKey>>
 
 Next ==
     \/ \E w \in Workers, k \in Keys : WorkerLookupOrPrepare(w, k)
     \/ RunAdd
+    \/ \E w \in Workers, k \in Keys : RecordRun(w, k)
     \/ \E w \in Workers, k \in Keys : RequestCompile(w, k)
+    \/ \E k \in Keys : StartCompile(k)
     \/ \E k \in Keys : FinishCompile(k)
+    \/ \E k \in Keys : RejectCompile(k)
+    \/ \E k \in Keys : DropPersist(k)
 
 Spec == Init /\ [][Next]_vars
+
+\* The job actions and the request run when enabled; a host that never runs jobs is Spec without
+\* the job fairness (the DefraDB situation).
+FairSpec ==
+    /\ Spec
+    /\ WF_vars(RunAdd)
+    /\ \A k \in Keys : WF_vars(StartCompile(k)) /\ WF_vars(FinishCompile(k))
+    /\ \A w \in Workers, k \in Keys : WF_vars(RequestCompile(w, k))
+
+\* A record whose code recovery dropped gets code again, however often its request is dropped.
+EarnedRecordGetsCode ==
+    \A k \in Earned : (k \in Earned) ~> (k \in compiledKeys)
 
 =============================================================================

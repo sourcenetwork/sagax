@@ -219,6 +219,10 @@ pub struct PlanRecord {
     pub in_index: AtomicBool,
     /// Flag set by the first worker requesting native compilation (or permanently on rejection/I/O error).
     pub compile_requested: AtomicBool,
+    /// Set when recovery dropped this record's code (built for another target, CPU or build): the
+    /// record had earned its compile, so it asks for one without the estimate test until its code
+    /// is published, which clears it.
+    pub earned: AtomicBool,
     /// Flag set by the first worker requesting verification of this record's on-disk kernel.
     pub verify_requested: AtomicBool,
     /// Single-flight gate set before invoking the native JIT compiler so a plan compiles at most once.
@@ -259,6 +263,7 @@ impl PlanRecord {
             memory_bytes,
             in_index: AtomicBool::new(false),
             compile_requested: AtomicBool::new(false),
+            earned: AtomicBool::new(false),
             verify_requested: AtomicBool::new(false),
             compile_started: AtomicBool::new(false),
             use_count: AtomicU64::new(0),
@@ -298,6 +303,7 @@ impl PlanRecord {
             _ => None,
         };
         self.native_slot.store_some(kernel);
+        self.earned.store(false, Ordering::Release);
     }
 
     /// Try to claim the single in-flight compile request for this record.
@@ -314,8 +320,10 @@ impl PlanRecord {
             .is_ok()
     }
 
-    /// Release the compile request flag (only when a job queue push dropped the request).
+    /// Release the compile request flag and the compile execution slot (only when a job queue push
+    /// dropped the request, or the code was evicted), so the plan can ask and compile again.
     pub fn release_compile_claim(&self) {
+        self.compile_started.store(false, Ordering::Release);
         self.compile_requested.store(false, Ordering::Release);
     }
 

@@ -329,13 +329,11 @@ impl QueryCache {
 
     /// Queue a newly lowered record to be inserted into the shared index by a job.
     pub fn submit_add(&self, record: Arc<PlanRecord>) -> bool {
-        if self.jobs.push(CacheJob::AddRecord(record)).is_ok() {
+        let queued = self.push_job(CacheJob::AddRecord(record));
+        if queued {
             self.notifier.nudge();
-            true
-        } else {
-            self.dropped_jobs.fetch_add(1, Ordering::Relaxed);
-            false
         }
+        queued
     }
 
     /// Request native compilation for `record` if no request is already in flight.
@@ -354,34 +352,25 @@ impl QueryCache {
             .use_count
             .load(Ordering::Relaxed)
             .saturating_add(record.rows_processed.load(Ordering::Relaxed));
-        if self
-            .jobs
-            .push(CacheJob::CompilePlan {
-                record: Arc::clone(&record),
-                spec,
-                priority,
-            })
-            .is_ok()
-        {
+        let queued = self.push_job(CacheJob::CompilePlan {
+            record,
+            spec,
+            priority,
+        });
+        if queued {
             self.notifier.nudge();
-            true
-        } else {
-            record.release_compile_claim();
-            self.dropped_jobs.fetch_add(1, Ordering::Relaxed);
-            false
         }
+        queued
     }
 
     /// Queue a pass that drops the indexed records pinned to a dialect or layout snapshot other
     /// than the current one, so a replaced snapshot is not kept alive by plans no key can reach.
     pub fn submit_evict_stale(&self) -> bool {
-        if self.jobs.push(CacheJob::EvictStalePins).is_ok() {
+        let queued = self.push_job(CacheJob::EvictStalePins);
+        if queued {
             self.notifier.nudge();
-            true
-        } else {
-            self.dropped_jobs.fetch_add(1, Ordering::Relaxed);
-            false
         }
+        queued
     }
 
     /// Request asynchronous verification/mapping of an unverified on-disk kernel. At most one
@@ -390,17 +379,11 @@ impl QueryCache {
         if self.load_mode == LoadMode::InterpreterOnly || !record.try_claim_verify() {
             return false;
         }
-        if self
-            .jobs
-            .push(CacheJob::VerifyDiskCode(Arc::clone(record)))
-            .is_ok()
-        {
+        let queued = self.push_job(CacheJob::VerifyDiskCode(Arc::clone(record)));
+        if queued {
             self.notifier.nudge();
-            true
-        } else {
-            record.verify_requested.store(false, Ordering::Release);
-            false
         }
+        queued
     }
 
     /// Execute one bounded background unit of work (recovery, unmap release, index add, compile,
@@ -542,7 +525,7 @@ impl QueryCache {
                     priority: p,
                 } => heap.push((p, r, s)),
                 other => {
-                    self.requeue(other);
+                    self.push_job(other);
                     break;
                 }
             }
@@ -692,30 +675,39 @@ impl QueryCache {
             let tag_matches = compiler.is_some_and(|c| loc.code_tag.matches(c.tag()));
             if tag_matches {
                 rec.disk_loc.store_some(loc);
-                if self.config.warm_on_open {
-                    let _ = self.jobs.push(CacheJob::VerifyDiskCode(rec));
+                if self.config.warm_on_open && rec.try_claim_verify() {
+                    self.push_job(CacheJob::VerifyDiskCode(rec));
                 }
             } else if compiler.is_some() && self.load_mode != LoadMode::InterpreterOnly {
                 self.stale_tag_recompiles.fetch_add(1, Ordering::Relaxed);
-                let _ = self.jobs.push(CacheJob::RecompileStaleTag(rec));
+                // The record had earned its code: a dropped request leaves it earned, so its next
+                // run end asks again.
+                rec.earned.store(true, Ordering::Release);
+                if rec.try_claim_compile() {
+                    self.push_job(CacheJob::RecompileStaleTag(rec));
+                }
             }
         }
     }
 
-    /// Push a job back after a worker deferred it. When the queue is full the job is dropped, and
-    /// the claim it held is released so a later run can ask again instead of never asking.
-    fn requeue(&self, job: CacheJob) {
+    /// Push `job`, or when the queue is full drop it, count the drop and release the claim the job
+    /// carried, so the plan or check it stood for is asked again by a later run instead of never.
+    /// Every push into the job queue goes through here. Returns whether the job was queued.
+    fn push_job(&self, job: CacheJob) -> bool {
         let Err(dropped) = self.jobs.push(job) else {
-            return;
+            return true;
         };
         self.dropped_jobs.fetch_add(1, Ordering::Relaxed);
         match dropped {
             CacheJob::VerifyDiskCode(record) => {
-                record.verify_requested.store(false, Ordering::Release)
+                record.verify_requested.store(false, Ordering::Release);
             }
-            CacheJob::CompilePlan { record, .. } => record.release_compile_claim(),
-            _ => {}
+            CacheJob::CompilePlan { record, .. }
+            | CacheJob::RecompileStaleTag(record)
+            | CacheJob::PersistAndLoad { record, .. } => record.release_compile_claim(),
+            CacheJob::AddRecord(_) | CacheJob::EvictStalePins => {}
         }
+        false
     }
 
     fn handle_verify_disk(&self, record: Arc<PlanRecord>, compiler: Option<&JitCompiler>) {
@@ -730,7 +722,10 @@ impl QueryCache {
         {
             record.disk_loc.store_none();
             self.stale_tag_recompiles.fetch_add(1, Ordering::Relaxed);
-            let _ = self.jobs.push(CacheJob::RecompileStaleTag(record));
+            record.earned.store(true, Ordering::Release);
+            if record.try_claim_compile() {
+                self.push_job(CacheJob::RecompileStaleTag(record));
+            }
             return;
         }
         if self
@@ -738,7 +733,7 @@ impl QueryCache {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            self.requeue(CacheJob::VerifyDiskCode(record));
+            self.push_job(CacheJob::VerifyDiskCode(record));
             return;
         }
         let res = {
@@ -829,7 +824,7 @@ impl QueryCache {
                 {
                     batch.push((r, k));
                 } else {
-                    self.requeue(next);
+                    self.push_job(next);
                     break;
                 }
             }
@@ -880,7 +875,7 @@ impl QueryCache {
             .is_err()
         {
             for (record, kernel) in batch.drain(..) {
-                let _ = self.jobs.push(CacheJob::PersistAndLoad { record, kernel });
+                self.push_job(CacheJob::PersistAndLoad { record, kernel });
             }
             return;
         }
@@ -974,7 +969,7 @@ impl Drop for QueryCache {
 mod tests {
     use sagax_core::{BYTECODE_VERSION, CappedLedger, Digest32, NoopNotifier, StandardDialect};
     use sagax_data::LayoutRegistry;
-    use sagax_jit::{CodeTag, KernelClass};
+    use sagax_jit::{CodeTag, CompiledKernel, KernelClass};
     use sagax_plan::PlanKey;
     use sagax_vm::BytecodeProgram;
 
@@ -1043,5 +1038,102 @@ mod tests {
             rec.try_claim_verify(),
             "the dropped request must release its claim"
         );
+    }
+
+    fn small_cache() -> QueryCache {
+        QueryCache::open(
+            CacheConfig::memory()
+                .max_memory(1024 * 1024)
+                .job_queue_cap(16)
+                .load_mode(LoadMode::Copied)
+                .build()
+                .unwrap(),
+            Arc::new(CappedLedger::new(1024 * 1024)),
+            Arc::new(NoopNotifier),
+            None,
+        )
+        .unwrap()
+    }
+
+    fn fill(cache: &QueryCache) {
+        while cache.jobs.push(CacheJob::EvictStalePins).is_ok() {}
+    }
+
+    fn drain(cache: &QueryCache) {
+        while cache.jobs.pop().is_some() {}
+    }
+
+    fn kernel() -> CompiledKernel {
+        CompiledKernel {
+            class: KernelClass::LayoutDecode,
+            tag: CodeTag::current("", "", ""),
+            code: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_full_queue_counts_the_drop_of_every_request_and_a_later_run_asks_again() {
+        let cache = small_cache();
+        let spec = || CompileSpec::FixedDecode { num_fields: 1 };
+
+        // A compile request.
+        let rec = record(b"compile");
+        fill(&cache);
+        assert!(!cache.request_compile(Arc::clone(&rec), spec()));
+        assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 1);
+        drain(&cache);
+        assert!(
+            cache.request_compile(Arc::clone(&rec), spec()),
+            "a later run must be able to ask again"
+        );
+        drain(&cache);
+
+        // A disk check.
+        let rec = record(b"verify");
+        fill(&cache);
+        assert!(!cache.request_verify_disk(&rec));
+        assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 2);
+        drain(&cache);
+        assert!(cache.request_verify_disk(&rec));
+        drain(&cache);
+
+        // An add and a stale-pin pass.
+        fill(&cache);
+        assert!(!cache.submit_add(record(b"add")));
+        assert!(!cache.submit_evict_stale());
+        assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn a_dropped_stale_tag_recompile_or_persist_clears_the_claim_and_the_start() {
+        let cache = small_cache();
+        let rec = record(b"stale");
+        assert!(rec.try_claim_compile() && rec.try_start_compile());
+        fill(&cache);
+        assert!(!cache.push_job(CacheJob::RecompileStaleTag(Arc::clone(&rec))));
+        assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 1);
+        assert!(
+            rec.try_claim_compile() && rec.try_start_compile(),
+            "a dropped recompile must leave the plan free to ask and compile again"
+        );
+        assert!(!cache.push_job(CacheJob::PersistAndLoad {
+            record: Arc::clone(&rec),
+            kernel: kernel(),
+        }));
+        assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 2);
+        assert!(rec.try_claim_compile() && rec.try_start_compile());
+    }
+
+    #[test]
+    fn a_persist_batch_that_cannot_be_requeued_is_counted_and_releases_its_claim() {
+        let cache = small_cache();
+        let rec = record(b"persist");
+        assert!(rec.try_claim_compile() && rec.try_start_compile());
+        // The store is busy and the queue is full: the batch goes back nowhere.
+        cache.store_busy.store(true, Ordering::Release);
+        fill(&cache);
+        cache.handle_persist_and_load(vec![(Arc::clone(&rec), kernel())]);
+        assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 1);
+        assert!(rec.try_claim_compile() && rec.try_start_compile());
     }
 }

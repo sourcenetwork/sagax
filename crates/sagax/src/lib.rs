@@ -39,8 +39,9 @@ pub use sagax_core::{
 };
 pub use sagax_data::{
     CellRef, ChunkArena, ColumnBatch, ColumnBufferRef, ColumnData, ColumnVector, DEFAULT_CHUNK_CAP,
-    DataChunk, FallbackDecoder, FieldEncoding, LayoutDecoder, LayoutEncoder, LayoutEncoding,
-    LayoutField, LayoutId, LayoutRegistry, LayoutSpec, RowEntry, RowPage, RowRef, Rows,
+    DataChunk, FallbackDecoder, FallbackRow, FieldEncoding, LayoutDecoder, LayoutEncoder,
+    LayoutEncoding, LayoutField, LayoutId, LayoutRegistry, LayoutSpec, RowEntry, RowPage, RowRef,
+    Rows,
     SelectionMode, SelectionVector, SortKeyEncoder, StringView, TaggedPartHeader, ValidityBitmap,
 };
 pub use sagax_jit as jit;

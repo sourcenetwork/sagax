@@ -17,8 +17,9 @@ pub use bitmap::{SelectionMode, SelectionVector, ValidityBitmap};
 pub use cell::{CellRef, RowRef, Rows};
 pub use input::{ColumnBatch, ColumnBufferRef, RowEntry, RowPage};
 pub use layout::{
-    DecodeScratch, DecodeTarget, FallbackDecoder, FieldEncoding, LayoutDecoder, LayoutEncoder,
-    LayoutEncoding, LayoutField, LayoutId, LayoutRegistry, LayoutSpec, TaggedPartHeader,
+    DecodeMiss, DecodeScratch, DecodeTarget, FallbackDecoder, FallbackRow, FieldEncoding,
+    LayoutDecoder, LayoutEncoder, LayoutEncoding, LayoutField, LayoutId, LayoutRegistry,
+    LayoutSpec, TaggedPartHeader,
 };
 pub use sort_key::SortKeyEncoder;
 pub use string_view::{ChunkArena, StringView};

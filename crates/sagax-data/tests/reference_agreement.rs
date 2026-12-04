@@ -1,13 +1,13 @@
 //! The production decoder must equal the reference decoder: values, validity, order and errors,
 //! for every layout encoding and decode target, over valid and mangled rows.
 
-use sagax_core::{CollectionId, DataType, FieldId, ScalarValue};
+use sagax_core::{CollectionId, DataType, FieldId, IndexId, ScalarValue};
 use sagax_data::layout::NoFallbackDecoder;
 use sagax_data::layout::reference::{ReferenceDecoder, ReferenceScratch};
 use sagax_data::{
-    DataChunk, DecodeScratch, DecodeTarget, FallbackDecoder, FieldEncoding, LayoutDecoder,
-    LayoutEncoder, LayoutEncoding, LayoutField, LayoutId, LayoutSpec, RowEntry, SelectionVector,
-    TaggedPartHeader,
+    DataChunk, DecodeScratch, DecodeTarget, FallbackDecoder, FallbackRow, FieldEncoding,
+    LayoutDecoder, LayoutEncoder, LayoutEncoding, LayoutField, LayoutId, LayoutSpec, RowEntry,
+    SelectionVector, TaggedPartHeader,
 };
 
 struct FixedFallback;
@@ -26,6 +26,60 @@ impl FallbackDecoder for FixedFallback {
     }
 }
 
+/// The fallback value of each field, by field id.
+fn fallback_value(fid: FieldId) -> ScalarValue {
+    if fid == FieldId(1) {
+        ScalarValue::Int64(7)
+    } else {
+        ScalarValue::String("fallback".to_owned())
+    }
+}
+
+/// Per wanted field, through `decode_fallback`.
+struct PerFieldFallback;
+
+impl FallbackDecoder for PerFieldFallback {
+    fn decode_fallback(
+        &self,
+        _layout_id: LayoutId,
+        _entry: &RowEntry<'_>,
+        wanted: &[FieldId],
+    ) -> sagax_core::Result<Vec<ScalarValue>> {
+        Ok(wanted.iter().map(|f| fallback_value(*f)).collect())
+    }
+}
+
+/// The same values as [`PerFieldFallback`], written through the row setters.
+struct IntoFallback;
+
+impl FallbackDecoder for IntoFallback {
+    fn decode_fallback(
+        &self,
+        layout_id: LayoutId,
+        entry: &RowEntry<'_>,
+        wanted: &[FieldId],
+    ) -> sagax_core::Result<Vec<ScalarValue>> {
+        PerFieldFallback.decode_fallback(layout_id, entry, wanted)
+    }
+
+    fn decode_fallback_into<'p>(
+        &self,
+        _layout_id: LayoutId,
+        _entry: &RowEntry<'p>,
+        wanted: &[FieldId],
+        row: &mut FallbackRow<'_, 'p>,
+    ) -> sagax_core::Result<()> {
+        for (i, fid) in wanted.iter().enumerate() {
+            match fallback_value(*fid) {
+                ScalarValue::Int64(v) => row.set_i64(i, v)?,
+                ScalarValue::String(t) => row.set_str_copied(i, &t)?,
+                other => row.set_scalar(i, &other)?,
+            }
+        }
+        Ok(())
+    }
+}
+
 fn spec(encoding: LayoutEncoding) -> LayoutSpec {
     let dfv1 = matches!(encoding, LayoutEncoding::DefraDfv1(_));
     let enc = |plain| {
@@ -36,7 +90,11 @@ fn spec(encoding: LayoutEncoding) -> LayoutSpec {
         }
     };
     LayoutSpec {
-        id: LayoutId::CollectionValue(CollectionId(1)),
+        id: if matches!(encoding, LayoutEncoding::KeyTuple) {
+            LayoutId::IndexKey(IndexId(1))
+        } else {
+            LayoutId::CollectionValue(CollectionId(1))
+        },
         encoding,
         fields: vec![
             LayoutField {
@@ -88,6 +146,11 @@ fn rows(spec: &LayoutSpec) -> Vec<Vec<u8>> {
         })
         .collect();
     let mut out = valid.clone();
+    for raw in &valid {
+        for extra in [&[0u8][..], &[0, 1, 2, 3, 4]] {
+            out.push([raw.as_slice(), extra].concat());
+        }
+    }
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     for raw in &valid {
         for cut in [0, 1, raw.len() / 2, raw.len() - 1] {
@@ -117,15 +180,15 @@ fn run(
     spec: &LayoutSpec,
     entries: &[RowEntry<'_>],
     target: DecodeTarget<'_>,
+    wanted: &[FieldId],
     fallback: &dyn FallbackDecoder,
 ) -> Outcome {
-    let wanted = [FieldId(1), FieldId(2)];
-    let mut out = chunk(spec, &wanted, entries.len());
+    let mut out = chunk(spec, wanted, entries.len());
     let res = if reference {
         ReferenceDecoder::decode_stage_with_scratch(
             spec,
             entries,
-            &wanted,
+            wanted,
             target,
             &mut out.columns,
             &mut out.arena,
@@ -136,7 +199,7 @@ fn run(
         LayoutDecoder::decode_stage_with_scratch(
             spec,
             entries,
-            &wanted,
+            wanted,
             target,
             &mut out.columns,
             &mut out.arena,
@@ -177,8 +240,14 @@ fn assert_same(label: &str, prod: Outcome, refe: Outcome) {
     }
 }
 
-fn check_page(spec: &LayoutSpec, blobs: &[&Vec<u8>], fallback: &dyn FallbackDecoder, label: &str) {
-    let key = matches!(spec.encoding, LayoutEncoding::KeyTuple);
+fn check_page(
+    spec: &LayoutSpec,
+    blobs: &[&Vec<u8>],
+    wanted: &[FieldId],
+    fallback: &dyn FallbackDecoder,
+    label: &str,
+) {
+    let key = matches!(spec.id, LayoutId::IndexKey(_));
     let entries: Vec<RowEntry<'_>> = blobs
         .iter()
         .enumerate()
@@ -209,26 +278,41 @@ fn check_page(spec: &LayoutSpec, blobs: &[&Vec<u8>], fallback: &dyn FallbackDeco
     for (name, target) in targets {
         assert_same(
             &format!("{label} {name}"),
-            run(false, spec, &entries, target, fallback),
-            run(true, spec, &entries, target, fallback),
+            run(false, spec, &entries, target, wanted, fallback),
+            run(true, spec, &entries, target, wanted, fallback),
         );
     }
 }
 
 #[test]
 fn reference_decoder_equals_production_for_every_layout_and_target() {
+    let fixed = &FixedFallback as &dyn FallbackDecoder;
+    let fallbacks: [(&str, &dyn FallbackDecoder); 3] = [
+        ("strict", &NoFallbackDecoder),
+        ("per-field", &PerFieldFallback),
+        ("into", &IntoFallback),
+    ];
+    let wanted_sets: [&[FieldId]; 4] = [
+        &[FieldId(1), FieldId(2)],
+        &[FieldId(2), FieldId(1)],
+        &[FieldId(1)],
+        &[FieldId(2)],
+    ];
     for spec in specs() {
         let blobs = rows(&spec);
-        for (fname, fallback) in [
-            ("strict", &NoFallbackDecoder as &dyn FallbackDecoder),
-            ("fixed", &FixedFallback as &dyn FallbackDecoder),
-        ] {
-            let label = format!("{:?} {fname}", spec.encoding);
-            let all: Vec<&Vec<u8>> = blobs.iter().collect();
-            check_page(&spec, &all, fallback, &format!("{label} page"));
-            for (i, raw) in blobs.iter().enumerate() {
-                check_page(&spec, &[raw], fallback, &format!("{label} row {i}"));
+        let all: Vec<&Vec<u8>> = blobs.iter().collect();
+        for wanted in wanted_sets {
+            for (fname, fallback) in fallbacks {
+                let label = format!("{:?} {fname} {wanted:?}", spec.encoding);
+                check_page(&spec, &all, wanted, fallback, &format!("{label} page"));
+                for (i, raw) in blobs.iter().enumerate() {
+                    check_page(&spec, &[raw], wanted, fallback, &format!("{label} row {i}"));
+                }
             }
         }
+        // The two-value fallback only fits a two-field request.
+        let label = format!("{:?} fixed", spec.encoding);
+        let both = [FieldId(1), FieldId(2)];
+        check_page(&spec, &all, &both, fixed, &format!("{label} page"));
     }
 }

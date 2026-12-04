@@ -8,11 +8,16 @@
 
 mod codec;
 mod dfv1;
+mod fallback_row;
+mod miss;
 #[cfg(feature = "reference-decoder")]
 pub mod reference;
 use codec::*;
 pub use codec::{LayoutEncoder, allocate_vectors_for_fields, empty_chunk_for_fields};
 use dfv1::{decode_cbor_scalar_into, decode_defra_dfv1, encode_defra_dfv1};
+pub use fallback_row::FallbackRow;
+pub use miss::DecodeMiss;
+use miss::{Miss, check_row_len};
 
 use rapidhash::RapidHashMap;
 use sagax_core::{
@@ -302,6 +307,31 @@ pub trait FallbackDecoder: Send + Sync {
         entry: &RowEntry<'_>,
         wanted: &[FieldId],
     ) -> Result<Vec<ScalarValue>>;
+
+    /// Decode `wanted` fields from `entry` straight into `row`, one setter call per wanted index.
+    ///
+    /// The default calls [`Self::decode_fallback`] and sets each value. A host that can lend
+    /// strings or bytes from the page overrides it and uses the `set_*_in_page` setters.
+    /// Consistency contract: for any field the layout decodes, the fallback returns the value
+    /// the layout decodes.
+    fn decode_fallback_into<'p>(
+        &self,
+        layout_id: LayoutId,
+        entry: &RowEntry<'p>,
+        wanted: &[FieldId],
+        row: &mut FallbackRow<'_, 'p>,
+    ) -> Result<()> {
+        let vals = self.decode_fallback(layout_id, entry, wanted)?;
+        if vals.len() != row.len() {
+            return Err(SagaxError::Layout(
+                "fallback decoder returned wrong column count".to_owned(),
+            ));
+        }
+        for (i, val) in vals.iter().enumerate() {
+            row.set_scalar(i, val)?;
+        }
+        Ok(())
+    }
 }
 
 /// Default strict fallback decoder returning [`SagaxError::Layout`] on malformed bytes.
@@ -329,12 +359,19 @@ pub struct DecodeScratch {
     slices: Vec<Option<(FieldEncoding, usize, usize)>>,
     wanted_matched: Vec<Option<(FieldEncoding, usize, usize)>>,
     pub(super) dfv1_matched: Vec<Option<(u8, usize, usize)>>,
+    fallback_set: Vec<bool>,
+    fallback_rows: u64,
 }
 
 impl DecodeScratch {
     /// Create empty reusable decode scratch memory.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Rows the host fallback decoded successfully through this scratch, over its lifetime.
+    pub fn fallback_rows(&self) -> u64 {
+        self.fallback_rows
     }
 }
 
@@ -504,9 +541,9 @@ impl LayoutDecoder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn decode_single_entry(
+    fn decode_single_entry<'p>(
         spec: &LayoutSpec,
-        entry: &RowEntry<'_>,
+        entry: &RowEntry<'p>,
         wanted: &[FieldId],
         at: Option<usize>,
         dst: &mut [ColumnVector],
@@ -520,19 +557,20 @@ impl LayoutDecoder {
         };
         match Self::try_decode_row_slices(spec, raw, at, dst, arena, scratch) {
             Ok(()) => Ok(()),
-            Err(layout_err) => {
+            Err(miss) => {
                 let Some(fb) = fallback else {
-                    return Err(layout_err);
+                    return Err(miss.into());
                 };
-                let vals = fb.decode_fallback(spec.id, entry, wanted)?;
-                if vals.len() != dst.len() {
+                scratch.fallback_set.clear();
+                scratch.fallback_set.resize(dst.len(), false);
+                let mut row = FallbackRow::new(dst, at, arena, &mut scratch.fallback_set);
+                fb.decode_fallback_into(spec.id, entry, wanted, &mut row)?;
+                if scratch.fallback_set.iter().any(|set| !set) {
                     return Err(SagaxError::Layout(
-                        "fallback decoder returned wrong column count".to_owned(),
+                        "fallback decoder did not set every wanted field".to_owned(),
                     ));
                 }
-                for (col, val) in dst.iter_mut().zip(vals.iter()) {
-                    col.push_scalar_at(at, val, arena)?;
-                }
+                scratch.fallback_rows += 1;
                 Ok(())
             }
         }
@@ -546,9 +584,9 @@ impl LayoutDecoder {
         dst: &mut [ColumnVector],
         arena: &mut crate::ChunkArena,
         scratch: &mut DecodeScratch,
-    ) -> Result<()> {
+    ) -> Miss<()> {
         let start_len = at.unwrap_or_else(|| dst.first().map_or(0, ColumnVector::len));
-        let res = match &spec.encoding {
+        let res = check_row_len(raw.len()).and_then(|()| match &spec.encoding {
             LayoutEncoding::TaggedPartList(hdr) => {
                 Self::decode_tagged_parts(spec, hdr, raw, at, dst, arena, scratch)
             }
@@ -559,7 +597,7 @@ impl LayoutDecoder {
             LayoutEncoding::DefraDfv1(names) => {
                 decode_defra_dfv1(spec, names, raw, dst, at, arena, scratch)
             }
-        };
+        });
         if res.is_err() {
             for col in dst.iter_mut() {
                 match at {
@@ -579,18 +617,18 @@ impl LayoutDecoder {
         dst: &mut [ColumnVector],
         arena: &mut crate::ChunkArena,
         scratch: &mut DecodeScratch,
-    ) -> Result<()> {
+    ) -> Miss<()> {
         let mut pos = 0usize;
         if !hdr.magic.is_empty() {
             let end = hdr.magic.len();
             if raw.len() < end || &raw[..end] != hdr.magic.as_slice() {
-                return Err(SagaxError::Layout("bad TaggedPartList magic".to_owned()));
+                return Err(DecodeMiss::Msg("bad TaggedPartList magic"));
             }
             pos = end;
         }
         let part_count = read_uvarint(raw, &mut pos)? as usize;
         if part_count > 65_536 {
-            return Err(SagaxError::Layout("unreasonable part count".to_owned()));
+            return Err(DecodeMiss::Msg("unreasonable part count"));
         }
 
         scratch.wanted_matched.clear();
@@ -608,22 +646,20 @@ impl LayoutDecoder {
                 let name_len = read_uvarint(raw, &mut pos)? as usize;
                 let name_end = pos
                     .checked_add(name_len)
-                    .ok_or_else(|| SagaxError::Layout("part name overflow".to_owned()))?;
+                    .ok_or(DecodeMiss::Msg("part name overflow"))?;
                 if name_end > raw.len() {
-                    return Err(SagaxError::Layout("truncated part name".to_owned()));
+                    return Err(DecodeMiss::Msg("truncated part name"));
                 }
                 let _name = core::str::from_utf8(&raw[pos..name_end])
-                    .map_err(|_| SagaxError::Layout("invalid UTF-8 part name".to_owned()))?;
+                    .map_err(|_| DecodeMiss::Msg("invalid UTF-8 part name"))?;
                 pos = name_end;
             }
             let len = read_uvarint(raw, &mut pos)? as usize;
             let end = pos
                 .checked_add(len)
-                .ok_or_else(|| SagaxError::Layout("part length overflow".to_owned()))?;
+                .ok_or(DecodeMiss::Msg("part length overflow"))?;
             if end > raw.len() {
-                return Err(SagaxError::Layout(
-                    "truncated part payload in TaggedPartList".to_owned(),
-                ));
+                return Err(DecodeMiss::Msg("truncated part payload in TaggedPartList"));
             }
             let start = pos;
             pos = end;
@@ -636,9 +672,7 @@ impl LayoutDecoder {
             }
         }
         if pos != raw.len() {
-            return Err(SagaxError::Layout(
-                "trailing bytes in TaggedPartList row".to_owned(),
-            ));
+            return Err(DecodeMiss::Msg("trailing bytes in TaggedPartList row"));
         }
 
         for (i, slot) in scratch.wanted_matched.iter().enumerate() {
@@ -659,11 +693,11 @@ impl LayoutDecoder {
         dst: &mut [ColumnVector],
         arena: &mut crate::ChunkArena,
         scratch: &mut DecodeScratch,
-    ) -> Result<()> {
+    ) -> Miss<()> {
         let bitmap_bytes = spec.fields.len().div_ceil(8);
         if raw.len() < bitmap_bytes {
-            return Err(SagaxError::Layout(
-                "FixedTuple truncated before presence bitmap".to_owned(),
+            return Err(DecodeMiss::Msg(
+                "FixedTuple truncated before presence bitmap",
             ));
         }
         let presence = &raw[..bitmap_bytes];
@@ -685,9 +719,7 @@ impl LayoutDecoder {
             scratch.slices[idx] = Some((field.encoding, s, e));
         }
         if scan_limit == spec.fields.len() && pos != raw.len() {
-            return Err(SagaxError::Layout(
-                "trailing bytes in FixedTuple row".to_owned(),
-            ));
+            return Err(DecodeMiss::Msg("trailing bytes in FixedTuple row"));
         }
         for (i, &field_idx) in scratch.wanted_indices.iter().enumerate() {
             match scratch.slices[field_idx] {
@@ -707,7 +739,7 @@ impl LayoutDecoder {
         dst: &mut [ColumnVector],
         arena: &mut crate::ChunkArena,
         scratch: &mut DecodeScratch,
-    ) -> Result<()> {
+    ) -> Miss<()> {
         let max_wanted = scratch.wanted_indices.iter().copied().max();
         let scan_limit = match max_wanted {
             Some(m) => m + 1,
@@ -721,13 +753,11 @@ impl LayoutDecoder {
             scratch.slices[idx] = Some((field.encoding, s, e));
         }
         if scan_limit == spec.fields.len() && pos != raw.len() {
-            return Err(SagaxError::Layout(
-                "trailing bytes in KeyTuple row".to_owned(),
-            ));
+            return Err(DecodeMiss::Msg("trailing bytes in KeyTuple row"));
         }
         for (i, &field_idx) in scratch.wanted_indices.iter().enumerate() {
-            let (enc, s, e) = scratch.slices[field_idx]
-                .ok_or_else(|| SagaxError::Layout("wanted key field missing".to_owned()))?;
+            let (enc, s, e) =
+                scratch.slices[field_idx].ok_or(DecodeMiss::Msg("wanted key field missing"))?;
             decode_field_value_raw(enc, &raw[s..e], &mut dst[i], at, arena)?;
         }
         Ok(())

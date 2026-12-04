@@ -1,8 +1,6 @@
-//! Source page/batch decoding, `FallbackDecoder` counting, and `IndexScan` key fetching.
+//! Source page/batch decoding, fallback counting, and `IndexScan` key fetching.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
-use sagax_core::{DataType, FieldId, Result, SagaxError, ScalarValue};
+use sagax_core::{DataType, Result, SagaxError, ScalarValue};
 use sagax_data::layout::{LayoutEncoding, NoFallbackDecoder};
 use sagax_data::vector::ColumnData;
 use sagax_data::{DecodeTarget, FallbackDecoder, LayoutDecoder, LayoutId, RowEntry};
@@ -13,27 +11,6 @@ use super::sinks::{chunk_to_rows, fill_chunk_from_rows, fill_meta_cols};
 use super::{DriverCore, KeysRequest, PipeStageWait, ResumeInput, RowSink, Step};
 use crate::bytecode::{BytecodeProgram, PipelineSource, StageOp};
 use crate::interpreter::eval_filter_stage_with_scratch;
-
-struct CountingFallback<'a> {
-    inner: Option<&'a dyn FallbackDecoder>,
-    count: AtomicU64,
-}
-
-impl<'a> FallbackDecoder for CountingFallback<'a> {
-    fn decode_fallback(
-        &self,
-        layout_id: LayoutId,
-        entry: &RowEntry<'_>,
-        wanted: &[FieldId],
-    ) -> Result<Vec<ScalarValue>> {
-        let res = match self.inner {
-            Some(fb) => fb.decode_fallback(layout_id, entry, wanted)?,
-            None => NoFallbackDecoder.decode_fallback(layout_id, entry, wanted)?,
-        };
-        self.count.fetch_add(1, Ordering::Relaxed);
-        Ok(res)
-    }
-}
 
 impl DriverCore<'_> {
     pub(super) fn process_source_input(
@@ -505,10 +482,9 @@ impl DriverCore<'_> {
                 let out_has_fields = out_cols.iter().any(|&c| (c as usize) < projection.len());
 
                 if out_has_fields && has_leading_filter {
-                    let fb = CountingFallback {
-                        inner: self.fallback.as_deref(),
-                        count: AtomicU64::new(0),
-                    };
+                    let fb: &dyn FallbackDecoder =
+                        self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
+                    let fb_before = self.scratch.decode_scratch.fallback_rows();
                     self.scratch.staged_pred_cols.clear();
                     self.scratch.pred_fids.clear();
                     self.scratch.pred_fid_schema.clear();
@@ -532,7 +508,7 @@ impl DriverCore<'_> {
                         DecodeTarget::All,
                         &mut self.scratch.batch_pred_chunk.columns,
                         &mut self.scratch.pools.chunk(pipe_idx, Slot::Source).arena,
-                        Some(&fb),
+                        Some(fb),
                         &mut self.scratch.decode_scratch,
                     )?;
                     for (idx, &ci) in self.scratch.staged_pred_cols.iter().enumerate() {
@@ -603,7 +579,7 @@ impl DriverCore<'_> {
                             },
                             &mut self.scratch.batch_out_chunk.columns,
                             &mut chunk.arena,
-                            Some(&fb),
+                            Some(fb),
                             &mut self.scratch.decode_scratch,
                         )?;
                         for (idx, &ci) in self.scratch.staged_out_cols.iter().enumerate() {
@@ -622,7 +598,7 @@ impl DriverCore<'_> {
                     }
                     self.scratch
                         .state
-                        .record_fallback(fb.count.load(Ordering::Relaxed));
+                        .record_fallback(self.scratch.decode_scratch.fallback_rows() - fb_before);
                     return Ok(1);
                 }
 
@@ -652,10 +628,9 @@ impl DriverCore<'_> {
                 let spec = self.layouts.get(layout_id).ok_or_else(|| {
                     SagaxError::Layout(format!("no layout registered for {:?}", layout_id))
                 })?;
-                let fb = CountingFallback {
-                    inner: self.fallback.as_deref(),
-                    count: AtomicU64::new(0),
-                };
+                let fb: &dyn FallbackDecoder =
+                    self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
+                let fb_before = self.scratch.decode_scratch.fallback_rows();
                 self.scratch
                     .batch_pred_chunk
                     .reset_for_schema(&schema[..projection.len()], entries.len());
@@ -666,7 +641,7 @@ impl DriverCore<'_> {
                     DecodeTarget::All,
                     &mut self.scratch.batch_pred_chunk.columns,
                     &mut self.scratch.pools.chunk(pipe_idx, Slot::Source).arena,
-                    Some(&fb),
+                    Some(fb),
                     &mut self.scratch.decode_scratch,
                 )?;
                 for i in 0..self.scratch.batch_pred_chunk.columns.len() {
@@ -684,7 +659,7 @@ impl DriverCore<'_> {
                 }
                 self.scratch
                     .state
-                    .record_fallback(fb.count.load(Ordering::Relaxed));
+                    .record_fallback(self.scratch.decode_scratch.fallback_rows() - fb_before);
                 Ok(0)
             }
             PipelineSource::IndexScan {
@@ -707,10 +682,9 @@ impl DriverCore<'_> {
                     .chunk(pipe_idx, Slot::Source)
                     .selection
                     .reset_flat(entries.len());
-                let fb = CountingFallback {
-                    inner: self.fallback.as_deref(),
-                    count: AtomicU64::new(0),
-                };
+                let fb: &dyn FallbackDecoder =
+                    self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
+                let fb_before = self.scratch.decode_scratch.fallback_rows();
                 let chunk = self.scratch.pools.chunk(pipe_idx, Slot::Source);
                 LayoutDecoder::decode_stage_with_scratch(
                     spec,
@@ -719,12 +693,12 @@ impl DriverCore<'_> {
                     DecodeTarget::All,
                     &mut chunk.columns,
                     &mut chunk.arena,
-                    Some(&fb),
+                    Some(fb),
                     &mut self.scratch.decode_scratch,
                 )?;
                 self.scratch
                     .state
-                    .record_fallback(fb.count.load(Ordering::Relaxed));
+                    .record_fallback(self.scratch.decode_scratch.fallback_rows() - fb_before);
                 Ok(0)
             }
             _ => Err(SagaxError::Protocol(

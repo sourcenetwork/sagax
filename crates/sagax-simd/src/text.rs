@@ -131,7 +131,13 @@ fn next(b: &[u8], c: Cur, ci: bool) -> Option<(char, Cur)> {
     let lead = *b.get(c.off)?;
     if lead < 0x80 {
         let ch = if ci { lead.to_ascii_lowercase() } else { lead };
-        return Some((ch as char, Cur { off: c.off + 1, sub: 0 }));
+        return Some((
+            ch as char,
+            Cur {
+                off: c.off + 1,
+                sub: 0,
+            },
+        ));
     }
     let width = match lead {
         0xC2..=0xDF => 2,
@@ -145,15 +151,27 @@ fn next(b: &[u8], c: Cur, ci: bool) -> Option<(char, Cur)> {
         .and_then(|s| s.chars().next());
     let (ch, len) = decoded.map_or(('\u{FFFD}', 1), |ch| (ch, width));
     if !ci {
-        return Some((ch, Cur { off: c.off + len, sub: 0 }));
+        return Some((
+            ch,
+            Cur {
+                off: c.off + len,
+                sub: 0,
+            },
+        ));
     }
     let mut lower = ch.to_lowercase();
     let n = lower.len();
     let out = lower.nth(c.sub as usize)?;
     let after = if (c.sub as usize) + 1 < n {
-        Cur { off: c.off, sub: c.sub + 1 }
+        Cur {
+            off: c.off,
+            sub: c.sub + 1,
+        }
     } else {
-        Cur { off: c.off + len, sub: 0 }
+        Cur {
+            off: c.off + len,
+            sub: 0,
+        }
     };
     Some((out, after))
 }
@@ -237,7 +255,7 @@ use rapidhash::v3::{RapidSecrets, rapidhash_v3_seeded};
 use sagax_core::types::canon_f64_bits;
 
 use crate::prim::{
-    OUT_BOOL, PRIM_BAD, SEL_IDX, SelArg, OutArg, bit_of, emit_row, emit_word, sel_word, zero_words,
+    OUT_BOOL, OutArg, PRIM_BAD, SEL_IDX, SelArg, bit_of, emit_row, emit_word, sel_word, zero_words,
 };
 use sagax_core::vector::{BitsRef, word_at};
 
@@ -279,7 +297,11 @@ pub struct InSlot {
 /// The `idx` of a slot that holds no item.
 pub const IN_EMPTY: u32 = u32::MAX;
 
-const EMPTY_SLOT: InSlot = InSlot { head: 0, idx: IN_EMPTY, pad: 0 };
+const EMPTY_SLOT: InSlot = InSlot {
+    head: 0,
+    idx: IN_EMPTY,
+    pad: 0,
+};
 
 /// The first 8 bytes of a view: its length and 4-byte prefix (or first inline bytes).
 #[inline(always)]
@@ -311,7 +333,8 @@ impl InTable {
         self.keys.clear();
         self.views.clear();
         if count > 0 {
-            self.slots.resize((count * 2).next_power_of_two().max(4), EMPTY_SLOT);
+            self.slots
+                .resize((count * 2).next_power_of_two().max(4), EMPTY_SLOT);
         }
     }
 
@@ -353,7 +376,11 @@ impl InTable {
         loop {
             let s = self.slots[i];
             if s.idx == IN_EMPTY {
-                self.slots[i] = InSlot { head: key, idx: self.keys.len() as u32, pad: 0 };
+                self.slots[i] = InSlot {
+                    head: key,
+                    idx: self.keys.len() as u32,
+                    pad: 0,
+                };
                 self.keys.push(key);
                 return;
             }
@@ -367,7 +394,16 @@ impl InTable {
     /// Whether a fixed-width key is in the table.
     pub fn contains_word(&self, key: u64) -> bool {
         // SAFETY: the table's own slots and keys.
-        unsafe { find_word(self.slots.as_ptr(), self.slots.len(), self.keys.as_ptr(), self.keys.len(), key, 0) }
+        unsafe {
+            find_word(
+                self.slots.as_ptr(),
+                self.slots.len(),
+                self.keys.as_ptr(),
+                self.keys.len(),
+                key,
+                0,
+            )
+        }
     }
 
     /// Add a String or Bytes item. The table must have been sized by [`InTable::reset`] for the
@@ -384,7 +420,11 @@ impl InTable {
         loop {
             let s = self.slots[i];
             if s.idx == IN_EMPTY {
-                self.slots[i] = InSlot { head, idx: self.views.len() as u32, pad: 0 };
+                self.slots[i] = InSlot {
+                    head,
+                    idx: self.views.len() as u32,
+                    pad: 0,
+                };
                 self.views.push(v);
                 return;
             }
@@ -402,7 +442,16 @@ impl InTable {
     /// As [`InTable::insert_view`], for the stored views and `v`.
     pub unsafe fn contains_view(&self, v: &StringView) -> bool {
         // SAFETY: forwarded from the caller.
-        unsafe { find_view(self.slots.as_ptr(), self.slots.len(), self.views.as_ptr(), self.views.len(), *v, 0) }
+        unsafe {
+            find_view(
+                self.slots.as_ptr(),
+                self.slots.len(),
+                self.views.as_ptr(),
+                self.views.len(),
+                *v,
+                0,
+            )
+        }
     }
 }
 
@@ -412,7 +461,14 @@ impl InTable {
 /// `slots` holds `n_slots` (zero or a power of two) slots and `keys` holds `n_keys` words, the
 /// slot `idx` values index `keys`.
 #[inline(always)]
-unsafe fn find_word(slots: *const InSlot, n_slots: usize, keys: *const u64, n_keys: usize, key: u64, short: usize) -> bool {
+unsafe fn find_word(
+    slots: *const InSlot,
+    n_slots: usize,
+    keys: *const u64,
+    n_keys: usize,
+    key: u64,
+    short: usize,
+) -> bool {
     if n_keys == 0 {
         return false;
     }
@@ -442,14 +498,23 @@ unsafe fn find_word(slots: *const InSlot, n_slots: usize, keys: *const u64, n_ke
 /// # Safety
 /// As [`find_word`] with `views` for `keys`, and every view's bytes alive.
 #[inline(always)]
-unsafe fn find_view(slots: *const InSlot, n_slots: usize, views: *const StringView, n_views: usize, v: StringView, short: usize) -> bool {
+unsafe fn find_view(
+    slots: *const InSlot,
+    n_slots: usize,
+    views: *const StringView,
+    n_views: usize,
+    v: StringView,
+    short: usize,
+) -> bool {
     if n_views == 0 {
         return false;
     }
     // SAFETY: per the contract above.
     unsafe {
         if n_views <= short {
-            return core::slice::from_raw_parts(views, n_views).iter().any(|w| w.eq_bytes(&v));
+            return core::slice::from_raw_parts(views, n_views)
+                .iter()
+                .any(|w| w.eq_bytes(&v));
         }
         let head = view_head(v);
         let mask = n_slots - 1;
@@ -533,7 +598,16 @@ impl InProbe for I64Probe {
     #[inline(always)]
     unsafe fn hit(a: &InArgs, v: u64) -> bool {
         // SAFETY: per the trait's contract.
-        unsafe { find_word(a.slots, a.n_slots as usize, a.keys, a.n_items as usize, v, a.short as usize) }
+        unsafe {
+            find_word(
+                a.slots,
+                a.n_slots as usize,
+                a.keys,
+                a.n_items as usize,
+                v,
+                a.short as usize,
+            )
+        }
     }
 }
 
@@ -547,7 +621,16 @@ impl InProbe for F64Probe {
     #[inline(always)]
     unsafe fn hit(a: &InArgs, v: u64) -> bool {
         // SAFETY: per the trait's contract.
-        unsafe { find_word(a.slots, a.n_slots as usize, a.keys, a.n_items as usize, v, a.short as usize) }
+        unsafe {
+            find_word(
+                a.slots,
+                a.n_slots as usize,
+                a.keys,
+                a.n_items as usize,
+                v,
+                a.short as usize,
+            )
+        }
     }
 }
 
@@ -561,7 +644,16 @@ impl InProbe for ViewProbe {
     #[inline(always)]
     unsafe fn hit(a: &InArgs, v: StringView) -> bool {
         // SAFETY: per the trait's contract.
-        unsafe { find_view(a.slots, a.n_slots as usize, a.views, a.n_items as usize, v, a.short as usize) }
+        unsafe {
+            find_view(
+                a.slots,
+                a.n_slots as usize,
+                a.views,
+                a.n_items as usize,
+                v,
+                a.short as usize,
+            )
+        }
     }
 }
 
@@ -681,8 +773,22 @@ mod in_tests {
                 // SAFETY: the table's own pointers, `n_items` its own count.
                 let (scan, hashed) = unsafe {
                     (
-                        find_word(t.slots.as_ptr(), t.slots.len(), t.keys.as_ptr(), t.len(), key, usize::MAX),
-                        find_word(t.slots.as_ptr(), t.slots.len(), t.keys.as_ptr(), t.len(), key, 0),
+                        find_word(
+                            t.slots.as_ptr(),
+                            t.slots.len(),
+                            t.keys.as_ptr(),
+                            t.len(),
+                            key,
+                            usize::MAX,
+                        ),
+                        find_word(
+                            t.slots.as_ptr(),
+                            t.slots.len(),
+                            t.keys.as_ptr(),
+                            t.len(),
+                            key,
+                            0,
+                        ),
                     )
                 };
                 assert_eq!(scan, items.contains(&key));
@@ -693,18 +799,36 @@ mod in_tests {
 
     #[test]
     fn short_scan_and_slot_probe_agree_on_views() {
-        let pool: Vec<Vec<u8>> = (0..30).map(|i| format!("item-with-a-long-tail-{i}").into_bytes()).collect();
+        let pool: Vec<Vec<u8>> = (0..30)
+            .map(|i| format!("item-with-a-long-tail-{i}").into_bytes())
+            .collect();
         let mut t = InTable::default();
         t.reset(10);
         // SAFETY: `pool` outlives the table's use.
-        pool[..10].iter().for_each(|b| unsafe { t.insert_view(StringView::from_borrowed(b)) });
+        pool[..10]
+            .iter()
+            .for_each(|b| unsafe { t.insert_view(StringView::from_borrowed(b)) });
         for (i, b) in pool.iter().enumerate() {
             // SAFETY: as above.
             let (scan, hashed) = unsafe {
                 let v = StringView::from_borrowed(b);
                 (
-                    find_view(t.slots.as_ptr(), t.slots.len(), t.views.as_ptr(), t.len(), v, usize::MAX),
-                    find_view(t.slots.as_ptr(), t.slots.len(), t.views.as_ptr(), t.len(), v, 0),
+                    find_view(
+                        t.slots.as_ptr(),
+                        t.slots.len(),
+                        t.views.as_ptr(),
+                        t.len(),
+                        v,
+                        usize::MAX,
+                    ),
+                    find_view(
+                        t.slots.as_ptr(),
+                        t.slots.len(),
+                        t.views.as_ptr(),
+                        t.len(),
+                        v,
+                        0,
+                    ),
                 )
             };
             assert_eq!(scan, i < 10);

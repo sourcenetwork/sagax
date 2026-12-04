@@ -7,8 +7,8 @@ use sagax_core::vector::{BitsRef, CmpOut, NumIn, PrimError, Sel, SelOut, StringV
 use sagax_core::{Result, SagaxError};
 
 use crate::prim::{
-    ArithArgs, ArithKind, ArithOut, CmpArgs, MAX_ROWS, NumArg, OUT_BITS, OUT_BOOL, OUT_IDX,
-    OutArg, PRIM_BAD, PRIM_ERR, PRIM_OK, RawErr, SEL_ALL, SEL_BITS, SEL_IDX, SelArg, decode_kind,
+    ArithArgs, ArithKind, ArithOut, CmpArgs, MAX_ROWS, NumArg, OUT_BITS, OUT_BOOL, OUT_IDX, OutArg,
+    PRIM_BAD, PRIM_ERR, PRIM_OK, RawErr, SEL_ALL, SEL_BITS, SEL_IDX, SelArg, decode_kind,
     error_message,
 };
 use crate::text::{IN_F64, IN_I64, IN_VIEW, InArgsBase, InTable};
@@ -273,7 +273,15 @@ impl SimdTable {
         sel: Sel<'_>,
         out: CmpOut<'_>,
     ) -> Result<usize> {
-        run_cmp(crate::text::cmp_view, op as u8, a, b, sel, out, StringView::EMPTY)
+        run_cmp(
+            crate::text::cmp_view,
+            op as u8,
+            a,
+            b,
+            sel,
+            out,
+            StringView::EMPTY,
+        )
     }
 
     /// Match String values against one pattern piece under a selection: the rows that are
@@ -299,7 +307,15 @@ impl SimdTable {
         };
         // SAFETY: the view borrows `piece`, which outlives the call.
         let pat = NumIn::Scalar(LikeText(unsafe { StringView::from_borrowed(piece) }));
-        run_cmp(like_view, shape as u8, hay, pat, sel, out, LikeText::default())
+        run_cmp(
+            like_view,
+            shape as u8,
+            hay,
+            pat,
+            sel,
+            out,
+            LikeText::default(),
+        )
     }
 
     /// Probe an Int64 or Timestamp column against `table` (built from `i64` bits): the rows that
@@ -315,7 +331,16 @@ impl SimdTable {
         sel: Sel<'_>,
         out: CmpOut<'_>,
     ) -> Result<usize> {
-        self.run_in(IN_I64, table, has_null, vals.as_ptr().cast(), vals.len(), valid, sel, out)
+        self.run_in(
+            IN_I64,
+            table,
+            has_null,
+            vals.as_ptr().cast(),
+            vals.len(),
+            valid,
+            sel,
+            out,
+        )
     }
 
     /// As [`SimdTable::in_i64`] for a Float64 column, probed by its canonical bits (the table
@@ -329,7 +354,16 @@ impl SimdTable {
         sel: Sel<'_>,
         out: CmpOut<'_>,
     ) -> Result<usize> {
-        self.run_in(IN_F64, table, has_null, vals.as_ptr().cast(), vals.len(), valid, sel, out)
+        self.run_in(
+            IN_F64,
+            table,
+            has_null,
+            vals.as_ptr().cast(),
+            vals.len(),
+            valid,
+            sel,
+            out,
+        )
     }
 
     /// As [`SimdTable::in_i64`] for a String or Bytes column against a view table. Every view
@@ -343,7 +377,16 @@ impl SimdTable {
         sel: Sel<'_>,
         out: CmpOut<'_>,
     ) -> Result<usize> {
-        self.run_in(IN_VIEW, table, has_null, vals.as_ptr().cast(), vals.len(), valid, sel, out)
+        self.run_in(
+            IN_VIEW,
+            table,
+            has_null,
+            vals.as_ptr().cast(),
+            vals.len(),
+            valid,
+            sel,
+            out,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -390,14 +433,21 @@ impl SimdTable {
         out_valid: &mut [u64],
     ) -> Result<usize> {
         let rows = vals.len();
-        if rows > MAX_ROWS || valid.len as usize != rows || out.len() < rows || out_valid.len() < rows.div_ceil(64) {
+        if rows > MAX_ROWS
+            || valid.len as usize != rows
+            || out.len() < rows
+            || out_valid.len() < rows.div_ceil(64)
+        {
             return Err(bad_shape());
         }
         sel_arg(&sel, rows)?;
         if !crate::cast::cast_i64_f64(vals, valid, sel, out, out_valid) {
             return Err(bad_shape());
         }
-        Ok(out_valid[..rows.div_ceil(64)].iter().map(|w| w.count_ones() as usize).sum())
+        Ok(out_valid[..rows.div_ceil(64)]
+            .iter()
+            .map(|w| w.count_ones() as usize)
+            .sum())
     }
 
     /// The set rows of `words` below `rows` as ascending indices in `out`; returns the count.
@@ -417,9 +467,8 @@ impl SimdTable {
             return Err(bad_shape());
         }
         // SAFETY: the windows carry their own length contracts (`BitsRef`), `out` was checked.
-        let n = unsafe {
-            (self.prims.validity_and)(a, b, rows.div_ceil(64) as u32, out.as_mut_ptr())
-        };
+        let n =
+            unsafe { (self.prims.validity_and)(a, b, rows.div_ceil(64) as u32, out.as_mut_ptr()) };
         Ok(n as usize)
     }
 }

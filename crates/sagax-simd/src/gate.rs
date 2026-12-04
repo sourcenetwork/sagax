@@ -91,12 +91,36 @@ pub(crate) fn pick(tier: SimdTier, simd: PrimTable) -> PrimTable {
     let scalar = scalar_prim_table();
     let on = |prim| simd_body_on(tier, prim);
     PrimTable {
-        cmp_i64: if on(Prim::CmpI64) { simd.cmp_i64 } else { scalar.cmp_i64 },
-        cmp_f64: if on(Prim::CmpF64) { simd.cmp_f64 } else { scalar.cmp_f64 },
-        arith_i64: if on(Prim::ArithI64) { simd.arith_i64 } else { scalar.arith_i64 },
-        arith_f64: if on(Prim::ArithF64) { simd.arith_f64 } else { scalar.arith_f64 },
-        mask_to_idx: if on(Prim::MaskToIdx) { simd.mask_to_idx } else { scalar.mask_to_idx },
-        validity_and: if on(Prim::ValidityAnd) { simd.validity_and } else { scalar.validity_and },
+        cmp_i64: if on(Prim::CmpI64) {
+            simd.cmp_i64
+        } else {
+            scalar.cmp_i64
+        },
+        cmp_f64: if on(Prim::CmpF64) {
+            simd.cmp_f64
+        } else {
+            scalar.cmp_f64
+        },
+        arith_i64: if on(Prim::ArithI64) {
+            simd.arith_i64
+        } else {
+            scalar.arith_i64
+        },
+        arith_f64: if on(Prim::ArithF64) {
+            simd.arith_f64
+        } else {
+            scalar.arith_f64
+        },
+        mask_to_idx: if on(Prim::MaskToIdx) {
+            simd.mask_to_idx
+        } else {
+            scalar.mask_to_idx
+        },
+        validity_and: if on(Prim::ValidityAnd) {
+            simd.validity_and
+        } else {
+            scalar.validity_and
+        },
     }
 }
 
@@ -166,7 +190,9 @@ mod tests {
 
     #[test]
     fn ci_tested_is_sse2_avx2_and_neon() {
-        assert!(ci_tested(SimdTier::Sse2) && ci_tested(SimdTier::Avx2) && ci_tested(SimdTier::Neon));
+        assert!(
+            ci_tested(SimdTier::Sse2) && ci_tested(SimdTier::Avx2) && ci_tested(SimdTier::Neon)
+        );
         assert!(!ci_tested(SimdTier::Avx512) && !ci_tested(SimdTier::Simd128));
         assert!(on_this_target(SimdTier::Scalar));
     }

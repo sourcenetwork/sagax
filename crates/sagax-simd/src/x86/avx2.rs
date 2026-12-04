@@ -680,7 +680,10 @@ struct Avx2L;
 unsafe fn lane_mask(m: u32) -> __m256i {
     unsafe {
         let bits = _mm256_set_epi64x(8, 4, 2, 1);
-        _mm256_cmpeq_epi64(_mm256_and_si256(_mm256_set1_epi64x(i64::from(m)), bits), bits)
+        _mm256_cmpeq_epi64(
+            _mm256_and_si256(_mm256_set1_epi64x(i64::from(m)), bits),
+            bits,
+        )
     }
 }
 

@@ -6,7 +6,9 @@ mod common;
 
 use common::*;
 use sagax_core::types::canon_f64_cmp;
-use sagax_core::vector::{BitsRef, CmpOut, NumIn, OverflowOp, PrimError, PrimErrorKind, Sel, SelOut};
+use sagax_core::vector::{
+    BitsRef, CmpOut, NumIn, OverflowOp, PrimError, PrimErrorKind, Sel, SelOut,
+};
 use sagax_simd::{ArithKind, ArithOut, CmpKind, SimdTable, error_message, into_error, scalar};
 
 const I64_EDGES: [i64; 12] = [
@@ -138,14 +140,26 @@ fn cmp_f64_equals_the_canonical_order() {
 
 fn ref_i64(op: ArithKind, a: i64, b: i64) -> Result<i64, PrimErrorKind> {
     match op {
-        ArithKind::Add => a.checked_add(b).ok_or(PrimErrorKind::Overflow(OverflowOp::Add)),
-        ArithKind::Sub => a.checked_sub(b).ok_or(PrimErrorKind::Overflow(OverflowOp::Sub)),
-        ArithKind::Mul => a.checked_mul(b).ok_or(PrimErrorKind::Overflow(OverflowOp::Mul)),
+        ArithKind::Add => a
+            .checked_add(b)
+            .ok_or(PrimErrorKind::Overflow(OverflowOp::Add)),
+        ArithKind::Sub => a
+            .checked_sub(b)
+            .ok_or(PrimErrorKind::Overflow(OverflowOp::Sub)),
+        ArithKind::Mul => a
+            .checked_mul(b)
+            .ok_or(PrimErrorKind::Overflow(OverflowOp::Mul)),
         ArithKind::Div if b == 0 => Err(PrimErrorKind::DivZero),
-        ArithKind::Div => a.checked_div(b).ok_or(PrimErrorKind::Overflow(OverflowOp::Div)),
+        ArithKind::Div => a
+            .checked_div(b)
+            .ok_or(PrimErrorKind::Overflow(OverflowOp::Div)),
         ArithKind::Rem if b == 0 => Err(PrimErrorKind::RemZero),
-        ArithKind::Rem => a.checked_rem(b).ok_or(PrimErrorKind::Overflow(OverflowOp::Rem)),
-        ArithKind::Neg => a.checked_neg().ok_or(PrimErrorKind::Overflow(OverflowOp::Neg)),
+        ArithKind::Rem => a
+            .checked_rem(b)
+            .ok_or(PrimErrorKind::Overflow(OverflowOp::Rem)),
+        ArithKind::Neg => a
+            .checked_neg()
+            .ok_or(PrimErrorKind::Overflow(OverflowOp::Neg)),
     }
 }
 
@@ -212,7 +226,10 @@ fn exercise_arith<T: Copy + Default + core::fmt::Debug>(
                 match elem(op, pick_a(r), pick_b(r)) {
                     Ok(v) => want[r] = v,
                     Err(kind) if first_err.is_none() => {
-                        first_err = Some(PrimError { row: r as u16, kind });
+                        first_err = Some(PrimError {
+                            row: r as u16,
+                            kind,
+                        });
                     }
                     Err(_) => {}
                 }
@@ -220,7 +237,10 @@ fn exercise_arith<T: Copy + Default + core::fmt::Debug>(
             let valid_rows = sel.rows.iter().map(|&r| r as usize).filter(|&r| active(r));
             let want_valid = word_bits(valid_rows, n);
             for form in sel.forms() {
-                let ctx = format!("{tag} op {op:?} cols {a_col}{b_col} n {n} sel {}", sel.rows.len());
+                let ctx = format!(
+                    "{tag} op {op:?} cols {a_col}{b_col} n {n} sel {}",
+                    sel.rows.len()
+                );
                 let mut vals = vec![T::default(); n];
                 let mut valid = vec![u64::MAX; wc];
                 let got = call(
@@ -238,7 +258,12 @@ fn exercise_arith<T: Copy + Default + core::fmt::Debug>(
                 if first_err.is_none() {
                     assert_eq!(valid, want_valid, "validity, {ctx}");
                     for r in 0..n {
-                        assert!(same(vals[r], want[r]), "row {r}: {:?} vs {:?}, {ctx}", vals[r], want[r]);
+                        assert!(
+                            same(vals[r], want[r]),
+                            "row {r}: {:?} vs {:?}, {ctx}",
+                            vals[r],
+                            want[r]
+                        );
                     }
                 }
             }
@@ -353,7 +378,10 @@ fn errors_come_only_from_selected_valid_rows_and_report_the_lowest() {
                 kind: PrimErrorKind::Overflow(OverflowOp::Div)
             })
         );
-        assert_eq!(into_error(div.unwrap()).to_string(), "execution error: integer div overflow");
+        assert_eq!(
+            into_error(div.unwrap()).to_string(),
+            "execution error: integer div overflow"
+        );
         // Row 70 repaired: the next failure is the zero divisor at row 100.
         b[70] = 2;
         let rem = run_i64(&t, ArithKind::Rem, &a, &b, &va, &vb, &sel);
@@ -415,7 +443,10 @@ fn mask_to_idx_and_validity_and_equal_bit_loops() {
                 let set = t.validity_and(va.bits(), vb.bits(), &mut words).unwrap();
                 let want = word_bits((0..n).filter(|&r| va.flags[r] && vb.flags[r]), n);
                 assert_eq!(words, want, "n {n} off {off}");
-                assert_eq!(set, want.iter().map(|w| w.count_ones() as usize).sum::<usize>());
+                assert_eq!(
+                    set,
+                    want.iter().map(|w| w.count_ones() as usize).sum::<usize>()
+                );
             }
         }
     }
@@ -478,7 +509,10 @@ fn validity_and_of_byte_aligned_windows_equals_the_bit_loop() {
                 let set = t.validity_and(va.bits(), vb.bits(), &mut words).unwrap();
                 let want = word_bits((0..n).filter(|&r| va.flags[r] && vb.flags[r]), n);
                 assert_eq!(words, want, "{:?} n {n} offsets {oa} {ob}", t.tier);
-                assert_eq!(set, want.iter().map(|w| w.count_ones() as usize).sum::<usize>());
+                assert_eq!(
+                    set,
+                    want.iter().map(|w| w.count_ones() as usize).sum::<usize>()
+                );
             }
         }
     }

@@ -152,7 +152,13 @@ pub const SHAPES: [(bool, bool); 3] = [(true, true), (true, false), (false, true
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn exercise_cmp<T: Copy + core::fmt::Debug>(
-    call: &dyn Fn(CmpKind, NumIn<'_, T>, NumIn<'_, T>, Sel<'_>, CmpOut<'_>) -> sagax_core::Result<usize>,
+    call: &dyn Fn(
+        CmpKind,
+        NumIn<'_, T>,
+        NumIn<'_, T>,
+        Sel<'_>,
+        CmpOut<'_>,
+    ) -> sagax_core::Result<usize>,
     test: &dyn Fn(T, T, CmpKind) -> bool,
     av: &[T],
     bv: &[T],
@@ -187,14 +193,24 @@ pub fn exercise_cmp<T: Copy + core::fmt::Debug>(
                 .filter(|&r| test(pick_a(r), pick_b(r), op))
                 .collect();
             for form in sel.forms() {
-                let ctx = format!("{tag} op {op:?} cols {a_col}{b_col} n {n} sel {}", sel.rows.len());
+                let ctx = format!(
+                    "{tag} op {op:?} cols {a_col}{b_col} n {n} sel {}",
+                    sel.rows.len()
+                );
                 let mut idx = vec![u16::MAX; n];
                 let k = call(op, a_in, b_in, form, CmpOut::Filter(SelOut::Idx(&mut idx))).unwrap();
                 let got: Vec<usize> = idx[..k].iter().map(|&r| r as usize).collect();
                 assert_eq!(got, pass, "idx out, {ctx}");
 
                 let mut bits = vec![u64::MAX; wc];
-                let k = call(op, a_in, b_in, form, CmpOut::Filter(SelOut::Bits(&mut bits))).unwrap();
+                let k = call(
+                    op,
+                    a_in,
+                    b_in,
+                    form,
+                    CmpOut::Filter(SelOut::Bits(&mut bits)),
+                )
+                .unwrap();
                 assert_eq!(bits, word_bits(pass.iter().copied(), n), "bits out, {ctx}");
                 assert_eq!(k, pass.len(), "bits count, {ctx}");
 
@@ -212,7 +228,11 @@ pub fn exercise_cmp<T: Copy + core::fmt::Debug>(
                 )
                 .unwrap();
                 assert_eq!(vals, word_bits(pass.iter().copied(), n), "bool vals, {ctx}");
-                assert_eq!(valid, word_bits(valid_rows.iter().copied(), n), "bool valid, {ctx}");
+                assert_eq!(
+                    valid,
+                    word_bits(valid_rows.iter().copied(), n),
+                    "bool valid, {ctx}"
+                );
                 assert_eq!(k, pass.len(), "bool count, {ctx}");
             }
         }

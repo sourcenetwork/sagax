@@ -144,7 +144,9 @@ impl<'a> Side<'a> {
     fn is_scalar(&self) -> bool {
         matches!(
             self,
-            Self::Int(NumIn::Scalar(_)) | Self::Flt(NumIn::Scalar(_)) | Self::Str(NumIn::Scalar(_), _)
+            Self::Int(NumIn::Scalar(_))
+                | Self::Flt(NumIn::Scalar(_))
+                | Self::Str(NumIn::Scalar(_), _)
         )
     }
 }
@@ -293,9 +295,7 @@ fn run_cmp(
             int_col_float_arg(simd, ck, v, bits, x, true, sel, out).map(Some)
         }
         (Side::Flt(a), Side::Flt(b)) => simd.cmp_f64(ck, a, b, sel, out).map(Some),
-        (Side::Str(a, x), Side::Str(b, y)) if x == y => {
-            simd.cmp_view(ck, a, b, sel, out).map(Some)
-        }
+        (Side::Str(a, x), Side::Str(b, y)) if x == y => simd.cmp_view(ck, a, b, sel, out).map(Some),
         _ => Ok(None),
     }
 }
@@ -487,7 +487,12 @@ pub(super) fn dialect_binary(
         dialect.equals_vec(&a, &b, !strict, sel, &mut bufs.scalar, &mut bufs.eq_out)?;
         for (row, v) in bufs.eq_out.iter().enumerate() {
             if let Some(eq) = *v {
-                set(&mut bufs.vals, &mut bufs.valid, row, eq == (ck == CmpKind::Eq));
+                set(
+                    &mut bufs.vals,
+                    &mut bufs.valid,
+                    row,
+                    eq == (ck == CmpKind::Eq),
+                );
             }
         }
     } else {
@@ -529,7 +534,13 @@ pub(super) fn like(
         return Ok(false);
     };
     let (vals, valid) = bufs.sized(rows);
-    simd.like(shape, hay, piece, sel_of(selection, rows), CmpOut::Bool { vals, valid })?;
+    simd.like(
+        shape,
+        hay,
+        piece,
+        sel_of(selection, rows),
+        CmpOut::Bool { vals, valid },
+    )?;
     begin(dst, &DataType::Bool);
     store_bool(dst, &bufs.vals, &bufs.valid, rows)?;
     Ok(true)
@@ -578,7 +589,8 @@ pub(super) fn cast_int_to_float(
     bufs: &mut PrimBufs,
     dst: &mut ColumnVector,
 ) -> Result<bool> {
-    let (ColumnData::Int64(_), Some(Side::Int(NumIn::Col(vals, bits)))) = (&src.data, Side::of_col(src, rows))
+    let (ColumnData::Int64(_), Some(Side::Int(NumIn::Col(vals, bits)))) =
+        (&src.data, Side::of_col(src, rows))
     else {
         return Ok(false);
     };

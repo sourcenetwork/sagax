@@ -6,8 +6,13 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use sagax_core::types::{CostClass, JsonValue};
-use sagax_core::vector::{ArgVec, BitsRef, ByteArena, ColRef, OutSlots, OutVec, ScalarScratch, Sel, StringView};
-use sagax_core::{DataType, Dialect, Digest32, FuncId, FuncMeta, ParamValue, Result, ScalarValue, StandardDialect, std_func};
+use sagax_core::vector::{
+    ArgVec, BitsRef, ByteArena, ColRef, OutSlots, OutVec, ScalarScratch, Sel, StringView,
+};
+use sagax_core::{
+    DataType, Dialect, Digest32, FuncId, FuncMeta, ParamValue, Result, ScalarValue,
+    StandardDialect, std_func,
+};
 
 /// Byte blocks that live as long as the test.
 #[derive(Default)]
@@ -40,7 +45,9 @@ fn double_plus_one(args: &[ScalarValue]) -> Result<ScalarValue> {
     match args[0] {
         ScalarValue::Int64(x) => Ok(ScalarValue::Int64(x.wrapping_mul(2).wrapping_add(1))),
         ScalarValue::Null => Ok(ScalarValue::Null),
-        ref other => Err(sagax_core::SagaxError::Execution(format!("bad arg {other:?}"))),
+        ref other => Err(sagax_core::SagaxError::Execution(format!(
+            "bad arg {other:?}"
+        ))),
     }
 }
 
@@ -83,7 +90,11 @@ impl Dialect for VectorHost {
         out.resize(row_count, ScalarValue::Null);
         for &r in selection.unwrap_or(&[]) {
             let r = r as usize;
-            out[r] = if cols[0][r].is_null() { ScalarValue::Null } else { double_plus_one(&[cols[0][r].clone()])? };
+            out[r] = if cols[0][r].is_null() {
+                ScalarValue::Null
+            } else {
+                double_plus_one(&[cols[0][r].clone()])?
+            };
         }
         Ok(())
     }
@@ -111,7 +122,9 @@ impl Dialect for ColumnsHost {
     ) -> Result<()> {
         for &r in scratch.rows_of(sel, out.rows()) {
             match args[0].param_at(r as usize)? {
-                ParamValue::Int64(x) => out.set_i64(r as usize, x.wrapping_mul(2).wrapping_add(1))?,
+                ParamValue::Int64(x) => {
+                    out.set_i64(r as usize, x.wrapping_mul(2).wrapping_add(1))?
+                }
                 _ => out.set_null(r as usize)?,
             }
         }
@@ -142,17 +155,30 @@ fn selections(n: usize) -> Vec<Vec<u16>> {
 
 fn words_of(rows: &[u16], n: usize) -> Vec<u64> {
     let mut w = vec![0u64; n.div_ceil(64)];
-    rows.iter().for_each(|&r| w[r as usize / 64] |= 1 << (r % 64));
+    rows.iter()
+        .for_each(|&r| w[r as usize / 64] |= 1 << (r % 64));
     w
 }
 
 /// Run `eval_columns` into typed slots of `ty` and read the rows back as values.
-fn run(d: &dyn Dialect, id: FuncId, args: &[ArgVec<'_>], sel: Sel<'_>, ty: &DataType, n: usize) -> Result<Vec<ScalarValue>> {
+fn run(
+    d: &dyn Dialect,
+    id: FuncId,
+    args: &[ArgVec<'_>],
+    sel: Sel<'_>,
+    ty: &DataType,
+    n: usize,
+) -> Result<Vec<ScalarValue>> {
     let words = n.div_ceil(64);
     let mut valid = vec![0u64; words];
     let mut arena = Blocks::default();
     let mut scratch = ScalarScratch::default();
-    let (mut i, mut f, mut b, mut s) = (vec![0i64; n], vec![0f64; n], vec![0u64; words], vec![StringView::default(); n]);
+    let (mut i, mut f, mut b, mut s) = (
+        vec![0i64; n],
+        vec![0f64; n],
+        vec![0u64; words],
+        vec![StringView::default(); n],
+    );
     {
         let slots = match ty {
             DataType::Int64 => OutSlots::Int64(&mut i),
@@ -175,17 +201,28 @@ fn run(d: &dyn Dialect, id: FuncId, args: &[ArgVec<'_>], sel: Sel<'_>, ty: &Data
                 DataType::Float64 => ScalarValue::Float64(f[r]),
                 DataType::Bool => ScalarValue::Bool(b[r / 64] >> (r % 64) & 1 == 1),
                 // SAFETY: the views point into `arena` blocks or inline.
-                _ => ScalarValue::String(String::from_utf8(unsafe { s[r].as_bytes() }.to_vec()).unwrap()),
+                _ => ScalarValue::String(
+                    String::from_utf8(unsafe { s[r].as_bytes() }.to_vec()).unwrap(),
+                ),
             }
         })
         .collect())
 }
 
 /// The scalar function over the selected rows, NULL elsewhere.
-fn expected(d: &dyn Dialect, id: FuncId, args: &[ArgVec<'_>], rows: &[u16], n: usize) -> Result<Vec<ScalarValue>> {
+fn expected(
+    d: &dyn Dialect,
+    id: FuncId,
+    args: &[ArgVec<'_>],
+    rows: &[u16],
+    n: usize,
+) -> Result<Vec<ScalarValue>> {
     let mut want = vec![ScalarValue::Null; n];
     for &r in rows {
-        let vals = args.iter().map(|a| a.value_at(r as usize)).collect::<Result<Vec<_>>>()?;
+        let vals = args
+            .iter()
+            .map(|a| a.value_at(r as usize))
+            .collect::<Result<Vec<_>>>()?;
         want[r as usize] = d.eval_scalar(id, &vals)?;
     }
     Ok(want)
@@ -218,7 +255,14 @@ fn ints() -> (Vec<i64>, Vec<u8>) {
 fn a_host_with_only_eval_scalar_is_served_by_the_default() {
     let (v, bytes) = ints();
     let valid = BitsRef::from_bytes(&bytes, 0, N as u32).unwrap();
-    check(&ScalarOnly(meta()), DOUBLE_PLUS_ONE, &[ArgVec::Col(ColRef::Int64(&v, valid))], &DataType::Int64, N, "scalar host");
+    check(
+        &ScalarOnly(meta()),
+        DOUBLE_PLUS_ONE,
+        &[ArgVec::Col(ColRef::Int64(&v, valid))],
+        &DataType::Int64,
+        N,
+        "scalar host",
+    );
 }
 
 #[test]
@@ -228,30 +272,73 @@ fn a_host_with_eval_vector_gets_one_call_per_chunk() {
     let host = VectorHost(meta(), AtomicUsize::new(0));
     let args = [ArgVec::Col(ColRef::Int64(&v, valid))];
     let rows: Vec<u16> = (0..N as u16).filter(|r| r % 3 == 0).collect();
-    let got = run(&host, DOUBLE_PLUS_ONE, &args, Sel::Idx(&rows), &DataType::Int64, N).unwrap();
+    let got = run(
+        &host,
+        DOUBLE_PLUS_ONE,
+        &args,
+        Sel::Idx(&rows),
+        &DataType::Int64,
+        N,
+    )
+    .unwrap();
     assert_eq!(host.1.load(Ordering::Relaxed), 1);
-    assert_eq!(got, expected(&host, DOUBLE_PLUS_ONE, &args, &rows, N).unwrap());
-    check(&host, DOUBLE_PLUS_ONE, &args, &DataType::Int64, N, "vector host");
+    assert_eq!(
+        got,
+        expected(&host, DOUBLE_PLUS_ONE, &args, &rows, N).unwrap()
+    );
+    check(
+        &host,
+        DOUBLE_PLUS_ONE,
+        &args,
+        &DataType::Int64,
+        N,
+        "vector host",
+    );
 }
 
 #[test]
 fn a_host_override_writes_in_place() {
     let (v, bytes) = ints();
     let valid = BitsRef::from_bytes(&bytes, 0, N as u32).unwrap();
-    check(&ColumnsHost(meta()), DOUBLE_PLUS_ONE, &[ArgVec::Col(ColRef::Int64(&v, valid))], &DataType::Int64, N, "columns host");
+    check(
+        &ColumnsHost(meta()),
+        DOUBLE_PLUS_ONE,
+        &[ArgVec::Col(ColRef::Int64(&v, valid))],
+        &DataType::Int64,
+        N,
+        "columns host",
+    );
 }
 
 #[test]
 fn a_column_that_does_not_cover_the_chunk_is_refused() {
     let v = [1i64, 2];
     let valid = BitsRef::all_ones(2);
-    let r = run(&ScalarOnly(meta()), DOUBLE_PLUS_ONE, &[ArgVec::Col(ColRef::Int64(&v, valid))], Sel::All(5), &DataType::Int64, 5);
+    let r = run(
+        &ScalarOnly(meta()),
+        DOUBLE_PLUS_ONE,
+        &[ArgVec::Col(ColRef::Int64(&v, valid))],
+        Sel::All(5),
+        &DataType::Int64,
+        5,
+    );
     assert!(r.is_err());
 }
 
 fn texts() -> (Vec<String>, Vec<u8>) {
-    let words = ["", "abc", "ABC", "straße", "İstanbul", "a-long-text-past-the-inline-limit", "mIxEd CaSe 12", "日本語"];
-    let v: Vec<String> = (0..N).map(|i| format!("{}{}", words[i % words.len()], i % 3)).collect();
+    let words = [
+        "",
+        "abc",
+        "ABC",
+        "straße",
+        "İstanbul",
+        "a-long-text-past-the-inline-limit",
+        "mIxEd CaSe 12",
+        "日本語",
+    ];
+    let v: Vec<String> = (0..N)
+        .map(|i| format!("{}{}", words[i % words.len()], i % 3))
+        .collect();
     let flags: Vec<bool> = (0..N).map(|i| i % 6 != 4).collect();
     (v, valid_bytes(&flags))
 }
@@ -262,14 +349,62 @@ fn the_standard_dialect_text_functions_equal_the_scalar_functions() {
     let (t, bytes) = texts();
     let valid = BitsRef::from_bytes(&bytes, 0, N as u32).unwrap();
     // SAFETY: `t` outlives every view and is not modified.
-    let views: Vec<StringView> = t.iter().map(|s| unsafe { StringView::from_borrowed(s.as_bytes()) }).collect();
+    let views: Vec<StringView> = t
+        .iter()
+        .map(|s| unsafe { StringView::from_borrowed(s.as_bytes()) })
+        .collect();
     let col = ArgVec::Col(ColRef::Str(&views, valid));
-    check(&d, std_func::STR_LEN, &[col], &DataType::Int64, N, "str_len");
-    check(&d, std_func::STR_LOWER, &[col], &DataType::String, N, "str_lower");
-    check(&d, std_func::STR_UPPER, &[col], &DataType::String, N, "str_upper");
-    check(&d, std_func::STR_CONCAT, &[col, col], &DataType::String, N, "str_concat col col");
-    check(&d, std_func::STR_CONCAT, &[col, ArgVec::Param(ParamValue::String("-suffix-past-twelve-bytes"))], &DataType::String, N, "str_concat col arg");
-    check(&d, std_func::STR_CONCAT, &[col, ArgVec::Param(ParamValue::Null)], &DataType::String, N, "str_concat null");
+    check(
+        &d,
+        std_func::STR_LEN,
+        &[col],
+        &DataType::Int64,
+        N,
+        "str_len",
+    );
+    check(
+        &d,
+        std_func::STR_LOWER,
+        &[col],
+        &DataType::String,
+        N,
+        "str_lower",
+    );
+    check(
+        &d,
+        std_func::STR_UPPER,
+        &[col],
+        &DataType::String,
+        N,
+        "str_upper",
+    );
+    check(
+        &d,
+        std_func::STR_CONCAT,
+        &[col, col],
+        &DataType::String,
+        N,
+        "str_concat col col",
+    );
+    check(
+        &d,
+        std_func::STR_CONCAT,
+        &[
+            col,
+            ArgVec::Param(ParamValue::String("-suffix-past-twelve-bytes")),
+        ],
+        &DataType::String,
+        N,
+        "str_concat col arg",
+    );
+    check(
+        &d,
+        std_func::STR_CONCAT,
+        &[col, ArgVec::Param(ParamValue::Null)],
+        &DataType::String,
+        N,
+        "str_concat null",
+    );
 }
 
 #[test]
@@ -278,19 +413,85 @@ fn the_standard_dialect_numeric_functions_equal_the_scalar_functions() {
     let (v, bytes) = ints();
     let valid = BitsRef::from_bytes(&bytes, 0, N as u32).unwrap();
     let col = ArgVec::Col(ColRef::Int64(&v, valid));
-    check(&d, std_func::ABS_I64, &[col], &DataType::Int64, N, "abs_i64");
+    check(
+        &d,
+        std_func::ABS_I64,
+        &[col],
+        &DataType::Int64,
+        N,
+        "abs_i64",
+    );
     let floats: Vec<f64> = v.iter().map(|&x| x as f64 * -0.5).collect();
-    check(&d, std_func::ABS_F64, &[ArgVec::Col(ColRef::Float64(&floats, valid))], &DataType::Float64, N, "abs_f64");
-    check(&d, std_func::COALESCE_I64, &[col, ArgVec::Param(ParamValue::Int64(7))], &DataType::Int64, N, "coalesce arg");
-    check(&d, std_func::COALESCE_I64, &[col, col], &DataType::Int64, N, "coalesce col");
-    check(&d, std_func::CHECKED_DIV_I64, &[col, ArgVec::Param(ParamValue::Int64(3))], &DataType::Int64, N, "checked_div");
+    check(
+        &d,
+        std_func::ABS_F64,
+        &[ArgVec::Col(ColRef::Float64(&floats, valid))],
+        &DataType::Float64,
+        N,
+        "abs_f64",
+    );
+    check(
+        &d,
+        std_func::COALESCE_I64,
+        &[col, ArgVec::Param(ParamValue::Int64(7))],
+        &DataType::Int64,
+        N,
+        "coalesce arg",
+    );
+    check(
+        &d,
+        std_func::COALESCE_I64,
+        &[col, col],
+        &DataType::Int64,
+        N,
+        "coalesce col",
+    );
+    check(
+        &d,
+        std_func::CHECKED_DIV_I64,
+        &[col, ArgVec::Param(ParamValue::Int64(3))],
+        &DataType::Int64,
+        N,
+        "checked_div",
+    );
     // A zero divisor and an overflow fail in the same rows with an error.
-    check(&d, std_func::CHECKED_DIV_I64, &[col, ArgVec::Param(ParamValue::Int64(0))], &DataType::Int64, N, "div by zero");
+    check(
+        &d,
+        std_func::CHECKED_DIV_I64,
+        &[col, ArgVec::Param(ParamValue::Int64(0))],
+        &DataType::Int64,
+        N,
+        "div by zero",
+    );
     let min = [i64::MIN; N];
-    check(&d, std_func::ABS_I64, &[ArgVec::Col(ColRef::Int64(&min, BitsRef::all_ones(N as u32)))], &DataType::Int64, N, "abs overflow");
+    check(
+        &d,
+        std_func::ABS_I64,
+        &[ArgVec::Col(ColRef::Int64(
+            &min,
+            BitsRef::all_ones(N as u32),
+        ))],
+        &DataType::Int64,
+        N,
+        "abs overflow",
+    );
     let ts = ArgVec::Col(ColRef::Timestamp(&v, valid));
-    check(&d, std_func::TIME_BUCKET, &[ts, ArgVec::Param(ParamValue::Int64(60))], &DataType::Timestamp, N, "time_bucket");
-    check(&d, std_func::TIME_BUCKET, &[ts, ArgVec::Param(ParamValue::Int64(0))], &DataType::Timestamp, N, "time_bucket zero");
+    check(
+        &d,
+        std_func::TIME_BUCKET,
+        &[ts, ArgVec::Param(ParamValue::Int64(60))],
+        &DataType::Timestamp,
+        N,
+        "time_bucket",
+    );
+    check(
+        &d,
+        std_func::TIME_BUCKET,
+        &[ts, ArgVec::Param(ParamValue::Int64(0))],
+        &DataType::Timestamp,
+        N,
+        "time_bucket zero",
+    );
 }
 
 #[test]
@@ -304,6 +505,20 @@ fn strict_equality_of_json_columns_equals_the_scalar_function() {
     let valid = BitsRef::from_bytes(&bytes, 0, N as u32).unwrap();
     let a = ArgVec::Col(ColRef::Json(&docs, valid));
     let one = JsonValue::object(vec![("k".to_owned(), JsonValue::Int(1))]);
-    check(&d, std_func::STRICT_EQ_JSON, &[a, a], &DataType::Bool, N, "json col col");
-    check(&d, std_func::STRICT_EQ_JSON, &[a, ArgVec::Param(ParamValue::Json(&one))], &DataType::Bool, N, "json col arg");
+    check(
+        &d,
+        std_func::STRICT_EQ_JSON,
+        &[a, a],
+        &DataType::Bool,
+        N,
+        "json col col",
+    );
+    check(
+        &d,
+        std_func::STRICT_EQ_JSON,
+        &[a, ArgVec::Param(ParamValue::Json(&one))],
+        &DataType::Bool,
+        N,
+        "json col arg",
+    );
 }

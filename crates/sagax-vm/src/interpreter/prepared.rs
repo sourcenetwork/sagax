@@ -2,8 +2,8 @@
 
 use sagax_core::types::{canon_f64_bits, cmp_i64_f64};
 use sagax_core::{DataType, Dialect, ParamValue, Result, SagaxError, ScalarValue};
-use sagax_data::{ChunkArena, StringView};
 use sagax_data::vector::{ColumnData, ColumnVector};
+use sagax_data::{ChunkArena, StringView};
 use sagax_simd::text::{IN_EMPTY, InTable, LikeShape};
 
 use super::like::PreparedLike;
@@ -154,7 +154,8 @@ impl PreparedInList {
                 // as long as this table is probed (it rebuilds when the list's address or length
                 // changes and the cache clears with the parameters).
                 ScalarValue::String(s) => unsafe {
-                    self.strings.insert_view(StringView::from_borrowed(s.as_bytes()));
+                    self.strings
+                        .insert_view(StringView::from_borrowed(s.as_bytes()));
                 },
                 ScalarValue::Bytes(b) => unsafe {
                     self.bytes.insert_view(StringView::from_borrowed(b));
@@ -168,11 +169,17 @@ impl PreparedInList {
     /// Largest slot capacity among the tables.
     #[cfg(test)]
     pub(super) fn set_capacity(&self) -> usize {
-        [&self.ints, &self.timestamps, &self.floats, &self.strings, &self.bytes]
-            .iter()
-            .map(|t| t.slot_capacity())
-            .max()
-            .unwrap_or(0)
+        [
+            &self.ints,
+            &self.timestamps,
+            &self.floats,
+            &self.strings,
+            &self.bytes,
+        ]
+        .iter()
+        .map(|t| t.slot_capacity())
+        .max()
+        .unwrap_or(0)
     }
 
     #[inline]

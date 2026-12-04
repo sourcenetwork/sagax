@@ -265,8 +265,12 @@ pub fn engine_equals(a: &ScalarValue, b: &ScalarValue, coerce: bool) -> Option<b
 fn engine_order_edges(ty: &DataType) -> Vec<ScalarValue> {
     match ty {
         DataType::Bool => vec![ScalarValue::Bool(false), ScalarValue::Bool(true)],
-        DataType::Int64 => [i64::MIN, -1, 0, 1, i64::MAX].map(ScalarValue::Int64).to_vec(),
-        DataType::Timestamp => [i64::MIN, -1, 0, 1, i64::MAX].map(ScalarValue::Timestamp).to_vec(),
+        DataType::Int64 => [i64::MIN, -1, 0, 1, i64::MAX]
+            .map(ScalarValue::Int64)
+            .to_vec(),
+        DataType::Timestamp => [i64::MIN, -1, 0, 1, i64::MAX]
+            .map(ScalarValue::Timestamp)
+            .to_vec(),
         DataType::Float64 => [
             0.0,
             -0.0,
@@ -280,9 +284,17 @@ fn engine_order_edges(ty: &DataType) -> Vec<ScalarValue> {
         ]
         .map(ScalarValue::Float64)
         .to_vec(),
-        DataType::String => ["", "a", "ab", "B", "\u{e9}", "abcdefghijklmn", "abcdefghijklmo"]
-            .map(|s| ScalarValue::String(s.to_owned()))
-            .to_vec(),
+        DataType::String => [
+            "",
+            "a",
+            "ab",
+            "B",
+            "\u{e9}",
+            "abcdefghijklmn",
+            "abcdefghijklmo",
+        ]
+        .map(|s| ScalarValue::String(s.to_owned()))
+        .to_vec(),
         _ => {
             let bytes: [&[u8]; 5] = [&[], &[0], &[0, 1], &[255], &[1; 14]];
             bytes.map(|b| ScalarValue::Bytes(b.to_vec())).to_vec()
@@ -311,7 +323,9 @@ pub fn check_engine_order(dialect: &dyn Dialect) -> Result<()> {
                         "the dialect declares the engine's order for {ty:?} but its {what} of {x:?} and {y:?} differs"
                     ))
                 };
-                if dialect.compare(x.as_param(), y.as_param()) != x.as_param().total_cmp(&y.as_param()) {
+                if dialect.compare(x.as_param(), y.as_param())
+                    != x.as_param().total_cmp(&y.as_param())
+                {
                     return Err(wrong("compare"));
                 }
                 if dialect.compare_scalar(x, y) != x.total_cmp(y) {
@@ -650,14 +664,21 @@ impl Dialect for StandardDialect {
                 if r >= rows {
                     continue;
                 }
-                if strict && args.iter().any(|a| matches!(a.param_at(r), Ok(ParamValue::Null))) {
+                if strict
+                    && args
+                        .iter()
+                        .any(|a| matches!(a.param_at(r), Ok(ParamValue::Null)))
+                {
                     out.set_null(r)?;
                     continue;
                 }
                 if !self.row_in_place(id, args, r, out, &mut text)? {
                     // An argument of another type, or text that is not UTF-8: the scalar function
                     // answers (and reports its own error) for the row.
-                    let vals = args.iter().map(|a| a.value_at(r)).collect::<Result<Vec<_>>>()?;
+                    let vals = args
+                        .iter()
+                        .map(|a| a.value_at(r))
+                        .collect::<Result<Vec<_>>>()?;
                     out.set_scalar(r, &self.eval_scalar(id, &vals)?)?;
                 }
             }
@@ -722,7 +743,9 @@ impl StandardDialect {
             )?,
             (std_func::ABS_F64, ParamValue::Float64(v), _) => out.set_f64(r, v.abs())?,
             (std_func::COALESCE_I64, ParamValue::Int64(v), _) => out.set_i64(r, v)?,
-            (std_func::COALESCE_I64, ParamValue::Null, ParamValue::Int64(v)) => out.set_i64(r, v)?,
+            (std_func::COALESCE_I64, ParamValue::Null, ParamValue::Int64(v)) => {
+                out.set_i64(r, v)?
+            }
             (std_func::COALESCE_I64, ParamValue::Null, ParamValue::Null) => out.set_null(r)?,
             (std_func::CHECKED_DIV_I64, ParamValue::Int64(x), ParamValue::Int64(y)) => {
                 if y == 0 {

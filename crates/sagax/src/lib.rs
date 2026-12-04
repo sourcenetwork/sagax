@@ -55,6 +55,10 @@ pub use sagax_cache::{
     PLAN_ARTIFACT_MAGIC, PLAN_ARTIFACT_VERSION, PlanArtifact, PlanDisseminationCallback, PlanEvent,
     PlanEventKind, PlanRecord, SegmentHeader, SegmentRecord,
 };
+pub use sagax_core::vector::{
+    ArgVec, BitsRef, ByteArena, CmpOut, ColRef, NumIn, OutSlots, OutVec, OverflowOp, PrimError,
+    PrimErrorKind, ScalarScratch, Sel, SelOut, word_at,
+};
 pub use sagax_core::{
     AggregateKind, BYTECODE_VERSION, CODEGEN_EPOCH, CappedLedger, Catalog, CollectionId,
     CollectionSchema, CostClass, DataType, Dialect, Digest32, FieldId, FieldSchema, FuncId,
@@ -69,8 +73,9 @@ pub use sagax_core::{
     KeyWriter, Ledger, MemoryCatalog, MemoryGrant, MemorySpillStore, NoopNotifier, NullOrder,
     OpCounters, ParamValue, RankKind, Result, RunStats, SGAX_FORMAT_VERSION, SagaxError,
     ScalarValue, ScanBound, ScanRange, SimdTier, SortDir, SourceId, SpillHandle, SpillStore,
-    StandardDialect, UnlimitedLedger, default_encode_sort_key, f64_order_word, i64_order_word,
-    check_engine_order, engine_equals, eval_columns_via_vector, sort_cmp_column, sort_cmp_column_scalar, std_func,
+    StandardDialect, UnlimitedLedger, check_engine_order, default_encode_sort_key, engine_equals,
+    eval_columns_via_vector, f64_order_word, i64_order_word, sort_cmp_column,
+    sort_cmp_column_scalar, std_func,
 };
 pub use sagax_data::{
     CellRef, CheckedBatch, ChunkArena, ColumnBatch, ColumnBufferRef, ColumnData, ColumnVector,
@@ -90,10 +95,6 @@ pub use sagax_plan::{
     PlanKey, PlanNode, PlanSpec, ReferenceEvaluator, ReferenceHost, SetOpKind, SinkMode,
     SortKeySpec, TimeUnit, TypeChecker, TypedPlanInfo, UnaryOp, UnnestMode, decode_plan,
     encode_plan,
-};
-pub use sagax_core::vector::{
-    ArgVec, BitsRef, ByteArena, CmpOut, ColRef, NumIn, OutSlots, OutVec, OverflowOp, PrimError,
-    PrimErrorKind, ScalarScratch, Sel, SelOut, word_at,
 };
 pub use sagax_simd::agg::{AggPrims, ExtF64, ExtI64, SumF64, SumInt, SumMixed};
 pub use sagax_simd::gate as simd_gate;

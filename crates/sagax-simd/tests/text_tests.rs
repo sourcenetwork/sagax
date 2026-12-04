@@ -13,8 +13,20 @@ use sagax_simd::text::InTable;
 /// Byte strings that cross the inline limit (12), the prefix width (4) and share prefixes.
 fn text_pool() -> Vec<Vec<u8>> {
     let base: [&[u8]; 14] = [
-        b"", b"a", b"ab", b"abc", b"abcd", b"abcde", b"abcdefghijkl", b"abcdefghijklm",
-        b"abcdefghijklmnopqrst", b"abcdefghijklmnopqrsu", b"b", b"\xff\xfe", b"abc\x00", b"abcd\x00",
+        b"",
+        b"a",
+        b"ab",
+        b"abc",
+        b"abcd",
+        b"abcde",
+        b"abcdefghijkl",
+        b"abcdefghijklm",
+        b"abcdefghijklmnopqrst",
+        b"abcdefghijklmnopqrsu",
+        b"b",
+        b"\xff\xfe",
+        b"abc\x00",
+        b"abcd\x00",
     ];
     let mut v: Vec<Vec<u8>> = base.iter().map(|b| b.to_vec()).collect();
     v.push(vec![b'z'; 40]);
@@ -31,11 +43,20 @@ struct Texts {
 
 fn texts(rng: &mut Rng, n: usize) -> Texts {
     let pool = text_pool();
-    let bytes: Vec<Vec<u8>> = (0..n).map(|_| pool[rng.below(pool.len() as u64) as usize].clone()).collect();
+    let bytes: Vec<Vec<u8>> = (0..n)
+        .map(|_| pool[rng.below(pool.len() as u64) as usize].clone())
+        .collect();
     let store = bytes.clone();
     // SAFETY: `store` is moved into the result and its heap buffers do not move with it.
-    let views = store.iter().map(|b| unsafe { StringView::from_borrowed(b) }).collect();
-    Texts { _store: store, views, bytes }
+    let views = store
+        .iter()
+        .map(|b| unsafe { StringView::from_borrowed(b) })
+        .collect();
+    Texts {
+        _store: store,
+        views,
+        bytes,
+    }
 }
 
 fn byte_test(a: StringView, b: StringView, op: CmpKind) -> bool {
@@ -61,7 +82,10 @@ fn cmp_view_equals_the_bytewise_order() {
             let scalar_text = texts(&mut rng, 1);
             let sc = scalar_text.views[0];
             for off in [0u32, 3, 5] {
-                let (pa, pb) = (Valid::random(&mut rng, n, off, 15), Valid::random(&mut rng, n, off, 15));
+                let (pa, pb) = (
+                    Valid::random(&mut rng, n, off, 15),
+                    Valid::random(&mut rng, n, off, 15),
+                );
                 for sel in selections(&mut rng, n) {
                     exercise_cmp(
                         &|op, x, y, s, o| t.cmp_view(op, x, y, s, o),
@@ -77,7 +101,12 @@ fn cmp_view_equals_the_bytewise_order() {
                 }
             }
             // The byte vectors agree with the views the primitive read.
-            assert!(a.views.iter().zip(&a.bytes).all(|(v, b)| v.len() as usize == b.len()));
+            assert!(
+                a.views
+                    .iter()
+                    .zip(&a.bytes)
+                    .all(|(v, b)| v.len() as usize == b.len())
+            );
         }
     }
 }
@@ -93,7 +122,11 @@ use sagax_simd::text::{LikeShape, like_bytes};
 /// tests hold the real function against the same matcher.
 fn like_oracle(text: &str, pattern: &str, ci: bool) -> bool {
     let lower = |s: &str| -> Vec<char> {
-        if ci { s.chars().flat_map(|c| c.to_lowercase()).collect() } else { s.chars().collect() }
+        if ci {
+            s.chars().flat_map(|c| c.to_lowercase()).collect()
+        } else {
+            s.chars().collect()
+        }
     };
     let (s, p) = (lower(text), lower(pattern));
     let (mut si, mut pi) = (0usize, 0usize);
@@ -121,14 +154,65 @@ fn like_oracle(text: &str, pattern: &str, ci: bool) -> bool {
 }
 
 const PATTERNS: &[&str] = &[
-    "", "%", "%%", "abc", "abc%", "%abc", "%abc%", "a_c", "a%c", "_", "__", "a%b%c", "%a%b%", "ÄB%",
-    "%é_", "日_語", "%語", "i̇%", "İ", "_bc", "abc_%", "%_%", "a\\_c", "ab%cd%ef", "ABC", "%ABC%",
-    "abcdefghijklmnopq%", "%nopqrstuvwxyz", "%klmnop%",
+    "",
+    "%",
+    "%%",
+    "abc",
+    "abc%",
+    "%abc",
+    "%abc%",
+    "a_c",
+    "a%c",
+    "_",
+    "__",
+    "a%b%c",
+    "%a%b%",
+    "ÄB%",
+    "%é_",
+    "日_語",
+    "%語",
+    "i̇%",
+    "İ",
+    "_bc",
+    "abc_%",
+    "%_%",
+    "a\\_c",
+    "ab%cd%ef",
+    "ABC",
+    "%ABC%",
+    "abcdefghijklmnopq%",
+    "%nopqrstuvwxyz",
+    "%klmnop%",
 ];
 const HAYSTACKS: &[&str] = &[
-    "", "abc", "xabcx", "ABC", "abcd", "a%c", "a_c", "äbc", "ÄBC", "日本語", "é", "éa", "éaa", "İ",
-    "i̇", "abXcdYef", "aXbYc", "%", "%x", "abc%d", "_", "a_", "abcdefghijklmnopqrstuvwxyz",
-    "abcdefghijklmnopq", "xxabcdefghijklmnopqrstuvwxyz", "ÄB", "äb", "ab%cd%ef",
+    "",
+    "abc",
+    "xabcx",
+    "ABC",
+    "abcd",
+    "a%c",
+    "a_c",
+    "äbc",
+    "ÄBC",
+    "日本語",
+    "é",
+    "éa",
+    "éaa",
+    "İ",
+    "i̇",
+    "abXcdYef",
+    "aXbYc",
+    "%",
+    "%x",
+    "abc%d",
+    "_",
+    "a_",
+    "abcdefghijklmnopqrstuvwxyz",
+    "abcdefghijklmnopq",
+    "xxabcdefghijklmnopqrstuvwxyz",
+    "ÄB",
+    "äb",
+    "ab%cd%ef",
 ];
 
 /// The shape of `pattern` the way the interpreter compiles it, and the piece the shape matches.
@@ -146,7 +230,14 @@ fn shape_of(pattern: &str, ci: bool) -> (LikeShape, &str) {
             _ => {}
         }
     }
-    (if ci { LikeShape::WildcardCi } else { LikeShape::Wildcard }, pattern)
+    (
+        if ci {
+            LikeShape::WildcardCi
+        } else {
+            LikeShape::Wildcard
+        },
+        pattern,
+    )
 }
 
 #[test]
@@ -177,9 +268,14 @@ fn like_entry_applies_selection_validity_and_output_forms() {
     for t in tables() {
         let mut rng = Rng(0x5eed_0017);
         for n in [0usize, 1, 63, 64, 65, 130] {
-            let hays: Vec<&str> = (0..n).map(|_| HAYSTACKS[rng.below(HAYSTACKS.len() as u64) as usize]).collect();
+            let hays: Vec<&str> = (0..n)
+                .map(|_| HAYSTACKS[rng.below(HAYSTACKS.len() as u64) as usize])
+                .collect();
             // SAFETY: `hays` borrows static strings.
-            let views: Vec<StringView> = hays.iter().map(|h| unsafe { StringView::from_borrowed(h.as_bytes()) }).collect();
+            let views: Vec<StringView> = hays
+                .iter()
+                .map(|h| unsafe { StringView::from_borrowed(h.as_bytes()) })
+                .collect();
             for off in [0u32, 3] {
                 let valid = Valid::random(&mut rng, n, off, 15);
                 for sel in selections(&mut rng, n) {
@@ -195,15 +291,32 @@ fn like_entry_applies_selection_validity_and_output_forms() {
                             for form in sel.forms() {
                                 let mut idx = vec![u16::MAX; n];
                                 let k = t
-                                    .like(shape, NumIn::Col(&views, valid.bits()), piece.as_bytes(), form, CmpOut::Filter(SelOut::Idx(&mut idx)))
+                                    .like(
+                                        shape,
+                                        NumIn::Col(&views, valid.bits()),
+                                        piece.as_bytes(),
+                                        form,
+                                        CmpOut::Filter(SelOut::Idx(&mut idx)),
+                                    )
                                     .unwrap();
-                                let got: Vec<usize> = idx[..k].iter().map(|&r| r as usize).collect();
+                                let got: Vec<usize> =
+                                    idx[..k].iter().map(|&r| r as usize).collect();
                                 assert_eq!(got, want, "{:?} {pattern:?} ci {ci} n {n}", t.tier);
                                 let mut bits = vec![u64::MAX; n.div_ceil(64)];
                                 let k = t
-                                    .like(shape, NumIn::Col(&views, valid.bits()), piece.as_bytes(), form, CmpOut::Filter(SelOut::Bits(&mut bits)))
+                                    .like(
+                                        shape,
+                                        NumIn::Col(&views, valid.bits()),
+                                        piece.as_bytes(),
+                                        form,
+                                        CmpOut::Filter(SelOut::Bits(&mut bits)),
+                                    )
                                     .unwrap();
-                                assert_eq!(bits, word_bits(want.iter().copied(), n), "bits {pattern:?}");
+                                assert_eq!(
+                                    bits,
+                                    word_bits(want.iter().copied(), n),
+                                    "bits {pattern:?}"
+                                );
                                 assert_eq!(k, want.len());
                             }
                         }
@@ -228,24 +341,57 @@ fn exercise_in(
     for off in [0u32, 5] {
         let valid = Valid::random(rng, n, off, 15);
         for sel in selections(rng, n) {
-            let active: Vec<usize> = sel.rows.iter().map(|&r| r as usize).filter(|&r| valid.flags[r]).collect();
+            let active: Vec<usize> = sel
+                .rows
+                .iter()
+                .map(|&r| r as usize)
+                .filter(|&r| valid.flags[r])
+                .collect();
             let found: Vec<usize> = active.iter().copied().filter(|&r| hit(r)).collect();
             for form in sel.forms() {
-                let ctx = format!("{tag} n {n} off {off} sel {} null {has_null}", sel.rows.len());
+                let ctx = format!(
+                    "{tag} n {n} off {off} sel {} null {has_null}",
+                    sel.rows.len()
+                );
                 let mut idx = vec![u16::MAX; n];
-                let k = call(has_null, valid.bits(), form, CmpOut::Filter(SelOut::Idx(&mut idx))).unwrap();
+                let k = call(
+                    has_null,
+                    valid.bits(),
+                    form,
+                    CmpOut::Filter(SelOut::Idx(&mut idx)),
+                )
+                .unwrap();
                 let got: Vec<usize> = idx[..k].iter().map(|&r| r as usize).collect();
                 assert_eq!(got, found, "idx out, {ctx}");
                 let mut bits = vec![u64::MAX; n.div_ceil(64)];
-                let k = call(has_null, valid.bits(), form, CmpOut::Filter(SelOut::Bits(&mut bits))).unwrap();
+                let k = call(
+                    has_null,
+                    valid.bits(),
+                    form,
+                    CmpOut::Filter(SelOut::Bits(&mut bits)),
+                )
+                .unwrap();
                 assert_eq!(bits, word_bits(found.iter().copied(), n), "bits out, {ctx}");
                 assert_eq!(k, found.len(), "bits count, {ctx}");
                 // Bool: true on a hit, false on a miss, unknown on a miss when the list holds a NULL.
                 let mut vals = vec![u64::MAX; n.div_ceil(64)];
                 let mut ok = vec![u64::MAX; n.div_ceil(64)];
-                let k = call(has_null, valid.bits(), form, CmpOut::Bool { vals: &mut vals, valid: &mut ok }).unwrap();
+                let k = call(
+                    has_null,
+                    valid.bits(),
+                    form,
+                    CmpOut::Bool {
+                        vals: &mut vals,
+                        valid: &mut ok,
+                    },
+                )
+                .unwrap();
                 assert_eq!(k, found.len(), "bool count, {ctx}");
-                assert_eq!(vals, word_bits(found.iter().copied(), n), "bool vals, {ctx}");
+                assert_eq!(
+                    vals,
+                    word_bits(found.iter().copied(), n),
+                    "bool vals, {ctx}"
+                );
                 let known = active.iter().copied().filter(|&r| hit(r) || !has_null);
                 assert_eq!(ok, word_bits(known, n), "bool validity, {ctx}");
             }
@@ -262,12 +408,16 @@ fn in_i64_equals_membership() {
     for t in tables() {
         let mut rng = Rng(0x5eed_0019);
         for &k in &LIST_SIZES {
-            let items: Vec<i64> = (0..k).map(|_| pool[rng.below(pool.len() as u64) as usize]).collect();
+            let items: Vec<i64> = (0..k)
+                .map(|_| pool[rng.below(pool.len() as u64) as usize])
+                .collect();
             let mut tbl = InTable::default();
             tbl.reset(k);
             items.iter().for_each(|&i| tbl.insert_word(i as u64));
             for &n in &ROW_COUNTS {
-                let vals: Vec<i64> = (0..n).map(|_| pool[rng.below(pool.len() as u64) as usize]).collect();
+                let vals: Vec<i64> = (0..n)
+                    .map(|_| pool[rng.below(pool.len() as u64) as usize])
+                    .collect();
                 for has_null in [false, true] {
                     exercise_in(
                         &|hn, valid, sel, out| t.in_i64(&tbl, hn, &vals, valid, sel, out),
@@ -305,12 +455,18 @@ fn in_f64_equals_membership_with_zero_and_nan_payloads() {
     for t in tables() {
         let mut rng = Rng(0x5eed_0020);
         for &k in &LIST_SIZES {
-            let items: Vec<f64> = (0..k).map(|_| pool[rng.below(pool.len() as u64) as usize]).collect();
+            let items: Vec<f64> = (0..k)
+                .map(|_| pool[rng.below(pool.len() as u64) as usize])
+                .collect();
             let mut tbl = InTable::default();
             tbl.reset(k);
-            items.iter().for_each(|&f| tbl.insert_word(canon_f64_bits(f)));
+            items
+                .iter()
+                .for_each(|&f| tbl.insert_word(canon_f64_bits(f)));
             for &n in &ROW_COUNTS {
-                let vals: Vec<f64> = (0..n).map(|_| pool[rng.below(pool.len() as u64) as usize]).collect();
+                let vals: Vec<f64> = (0..n)
+                    .map(|_| pool[rng.below(pool.len() as u64) as usize])
+                    .collect();
                 for has_null in [false, true] {
                     exercise_in(
                         &|hn, valid, sel, out| t.in_f64(&tbl, hn, &vals, valid, sel, out),
@@ -335,7 +491,9 @@ fn in_view_equals_membership_on_strings_and_bytes() {
             let mut tbl = InTable::default();
             tbl.reset(k);
             // SAFETY: `list` keeps the item bytes alive for the whole loop body.
-            list.views.iter().for_each(|&v| unsafe { tbl.insert_view(v) });
+            list.views
+                .iter()
+                .for_each(|&v| unsafe { tbl.insert_view(v) });
             for &n in &ROW_COUNTS {
                 let col = texts(&mut rng, n);
                 for has_null in [false, true] {
@@ -360,19 +518,40 @@ fn in_rejects_a_validity_window_of_another_length() {
     let vals = [1i64, 2, 3];
     let mut idx = [0u16; 3];
     let valid = BitsRef::all_ones(2);
-    assert!(t
-        .in_i64(&tbl, false, &vals, valid, Sel::All(3), CmpOut::Filter(SelOut::Idx(&mut idx)))
-        .is_err());
+    assert!(
+        t.in_i64(
+            &tbl,
+            false,
+            &vals,
+            valid,
+            Sel::All(3),
+            CmpOut::Filter(SelOut::Idx(&mut idx))
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn cast_i64_f64_equals_the_reference_cast_under_every_form() {
     // The reference cast is `i as f64` (`cast_value`, sagax-plan reference/expr.rs).
-    let pool = [i64::MIN, i64::MAX, 1 << 53, (1 << 53) + 1, (1 << 53) - 1, -(1 << 53) - 1, 0, -1, 1, 12345];
+    let pool = [
+        i64::MIN,
+        i64::MAX,
+        1 << 53,
+        (1 << 53) + 1,
+        (1 << 53) - 1,
+        -(1 << 53) - 1,
+        0,
+        -1,
+        1,
+        12345,
+    ];
     for t in tables() {
         let mut rng = Rng(0x5eed_0020);
         for n in [0usize, 1, 63, 64, 65, 130, 1025] {
-            let vals: Vec<i64> = (0..n).map(|_| pool[rng.below(pool.len() as u64) as usize]).collect();
+            let vals: Vec<i64> = (0..n)
+                .map(|_| pool[rng.below(pool.len() as u64) as usize])
+                .collect();
             for off in [0u32, 3] {
                 let valid = Valid::random(&mut rng, n, off, 15);
                 for sel in selections(&mut rng, n) {
@@ -380,8 +559,12 @@ fn cast_i64_f64_equals_the_reference_cast_under_every_form() {
                     for form in sel.forms() {
                         let mut out = vec![f64::from_bits(u64::MAX); n];
                         let mut ok = vec![u64::MAX; n.div_ceil(64)];
-                        let k = t.cast_i64_f64(&vals, valid.bits(), form, &mut out, &mut ok).unwrap();
-                        let want: Vec<f64> = (0..n).map(|r| if on(r) { vals[r] as f64 } else { 0.0 }).collect();
+                        let k = t
+                            .cast_i64_f64(&vals, valid.bits(), form, &mut out, &mut ok)
+                            .unwrap();
+                        let want: Vec<f64> = (0..n)
+                            .map(|r| if on(r) { vals[r] as f64 } else { 0.0 })
+                            .collect();
                         assert_eq!(
                             out.iter().map(|f| f.to_bits()).collect::<Vec<_>>(),
                             want.iter().map(|f| f.to_bits()).collect::<Vec<_>>(),
@@ -402,7 +585,16 @@ fn cast_i64_f64_rejects_a_selection_index_past_the_rows() {
     let t = &tables()[0];
     let (mut out, mut ok) = ([0.0f64; 4], [0u64; 1]);
     let ix = [9u16];
-    assert!(t.cast_i64_f64(&[1, 2, 3, 4], BitsRef::all_ones(4), Sel::Idx(&ix), &mut out, &mut ok).is_err());
+    assert!(
+        t.cast_i64_f64(
+            &[1, 2, 3, 4],
+            BitsRef::all_ones(4),
+            Sel::Idx(&ix),
+            &mut out,
+            &mut ok
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -410,10 +602,37 @@ fn rewrite_int_col_equals_the_exact_compare_and_runs_through_cmp_i64() {
     use core::cmp::Ordering;
     use sagax_core::types::cmp_i64_f64;
     use sagax_simd::mixed::{IntCmp, flip, rewrite_int_col};
-    let ints = [i64::MIN, i64::MIN + 1, -(1 << 53) - 1, -2, -1, 0, 1, 2, (1 << 53) - 1, 1 << 53, (1 << 53) + 1, i64::MAX - 1, i64::MAX];
+    let ints = [
+        i64::MIN,
+        i64::MIN + 1,
+        -(1 << 53) - 1,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        (1 << 53) - 1,
+        1 << 53,
+        (1 << 53) + 1,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
     let floats = [
-        0.0, -0.0, 0.5, -0.5, 1.5, 2.0, 9_007_199_254_740_992.0, 9_223_372_036_854_775_808.0, -9_223_372_036_854_775_808.0,
-        -9_223_372_036_854_777_856.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MIN_POSITIVE, f64::MAX,
+        0.0,
+        -0.0,
+        0.5,
+        -0.5,
+        1.5,
+        2.0,
+        9_007_199_254_740_992.0,
+        9_223_372_036_854_775_808.0,
+        -9_223_372_036_854_775_808.0,
+        -9_223_372_036_854_777_856.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::MIN_POSITIVE,
+        f64::MAX,
     ];
     let holds = |op: CmpKind, o: Ordering| match op {
         CmpKind::Eq => o == Ordering::Equal,
@@ -430,7 +649,11 @@ fn rewrite_int_col_equals_the_exact_compare_and_runs_through_cmp_i64() {
                 let rw = rewrite_int_col(op, x, param_left);
                 for c in ints {
                     // `c op x`, or `x op c` which is `c flip(op) x`; NaN is above every integer.
-                    let want = if param_left { holds(op, cmp_i64_f64(c, x).reverse()) } else { holds(op, cmp_i64_f64(c, x)) };
+                    let want = if param_left {
+                        holds(op, cmp_i64_f64(c, x).reverse())
+                    } else {
+                        holds(op, cmp_i64_f64(c, x))
+                    };
                     let got = match rw {
                         IntCmp::Const(b) => b,
                         IntCmp::Cmp(k, bound) => holds(k, c.cmp(&bound)),

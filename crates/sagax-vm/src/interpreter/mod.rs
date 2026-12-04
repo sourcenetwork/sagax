@@ -18,9 +18,9 @@ mod helpers;
 mod like;
 mod pool;
 mod prepared;
-mod prims;
 #[cfg(test)]
 mod prepared_tests;
+mod prims;
 
 pub use args::{Args, ParamCache};
 pub use eval::{

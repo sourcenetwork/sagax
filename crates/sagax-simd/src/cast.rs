@@ -12,7 +12,11 @@ fn sel_word(sel: &Sel<'_>, w: usize) -> u64 {
         Sel::All(k) => {
             let lo = w * 64;
             let rem = (*k as usize).saturating_sub(lo).min(64);
-            if rem >= 64 { u64::MAX } else { (1u64 << rem) - 1 }
+            if rem >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << rem) - 1
+            }
         }
         Sel::Bits(words, _) => words.get(w).copied().unwrap_or(0),
         Sel::Idx(_) => 0,
@@ -25,7 +29,13 @@ fn sel_word(sel: &Sel<'_>, w: usize) -> u64 {
 ///
 /// The caller has checked that `valid` covers `a.len()` rows, that `out` holds as many rows and
 /// that `out_valid` holds `a.len().div_ceil(64)` words.
-pub(crate) fn cast_i64_f64(a: &[i64], valid: BitsRef, sel: Sel<'_>, out: &mut [f64], out_valid: &mut [u64]) -> bool {
+pub(crate) fn cast_i64_f64(
+    a: &[i64],
+    valid: BitsRef,
+    sel: Sel<'_>,
+    out: &mut [f64],
+    out_valid: &mut [u64],
+) -> bool {
     let rows = a.len();
     let words = rows.div_ceil(64);
     out[..rows].fill(0.0);

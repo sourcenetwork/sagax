@@ -5,8 +5,8 @@ use sagax_core::{
 };
 use sagax_data::vector::ColumnData;
 use sagax_data::{ChunkArena, ColumnVector, StringView};
-use sagax_simd::text::InTable;
 use sagax_plan::reference::like_match;
+use sagax_simd::text::InTable;
 
 use super::like::PreparedLike;
 use super::prepared::{PreparedInList, PreparedParamTables, list_items};
@@ -228,7 +228,10 @@ fn string_table_resists_keys_crafted_against_the_default_secrets() {
     );
     // SAFETY: as above, and the probe views borrow `keys` and a literal.
     unsafe {
-        assert!(keys.iter().all(|k| table.contains_view(&StringView::from_borrowed(k.as_bytes()))));
+        assert!(
+            keys.iter()
+                .all(|k| table.contains_view(&StringView::from_borrowed(k.as_bytes())))
+        );
         assert!(!table.contains_view(&StringView::from_borrowed(b"absent")));
     }
 }
@@ -272,8 +275,14 @@ fn a_type_the_dialect_orders_differently_takes_the_dialect_equality_and_no_table
     // Other types still use their tables under the same dialect.
     let ints = ScalarValue::List(vec![ScalarValue::Int64(1)]);
     tbl.rebuild(&pv(&ints), &d).unwrap();
-    assert!(tbl.probe_table(&ColumnData::Int64(Default::default())).is_some());
-    assert_eq!(tbl.contains(list_items(&pv(&ints)), &ScalarValue::Int64(1), &d), Some(true));
+    assert!(
+        tbl.probe_table(&ColumnData::Int64(Default::default()))
+            .is_some()
+    );
+    assert_eq!(
+        tbl.contains(list_items(&pv(&ints)), &ScalarValue::Int64(1), &d),
+        Some(true)
+    );
 }
 
 #[test]

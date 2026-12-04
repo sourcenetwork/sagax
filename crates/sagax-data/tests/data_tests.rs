@@ -1246,8 +1246,14 @@ fn selection_forms_over_the_same_rows_agree() {
         bits.set_from_bitmap(&words, domain);
 
         assert_eq!(bits.len(), idx.len());
-        assert!(bits.indices().is_none(), "the bits form builds no index list");
-        assert_eq!(bits.bitmap_words().map(<[u64]>::to_vec), Some(words.clone()));
+        assert!(
+            bits.indices().is_none(),
+            "the bits form builds no index list"
+        );
+        assert_eq!(
+            bits.bitmap_words().map(<[u64]>::to_vec),
+            Some(words.clone())
+        );
         assert_eq!(
             (0..bits.len()).map(|p| bits.get(p)).collect::<Vec<_>>(),
             rows

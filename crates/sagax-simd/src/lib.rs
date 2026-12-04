@@ -35,14 +35,14 @@ pub mod hash;
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 pub(crate) mod hash_drive;
+mod cast;
 pub mod gate;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod lanes;
+pub mod mixed;
 pub mod prim;
 mod prim_call;
 pub mod scalar;
-mod cast;
-pub mod mixed;
 pub mod text;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub mod wasm;
@@ -50,8 +50,8 @@ pub mod wasm;
 pub(crate) mod x86;
 
 pub use prim::{
-    ArithArgs, ArithKind, ArithOut, CmpArgs, MAX_ROWS, NumArg, OUT_BITS, OUT_BOOL, OUT_IDX,
-    OutArg, PRIM_BAD, PRIM_ERR, PRIM_OK, PrimTable, RawErr, SEL_ALL, SEL_BITS, SEL_IDX, SelArg,
+    ArithArgs, ArithKind, ArithOut, CmpArgs, MAX_ROWS, NumArg, OUT_BITS, OUT_BOOL, OUT_IDX, OutArg,
+    PRIM_BAD, PRIM_ERR, PRIM_OK, PrimTable, RawErr, SEL_ALL, SEL_BITS, SEL_IDX, SelArg,
     decode_kind, encode_kind, error_message,
 };
 pub use prim_call::into_error;

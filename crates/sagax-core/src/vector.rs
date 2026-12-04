@@ -511,7 +511,9 @@ impl ColRef<'_> {
             Self::Int64(x, _) | Self::Timestamp(x, _) => x.len(),
             Self::Float64(x, _) => x.len(),
             Self::Str(x, _) | Self::Bytes(x, _) => x.len(),
-            Self::FixedVector { dim, data, .. } => data.len().checked_div(*dim as usize).unwrap_or(0),
+            Self::FixedVector { dim, data, .. } => {
+                data.len().checked_div(*dim as usize).unwrap_or(0)
+            }
             Self::Json(x, _) => x.len(),
             Self::Other(x) => x.len(),
         }
@@ -569,7 +571,9 @@ impl ColRef<'_> {
             // borrow `'a` of the column (the contract of building one).
             Self::Str(x, _) => ParamValue::String(
                 core::str::from_utf8(unsafe { x[row].as_bytes() }).map_err(|_| {
-                    SagaxError::Execution("a String column holds bytes that are not UTF-8".to_owned())
+                    SagaxError::Execution(
+                        "a String column holds bytes that are not UTF-8".to_owned(),
+                    )
                 })?,
             ),
             Self::Bytes(x, _) => ParamValue::Bytes(unsafe { x[row].as_bytes() }),
@@ -770,10 +774,8 @@ impl<'a> OutVec<'a> {
             // references; the block outlives the chunk's views by the arena's contract.
             unsafe {
                 core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.tail, bytes.len());
-                let v = StringView::from_borrowed(core::slice::from_raw_parts(
-                    self.tail,
-                    bytes.len(),
-                ));
+                let v =
+                    StringView::from_borrowed(core::slice::from_raw_parts(self.tail, bytes.len()));
                 self.tail = self.tail.add(bytes.len());
                 self.tail_len -= bytes.len();
                 v

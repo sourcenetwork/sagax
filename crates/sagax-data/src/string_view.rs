@@ -215,7 +215,8 @@ impl sagax_core::vector::ByteArena for ChunkArena {
     fn next_block(&mut self, at_least: usize) -> Result<(*mut u8, usize)> {
         let cap = self.block_size.max(at_least);
         if let Some(ledger) = &self.ledger {
-            self.grants.push(MemoryGrant::try_new(Arc::clone(ledger), cap)?);
+            self.grants
+                .push(MemoryGrant::try_new(Arc::clone(ledger), cap)?);
         }
         self.blocks.push(vec![0u8; cap]);
         let block = self.blocks.last_mut().unwrap_or_else(|| unreachable!());

@@ -114,7 +114,11 @@ unsafe fn ld_f<L: Lanes, const COL: bool>(p: *const f64, k: usize) -> L::F {
 /// Bits `0..lanes` set.
 #[inline(always)]
 fn low_bits(lanes: usize) -> u64 {
-    if lanes >= 64 { u64::MAX } else { (1u64 << lanes) - 1 }
+    if lanes >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << lanes) - 1
+    }
 }
 
 #[inline(always)]
@@ -188,7 +192,10 @@ macro_rules! cmp_lanes {
                         *x = el::<$t, AC>(a, k + j);
                         *y = el::<$t, BC>(b, k + j);
                     }
-                    let (va, vb) = ($ld::<L, true>(ta.as_ptr(), 0), $ld::<L, true>(tb.as_ptr(), 0));
+                    let (va, vb) = (
+                        $ld::<L, true>(ta.as_ptr(), 0),
+                        $ld::<L, true>(tb.as_ptr(), 0),
+                    );
                     bits |= u64::from($step::<L, OP>(va, vb)) << k;
                 }
             }
@@ -285,7 +292,8 @@ unsafe fn arith_step_i<L: Lanes, const OP: u8, const AC: bool, const BC: bool>(
                 let a1 = L::sel_i(dec, va, zero);
                 let b1 = L::sel_i(dec, vb, L::splat_i(1));
                 let magic = L::splat_f(MAGIC);
-                let to_f = |x: L::I| L::sub_f(L::i_as_f(L::add_i(x, L::splat_i(MAGIC_BITS))), magic);
+                let to_f =
+                    |x: L::I| L::sub_f(L::i_as_f(L::add_i(x, L::splat_i(MAGIC_BITS))), magic);
                 let (af, bf) = (to_f(a1), to_f(b1));
                 let q = L::sub_f(L::add_f(L::div_f(af, bf), magic), magic);
                 let rem = L::sub_f(af, L::mul_f(q, bf));
@@ -385,7 +393,8 @@ macro_rules! arith_lanes {
                         *y = el::<$t, BC>(b, k + j);
                     }
                     let act = (active >> k) as u32 & full::<L>();
-                    let f = $step::<L, OP, true, true>(ta.as_ptr(), tb.as_ptr(), to.as_mut_ptr(), act);
+                    let f =
+                        $step::<L, OP, true, true>(ta.as_ptr(), tb.as_ptr(), to.as_mut_ptr(), act);
                     fail |= u64::from(f) << k;
                     for (j, v) in to.iter().take(n).enumerate() {
                         *out.add(k + j) = *v;
@@ -482,7 +491,10 @@ pub(crate) unsafe fn mask_to_idx_vec<L: Lanes>(words: *const u64, rows: u32, out
                 if n + 8 <= rows {
                     L::idx_store(out.add(n), IDX_LUT[byte].as_ptr(), base as u16);
                 } else {
-                    for (i, &pos) in IDX_LUT[byte][..byte.count_ones() as usize].iter().enumerate() {
+                    for (i, &pos) in IDX_LUT[byte][..byte.count_ones() as usize]
+                        .iter()
+                        .enumerate()
+                    {
                         *out.add(n + i) = base as u16 + pos;
                     }
                 }
@@ -511,7 +523,11 @@ pub(crate) unsafe fn validity_and_vec<L: Lanes>(
     // SAFETY: a pair of words `w, w + 1` below `len / 64` lies inside both windows, whose
     // readable bytes start at `ptr + bit_offset / 8` and cover `bit_offset % 8 + len` bits.
     unsafe {
-        if !a.ptr.is_null() && !b.ptr.is_null() && a.bit_offset.is_multiple_of(8) && b.bit_offset.is_multiple_of(8) {
+        if !a.ptr.is_null()
+            && !b.ptr.is_null()
+            && a.bit_offset.is_multiple_of(8)
+            && b.bit_offset.is_multiple_of(8)
+        {
             let full_words = (a.len.min(b.len) / 64) as usize;
             let pa = a.ptr.add((a.bit_offset / 8) as usize);
             let pb = b.ptr.add((b.bit_offset / 8) as usize);
@@ -537,11 +553,9 @@ pub(crate) unsafe fn validity_and_vec<L: Lanes>(
 macro_rules! tier_prims {
     ($m:ident, $feat:literal, $lane:ident) => {
         pub(crate) mod $m {
-            use $crate::lanes::{Vector, mask_to_idx_vec, validity_and_vec};
-            use $crate::prim::{
-                ArithArgs, CmpArgs, PrimTable, arith_run, by_op, cmp_run,
-            };
             use sagax_core::vector::BitsRef;
+            use $crate::lanes::{Vector, mask_to_idx_vec, validity_and_vec};
+            use $crate::prim::{ArithArgs, CmpArgs, PrimTable, arith_run, by_op, cmp_run};
 
             type K = Vector<super::$lane>;
 

@@ -58,7 +58,11 @@ fn catalog() -> Arc<MemoryCatalog> {
 }
 
 fn bin(op: BinaryOp, left: Expr, right: Expr) -> Expr {
-    Expr::Binary { op, left: Box::new(left), right: Box::new(right) }
+    Expr::Binary {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+    }
 }
 
 fn spec(predicate: Expr, params: usize) -> PlanSpec {
@@ -131,8 +135,14 @@ const FLOATS: [f64; 16] = [
     -1.5,
 ];
 
-const COMPARES: [BinaryOp; 6] =
-    [BinaryOp::Eq, BinaryOp::Ne, BinaryOp::Lt, BinaryOp::Le, BinaryOp::Gt, BinaryOp::Ge];
+const COMPARES: [BinaryOp; 6] = [
+    BinaryOp::Eq,
+    BinaryOp::Ne,
+    BinaryOp::Lt,
+    BinaryOp::Le,
+    BinaryOp::Gt,
+    BinaryOp::Ge,
+];
 
 #[test]
 fn an_int_column_against_a_float_argument_matches_the_reference_on_both_sides() {

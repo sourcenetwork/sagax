@@ -330,11 +330,13 @@ impl ArithElem for i64 {
                 .is_none()
                 .then_some(PrimErrorKind::Overflow(OverflowOp::Mul)),
             ArithKind::Div if b == 0 => Some(PrimErrorKind::DivZero),
-            ArithKind::Div => (a == i64::MIN && b == -1)
-                .then_some(PrimErrorKind::Overflow(OverflowOp::Div)),
+            ArithKind::Div => {
+                (a == i64::MIN && b == -1).then_some(PrimErrorKind::Overflow(OverflowOp::Div))
+            }
             ArithKind::Rem if b == 0 => Some(PrimErrorKind::RemZero),
-            ArithKind::Rem => (a == i64::MIN && b == -1)
-                .then_some(PrimErrorKind::Overflow(OverflowOp::Rem)),
+            ArithKind::Rem => {
+                (a == i64::MIN && b == -1).then_some(PrimErrorKind::Overflow(OverflowOp::Rem))
+            }
             ArithKind::Neg => (a == i64::MIN).then_some(PrimErrorKind::Overflow(OverflowOp::Neg)),
         }
     }
@@ -509,7 +511,12 @@ impl<T: CmpElem> CmpBlock<T> for ScalarK {
         let mut pass = 0u64;
         for k in 0..lanes {
             // SAFETY: a column operand is readable for `lanes` values; an argument at index 0.
-            let (x, y) = unsafe { (*a.add(if AC { k } else { 0 }), *b.add(if BC { k } else { 0 })) };
+            let (x, y) = unsafe {
+                (
+                    *a.add(if AC { k } else { 0 }),
+                    *b.add(if BC { k } else { 0 }),
+                )
+            };
             pass |= u64::from(T::test(x, y, op)) << k;
         }
         pass
@@ -533,7 +540,10 @@ impl<T: ArithElem> ArithBlock<T> for ScalarK {
             let on = (active >> k) & 1 == 1;
             // SAFETY: as for the compare body, and `out` is writable for `lanes` values.
             unsafe {
-                let (x, y) = (*a.add(if AC { k } else { 0 }), *b.add(if BC { k } else { 0 }));
+                let (x, y) = (
+                    *a.add(if AC { k } else { 0 }),
+                    *b.add(if BC { k } else { 0 }),
+                );
                 let (v, failed) = T::lane(op, x, y, on);
                 fail |= u64::from(failed) << k;
                 *out.add(k) = if on { v } else { T::ZERO };

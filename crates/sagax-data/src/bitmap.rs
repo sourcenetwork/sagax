@@ -640,7 +640,8 @@ impl SelectionVector {
         for (wi, &word) in self.bitmap.iter().enumerate() {
             let mut w = word;
             while w != 0 {
-                self.indices.push((wi * 64 + w.trailing_zeros() as usize) as u16);
+                self.indices
+                    .push((wi * 64 + w.trailing_zeros() as usize) as u16);
                 w &= w - 1;
             }
         }

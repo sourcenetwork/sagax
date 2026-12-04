@@ -52,7 +52,18 @@ fn reversed(claims: bool) -> Reversed {
     }
 }
 
-const WORDS: [&str; 10] = ["", "a", "ab", "b", "m", "mm", "zebra", "abcdefghijklmn", "abcdefghijklmo", "z"];
+const WORDS: [&str; 10] = [
+    "",
+    "a",
+    "ab",
+    "b",
+    "m",
+    "mm",
+    "zebra",
+    "abcdefghijklmn",
+    "abcdefghijklmo",
+    "z",
+];
 const N: usize = 700;
 
 fn rows() -> Vec<Vec<ScalarValue>> {
@@ -74,8 +85,18 @@ fn catalog() -> Arc<MemoryCatalog> {
         id: CollectionId(1),
         name: "T".to_owned(),
         fields: vec![
-            FieldSchema { id: FieldId(1), name: "id".to_owned(), data_type: DataType::Int64, nullable: false },
-            FieldSchema { id: FieldId(2), name: "s".to_owned(), data_type: DataType::String, nullable: true },
+            FieldSchema {
+                id: FieldId(1),
+                name: "id".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            FieldSchema {
+                id: FieldId(2),
+                name: "s".to_owned(),
+                data_type: DataType::String,
+                nullable: true,
+            },
         ],
     });
     Arc::new(catalog)
@@ -102,16 +123,24 @@ fn spec(op: BinaryOp) -> PlanSpec {
 
 fn reference(spec: &PlanSpec, d: &dyn Dialect, p: &str) -> Vec<Vec<ScalarValue>> {
     let mut host = common::FixtureHost::default();
-    host.col_schemas.insert(CollectionId(1), vec![FieldId(1), FieldId(2)]);
+    host.col_schemas
+        .insert(CollectionId(1), vec![FieldId(1), FieldId(2)]);
     host.collections.insert(CollectionId(1), rows());
-    ReferenceEvaluator::new(d, &host).eval(spec, &[ParamValue::String(p)], None).unwrap()
+    ReferenceEvaluator::new(d, &host)
+        .eval(spec, &[ParamValue::String(p)], None)
+        .unwrap()
 }
 
 fn engine_run(spec: &PlanSpec, d: Arc<dyn Dialect>, p: &str) -> Vec<Vec<ScalarValue>> {
     let eng = Engine::builder()
         .catalog(catalog() as Arc<dyn sagax::Catalog>)
         .dialect(d)
-        .cache(CacheConfig::memory().max_memory(4 * 1024 * 1024).build().unwrap())
+        .cache(
+            CacheConfig::memory()
+                .max_memory(4 * 1024 * 1024)
+                .build()
+                .unwrap(),
+        )
         .compile_threshold_ns(u64::MAX)
         .build()
         .unwrap();
@@ -141,7 +170,14 @@ fn engine_run(spec: &PlanSpec, d: Arc<dyn Dialect>, p: &str) -> Vec<Vec<ScalarVa
 #[test]
 fn a_reversed_string_order_equals_the_reference_through_the_vector_compare() {
     for claims in [false] {
-        for op in [BinaryOp::Lt, BinaryOp::Le, BinaryOp::Gt, BinaryOp::Ge, BinaryOp::Eq, BinaryOp::Ne] {
+        for op in [
+            BinaryOp::Lt,
+            BinaryOp::Le,
+            BinaryOp::Gt,
+            BinaryOp::Ge,
+            BinaryOp::Eq,
+            BinaryOp::Ne,
+        ] {
             for p in ["m", "", "abcdefghijklmn", "zz"] {
                 let spec = spec(op);
                 let d = reversed(claims);
@@ -160,7 +196,10 @@ fn the_default_vector_compare_equals_the_per_row_dialect() {
     let d = reversed(false);
     let text: Vec<String> = (0..N).map(|i| WORDS[i % WORDS.len()].to_owned()).collect();
     // SAFETY: `text` outlives every view.
-    let views: Vec<StringView> = text.iter().map(|s| unsafe { StringView::from_borrowed(s.as_bytes()) }).collect();
+    let views: Vec<StringView> = text
+        .iter()
+        .map(|s| unsafe { StringView::from_borrowed(s.as_bytes()) })
+        .collect();
     let mut bytes = vec![0u8; (3 + N).div_ceil(8)];
     let flags: Vec<bool> = (0..N).map(|i| i % 7 != 0).collect();
     for (i, f) in flags.iter().enumerate() {
@@ -179,8 +218,16 @@ fn the_default_vector_compare_equals_the_per_row_dialect() {
         words[r as usize / 64] |= 1 << (r % 64);
     }
     let mut scratch = ScalarScratch::default();
-    for (a, b) in [(col, col2), (col, ArgVec::Param(ParamValue::String("m"))), (ArgVec::Param(ParamValue::String("ab")), col)] {
-        for sel in [Sel::Idx(&idx), Sel::Bits(&words, N as u32), Sel::All(N as u32)] {
+    for (a, b) in [
+        (col, col2),
+        (col, ArgVec::Param(ParamValue::String("m"))),
+        (ArgVec::Param(ParamValue::String("ab")), col),
+    ] {
+        for sel in [
+            Sel::Idx(&idx),
+            Sel::Bits(&words, N as u32),
+            Sel::All(N as u32),
+        ] {
             let selected = |r: usize| match sel {
                 Sel::All(n) => r < n as usize,
                 Sel::Idx(ix) => ix.contains(&(r as u16)),
@@ -190,12 +237,25 @@ fn the_default_vector_compare_equals_the_per_row_dialect() {
             d.compare_vec(&a, &b, sel, &mut scratch, &mut ord).unwrap();
             let mut eq = vec![Some(true); N];
             for coerce in [false, true] {
-                d.equals_vec(&a, &b, coerce, sel, &mut scratch, &mut eq).unwrap();
+                d.equals_vec(&a, &b, coerce, sel, &mut scratch, &mut eq)
+                    .unwrap();
                 for r in 0..N {
                     let (x, y) = (a.value_at(r).unwrap(), b.value_at(r).unwrap());
                     let live = selected(r) && !x.is_null() && !y.is_null();
-                    assert_eq!(ord[r], live.then(|| d.compare_scalar(&x, &y)), "compare row {r}");
-                    assert_eq!(eq[r], if selected(r) { d.equals(&x, &y, coerce) } else { None }, "equals row {r}");
+                    assert_eq!(
+                        ord[r],
+                        live.then(|| d.compare_scalar(&x, &y)),
+                        "compare row {r}"
+                    );
+                    assert_eq!(
+                        eq[r],
+                        if selected(r) {
+                            d.equals(&x, &y, coerce)
+                        } else {
+                            None
+                        },
+                        "equals row {r}"
+                    );
                 }
             }
         }

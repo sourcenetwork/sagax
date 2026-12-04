@@ -650,6 +650,8 @@ impl KeptPlan {
 /// The record a run reads: the plan's, or the indexed one that replaced it for a plan prepared
 /// before its record entered the index. The first start that finds the indexed record stores it
 /// in `settled`, and every later start borrows it; a record queued for the index stays the plan's.
+/// A settled record that memory trim removed from the index is not run: that start runs the plan's
+/// own record and queues it again when the index holds none.
 pub(crate) fn run_record<'p>(
     engine: &EngineInner,
     record: &'p Arc<PlanRecord>,
@@ -658,8 +660,15 @@ pub(crate) fn run_record<'p>(
     if record.in_index.load(Ordering::Acquire) {
         return record;
     }
-    if let Some(indexed) = settled.get() {
-        return indexed;
+    match settled.get() {
+        Some(indexed) if indexed.in_index.load(Ordering::Acquire) => return indexed,
+        Some(_) => {
+            if engine.cache.lookup(record.key.as_bytes()).is_none() {
+                engine.cache.submit_add(Arc::clone(record));
+            }
+            return record;
+        }
+        None => {}
     }
     match engine.cache.lookup(record.key.as_bytes()) {
         Some(indexed) => settled.set(indexed),

@@ -293,3 +293,46 @@ fn shadow_sampling_counts_runs_per_workspace() {
         "a fresh workspace samples its first run"
     );
 }
+
+#[test]
+fn a_settled_record_the_index_trimmed_is_queued_again_by_the_plan() {
+    let probe = engine(1 << 20);
+    let mut pws = probe.workspace();
+    for f in 0..2 {
+        let bytes = plan(&mut pws, f);
+        let _ = probe.prepare(&mut pws, &bytes).unwrap();
+    }
+    let cap = probe.metrics().cache.memory_bytes + 8;
+
+    let engine = engine(cap);
+    let mut ws = engine.workspace();
+    let bytes = plan(&mut ws, 0);
+    let (prep, indexed) = plan_with_a_replaced_record(&engine, &mut ws, &bytes);
+    while engine.run_job() {}
+    prep.start_in_workspace(&mut ws, &[])
+        .unwrap()
+        .recycle_into(&mut ws);
+    for field in [1, 2] {
+        let other = plan(&mut ws, field);
+        let _ = engine.prepare(&mut ws, &other).unwrap();
+        while engine.run_job() {}
+        run_once(&engine, &mut ws, &other);
+    }
+    assert!(
+        !indexed.in_index.load(std::sync::atomic::Ordering::Acquire),
+        "memory trim removed the settled record"
+    );
+
+    prep.start_in_workspace(&mut ws, &[])
+        .unwrap()
+        .recycle_into(&mut ws);
+    while engine.run_job() {}
+    let hits = ws.metrics().hits;
+    let again = engine.prepare(&mut ws, &bytes).unwrap();
+    assert_eq!(
+        ws.metrics().hits,
+        hits + 1,
+        "the plan's own record is indexed again"
+    );
+    assert!(Arc::ptr_eq(&again.record, &prep.record));
+}

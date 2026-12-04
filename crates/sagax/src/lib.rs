@@ -7,10 +7,14 @@
 //! - Workers call [`Engine::prepare`], [`PreparedPlan::start`], and [`QueryRun::resume`]
 //!   touching memory only and never blocking, locking, or mutating the shared index.
 //! - A [`PreparedPlan`] and the [`QueryRun`] started from it borrow the [`Engine`] and the plan, so
-//!   a run clones none of the engine, program, dialect, layout, fallback or key-bound handles (it
-//!   still writes the record's reference count, the ledger and spill counts of each blocking
-//!   state it builds, and the mapping count of a native kernel it runs); [`PreparedPlan::keep`] makes an owned [`KeptPlan`] for a
-//!   plan a host holds beyond that borrow (a subscription), which may move between threads.
+//!   a run clones none of the engine, program, dialect, layout, fallback, key-bound, ledger or
+//!   spill handles, and its blocking states borrow the ledger and spill too. The shared writes
+//!   that remain are the record's use counters and last-used epoch at the end of a run, the
+//!   record's reference count when a plan is prepared and dropped, the queue push for a record
+//!   not yet in the index, once per record the native flag and the compile or verify push, and
+//!   the mapping count of a native kernel a run executes. [`PreparedPlan::keep`] makes an owned
+//!   [`KeptPlan`] for a plan a host holds beyond that borrow (a subscription), which may move
+//!   between threads.
 //! - Each [`Workspace`] counts its own plan lookups ([`Workspace::metrics`]); [`Engine::metrics`]
 //!   reports what background jobs see.
 //! - Background threads call [`Engine::run_job`] to insert records, compile native

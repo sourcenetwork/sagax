@@ -142,7 +142,7 @@ struct HeldChunk { start: usize, end: usize, slot: ChunkSlot, next_stage: usize,
 ## Public API changes
 
 1. `QueryRun::resume` / `PipelineDriver::resume`: the input contract above. No signature change. `RowPage::page_id` must be unique per page within a run (doc).
-2. `PreparedPlan::start_in_workspace`, `PreparedPlan::start`: `params: &'p [ParamValue<'p>]`, return `QueryRun<'p>`. `PipelineDriver<'p>::new` and `new_with_scratch` likewise.
+2. `PreparedPlan::start_in_workspace`, `PreparedPlan::start` (and `KeptPlan`'s): take `&self`, so one plan handle starts several runs at once; `params: &'p [ParamValue<'p>]`, return `QueryRun<'p>`. `PipelineDriver<'p>::new` and `new_with_scratch` likewise.
 3. `ColumnData::{Int64, Float64, Timestamp}` hold `Buf<T>`; `Buf` is new and public. Reads through `Deref` compile unchanged; Vec-only calls need `owned_mut()`.
 4. `ValidityBitmap::words()` is replaced by `word(w)` and `abi()`; `ValidityBitmap::lend`, `ColumnBatch::bind_range` are new.
 5. Removed: `ColumnBatch::load_chunk_range`, `load_selected_range`, `borrow_i64_slice`, `borrow_f64_slice`.

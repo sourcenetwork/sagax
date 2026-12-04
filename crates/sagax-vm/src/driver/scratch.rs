@@ -318,9 +318,9 @@ mod tests {
     use crate::bytecode::StageOp;
     use crate::driver::cursor::InputId;
     use crate::driver::pools::Slot;
+    use crate::driver::pools::tests::program;
     use crate::handle::Shared;
     use sagax_core::UnlimitedLedger;
-    use crate::driver::pools::tests::program;
 
     #[test]
     fn same_address_program_with_another_schema_is_not_matched() {

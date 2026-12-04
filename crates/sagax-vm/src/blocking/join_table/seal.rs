@@ -12,7 +12,8 @@ use sagax_data::kept::{ChargedVec, KeptStore, RowAddr, RunMemory};
 
 use super::eq::{stored_hash, stored_key_eq};
 use super::{
-    DUP_BIT, JoinTable, MAX_SLOTS, NO_SLOT, Phase, at, corrupt, pack, put, tag_of, unpack,
+    DUP_BIT, JoinTable, MAX_SLOTS, NO_SLOT, Phase, WORDS_PER_PAGE, at, corrupt, pack, put, tag_of,
+    unpack,
 };
 
 /// Where seal stands.
@@ -41,7 +42,7 @@ pub(super) struct RowCursor {
 
 impl RowCursor {
     /// The next row and its ordinal among all rows, or `None` after the last.
-    fn next(&mut self, store: &KeptStore) -> Result<Option<(RowAddr, usize)>> {
+    pub(super) fn next(&mut self, store: &KeptStore) -> Result<Option<(RowAddr, usize)>> {
         loop {
             if self.page >= store.page_count() {
                 return Ok(None);
@@ -110,9 +111,11 @@ impl JoinTable {
             match self.st.step {
                 Step::Zero => {
                     let cap = self.dir.mask as usize + 1;
+                    let words = self.matched_words();
                     if !(grow(&mut self.dir.tags, cap, 0, budget_left)?
                         && grow(&mut self.dir.entries, cap, 0, budget_left)?
-                        && grow(&mut self.counts, cap, 0, budget_left)?)
+                        && grow(&mut self.counts, cap, 0, budget_left)?
+                        && grow(&mut self.matched_bits, words, 0, budget_left)?)
                     {
                         return Ok(false);
                     }
@@ -187,10 +190,20 @@ impl JoinTable {
         mem.reserve_vec(&mut self.dir.entries, cap)?;
         mem.reserve_vec(&mut self.counts, cap)?;
         mem.reserve_vec(&mut self.slot_of, rows)?;
+        mem.reserve_vec(&mut self.matched_bits, self.matched_words())?;
         self.dir.mask = (cap - 1) as u64;
         self.st = Default::default();
         self.phase = Phase::Sealing;
         Ok(())
+    }
+
+    /// Words of matched bits: a few for each store page when the kind marks matched rows, else none.
+    fn matched_words(&self) -> usize {
+        if self.marks_matched() {
+            self.store.page_count() * WORDS_PER_PAGE
+        } else {
+            0
+        }
     }
 
     /// Pass one for one row: find or claim its slot and count it.

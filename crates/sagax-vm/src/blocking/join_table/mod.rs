@@ -14,28 +14,45 @@
 //! pass and yields with its position saved, so a call does at most its budget plus one chunk of work.
 //!
 //! Probe: the chunk is hashed with `hash_key_columns`, each row walks the directory by tag, then
-//! stored hash, then key equality (the reference's `total_cmp` over every key column). Pairs of
-//! (probe row, build row) fill a buffer of at most one chunk; the output chunk takes its left columns
-//! by position from the probe chunk and its right columns by [`KeptStore::gather`], so no value byte
-//! is copied. A probe row with more matches than the buffer holds, or a spent budget, saves a
-//! [`ProbeCursor`] and the host passes the same chunk again.
+//! stored hash, then key equality (the reference's `total_cmp` over every key column). Candidate
+//! pairs of (probe row, build row) fill a buffer of at most one chunk; the candidate chunk takes its
+//! left columns by position from the probe chunk and its right columns by [`KeptStore::gather`], so
+//! no value byte is copied. An ON filter runs over that chunk; the kind then decides what each probe
+//! row emits (Inner and Right the passing pairs, Left and Full also a padded row when none passed,
+//! Semi and Anti the probe row alone). A probe row with more candidates than the buffer holds, or a
+//! spent budget, saves a [`ProbeCursor`] and the host passes the same chunk again.
+//!
+//! Right and Full keep every build row, NULL keys included, and set one matched bit per build row
+//! when a pair passes; after the probe input ends [`JoinTable::drain`] emits the rows with no bit,
+//! in build order, with an all-null left side.
+//!
+//! The output chunk of a call holds views into the probe chunk (left side) and into store pages
+//! (right side) and copies no value byte. The store never releases a page while the table is
+//! alive, so a host that cannot take the whole output chunk keeps it with its emit position and
+//! passes the same probe chunk again; the next probe call is made only after it is emitted.
 //!
 //! Invariants: build and probe hash through the one function; the directory is read only after seal
 //! ends; every byte the table holds beyond the store is charged through [`RunMemory`] and released by
-//! [`JoinTable::release`]; output order is probe order, then build order within a key.
+//! [`JoinTable::release`]; output order is probe order, then build order within a key, then the
+//! unmatched build rows in build order.
 
+mod drain;
 mod eq;
 mod probe;
 mod seal;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_kinds;
 
 use sagax_core::{DataType, Result, SagaxError, SpillStore};
 use sagax_data::kept::{AppendSrc, ChargedVec, KeptConfig, KeptStore, RowAddr, RunMemory};
 use sagax_data::{ColumnData, DEFAULT_CHUNK_CAP, DataChunk, SelectionVector};
+use sagax_plan::JoinKind;
 use sagax_simd::SimdTable;
 
-pub(crate) use probe::{ProbeCursor, Probed};
+pub(crate) use drain::DrainCursor;
+pub(crate) use probe::{OnFilter, ProbeCursor, Probed};
 
 use eq::{hash_chunk, stored_key_is_null};
 use seal::SealState;
@@ -57,14 +74,20 @@ pub(super) const MAX_SLOTS: usize = 1 << 31;
 
 const _: () = assert!(DEFAULT_CHUNK_CAP <= u16::MAX as usize);
 
+/// Matched bits per store page: one per slot of a page of [`DEFAULT_CHUNK_CAP`] rows.
+const PAGE_BITS: usize = DEFAULT_CHUNK_CAP;
+/// Words of matched bits per store page.
+const WORDS_PER_PAGE: usize = PAGE_BITS / 64;
+const _: () = assert!(DEFAULT_CHUNK_CAP % 64 == 0);
+
 /// How a join table is bounded and what it keeps.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct JoinConfig {
     /// Bytes of build pages the store may hold in memory.
     pub budget: usize,
-    /// Keep build rows with a NULL key column (they can only come out unmatched). They are in the
-    /// store, never in the directory.
-    pub keep_null_keys: bool,
+    /// The join kind. Right and Full keep build rows with a NULL key column (they can only come
+    /// out unmatched); they are in the store, never in the directory.
+    pub kind: JoinKind,
 }
 
 pub(super) fn corrupt() -> SagaxError {
@@ -90,6 +113,13 @@ pub(super) fn put<T>(v: &mut ChargedVec<T>, i: usize, x: T) -> Result<()> {
 #[inline]
 pub(super) fn tag_of(h: u64) -> u8 {
     ((h >> 56) as u8).max(1)
+}
+
+/// The word index and mask of the matched bit of a build row.
+#[inline]
+pub(super) fn bit_of(a: RowAddr) -> (usize, u64) {
+    let b = a.page() * PAGE_BITS + a.slot();
+    (b / 64, 1 << (b % 64))
 }
 
 /// A row address as a directory entry word.
@@ -128,6 +158,7 @@ pub(crate) struct JoinTable {
     width: usize,
     /// Key columns among the build columns.
     keys: Vec<usize>,
+    kind: JoinKind,
     keep_null_keys: bool,
     phase: Phase,
     /// Rows appended, and the ones of them with no NULL key column.
@@ -143,16 +174,32 @@ pub(crate) struct JoinTable {
     /// Build input swapped in for the append: the build columns, then the hash column.
     stage: DataChunk,
     stage_cols: Vec<usize>,
-    /// Rows gathered from the store for the right side of an output chunk.
+    /// Rows gathered from the store for the right side of a chunk.
     gather: DataChunk,
     right_cols: Vec<usize>,
+    /// The probe's left columns followed by the build columns: the schema of the candidate chunk
+    /// the ON filter reads, and of the output chunk unless the kind is Semi or Anti.
     out_schema: Vec<DataType>,
+    /// Columns of `out_schema` that are the probe's.
+    out_left: usize,
+    /// The candidate pairs of a call as a chunk (left columns, then gathered right columns).
+    cand: DataChunk,
     hash: ChargedVec<u64>,
     sel: ChargedVec<u16>,
     addrs: ChargedVec<RowAddr>,
+    /// The entry word of each selected probe row of the chunk being probed.
     matched: ChargedVec<u64>,
+    /// One bit per build row (Right and Full): the row passed a pair. Sized at seal, from the pages.
+    matched_bits: ChargedVec<u64>,
+    /// Candidate pairs of a call: the probe row's physical index and the build row.
     pair_pos: ChargedVec<u16>,
     pair_addr: ChargedVec<RowAddr>,
+    /// Whether each candidate passed the ON filter.
+    pass: ChargedVec<bool>,
+    /// The output rows of a call: the probe row's physical index, and the candidate whose right
+    /// side the row takes (the null row, one past the last candidate, for a padded row).
+    out_pos: ChargedVec<u16>,
+    out_cand: ChargedVec<u16>,
     pair_sel: SelectionVector,
 }
 
@@ -192,7 +239,8 @@ impl JoinTable {
             store,
             width,
             keys: keys.to_vec(),
-            keep_null_keys: cfg.keep_null_keys,
+            kind: cfg.kind,
+            keep_null_keys: matches!(cfg.kind, JoinKind::Right | JoinKind::Full),
             phase: Phase::Build,
             rows: 0,
             dir_rows: 0,
@@ -206,12 +254,18 @@ impl JoinTable {
             gather: DataChunk::with_schema(right_schema, DEFAULT_CHUNK_CAP),
             right_cols: (0..width).collect(),
             out_schema: Vec::new(),
+            out_left: 0,
+            cand: DataChunk::empty(),
             hash: ChargedVec::default(),
             sel: ChargedVec::default(),
             addrs: ChargedVec::default(),
             matched: ChargedVec::default(),
+            matched_bits: ChargedVec::default(),
             pair_pos: ChargedVec::default(),
             pair_addr: ChargedVec::default(),
+            pass: ChargedVec::default(),
+            out_pos: ChargedVec::default(),
+            out_cand: ChargedVec::default(),
             pair_sel: SelectionVector::default(),
         };
         // The scratch is charged once here and sized to one chunk, so no chunk charges the ledger.
@@ -222,6 +276,9 @@ impl JoinTable {
         mem.reserve_vec(&mut t.matched, DEFAULT_CHUNK_CAP)?;
         mem.reserve_vec(&mut t.pair_pos, DEFAULT_CHUNK_CAP)?;
         mem.reserve_vec(&mut t.pair_addr, DEFAULT_CHUNK_CAP)?;
+        mem.reserve_vec(&mut t.pass, DEFAULT_CHUNK_CAP)?;
+        mem.reserve_vec(&mut t.out_pos, DEFAULT_CHUNK_CAP)?;
+        mem.reserve_vec(&mut t.out_cand, DEFAULT_CHUNK_CAP)?;
         if !t.addrs.resize_within(DEFAULT_CHUNK_CAP, RowAddr::new(0, 0)) {
             return Err(corrupt());
         }
@@ -375,10 +432,15 @@ impl JoinTable {
             sel,
             addrs,
             matched,
+            matched_bits,
             pair_pos,
             pair_addr,
+            pass,
+            out_pos,
+            out_cand,
             width: _,
             keys: _,
+            kind: _,
             keep_null_keys: _,
             phase: _,
             rows: _,
@@ -390,6 +452,8 @@ impl JoinTable {
             gather: _,
             right_cols: _,
             out_schema: _,
+            out_left: _,
+            cand: _,
             pair_sel: _,
         } = self;
         store.release(mem, spill)?;
@@ -408,8 +472,35 @@ impl JoinTable {
         mem.release_vec(sel)?;
         mem.release_vec(addrs)?;
         mem.release_vec(matched)?;
+        mem.release_vec(matched_bits)?;
         mem.release_vec(pair_pos)?;
-        mem.release_vec(pair_addr)
+        mem.release_vec(pair_addr)?;
+        mem.release_vec(pass)?;
+        mem.release_vec(out_pos)?;
+        mem.release_vec(out_cand)
+    }
+
+    /// Whether the kind emits the build columns (every kind but Semi and Anti).
+    fn emits_right(&self) -> bool {
+        !matches!(self.kind, JoinKind::Semi | JoinKind::Anti)
+    }
+
+    /// Whether the kind marks matched build rows (Right and Full).
+    fn marks_matched(&self) -> bool {
+        self.keep_null_keys
+    }
+
+    /// Set the matched bit of a build row.
+    fn set_matched(&mut self, addr: RowAddr) -> Result<()> {
+        let (w, m) = bit_of(addr);
+        let v = at(&self.matched_bits, w)?;
+        put(&mut self.matched_bits, w, v | m)
+    }
+
+    /// Whether the matched bit of a build row is set.
+    fn is_matched(&self, addr: RowAddr) -> Result<bool> {
+        let (w, m) = bit_of(addr);
+        Ok(at(&self.matched_bits, w)? & m != 0)
     }
 
     /// Whether the key columns of the store row `addr` hold a NULL.

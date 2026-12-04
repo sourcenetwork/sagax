@@ -14,13 +14,15 @@ use sagax_data::kept::RunMemory;
 use sagax_data::{DEFAULT_CHUNK_CAP, DataChunk};
 use sagax_simd::SimdTable;
 
-use super::{JoinConfig, JoinTable, ProbeCursor, Probed};
+use sagax_plan::JoinKind;
 
-type Row = Vec<ScalarValue>;
+use super::{DrainCursor, JoinConfig, JoinTable, OnFilter, ProbeCursor, Probed};
+
+pub(super) type Row = Vec<ScalarValue>;
 
 /// A ledger that counts live bytes and never refuses.
 #[derive(Default)]
-struct Live(AtomicUsize);
+pub(super) struct Live(AtomicUsize);
 
 impl Ledger for Live {
     fn try_reserve(&self, bytes: usize) -> Result<()> {
@@ -35,14 +37,14 @@ impl Ledger for Live {
     }
 }
 
-struct Harness {
-    mem: RunMemory,
-    ledger: Arc<Live>,
-    spill: MemorySpillStore,
-    simd: SimdTable,
+pub(super) struct Harness {
+    pub(super) mem: RunMemory,
+    pub(super) ledger: Arc<Live>,
+    pub(super) spill: MemorySpillStore,
+    pub(super) simd: SimdTable,
 }
 
-fn harness() -> Harness {
+pub(super) fn harness() -> Harness {
     let ledger = Arc::new(Live::default());
     let dynamic: Arc<dyn Ledger> = ledger.clone();
     let mut mem = RunMemory::default();
@@ -55,7 +57,7 @@ fn harness() -> Harness {
     }
 }
 
-fn chunk_of(schema: &[DataType], rows: &[Row]) -> DataChunk {
+pub(super) fn chunk_of(schema: &[DataType], rows: &[Row]) -> DataChunk {
     let mut c = DataChunk::with_schema(schema, rows.len().max(1));
     {
         let DataChunk { columns, arena, .. } = &mut c;
@@ -70,11 +72,11 @@ fn chunk_of(schema: &[DataType], rows: &[Row]) -> DataChunk {
     c
 }
 
-fn chunks_of(schema: &[DataType], rows: &[Row]) -> Vec<DataChunk> {
+pub(super) fn chunks_of(schema: &[DataType], rows: &[Row]) -> Vec<DataChunk> {
     rows.chunks(1000).map(|r| chunk_of(schema, r)).collect()
 }
 
-fn rows_of(c: &DataChunk) -> Vec<Row> {
+pub(super) fn rows_of(c: &DataChunk) -> Vec<Row> {
     (0..c.selection.len())
         .map(|p| {
             let phys = usize::from(c.selection.get(p));
@@ -110,56 +112,174 @@ fn oracle(left: &[Row], right: &[Row], lk: &[usize], rk: &[usize]) -> Vec<Row> {
     out
 }
 
-fn same(a: &[Row], b: &[Row]) -> bool {
+pub(super) fn same(a: &[Row], b: &[Row]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b)
             .all(|(x, y)| format!("{x:?}") == format!("{y:?}"))
 }
 
-struct Case<'a> {
-    right_schema: &'a [DataType],
-    right: &'a [Row],
-    left_schema: &'a [DataType],
-    left: &'a [Row],
-    rk: &'a [usize],
-    lk: &'a [usize],
-    keep_null_keys: bool,
+pub(super) struct Case<'a> {
+    pub(super) right_schema: &'a [DataType],
+    pub(super) right: &'a [Row],
+    pub(super) left_schema: &'a [DataType],
+    pub(super) left: &'a [Row],
+    pub(super) rk: &'a [usize],
+    pub(super) lk: &'a [usize],
 }
 
-/// Run the join through the table, probing chunk by chunk with a small budget so cursors are used.
-fn run(h: &mut Harness, case: &Case<'_>, probe_budget: usize) -> Vec<Row> {
+/// An ON filter over a combined row (left then right); an error fails the query.
+pub(super) type OnFn<'a> = dyn Fn(&Row) -> core::result::Result<bool, ()> + 'a;
+
+pub(super) const KINDS: [JoinKind; 6] = [
+    JoinKind::Inner,
+    JoinKind::Left,
+    JoinKind::Right,
+    JoinKind::Full,
+    JoinKind::Semi,
+    JoinKind::Anti,
+];
+
+/// The reference's join of every kind (reference/mod.rs, HashJoin): per left row the candidates in
+/// build order, the ON filter on each, a padded row for Left and Full, Semi and Anti decided after
+/// the loop, then the unmatched right rows for Right and Full. An ON error fails the query.
+#[allow(clippy::too_many_arguments)] // the two sides, their keys, the kind, the filter and the widths are one definition
+pub(super) fn oracle_kind(
+    left: &[Row],
+    right: &[Row],
+    lk: &[usize],
+    rk: &[usize],
+    kind: JoinKind,
+    on: Option<&OnFn<'_>>,
+    left_width: usize,
+    right_width: usize,
+) -> core::result::Result<Vec<Row>, ()> {
+    let mut out: Vec<Row> = Vec::new();
+    let mut right_matched = vec![false; right.len()];
+    for l in left {
+        let mut matched: Vec<Row> = Vec::new();
+        if !lk.iter().any(|&k| l[k].is_null()) {
+            for (ri, r) in right.iter().enumerate() {
+                if rk.iter().any(|&k| r[k].is_null()) {
+                    continue;
+                }
+                let eq = lk
+                    .iter()
+                    .zip(rk)
+                    .all(|(&a, &b)| l[a].total_cmp(&r[b]) == Ordering::Equal);
+                if !eq {
+                    continue;
+                }
+                let combined: Row = l.iter().chain(r).cloned().collect();
+                if let Some(f) = on
+                    && !f(&combined)?
+                {
+                    continue;
+                }
+                right_matched[ri] = true;
+                matched.push(combined);
+            }
+        }
+        match kind {
+            JoinKind::Inner | JoinKind::Right => out.extend(matched),
+            JoinKind::Left | JoinKind::Full => {
+                if matched.is_empty() {
+                    let mut c = l.clone();
+                    c.resize(left_width + right_width, ScalarValue::Null);
+                    out.push(c);
+                } else {
+                    out.extend(matched);
+                }
+            }
+            JoinKind::Semi => {
+                if !matched.is_empty() {
+                    out.push(l.clone());
+                }
+            }
+            JoinKind::Anti => {
+                if matched.is_empty() {
+                    out.push(l.clone());
+                }
+            }
+        }
+    }
+    if matches!(kind, JoinKind::Right | JoinKind::Full) {
+        for (ri, r) in right.iter().enumerate() {
+            if !right_matched[ri] {
+                let mut c = vec![ScalarValue::Null; left_width];
+                c.extend(r.iter().cloned());
+                out.push(c);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A test ON filter: `f` over each candidate row; `can_fail` is what the table is told.
+pub(super) struct TestOn<'a> {
+    pub(super) f: &'a OnFn<'a>,
+    pub(super) can_fail: bool,
+    /// Candidates evaluated in the last call.
+    pub(super) last: usize,
+}
+
+impl OnFilter for TestOn<'_> {
+    fn can_fail(&self) -> bool {
+        self.can_fail
+    }
+
+    fn eval(&mut self, candidates: &DataChunk, pass: &mut [bool]) -> Result<()> {
+        assert_eq!(pass.len(), candidates.selection.len());
+        self.last = pass.len();
+        let rows = rows_of(candidates);
+        for (slot, row) in pass.iter_mut().zip(&rows) {
+            *slot = (self.f)(row).map_err(|()| {
+                sagax_core::SagaxError::Execution("the ON filter failed".to_owned())
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Run the join through the table, probing chunk by chunk with a small budget so cursors are used,
+/// then drain. An error from any call is returned.
+pub(super) fn run_kind(
+    h: &mut Harness,
+    case: &Case<'_>,
+    kind: JoinKind,
+    on: Option<(&OnFn<'_>, bool)>,
+    probe_budget: usize,
+) -> Result<Vec<Row>> {
     let cfg = JoinConfig {
         budget: 1 << 30,
-        keep_null_keys: case.keep_null_keys,
+        kind,
     };
-    let mut t = JoinTable::new(case.right_schema, case.rk, cfg, &mut h.mem).expect("new");
+    let mut t = JoinTable::new(case.right_schema, case.rk, cfg, &mut h.mem)?;
     for mut c in chunks_of(case.right_schema, case.right) {
-        t.ingest(&h.simd, &mut c, &mut h.mem, &h.spill)
-            .expect("ingest");
+        t.ingest(&h.simd, &mut c, &mut h.mem, &h.spill)?;
     }
     let mut budget = 1000;
-    while !t.seal(&mut h.mem, &mut budget).expect("seal") {
+    while !t.seal(&mut h.mem, &mut budget)? {
         budget = 1000;
     }
     let left_cols: Vec<usize> = (0..case.left_schema.len()).collect();
     let mut out_rows = Vec::new();
+    let mut test_on = on.map(|(f, can_fail)| TestOn { f, can_fail, last: 0 });
     for lc in chunks_of(case.left_schema, case.left) {
         let mut out = DataChunk::empty();
         let mut cursor = ProbeCursor::default();
         loop {
             let mut budget = probe_budget;
-            let st = t
-                .probe(
-                    &h.simd,
-                    &lc,
-                    case.lk,
-                    &left_cols,
-                    &mut out,
-                    &mut cursor,
-                    &mut budget,
-                )
-                .expect("probe");
+            let st = t.probe(
+                &h.simd,
+                &lc,
+                case.lk,
+                &left_cols,
+                test_on.as_mut().map(|f| f as &mut dyn OnFilter),
+                &mut out,
+                &mut cursor,
+                &mut budget,
+            )?;
             assert!(out.selection.len() <= DEFAULT_CHUNK_CAP);
             out_rows.extend(rows_of(&out));
             if st == Probed::Done {
@@ -167,26 +287,74 @@ fn run(h: &mut Harness, case: &Case<'_>, probe_budget: usize) -> Vec<Row> {
             }
         }
     }
-    t.release(&mut h.mem, &h.spill).expect("release");
-    out_rows
+    let mut drain = DrainCursor::default();
+    let mut out = DataChunk::empty();
+    loop {
+        let mut budget = probe_budget;
+        let st = t.drain(case.left_schema, &mut out, &mut drain, &mut budget)?;
+        assert!(out.selection.len() <= DEFAULT_CHUNK_CAP);
+        out_rows.extend(rows_of(&out));
+        if st == Probed::Done {
+            break;
+        }
+    }
+    t.release(&mut h.mem, &h.spill)?;
+    Ok(out_rows)
 }
 
-fn check(case: &Case<'_>) {
-    let want = oracle(case.left, case.right, case.lk, case.rk);
-    for budget in [1_000_000, 37] {
-        let mut h = harness();
-        let got = run(&mut h, case, budget);
-        assert!(same(&got, &want), "budget {budget}: got {} rows, want {}", got.len(), want.len());
-        h.mem.end_run(0);
-        assert_eq!(h.ledger.used_bytes(), 0, "the ledger balances");
+/// The Inner join with no ON filter.
+pub(super) fn run(h: &mut Harness, case: &Case<'_>, probe_budget: usize) -> Vec<Row> {
+    run_kind(h, case, JoinKind::Inner, None, probe_budget).expect("join")
+}
+
+/// Compare every kind, with no ON filter, with the reference at two budgets, and balance the
+/// ledger.
+pub(super) fn check(case: &Case<'_>) {
+    for kind in KINDS {
+        check_on(case, kind, None);
     }
 }
 
-fn long(i: u64) -> String {
+/// Compare one kind, with an ON filter or none, with the reference at two budgets: equal rows in
+/// order, or both fail.
+pub(super) fn check_on(case: &Case<'_>, kind: JoinKind, on: Option<(&OnFn<'_>, bool)>) {
+    let want = oracle_kind(
+        case.left,
+        case.right,
+        case.lk,
+        case.rk,
+        kind,
+        on.map(|(f, _)| f),
+        case.left_schema.len(),
+        case.right_schema.len(),
+    );
+    for budget in [1_000_000, 37] {
+        let mut h = harness();
+        let got = run_kind(&mut h, case, kind, on, budget);
+        match (&got, &want) {
+            (Ok(g), Ok(w)) => assert!(
+                same(g, w),
+                "{kind:?} budget {budget}: got {} rows, want {}",
+                g.len(),
+                w.len()
+            ),
+            (Err(_), Err(())) => {}
+            (g, w) => panic!(
+                "{kind:?} budget {budget}: got {:?}, want {:?}",
+                g.as_ref().map(Vec::len),
+                w.as_ref().map(Vec::len)
+            ),
+        }
+        h.mem.end_run(0);
+        assert_eq!(h.ledger.used_bytes(), 0, "{kind:?}: the ledger balances");
+    }
+}
+
+pub(super) fn long(i: u64) -> String {
     format!("customer-segment-{i:0>24}")
 }
 
-const INT_STR_INT: [DataType; 3] = [DataType::Int64, DataType::String, DataType::Int64];
+pub(super) const INT_STR_INT: [DataType; 3] = [DataType::Int64, DataType::String, DataType::Int64];
 
 #[test]
 fn unique_keys_match_the_reference() {
@@ -202,8 +370,7 @@ fn unique_keys_match_the_reference() {
         left_schema: &INT_STR_INT,
         left: &left,
         rk: &[0],
-        lk: &[0],
-        keep_null_keys: false,
+        lk: &[0]
     });
 }
 
@@ -221,8 +388,7 @@ fn repeated_keys_come_out_in_build_order() {
         left_schema: &INT_STR_INT,
         left: &left,
         rk: &[0],
-        lk: &[0],
-        keep_null_keys: false,
+        lk: &[0]
     });
 }
 
@@ -241,8 +407,7 @@ fn a_key_with_more_rows_than_a_chunk_is_split_across_calls() {
         left_schema: &INT_STR_INT,
         left: &left,
         rk: &[0],
-        lk: &[0],
-        keep_null_keys: false,
+        lk: &[0]
     };
     check(&case);
     let mut h = harness();
@@ -263,21 +428,26 @@ fn null_keys_match_nothing_whether_or_not_the_table_keeps_them() {
             vec![k, ScalarValue::String(format!("l{i}")), ScalarValue::Int64(i)]
         })
         .collect();
-    for keep in [false, true] {
-        check(&Case {
-            right_schema: &INT_STR_INT,
-            right: &right,
-            left_schema: &INT_STR_INT,
-            left: &left,
-            rk: &[0],
-            lk: &[0],
-            keep_null_keys: keep,
-        });
-    }
+    check(&Case {
+        right_schema: &INT_STR_INT,
+        right: &right,
+        left_schema: &INT_STR_INT,
+        left: &left,
+        rk: &[0],
+        lk: &[0],
+    });
     let mut h = harness();
-    let cfg = |keep| JoinConfig { budget: 1 << 30, keep_null_keys: keep };
-    for (keep, rows) in [(false, 45), (true, 60)] {
-        let mut t = JoinTable::new(&INT_STR_INT, &[0], cfg(keep), &mut h.mem).expect("new");
+    // Only a join that can emit unmatched build rows keeps the ones with a NULL key.
+    for (kind, rows) in [
+        (JoinKind::Inner, 45),
+        (JoinKind::Left, 45),
+        (JoinKind::Semi, 45),
+        (JoinKind::Anti, 45),
+        (JoinKind::Right, 60),
+        (JoinKind::Full, 60),
+    ] {
+        let cfg = JoinConfig { budget: 1 << 30, kind };
+        let mut t = JoinTable::new(&INT_STR_INT, &[0], cfg, &mut h.mem).expect("new");
         for mut c in chunks_of(&INT_STR_INT, &right) {
             t.ingest(&h.simd, &mut c, &mut h.mem, &h.spill).expect("ingest");
         }
@@ -305,7 +475,7 @@ fn int64_and_float64_keys_are_total_cmp_equal() {
         (&floats, &float_rows, &ints, &int_rows),
         (&floats, &float_rows, &floats, &float_rows),
     ] {
-        check(&Case { right_schema: rs, right: r, left_schema: ls, left: l, rk: &[0], lk: &[0], keep_null_keys: false });
+        check(&Case { right_schema: rs, right: r, left_schema: ls, left: l, rk: &[0], lk: &[0]});
     }
     // -0.0 equals 0.0 and a NaN equals a NaN; 2^53 + 1 does not equal 2^53.
     let want = oracle(&float_rows, &float_rows, &[0], &[0]);
@@ -331,8 +501,7 @@ fn types_that_are_not_comparable_never_match() {
             left_schema: &left_schema,
             left: l,
             rk: &[0],
-            lk: &[0],
-            keep_null_keys: false,
+            lk: &[0]
         };
         assert!(oracle(l, r, &[0], &[0]).is_empty());
         check(&case);
@@ -378,27 +547,26 @@ fn strings_equal_in_their_first_bytes_are_told_apart() {
             left_schema: &INT_STR_INT,
             left: &left,
             rk: keys,
-            lk: keys,
-            keep_null_keys: false,
+            lk: keys
         });
     }
 }
 
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }
 
-fn random_rows(rng: &mut Rng, n: u64, domain: u64, float_key: bool) -> Vec<Row> {
+pub(super) fn random_rows(rng: &mut Rng, n: u64, domain: u64, float_key: bool) -> Vec<Row> {
     (0..n)
         .map(|i| {
             let k = rng.below(domain) as i64;
@@ -434,8 +602,7 @@ fn random_inputs_match_the_reference() {
             left_schema: &left_schema,
             left: &left,
             rk: keys,
-            lk: keys,
-            keep_null_keys: seed % 5 == 0,
+            lk: keys
         });
     }
 }
@@ -454,7 +621,7 @@ fn selections_of_the_build_and_probe_chunks_are_honoured() {
     let want = oracle(&pick(&left, &lsel), &pick(&right, &rsel), &[0], &[0]);
 
     let mut h = harness();
-    let cfg = JoinConfig { budget: 1 << 30, keep_null_keys: false };
+    let cfg = JoinConfig { budget: 1 << 30, kind: JoinKind::Inner };
     let mut t = JoinTable::new(&INT_STR_INT, &[0], cfg, &mut h.mem).expect("new");
     let mut rc = chunk_of(&INT_STR_INT, &right);
     rc.selection.set_indices(&rsel);
@@ -465,7 +632,7 @@ fn selections_of_the_build_and_probe_chunks_are_honoured() {
     let mut lc = chunk_of(&INT_STR_INT, &left);
     lc.selection.set_indices(&lsel);
     let (mut out, mut cursor, mut budget) = (DataChunk::empty(), ProbeCursor::default(), usize::MAX);
-    let st = t.probe(&h.simd, &lc, &[0], &[0, 1, 2], &mut out, &mut cursor, &mut budget).expect("probe");
+    let st = t.probe(&h.simd, &lc, &[0], &[0, 1, 2], None, &mut out, &mut cursor, &mut budget).expect("probe");
     assert_eq!(st, Probed::Done);
     assert!(same(&rows_of(&out), &want));
     t.release(&mut h.mem, &h.spill).expect("release");
@@ -474,17 +641,17 @@ fn selections_of_the_build_and_probe_chunks_are_honoured() {
 #[test]
 fn an_empty_build_side_matches_nothing() {
     let left: Vec<Row> = (0..5).map(|i| vec![ScalarValue::Int64(i), ScalarValue::String(long(1)), ScalarValue::Int64(i)]).collect();
-    check(&Case { right_schema: &INT_STR_INT, right: &[], left_schema: &INT_STR_INT, left: &left, rk: &[0], lk: &[0], keep_null_keys: false });
+    check(&Case { right_schema: &INT_STR_INT, right: &[], left_schema: &INT_STR_INT, left: &left, rk: &[0], lk: &[0]});
 }
 
 #[test]
 fn a_table_is_probed_only_after_seal_and_filled_only_before() {
     let mut h = harness();
-    let cfg = JoinConfig { budget: 1 << 30, keep_null_keys: false };
+    let cfg = JoinConfig { budget: 1 << 30, kind: JoinKind::Inner };
     let mut t = JoinTable::new(&INT_STR_INT, &[0], cfg, &mut h.mem).expect("new");
     let lc = chunk_of(&INT_STR_INT, &[vec![ScalarValue::Int64(1), ScalarValue::Null, ScalarValue::Int64(1)]]);
     let (mut out, mut cursor, mut budget) = (DataChunk::empty(), ProbeCursor::default(), 100);
-    assert!(t.probe(&h.simd, &lc, &[0], &[0], &mut out, &mut cursor, &mut budget).is_err());
+    assert!(t.probe(&h.simd, &lc, &[0], &[0], None, &mut out, &mut cursor, &mut budget).is_err());
     let mut budget = usize::MAX;
     assert!(t.seal(&mut h.mem, &mut budget).expect("seal"));
     let mut rc = chunk_of(&INT_STR_INT, &[vec![ScalarValue::Int64(1), ScalarValue::Null, ScalarValue::Int64(1)]]);
@@ -507,7 +674,7 @@ fn seal_and_probe_stay_within_their_budgets_per_call() {
     for distinct in [false, true] {
         let (right, left) = big_case(distinct);
         let mut h = harness();
-        let cfg = JoinConfig { budget: 1 << 30, keep_null_keys: false };
+        let cfg = JoinConfig { budget: 1 << 30, kind: JoinKind::Inner };
         let mut t = JoinTable::new(&INT_STR_INT, &[0], cfg, &mut h.mem).expect("new");
         for mut c in chunks_of(&INT_STR_INT, &right) {
             t.ingest(&h.simd, &mut c, &mut h.mem, &h.spill).expect("ingest");
@@ -527,7 +694,7 @@ fn seal_and_probe_stay_within_their_budgets_per_call() {
         let (mut pairs, mut probe_calls) = (0usize, 0usize);
         loop {
             let mut budget = PROBE_BUDGET;
-            let st = t.probe(&h.simd, &lc, &[0], &[0], &mut out, &mut cursor, &mut budget).expect("probe");
+            let st = t.probe(&h.simd, &lc, &[0], &[0], None, &mut out, &mut cursor, &mut budget).expect("probe");
             assert!(out.selection.len() <= PROBE_BUDGET, "a call emits at most its budget of pairs");
             pairs += out.selection.len();
             probe_calls += 1;
@@ -554,7 +721,7 @@ fn no_store_page_is_written_after_its_append() {
         .collect();
     let left: Vec<Row> = (0..100).map(|i| vec![ScalarValue::Int64(i % 50), ScalarValue::String("l".to_owned()), ScalarValue::Int64(i)]).collect();
     let mut h = harness();
-    let cfg = JoinConfig { budget: 1 << 30, keep_null_keys: false };
+    let cfg = JoinConfig { budget: 1 << 30, kind: JoinKind::Inner };
     let mut t = JoinTable::new(&INT_STR_INT, &[0], cfg, &mut h.mem).expect("new");
     for mut c in chunks_of(&INT_STR_INT, &right) {
         t.ingest(&h.simd, &mut c, &mut h.mem, &h.spill).expect("ingest");
@@ -569,7 +736,7 @@ fn no_store_page_is_written_after_its_append() {
     let (mut out, mut cursor) = (DataChunk::empty(), ProbeCursor::default());
     loop {
         let mut budget = usize::MAX;
-        let st = t.probe(&h.simd, &lc, &[0], &[0, 1, 2], &mut out, &mut cursor, &mut budget).expect("probe");
+        let st = t.probe(&h.simd, &lc, &[0], &[0, 1, 2], None, &mut out, &mut cursor, &mut budget).expect("probe");
         if st == Probed::Done {
             break;
         }

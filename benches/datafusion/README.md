@@ -33,6 +33,14 @@ results are not included here; they are added from a full 100 million row run.
 - The DataFusion physical plan of every query at every thread count is printed before its
   rows, outside any timed region, so the join mode (CollectLeft or Partitioned) is on record
   next to the numbers. Join thresholds are DataFusion defaults.
+- The join SQL names `customers` first, so customers is the build side by the query's own
+  order, as in the SAGAX plan, without relying on DataFusion's statistics-driven input swap.
+- Two DataFusion rows run the join. `datafusion` uses DataFusion's defaults, under which a
+  dense integer build key is replaced by a direct array lookup instead of a hash table.
+  `datafusion (hash table)` sets `perfect_hash_join_small_build_threshold` to 0 and
+  `perfect_hash_join_min_key_density` to `f64::MAX`, which switches that lookup off so the join
+  probes a hash table as SAGAX does. Both rows are checked against the SAGAX answer; the ratio
+  column compares with the default row only.
 - SAGAX rows: `sagax interp` is `LoadMode::InterpreterOnly`. `sagax jit-loaded` is the default
   engine, run only when a kernel was compiled for the plan (`PreparedPlan::has_native_code()`).
   Whether that kernel executes on a given input path is not observable through the public API

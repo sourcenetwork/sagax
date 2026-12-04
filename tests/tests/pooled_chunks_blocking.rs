@@ -314,7 +314,7 @@ fn unnest_then_sparse_filter_then_blocking_sink() {
 }
 
 #[test]
-fn hash_join_probe_then_blocking_sink() {
+fn hash_join_probe_then_sparse_filter_then_blocking_sink() {
     let left: Rows = (0..2000)
         .map(|i| vec![int(spread(i, 2000)), int(i as i64)])
         .collect();
@@ -327,16 +327,19 @@ fn hash_join_probe_then_blocking_sink() {
         on_filter: None,
         kind: JoinKind::Inner,
     };
-    for root in [sort(join.clone(), &[0]), top_k(join, &[0])] {
+    // The probe's dense output is filtered to 5 of 50 matches, so the sink sees sparse chunks.
+    let sparse = below(join, 3);
+    for root in [sort(sparse.clone(), &[0]), top_k(sparse, &[0])] {
         let spec = spec(root);
-        let p = params(0);
+        let p = params(5);
         let expected = reference(&spec, &p, &[(PAIRS, &left), (RIGHT, &right)]);
+        // The top-k skips 3 of the 5 survivors.
         assert_eq!(
             expected.len(),
             if matches!(spec.root, PlanNode::Sort { .. }) {
-                50
+                5
             } else {
-                15
+                2
             }
         );
         let feeds = [

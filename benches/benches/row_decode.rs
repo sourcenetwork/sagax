@@ -3,10 +3,11 @@
 //! decoder kept behind the `reference-decoder` feature. An optional argument filters line names.
 
 use sagax::{
-    ChunkArena, ColumnData, ColumnVector, DataType, FallbackDecoder, FieldId, LayoutDecoder,
+    ChunkArena, ColumnData, FieldEncoding, LayoutEncoder, LayoutEncoding, ColumnVector, DataType, FallbackDecoder, FieldId, LayoutDecoder,
     LayoutSpec, RowEntry, SelectionVector,
 };
-use sagax_benches::row_shapes::{Kind, PAGE, PAGES, PlaceholderFallback, field_type, make_rows, make_spec};
+use sagax_benches::FastRng;
+use sagax_benches::row_shapes::{Kind, row_values, PAGE, PAGES, PlaceholderFallback, field_type, make_rows, make_spec};
 use sagax_benches::run_bench;
 use sagax_data::DecodeScratch;
 use sagax_data::DecodeTarget;
@@ -149,6 +150,25 @@ fn bench_case(filter: &str, name: String, case: &Case, with_filter: bool) {
     run_bench(refe, items, 2, 9, 3, || run_staged(case, REFERENCE, with_filter));
 }
 
+/// Fixed tuples of `n` fields in the usual type mix, with the integer field encoded as `int`:
+/// `FixedI64Le` takes the gather pass, `VarIntSigned` the staged path.
+fn tuple_case(int: FieldEncoding, n: usize, out: Vec<FieldId>) -> Case {
+    let mut spec = make_spec(Kind::Fixed, n);
+    for f in spec.fields.iter_mut().filter(|f| f.field_id.0 % 4 == 0) {
+        f.encoding = int;
+    }
+    debug_assert!(matches!(spec.encoding, LayoutEncoding::FixedTuple));
+    let mut rng = FastRng::new(0xD0C0_DEC0_DE00 + n as u64);
+    let rows = (0..PAGES * PAGE)
+        .map(|_| {
+            let mut buf = Vec::with_capacity(n * 24);
+            LayoutEncoder::encode_row(&spec, &row_values(n, &mut rng), &mut buf).expect("encode row");
+            buf
+        })
+        .collect();
+    Case { spec, rows, pred: [FieldId(0)], out, survivor_pct: 100, fallback: PlaceholderFallback(n) }
+}
+
 fn main() {
     let filter = std::env::args().skip(1).find(|a| !a.starts_with('-')).unwrap_or_default();
     for kind in [Kind::Dfv1, Kind::Tagged, Kind::Fixed] {
@@ -197,4 +217,11 @@ fn main() {
             }
         }
     }
+    // Fixed-width integer and float columns (gather pass) against string and varint columns
+    // (staged path), decode only.
+    let ids = |v: &[u32]| v.iter().map(|&i| FieldId(i)).collect::<Vec<_>>();
+    let fixed_width = tuple_case(FieldEncoding::FixedI64Le, 8, ids(&[0, 2, 4, 6]));
+    bench_case(&filter, "row_decode/fixed_width/f8/w4/decode_only".to_owned(), &fixed_width, false);
+    let string_varint = tuple_case(FieldEncoding::VarIntSigned, 8, ids(&[0, 1, 4, 5]));
+    bench_case(&filter, "row_decode/string_varint/f8/w4/decode_only".to_owned(), &string_varint, false);
 }

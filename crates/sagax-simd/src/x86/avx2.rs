@@ -43,7 +43,7 @@ pub(crate) fn avx2_table() -> SimdTable {
         hash_bool: hash_bool_entry,
         hash_view: hash_view_entry,
         agg: crate::agg::SCALAR,
-        prims: crate::prim::scalar_prim_table(),
+        prims: crate::gate::pick(SimdTier::Avx2, prims::table()),
     }
 }
 
@@ -668,3 +668,145 @@ unsafe fn mum_xor_avx2(a: &mut [u64], b: &[u64]) {
         *x = sagax_core::hash::mum_xor(*x, y);
     }
 }
+
+/// The AVX2 lanes: four `i64` or `f64` per 256-bit register.
+///
+/// SAFETY of every method: reached only from the `#[target_feature]` entries of `prims`, which
+/// run only on a CPU that has AVX2 (the module invariant); pointers are valid per the trait.
+struct Avx2L;
+
+/// Lane `k` of the result is all ones where bit `k` of `m` is set.
+#[inline(always)]
+unsafe fn lane_mask(m: u32) -> __m256i {
+    unsafe {
+        let bits = _mm256_set_epi64x(8, 4, 2, 1);
+        _mm256_cmpeq_epi64(_mm256_and_si256(_mm256_set1_epi64x(i64::from(m)), bits), bits)
+    }
+}
+
+impl crate::lanes::Lanes for Avx2L {
+    const N: usize = 4;
+    type I = __m256i;
+    type F = __m256d;
+
+    #[inline(always)]
+    unsafe fn load_i(p: *const i64) -> __m256i {
+        unsafe { _mm256_loadu_si256(p.cast()) }
+    }
+    #[inline(always)]
+    unsafe fn store_i(p: *mut i64, v: __m256i) {
+        unsafe { _mm256_storeu_si256(p.cast(), v) }
+    }
+    #[inline(always)]
+    unsafe fn load_f(p: *const f64) -> __m256d {
+        unsafe { _mm256_loadu_pd(p) }
+    }
+    #[inline(always)]
+    unsafe fn store_f(p: *mut f64, v: __m256d) {
+        unsafe { _mm256_storeu_pd(p, v) }
+    }
+    #[inline(always)]
+    unsafe fn splat_i(x: i64) -> __m256i {
+        unsafe { _mm256_set1_epi64x(x) }
+    }
+    #[inline(always)]
+    unsafe fn splat_f(x: f64) -> __m256d {
+        unsafe { _mm256_set1_pd(x) }
+    }
+    #[inline(always)]
+    unsafe fn add_i(a: __m256i, b: __m256i) -> __m256i {
+        unsafe { _mm256_add_epi64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn sub_i(a: __m256i, b: __m256i) -> __m256i {
+        unsafe { _mm256_sub_epi64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn and_i(a: __m256i, b: __m256i) -> __m256i {
+        unsafe { _mm256_and_si256(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn xor_i(a: __m256i, b: __m256i) -> __m256i {
+        unsafe { _mm256_xor_si256(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn srl_i<const K: i32>(a: __m256i) -> __m256i {
+        unsafe { _mm256_srli_epi64::<K>(a) }
+    }
+    #[inline(always)]
+    unsafe fn gt_i(a: __m256i, b: __m256i) -> u32 {
+        unsafe { _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(a, b))) as u32 }
+    }
+    #[inline(always)]
+    unsafe fn eq_i(a: __m256i, b: __m256i) -> u32 {
+        unsafe { _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(a, b))) as u32 }
+    }
+    #[inline(always)]
+    unsafe fn sign_i(a: __m256i) -> u32 {
+        unsafe { _mm256_movemask_pd(_mm256_castsi256_pd(a)) as u32 }
+    }
+    #[inline(always)]
+    unsafe fn sel_i(m: u32, a: __m256i, b: __m256i) -> __m256i {
+        unsafe { _mm256_blendv_epi8(b, a, lane_mask(m)) }
+    }
+    #[inline(always)]
+    unsafe fn sel_f(m: u32, a: __m256d, b: __m256d) -> __m256d {
+        unsafe { _mm256_blendv_pd(b, a, _mm256_castsi256_pd(lane_mask(m))) }
+    }
+    #[inline(always)]
+    unsafe fn add_f(a: __m256d, b: __m256d) -> __m256d {
+        unsafe { _mm256_add_pd(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn sub_f(a: __m256d, b: __m256d) -> __m256d {
+        unsafe { _mm256_sub_pd(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn mul_f(a: __m256d, b: __m256d) -> __m256d {
+        unsafe { _mm256_mul_pd(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn div_f(a: __m256d, b: __m256d) -> __m256d {
+        unsafe { _mm256_div_pd(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn eq_f(a: __m256d, b: __m256d) -> u32 {
+        unsafe { _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_EQ_OQ>(a, b)) as u32 }
+    }
+    #[inline(always)]
+    unsafe fn lt_f(a: __m256d, b: __m256d) -> u32 {
+        unsafe { _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(a, b)) as u32 }
+    }
+    #[inline(always)]
+    unsafe fn nan_f(a: __m256d) -> u32 {
+        unsafe { _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_UNORD_Q>(a, a)) as u32 }
+    }
+    #[inline(always)]
+    unsafe fn i_as_f(a: __m256i) -> __m256d {
+        unsafe { _mm256_castsi256_pd(a) }
+    }
+    #[inline(always)]
+    unsafe fn f_as_i(a: __m256d) -> __m256i {
+        unsafe { _mm256_castpd_si256(a) }
+    }
+    #[inline(always)]
+    unsafe fn mul_lo32(a: __m256i, b: __m256i) -> __m256i {
+        unsafe { _mm256_mul_epi32(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn idx_store(out: *mut u16, lut: *const u16, base: u16) {
+        unsafe {
+            let v = _mm_add_epi16(_mm_loadu_si128(lut.cast()), _mm_set1_epi16(base as i16));
+            _mm_storeu_si128(out.cast(), v);
+        }
+    }
+    #[inline(always)]
+    unsafe fn and128(a: *const u8, b: *const u8, out: *mut u8) {
+        unsafe {
+            let v = _mm_and_si128(_mm_loadu_si128(a.cast()), _mm_loadu_si128(b.cast()));
+            _mm_storeu_si128(out.cast(), v);
+        }
+    }
+}
+
+crate::lanes::tier_prims!(prims, "avx2", Avx2L);

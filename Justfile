@@ -54,7 +54,7 @@ tla:
         "${tlc[@]}" -workers auto -metadir "$(mktemp -d -p "$meta")" -config "$1" "$2.tla" >"$meta/out" 2>&1
     }
     fail=0
-    for m in CacheDiskLifecycle CacheFindOrAdd PincDissemination PipelineDriver RowViewLifetime SpillProtocol ZeroAllocExecution; do
+    for m in CacheDiskLifecycle CacheFindOrAdd PincDissemination KeptStore PipelineDriver RowViewLifetime SpillProtocol ZeroAllocExecution; do
         s=$SECONDS
         run "$m.cfg" "$m"; code=$?
         if [ $code -eq 0 ]; then echo "ok   $m.cfg ($((SECONDS-s))s)"

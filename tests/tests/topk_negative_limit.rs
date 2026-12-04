@@ -106,12 +106,7 @@ fn run_on(eng: &Engine, rows: &Rows, params: &[ParamValue<'_>]) -> Rows {
 }
 
 /// Runs `sp` at a resume budget of 256 rows; returns the rows and the count of `Step::Yield`.
-fn run_spec(
-    eng: &Engine,
-    sp: &PlanSpec,
-    rows: &Rows,
-    params: &[ParamValue<'_>],
-) -> (Rows, usize) {
+fn run_spec(eng: &Engine, sp: &PlanSpec, rows: &Rows, params: &[ParamValue<'_>]) -> (Rows, usize) {
     let mut yields = 0;
     let mut ws = eng.workspace();
     let bytes = common::encode_spec(sp);
@@ -227,7 +222,10 @@ fn negative_limit_spills_long_string_keys_with_nulls_and_two_keys() {
             let k = if i % 13 == 0 {
                 ScalarValue::Null
             } else {
-                ScalarValue::String(format!("a-long-shared-string-key-prefix-{:03}", (i * 31) % 97))
+                ScalarValue::String(format!(
+                    "a-long-shared-string-key-prefix-{:03}",
+                    (i * 31) % 97
+                ))
             };
             let j = if i % 11 == 0 {
                 ScalarValue::Null

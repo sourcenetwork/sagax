@@ -386,12 +386,7 @@ impl SortMergeCursor {
         self
     }
 
-    fn emit(
-        &mut self,
-        row: Vec<ScalarValue>,
-        out: &mut Vec<Vec<ScalarValue>>,
-        worked: &mut usize,
-    ) {
+    fn emit(&mut self, row: Vec<ScalarValue>, out: &mut Vec<Vec<ScalarValue>>, worked: &mut usize) {
         *worked += 1;
         if self.skip > 0 {
             self.skip -= 1;

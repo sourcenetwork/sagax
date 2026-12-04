@@ -7,12 +7,14 @@ use sagax::{
     ChunkArena, ColumnData, ColumnVector, DataType, ExecutableMapping, FieldId, KernelClass,
     LayoutDecoder, RowEntry,
 };
-use sagax_benches::row_shapes::{Kind, PAGE, PAGES, PlaceholderFallback, field_type, make_rows, make_spec};
+use sagax_benches::row_shapes::{
+    Kind, PAGE, PAGES, PlaceholderFallback, field_type, make_rows, make_spec,
+};
 use sagax_benches::run_bench;
 use sagax_data::DecodeScratch;
 use sagax_data::DecodeTarget;
-use sagax_data::layout::{DecodeProgram, NativeWalk, SlotTable, Stage};
 use sagax_data::StringView;
+use sagax_data::layout::{DecodeProgram, NativeWalk, SlotTable, Stage};
 use sagax_data::native::{
     FORM_FLAT, FORM_INDICES, FilterArgs, FilterPart, FilterShape, NativePlan, NativeStage,
     NativeStageFn, PartKind, PartOp,
@@ -59,24 +61,45 @@ fn run(
     let mut table = SlotTable::default();
     let mut cols: Vec<ColumnVector> = types
         .iter()
-        .map(|t| ColumnVector::with_capacity(*t, PAGE))
+        .map(|t| ColumnVector::with_capacity(t.clone(), PAGE))
         .collect();
     let mut acc = 0u64;
     for page in rows.chunks(PAGE) {
         let entries: Vec<RowEntry<'_>> = page
             .iter()
             .enumerate()
-            .map(|(i, b)| RowEntry { key: &[], value: b, doc_id: None, deleted: false, version: i as u64 })
+            .map(|(i, b)| RowEntry {
+                key: &[],
+                value: b,
+                doc_id: None,
+                deleted: false,
+                version: i as u64,
+            })
             .collect();
         arena.reset();
         let res = match native {
             Some(w) => LayoutDecoder::decode_staged_native(
-                program, &entries, Stage::First, DecodeTarget::All, &mut cols, &mut arena,
-                Some(fb), &mut table, &mut scratch, w,
+                program,
+                &entries,
+                Stage::First,
+                DecodeTarget::All,
+                &mut cols,
+                &mut arena,
+                Some(fb),
+                &mut table,
+                &mut scratch,
+                w,
             ),
             None => LayoutDecoder::decode_staged(
-                program, &entries, Stage::First, DecodeTarget::All, &mut cols, &mut arena,
-                Some(fb), &mut table, &mut scratch,
+                program,
+                &entries,
+                Stage::First,
+                DecodeTarget::All,
+                &mut cols,
+                &mut arena,
+                Some(fb),
+                &mut table,
+                &mut scratch,
             ),
         };
         res.expect("decode page");
@@ -100,7 +123,10 @@ fn filter_lines(comp: &JitCompiler, helpers: &HelperTable, filter: &str) {
             })
             .collect();
         // SAFETY: `texts` outlives every use of the views below.
-        let views: Vec<StringView> = texts.iter().map(|t| unsafe { StringView::from_borrowed(t) }).collect();
+        let views: Vec<StringView> = texts
+            .iter()
+            .map(|t| unsafe { StringView::from_borrowed(t) })
+            .collect();
         let want = texts[ROWS / 2].clone();
         // SAFETY: `want` outlives the views.
         let param = Box::new(unsafe { StringView::from_borrowed(&want) });
@@ -109,17 +135,30 @@ fn filter_lines(comp: &JitCompiler, helpers: &HelperTable, filter: &str) {
             if !filter.is_empty() && !name.contains(filter) {
                 continue;
             }
-            let shape = FilterShape { parts: vec![FilterPart { col: 0, param: 0, kind: PartKind::String, op }] };
+            let shape = FilterShape {
+                parts: vec![FilterPart {
+                    col: 0,
+                    param: 0,
+                    kind: PartKind::String,
+                    op,
+                }],
+            };
             let plan = NativePlan {
-                entries: Box::new([NativeStage { op_index: 0, class: KernelClass::FilterLoop }]),
+                entries: Box::new([NativeStage {
+                    op_index: 0,
+                    class: KernelClass::FilterLoop,
+                }]),
             };
             let compiled = comp
                 .compile_plan(&plan, &[StageShape::FilterLoop(&shape)])
                 .expect("compile the filter loop");
-            let map = ExecutableMapping::from_copied_bytes(&compiled.code).expect("map the filter loop");
+            let map =
+                ExecutableMapping::from_copied_bytes(&compiled.code).expect("map the filter loop");
             // SAFETY: the entry is the single FilterLoop function of the blob; the mapping outlives the calls.
             let entry: NativeStageFn = unsafe {
-                core::mem::transmute::<*const u8, NativeStageFn>(map.as_ptr().add(compiled.entries[0].offset as usize))
+                core::mem::transmute::<*const u8, NativeStageFn>(
+                    map.as_ptr().add(compiled.entries[0].offset as usize),
+                )
             };
             let cols = [views.as_ptr().cast::<u8>()];
             let valids = [[0usize; 2]];
@@ -164,7 +203,11 @@ fn filter_lines(comp: &JitCompiler, helpers: &HelperTable, filter: &str) {
                 }
                 kept
             };
-            assert_eq!(native(), rust(), "the filter loop disagrees with the Rust loop on {name}");
+            assert_eq!(
+                native(),
+                rust(),
+                "the filter loop disagrees with the Rust loop on {name}"
+            );
             let nat: &'static str = Box::leak(format!("{name}/native").into_boxed_str());
             let rs: &'static str = Box::leak(format!("{name}/rust").into_boxed_str());
             run_bench(nat, ROWS as u64, 2, 9, 50, &mut native);
@@ -174,7 +217,10 @@ fn filter_lines(comp: &JitCompiler, helpers: &HelperTable, filter: &str) {
 }
 
 fn main() {
-    let filter = std::env::args().skip(1).find(|a| !a.starts_with('-')).unwrap_or_default();
+    let filter = std::env::args()
+        .skip(1)
+        .find(|a| !a.starts_with('-'))
+        .unwrap_or_default();
     let Ok(comp) = JitCompiler::new() else {
         eprintln!("native tier bench skipped: this build has no native compilation");
         return;
@@ -195,7 +241,10 @@ fn main() {
             let program = DecodeProgram::build(&spec, &wanted, wanted.len()).expect("program");
             let shape = program.walk_shape();
             let plan = NativePlan {
-                entries: Box::new([NativeStage { op_index: 0, class: KernelClass::LayoutWalk }]),
+                entries: Box::new([NativeStage {
+                    op_index: 0,
+                    class: KernelClass::LayoutWalk,
+                }]),
             };
             let compiled = comp
                 .compile_plan(&plan, &[StageShape::LayoutWalk(&shape)])
@@ -218,8 +267,12 @@ fn main() {
             let items = (PAGES * PAGE) as u64;
             let interp: &'static str = Box::leak(format!("{name}/interpreter").into_boxed_str());
             let nat: &'static str = Box::leak(format!("{name}/native").into_boxed_str());
-            run_bench(interp, items, 2, 9, 3, || run(&spec, &program, &rows, &types, &fb, None));
-            run_bench(nat, items, 2, 9, 3, || run(&spec, &program, &rows, &types, &fb, Some(&native)));
+            run_bench(interp, items, 2, 9, 3, || {
+                run(&spec, &program, &rows, &types, &fb, None)
+            });
+            run_bench(nat, items, 2, 9, 3, || {
+                run(&spec, &program, &rows, &types, &fb, Some(&native))
+            });
         }
     }
 }

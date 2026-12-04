@@ -880,3 +880,19 @@ mod prims {
         .assert_passed();
     }
 }
+
+/// A tier listed in `CI_TESTED` that this target can have must have run here: a runner that lacks
+/// one fails the job instead of passing without it.
+#[test]
+fn every_ci_tested_tier_of_this_target_ran() {
+    let ran = prims::report_tiers();
+    let missing: Vec<SimdTier> = sagax::simd_gate::CI_TESTED
+        .iter()
+        .copied()
+        .filter(|&t| sagax::simd_gate::on_this_target(t) && !ran.contains(&t))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "tiers listed in CI_TESTED that did not run on this machine: {missing:?}"
+    );
+}

@@ -9,6 +9,27 @@
 
 use sagax_core::SimdTier;
 
+/// The tiers a CI machine runs against the scalar tier on every pull request: SSE2 and AVX2 on
+/// Linux x86_64, NEON on Linux aarch64 and macOS arm64 (`.github/workflows/pbt.yml`). A tier
+/// outside this list is never switched on, whatever its measurement says; AVX-512 stays out until
+/// a CI machine that always has it runs it, and `simd128` until a browser job does.
+pub const CI_TESTED: &[SimdTier] = &[SimdTier::Sse2, SimdTier::Avx2, SimdTier::Neon];
+
+/// Whether `tier` is in [`CI_TESTED`].
+pub fn ci_tested(tier: SimdTier) -> bool {
+    CI_TESTED.contains(&tier)
+}
+
+/// Whether `tier` can exist on the target this binary was built for.
+pub const fn on_this_target(tier: SimdTier) -> bool {
+    match tier {
+        SimdTier::Scalar => true,
+        SimdTier::Sse2 | SimdTier::Avx2 | SimdTier::Avx512 => cfg!(target_arch = "x86_64"),
+        SimdTier::Neon => cfg!(target_arch = "aarch64"),
+        SimdTier::Simd128 => cfg!(all(target_arch = "wasm32", target_feature = "simd128")),
+    }
+}
+
 /// A primitive of the table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prim {
@@ -65,6 +86,13 @@ pub fn bitmap_crossover(tier: SimdTier, prim: Prim) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ci_tested_is_sse2_avx2_and_neon() {
+        assert!(ci_tested(SimdTier::Sse2) && ci_tested(SimdTier::Avx2) && ci_tested(SimdTier::Neon));
+        assert!(!ci_tested(SimdTier::Avx512) && !ci_tested(SimdTier::Simd128));
+        assert!(on_this_target(SimdTier::Scalar));
+    }
 
     #[test]
     fn nothing_is_on_before_it_is_measured() {

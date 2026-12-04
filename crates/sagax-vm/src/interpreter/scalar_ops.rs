@@ -69,6 +69,7 @@ pub(super) fn col_scalar(
             let ColumnData::Int64(d) = &mut dst.data else {
                 return false;
             };
+            let d = d.owned_mut();
             d.resize(n, 0);
             let vals = &vals[..n];
             let overflow = match (op, param_left) {
@@ -87,6 +88,7 @@ pub(super) fn col_scalar(
             let ColumnData::Float64(d) = &mut dst.data else {
                 return false;
             };
+            let d = d.owned_mut();
             d.resize(n, 0.0);
             let it = d.iter_mut().zip(&vals[..n]);
             match (op, param_left) {

@@ -96,10 +96,10 @@ pub(super) fn decode_cbor_scalar_into(
                 ColumnData::Int64(dst) => {
                     let iv = i64::try_from(v)
                         .map_err(|_| DecodeMiss::Msg("CBOR uint exceeds i64::MAX"))?;
-                    put_miss(dst, &mut col.validity, at, iv)?;
+                    put_miss(dst.vec_mut(), &mut col.validity, at, iv)?;
                 }
                 ColumnData::Float64(dst) => {
-                    put_miss(dst, &mut col.validity, at, v as f64)?;
+                    put_miss(dst.vec_mut(), &mut col.validity, at, v as f64)?;
                 }
                 _ => {
                     return Err(DecodeMiss::CborIncompatible {
@@ -123,10 +123,10 @@ pub(super) fn decode_cbor_scalar_into(
                 })?;
             match &mut col.data {
                 ColumnData::Int64(dst) => {
-                    put_miss(dst, &mut col.validity, at, iv)?;
+                    put_miss(dst.vec_mut(), &mut col.validity, at, iv)?;
                 }
                 ColumnData::Float64(dst) => {
-                    put_miss(dst, &mut col.validity, at, iv as f64)?;
+                    put_miss(dst.vec_mut(), &mut col.validity, at, iv as f64)?;
                 }
                 _ => {
                     return Err(DecodeMiss::CborIncompatible {
@@ -226,7 +226,7 @@ pub(super) fn decode_cbor_scalar_into(
                     });
                 };
                 put_miss(
-                    dst,
+                    dst.vec_mut(),
                     &mut col.validity,
                     at,
                     f64::from(f32::from_be_bytes([b[0], b[1], b[2], b[3]])),
@@ -247,7 +247,7 @@ pub(super) fn decode_cbor_scalar_into(
                     });
                 };
                 put_miss(
-                    dst,
+                    dst.vec_mut(),
                     &mut col.validity,
                     at,
                     f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
@@ -395,8 +395,10 @@ pub(super) fn convert_dfv1_value(
                 return Err(DecodeMiss::Msg("invalid DFV01 Int64 counter len"));
             };
             match &mut col.data {
-                ColumnData::Int64(vec) => put_miss(vec, &mut col.validity, at, v)?,
-                ColumnData::Float64(vec) => put_miss(vec, &mut col.validity, at, v as f64)?,
+                ColumnData::Int64(vec) => put_miss(vec.vec_mut(), &mut col.validity, at, v)?,
+                ColumnData::Float64(vec) => {
+                    put_miss(vec.vec_mut(), &mut col.validity, at, v as f64)?
+                }
                 _ => return Err(DecodeMiss::Msg("DFV01 Int64 type mismatch")),
             }
         }
@@ -411,7 +413,7 @@ pub(super) fn convert_dfv1_value(
             let ColumnData::Float64(vec) = &mut col.data else {
                 return Err(DecodeMiss::Msg("DFV01 Float32 type mismatch"));
             };
-            put_miss(vec, &mut col.validity, at, v)?;
+            put_miss(vec.vec_mut(), &mut col.validity, at, v)?;
         }
         KIND_FLOAT64 => {
             let v = if payload.is_empty() {
@@ -424,7 +426,7 @@ pub(super) fn convert_dfv1_value(
             let ColumnData::Float64(vec) = &mut col.data else {
                 return Err(DecodeMiss::Msg("DFV01 Float64 type mismatch"));
             };
-            put_miss(vec, &mut col.validity, at, v)?;
+            put_miss(vec.vec_mut(), &mut col.validity, at, v)?;
         }
         _ => return Err(DecodeMiss::DfvKind(kind)),
     }

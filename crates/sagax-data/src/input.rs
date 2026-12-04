@@ -324,6 +324,7 @@ unsafe fn load_column_slice(
             }
         }
         (ColumnBufferRef::Int64 { values, validity }, ColumnData::Int64(dst)) => {
+            let dst = dst.owned_mut();
             if values.len() < end {
                 return Err(SagaxError::ColumnBatch(
                     "Int64 buffer shorter than batch length".to_owned(),
@@ -344,6 +345,7 @@ unsafe fn load_column_slice(
             }
         }
         (ColumnBufferRef::Float64 { values, validity }, ColumnData::Float64(dst)) => {
+            let dst = dst.owned_mut();
             if values.len() < end {
                 return Err(SagaxError::ColumnBatch(
                     "Float64 buffer shorter than batch length".to_owned(),
@@ -364,6 +366,7 @@ unsafe fn load_column_slice(
             }
         }
         (ColumnBufferRef::Timestamp { values, validity }, ColumnData::Timestamp(dst)) => {
+            let dst = dst.owned_mut();
             if values.len() < end {
                 return Err(SagaxError::ColumnBatch(
                     "Timestamp buffer shorter than batch length".to_owned(),

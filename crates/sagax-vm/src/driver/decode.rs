@@ -748,7 +748,7 @@ impl DriverCore<'_> {
             for ((col, &ok), &val) in cols.iter_mut().zip(valid.iter()).zip(vals.iter()) {
                 if ok != 0 {
                     if let ColumnData::Int64(v) = &mut col.data {
-                        v.push(val);
+                        v.vec_mut().push(val);
                     }
                     col.validity.push(true);
                 } else {

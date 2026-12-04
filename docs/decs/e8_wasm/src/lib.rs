@@ -146,7 +146,7 @@ fn i64_col(vals: &[i64]) -> ColumnVector {
     ColumnVector {
         data_type: DataType::Int64,
         validity: ValidityBitmap::new_all_valid(vals.len()),
-        data: ColumnData::Int64(vals.to_vec()),
+        data: ColumnData::Int64(vals.to_vec().into()),
     }
 }
 

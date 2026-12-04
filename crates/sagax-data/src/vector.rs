@@ -3,6 +3,7 @@
 use sagax_core::{DataType, JsonValue, Result, SagaxError, ScalarValue};
 
 use crate::bitmap::{SelectionVector, ValidityBitmap};
+use crate::buf::Buf;
 use crate::string_view::{ChunkArena, StringView};
 
 /// Homogeneous typed vector storage for up to [`crate::DEFAULT_CHUNK_CAP`] rows.
@@ -13,11 +14,11 @@ pub enum ColumnData {
     /// Packed booleans (`0` or `1` per row for SIMD-friendly vectorization).
     Bool(Vec<u8>),
     /// 64-bit signed integers.
-    Int64(Vec<i64>),
+    Int64(Buf<i64>),
     /// 64-bit IEEE floats.
-    Float64(Vec<f64>),
+    Float64(Buf<f64>),
     /// UTC nanosecond timestamps.
-    Timestamp(Vec<i64>),
+    Timestamp(Buf<i64>),
     /// 16-byte UTF-8 string views.
     String(Vec<StringView>),
     /// 16-byte raw byte views.
@@ -116,9 +117,9 @@ impl ColumnVector {
         let data = match &data_type {
             DataType::Null => ColumnData::Null,
             DataType::Bool => ColumnData::Bool(Vec::with_capacity(cap)),
-            DataType::Int64 => ColumnData::Int64(Vec::with_capacity(cap)),
-            DataType::Float64 => ColumnData::Float64(Vec::with_capacity(cap)),
-            DataType::Timestamp => ColumnData::Timestamp(Vec::with_capacity(cap)),
+            DataType::Int64 => ColumnData::Int64(Buf::with_capacity(cap)),
+            DataType::Float64 => ColumnData::Float64(Buf::with_capacity(cap)),
+            DataType::Timestamp => ColumnData::Timestamp(Buf::with_capacity(cap)),
             DataType::String => ColumnData::String(Vec::with_capacity(cap)),
             DataType::Bytes => ColumnData::Bytes(Vec::with_capacity(cap)),
             DataType::Json => ColumnData::Json(Vec::with_capacity(cap)),
@@ -193,8 +194,8 @@ impl ColumnVector {
         match &mut self.data {
             ColumnData::Null => {}
             ColumnData::Bool(v) => v.push(0),
-            ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.push(0),
-            ColumnData::Float64(v) => v.push(0.0),
+            ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.vec_mut().push(0),
+            ColumnData::Float64(v) => v.vec_mut().push(0.0),
             ColumnData::String(v) | ColumnData::Bytes(v) => v.push(StringView::EMPTY),
             ColumnData::Json(v) => v.push(JsonValue::Null),
             ColumnData::List { offsets, child, .. } => {
@@ -217,8 +218,8 @@ impl ColumnVector {
         }
         match &mut self.data {
             ColumnData::Bool(v) => v.resize(len, 0),
-            ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.resize(len, 0),
-            ColumnData::Float64(v) => v.resize(len, 0.0),
+            ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.owned_mut().resize(len, 0),
+            ColumnData::Float64(v) => v.owned_mut().resize(len, 0.0),
             ColumnData::String(v) | ColumnData::Bytes(v) => v.resize(len, StringView::EMPTY),
             _ => {
                 for _ in cur..len {
@@ -248,8 +249,8 @@ impl ColumnVector {
     pub(crate) fn reset_all_null(&mut self, len: usize) {
         match &mut self.data {
             ColumnData::Bool(v) => v.resize(len, 0),
-            ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.resize(len, 0),
-            ColumnData::Float64(v) => v.resize(len, 0.0),
+            ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.owned_mut().resize(len, 0),
+            ColumnData::Float64(v) => v.owned_mut().resize(len, 0.0),
             ColumnData::String(v) | ColumnData::Bytes(v) => v.resize(len, StringView::EMPTY),
             _ => {}
         }
@@ -261,8 +262,10 @@ impl ColumnVector {
         self.validity.set(idx, false);
         match &mut self.data {
             ColumnData::Bool(v) => v.get_mut(idx).map(|x| *x = 0),
-            ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.get_mut(idx).map(|x| *x = 0),
-            ColumnData::Float64(v) => v.get_mut(idx).map(|x| *x = 0.0),
+            ColumnData::Int64(v) | ColumnData::Timestamp(v) => {
+                v.vec_mut().get_mut(idx).map(|x| *x = 0)
+            }
+            ColumnData::Float64(v) => v.vec_mut().get_mut(idx).map(|x| *x = 0.0),
             ColumnData::String(v) | ColumnData::Bytes(v) => {
                 v.get_mut(idx).map(|x| *x = StringView::EMPTY)
             }
@@ -315,15 +318,17 @@ impl ColumnVector {
             (ColumnData::Bool(v), ScalarValue::Bool(b)) => {
                 put(try_put_at(v, validity, at, u8::from(*b)))
             }
-            (ColumnData::Int64(v), ScalarValue::Int64(i)) => put(try_put_at(v, validity, at, *i)),
+            (ColumnData::Int64(v), ScalarValue::Int64(i)) => {
+                put(try_put_at(v.vec_mut(), validity, at, *i))
+            }
             (ColumnData::Float64(v), ScalarValue::Float64(f)) => {
-                put(try_put_at(v, validity, at, *f))
+                put(try_put_at(v.vec_mut(), validity, at, *f))
             }
             (ColumnData::Float64(v), ScalarValue::Int64(i)) => {
-                put(try_put_at(v, validity, at, *i as f64))
+                put(try_put_at(v.vec_mut(), validity, at, *i as f64))
             }
             (ColumnData::Timestamp(v), ScalarValue::Timestamp(t)) => {
-                put(try_put_at(v, validity, at, *t))
+                put(try_put_at(v.vec_mut(), validity, at, *t))
             }
             (ColumnData::String(v), ScalarValue::String(s)) => {
                 if u32::try_from(s.len()).is_err() {
@@ -475,15 +480,15 @@ impl ColumnVector {
                 self.validity.push(true);
             }
             (ColumnData::Int64(dst), ColumnData::Int64(s)) => {
-                dst.push(s[r]);
+                dst.vec_mut().push(s[r]);
                 self.validity.push(true);
             }
             (ColumnData::Float64(dst), ColumnData::Float64(s)) => {
-                dst.push(s[r]);
+                dst.vec_mut().push(s[r]);
                 self.validity.push(true);
             }
             (ColumnData::Timestamp(dst), ColumnData::Timestamp(s)) => {
-                dst.push(s[r]);
+                dst.vec_mut().push(s[r]);
                 self.validity.push(true);
             }
             (ColumnData::String(dst), ColumnData::String(s))
@@ -690,5 +695,21 @@ impl DataChunk {
             .map_or(dst_before + self.selection.len(), ColumnVector::len);
         dst.selection.reset_flat(dst.row_count);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn storage_types_stay_send_and_sync() {
+        send_sync::<ColumnVector>();
+        send_sync::<DataChunk>();
+        send_sync::<ColumnData>();
+        send_sync::<ValidityBitmap>();
+        send_sync::<Buf<i64>>();
     }
 }

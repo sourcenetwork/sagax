@@ -184,7 +184,7 @@ pub(super) fn decode_field_value_raw(
                 return Err(SagaxError::Layout("invalid FixedI64Le len".to_owned()));
             }
             put_at(
-                dst,
+                dst.vec_mut(),
                 &mut col.validity,
                 at,
                 i64::from_le_bytes(
@@ -199,7 +199,7 @@ pub(super) fn decode_field_value_raw(
                 return Err(SagaxError::Layout("invalid FixedI64Be len".to_owned()));
             }
             put_at(
-                dst,
+                dst.vec_mut(),
                 &mut col.validity,
                 at,
                 i64::from_be_bytes(
@@ -214,7 +214,7 @@ pub(super) fn decode_field_value_raw(
                 return Err(SagaxError::Layout("invalid FixedF64Le len".to_owned()));
             }
             put_at(
-                dst,
+                dst.vec_mut(),
                 &mut col.validity,
                 at,
                 f64::from_le_bytes(
@@ -229,7 +229,7 @@ pub(super) fn decode_field_value_raw(
                 return Err(SagaxError::Layout("invalid FixedF64Be len".to_owned()));
             }
             put_at(
-                dst,
+                dst.vec_mut(),
                 &mut col.validity,
                 at,
                 f64::from_be_bytes(
@@ -249,7 +249,7 @@ pub(super) fn decode_field_value_raw(
             }
             let i = i64::try_from(v)
                 .map_err(|_| SagaxError::Layout("unsigned varint exceeds i64::MAX".to_owned()))?;
-            put_at(dst, &mut col.validity, at, i)?;
+            put_at(dst.vec_mut(), &mut col.validity, at, i)?;
         }
         (FieldEncoding::VarIntSigned, ColumnData::Int64(dst) | ColumnData::Timestamp(dst)) => {
             let mut pos = 0usize;
@@ -259,7 +259,7 @@ pub(super) fn decode_field_value_raw(
                     "trailing bytes in VarIntSigned payload".to_owned(),
                 ));
             }
-            put_at(dst, &mut col.validity, at, zigzag_decode(v))?;
+            put_at(dst.vec_mut(), &mut col.validity, at, zigzag_decode(v))?;
         }
         (FieldEncoding::LengthPrefixedString, _) => decode_string_slice(payload, col, at, arena)?,
         (FieldEncoding::LengthPrefixedBytes | FieldEncoding::OpaqueHostStep(_), _) => {
@@ -568,8 +568,8 @@ pub(super) fn truncate_vector(col: &mut ColumnVector, target_len: usize) {
     match &mut col.data {
         ColumnData::Null => {}
         ColumnData::Bool(v) => v.truncate(target_len),
-        ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.truncate(target_len),
-        ColumnData::Float64(v) => v.truncate(target_len),
+        ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.owned_mut().truncate(target_len),
+        ColumnData::Float64(v) => v.owned_mut().truncate(target_len),
         ColumnData::String(v) | ColumnData::Bytes(v) => v.truncate(target_len),
         ColumnData::Json(v) => v.truncate(target_len),
         ColumnData::List { offsets, child, .. } => {

@@ -54,9 +54,9 @@ pub(super) fn place_dense_col(
         (
             ColumnData::Int64(src) | ColumnData::Timestamp(src),
             ColumnData::Int64(dst) | ColumnData::Timestamp(dst),
-        ) => place_slice(src, v, selection, dst, fv, row_count, 0),
+        ) => place_slice(src, v, selection, dst.owned_mut(), fv, row_count, 0),
         (ColumnData::Float64(src), ColumnData::Float64(dst)) => {
-            place_slice(src, v, selection, dst, fv, row_count, 0.0)
+            place_slice(src, v, selection, dst.owned_mut(), fv, row_count, 0.0)
         }
         (
             ColumnData::String(src) | ColumnData::Bytes(src),

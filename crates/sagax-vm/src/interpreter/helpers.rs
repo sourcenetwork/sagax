@@ -201,6 +201,10 @@ pub(super) fn try_eval_native_multi_filter(
     let mut col_ptrs = [core::ptr::null::<u8>(); 32];
     let mut valid_ptrs = [core::ptr::null::<u64>(); 32];
     for (i, c) in chunk.columns.iter().enumerate() {
+        // A lent bitmap has no words for the native ABI; take the interpreter path.
+        if c.validity.is_lent() {
+            return false;
+        }
         col_ptrs[i] = match &c.data {
             ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.as_ptr().cast::<u8>(),
             ColumnData::Float64(v) => v.as_ptr().cast::<u8>(),
@@ -605,6 +609,7 @@ pub(super) fn eval_binary_into(
                     "arithmetic result column is not Int64".to_owned(),
                 ));
             };
+            let out = out.owned_mut();
             out.resize(row_count, 0);
             match op {
                 BinaryOp::Add => (simd.checked_add_i64)(&la[..row_count], &rb[..row_count], out)?,
@@ -627,6 +632,7 @@ pub(super) fn eval_binary_into(
                     "arithmetic result column is not Float64".to_owned(),
                 ));
             };
+            let out = out.owned_mut();
             out.resize(row_count, 0.0);
             match op {
                 BinaryOp::Add => (simd.add_f64)(&la[..row_count], &rb[..row_count], out),
@@ -793,8 +799,10 @@ pub(super) fn copy_column_into(
     match (&src.data, &mut out.data) {
         (ColumnData::Bool(s), ColumnData::Bool(d)) => d.extend_from_slice(s),
         (ColumnData::Int64(s), ColumnData::Int64(d))
-        | (ColumnData::Timestamp(s), ColumnData::Timestamp(d)) => d.extend_from_slice(s),
-        (ColumnData::Float64(s), ColumnData::Float64(d)) => d.extend_from_slice(s),
+        | (ColumnData::Timestamp(s), ColumnData::Timestamp(d)) => {
+            d.owned_mut().extend_from_slice(s)
+        }
+        (ColumnData::Float64(s), ColumnData::Float64(d)) => d.owned_mut().extend_from_slice(s),
         (ColumnData::String(s), ColumnData::String(d))
         | (ColumnData::Bytes(s), ColumnData::Bytes(d)) => match arena {
             Some(arena) => d.extend(s.iter().map(|v| {

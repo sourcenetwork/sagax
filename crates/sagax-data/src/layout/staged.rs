@@ -361,24 +361,26 @@ fn convert_slot(
         (
             Conv::Stream(FixedI64Le) | Conv::Tagged(FixedI64Le),
             ColumnData::Int64(v) | ColumnData::Timestamp(v),
-        ) => wide!(v, |_, p| load8(p), |x| x as i64),
+        ) => wide!(v.owned_mut(), |_, p| load8(p), |x| x as i64),
         (
             Conv::Stream(FixedI64Be) | Conv::Tagged(FixedI64Be),
             ColumnData::Int64(v) | ColumnData::Timestamp(v),
-        ) => wide!(v, |_, p| load8(p), |x| x.swap_bytes() as i64),
+        ) => wide!(v.owned_mut(), |_, p| load8(p), |x| x.swap_bytes() as i64),
         (Conv::Stream(FixedF64Le) | Conv::Tagged(FixedF64Le), ColumnData::Float64(v)) => {
-            wide!(v, |_, p| load8(p), f64::from_bits)
+            wide!(v.owned_mut(), |_, p| load8(p), f64::from_bits)
         }
         (Conv::Stream(FixedF64Be) | Conv::Tagged(FixedF64Be), ColumnData::Float64(v)) => {
-            wide!(v, |_, p| load8(p), |x| f64::from_bits(x.swap_bytes()))
+            wide!(v.owned_mut(), |_, p| load8(p), |x| f64::from_bits(
+                x.swap_bytes()
+            ))
         }
         (Conv::Dfv1, ColumnData::Int64(v)) => wide!(
-            v,
+            v.owned_mut(),
             |k, p| (k == KIND_INT64).then(|| load8(p)).flatten(),
             |x| x.swap_bytes() as i64
         ),
         (Conv::Dfv1, ColumnData::Float64(v)) => wide!(
-            v,
+            v.owned_mut(),
             |k, p| (k == KIND_FLOAT64).then(|| load8(p)).flatten(),
             |x| f64::from_bits(x.swap_bytes())
         ),

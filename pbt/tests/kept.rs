@@ -377,7 +377,8 @@ mod store {
             let picked: Vec<RowAddr> = order.iter().map(|i| addrs[*i]).collect();
             let cols: Vec<usize> = (0..schema().len()).collect();
             let mut out = DataChunk::empty();
-            s.gather(&picked, &cols, &mut out).expect("gather");
+            // SAFETY: the rows are read right here, before the store or its pages change.
+            unsafe { s.gather(&picked, &cols, &mut out) }.expect("gather");
             let want: Vec<_> = order.iter().map(|i| rows[kept[*i]].clone()).collect();
             assert_eq!(rows_of(&out), want);
             s.release(&mut mem, &sp).expect("release");
@@ -442,7 +443,8 @@ mod store {
             assert_eq!(s.page_bytes(0).expect("bytes"), &before[..]);
             let cols: Vec<usize> = (0..schema().len()).collect();
             let mut out = DataChunk::empty();
-            s.gather(&addrs, &cols, &mut out).expect("gather");
+            // SAFETY: the rows are read right here, before the store or its pages change.
+            unsafe { s.gather(&addrs, &cols, &mut out) }.expect("gather");
             assert_eq!(rows_of(&out), rows);
             // Damage one byte of a spilled copy's header: the read is an error, never a wrong row.
             let bad = Flip(MemorySpillStore::default(), g.int(0usize..=27));

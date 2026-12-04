@@ -353,3 +353,19 @@ fn recompute_all_valid_keeps_a_lent_all_valid_bitmap_grown_by_resize() {
     b.recompute_all_valid();
     assert_eq!(b.count_valid(), 12);
 }
+
+#[test]
+fn a_short_lent_window_is_owned_so_abi_covers_it() {
+    let bytes = [0x01u8];
+    let mut b = ValidityBitmap::new_all_valid(0);
+    // SAFETY: `bytes` outlives `b`; no writer runs.
+    unsafe { b.lend(&bytes, 0, 64) };
+    assert!(!b.is_lent());
+    assert_ne!(b.abi().0, bytes.as_ptr());
+    assert!(b.is_valid(0));
+    assert!((1..64).all(|i| !b.is_valid(i)));
+    // SAFETY: as above.
+    unsafe { b.lend(&bytes, 0, 8) };
+    assert!(b.is_lent());
+    assert_eq!(b.abi().0, bytes.as_ptr());
+}

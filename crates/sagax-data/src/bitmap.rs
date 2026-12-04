@@ -404,7 +404,7 @@ impl ValidityBitmap {
 
     /// Point this bitmap at `len` rows of host validity bytes starting at bit `first_bit`:
     /// `bit_offset = first_bit % 8`, the byte pointer advances by `first_bit / 8`. Reads of
-    /// bytes past `bytes` give null rows. Keeps the owned word capacity for later reuse and
+    /// bytes past `bytes` give null rows (a window the bytes do not cover is copied into owned words). Keeps the owned word capacity for later reuse and
     /// scans at most `len / 64` words for `all_valid`.
     ///
     /// # Safety
@@ -432,6 +432,11 @@ impl ValidityBitmap {
             bit_offset: (first_bit % 8) as u8,
         });
         self.rescan_lent();
+        // Native code reads `bit_offset + len` bits with no bound: a buffer short of that window
+        // is copied (its missing rows read null), so `abi` always covers the window.
+        if rest.len() * 8 < first_bit % 8 + len {
+            self.own_n(len);
+        }
     }
 
     /// Recompute `all_valid` of a lent bitmap from its host bytes, without owning it.
@@ -467,6 +472,7 @@ impl ValidityBitmap {
 
     /// `(byte pointer, bit offset)` for native code: bit `offset + i` of the bytes is row `i`.
     /// Null when every row is valid. An owned bitmap reports its words as bytes with offset 0.
+    /// The bytes always cover `offset + len` bits, so native code may read that window unchecked.
     pub fn abi(&self) -> (*const u8, u32) {
         if self.all_valid {
             return (core::ptr::null(), 0);

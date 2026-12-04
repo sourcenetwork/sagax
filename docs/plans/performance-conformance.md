@@ -69,11 +69,11 @@ another; specs are written ahead.
 | 1 | spec written and decided; steps 1 to 3 in progress | | |
 | 2 | spec written; waits for phase 1 | | |
 | 3 | spec written (with 2): bounded keys, ties settled on full values read in place, merge of per-worker parts | | |
-| 4 | spec written; open questions wait for the operator | | |
-| 5 | spec written (with 4); open questions wait for the operator | | |
-| 6 | spec written; mixed types and who owns ordering wait for the operator | | |
+| 4 | spec written and decided | | |
+| 5 | spec written (with 4) and decided | | |
+| 6 | spec written and decided | | |
 | 7 | spec written | | |
-| 8 | not started | | |
+| 8 | spec written | | |
 
 Baseline, comparison crate at e1487f3 (phase 0 in, no speed work), 2026-12-04: 100M order rows,
 1M customer rows, pages of 8,192 rows, 5 samples per row, medians, release with lto, one codegen
@@ -103,7 +103,6 @@ run is repeated on an idle machine before any phase's gain is read against it.
 
 Not implemented until decided. Each is listed with its closest plan text in the audit, list 3.
 
-- Promotion of Int64 to Float64 inside a primitive (mixed-type compare and arithmetic).
 - Late materialization, a runtime filter from join build to probe-side scan, partitioned or radix
   join and aggregate.
 
@@ -111,6 +110,11 @@ Decided by the operator (2026-12-04), so in scope: functions that merge per-work
 aggregates and sorted runs when a host runs one plan on several workers. The host owns every
 thread and chooses the worker that calls them; sagax starts none. Sorted runs are specified with
 phase 3, partial aggregates with phase 5.
+
+Also decided by the operator (2026-12-04): mixed Int64 and Float64 operands use a cast primitive
+followed by the Float64 primitive for arithmetic, and a compare of a column against an argument is
+rewritten once per run into an exact Int64 compare; a compare of two columns of different type
+keeps the per-row path. No promotion inside a primitive.
 
 Treated as specified, so in scope: a division and remainder primitive (2.12 "arithmetic"),
 string and IN primitives (2.12 "one primitive per part"), a kernel gate per input form (Phase 5

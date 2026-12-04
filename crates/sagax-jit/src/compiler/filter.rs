@@ -9,6 +9,36 @@ use super::{CompiledKernel, JitCompiler, NativeFilterTerm};
 #[cfg(feature = "jit")]
 use super::{KernelClass, NativeTermKind};
 
+/// Allocatable integer registers the allocator can hand the row loop, and how many of them a
+/// shift pins (x86 shifts by `cl`). A loop that calls a helper may keep a value across the call
+/// only in a callee-saved register, so its set is that one (and `cl` is not in it). Other ISAs get
+/// the x86 counts: a safe floor.
+#[cfg(feature = "jit")]
+fn register_budget(has_call: bool) -> (usize, usize) {
+    let aarch64 = cfg!(target_arch = "aarch64");
+    match (aarch64, has_call) {
+        // x19-x28
+        (true, true) => (10, 0),
+        (true, false) => (26, 0),
+        // rbx, r12-r15
+        (false, true) => (5, 0),
+        (false, false) => (14, 1),
+    }
+}
+
+/// How many parameter words to hoist out of a row loop that holds `held` registers on an ISA with
+/// `regs`: all of them when each fits, else one fewer than the spare, which pays for the pointer
+/// the rest are read through.
+#[cfg(feature = "jit")]
+fn hoisted_params(regs: usize, held: usize, terms: usize) -> usize {
+    let spare = regs.saturating_sub(held);
+    if spare >= terms {
+        terms
+    } else {
+        spare.saturating_sub(1)
+    }
+}
+
 pub(super) fn compile_multi_filter_impl(
     compiler: &JitCompiler,
     terms: &[NativeFilterTerm],
@@ -34,15 +64,28 @@ pub(super) fn compile_multi_filter_impl(
         // other ISA takes the two-register form (byte pointer plus bit shift) at one more register
         // per column; masking the tag bits before the shift would lift the ceiling.
         let fused_bit_address = cfg!(target_arch = "x86_64") && ptr_ty == I64;
-        // Allocatable integer registers the allocator can hand the loop, and whether a shift pins
-        // one (x86 shifts by `cl`). Other ISAs get the x86 count: a safe floor.
-        let (gp_regs, shift_pins) = if cfg!(target_arch = "aarch64") {
-            (26usize, 0usize)
-        } else {
-            (14usize, 1usize)
-        };
+        let has_call = terms
+            .iter()
+            .any(|t| matches!(t.kind, NativeTermKind::Float64 | NativeTermKind::StringView));
+        let (gp_regs, shift_pins) = register_budget(has_call);
         // Held across the loop whatever the terms: row index, length, output cursor, one scratch.
         let loop_fixed = 4 + shift_pins;
+        // Helper pointers loaded once and kept live across the loops: one per distinct helper.
+        let helper_regs = {
+            let mut used = [false; 3];
+            for t in terms {
+                match (t.kind, t.op) {
+                    (NativeTermKind::Float64, _) => used[2] = true,
+                    (NativeTermKind::StringView, BinaryOp::Eq | BinaryOp::StrictEq)
+                    | (NativeTermKind::StringView, BinaryOp::Ne | BinaryOp::StrictNe) => {
+                        used[0] = true
+                    }
+                    (NativeTermKind::StringView, _) => used[1] = true,
+                    _ => {}
+                }
+            }
+            used.iter().filter(|&&u| u).count()
+        };
         let valid_regs = if fused_bit_address { 1 } else { 2 };
         let notrap = MemFlagsData::new().with_notrap();
         let cast_flags = MemFlagsData::new();
@@ -124,19 +167,11 @@ pub(super) fn compile_multi_filter_impl(
                 }
             }
             // Row loop, emitted twice: with no validity code when every column is all valid
-            // (the usual case, so the loop holds one register per column and word), and with it.
-            // Each term holds a column base and, with validity, its validity registers; the
-            // parameter words take what is left, one register each, and the pointer to the rest
-            // stays live only while some word is not hoisted. A term past that reads its word
-            // beside the compare.
-            let hoist_budget = |held: usize| {
-                let spare = gp_regs.saturating_sub(held);
-                if spare >= terms.len() {
-                    terms.len()
-                } else {
-                    spare.saturating_sub(1)
-                }
-            };
+            // (the usual case), and with it. The budget gives each term a column base and, with
+            // validity, its validity registers, then each parameter word one register from what
+            // is left; the pointer to the rest stays live only while some word is not hoisted. A
+            // term past that reads its word beside the compare. The allocator may still spill a
+            // value that is live across both loops, such as a column base.
             let zero_all = b.ins().iconst(ptr_ty, 0);
             let any_validity = valid_bases
                 .iter()
@@ -151,7 +186,7 @@ pub(super) fn compile_multi_filter_impl(
              -> Result<()> {
                 let held =
                     loop_fixed + terms.len() * (1 + if with_validity { valid_regs } else { 0 });
-                let hoisted_params = hoist_budget(held);
+                let hoisted_params = hoisted_params(gp_regs, held + helper_regs, terms.len());
                 let loop_hdr = b.create_block();
                 let loop_body = b.create_block();
                 let fail_blk = b.create_block();
@@ -370,5 +405,29 @@ fn unsigned_cc(op: BinaryOp) -> Result<cranelift_codegen::ir::condcodes::IntCC> 
         other => Err(SagaxError::JitRejected(format!(
             "unsupported filter op {other:?}"
         ))),
+    }
+}
+
+#[cfg(all(test, feature = "jit"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_loop_that_calls_a_helper_budgets_the_callee_saved_registers() {
+        let (plain, _) = register_budget(false);
+        let (calling, pins) = register_budget(true);
+        assert!(calling < plain);
+        assert_eq!(pins, 0);
+        // Two column bases, four fixed values, one helper pointer leave nothing to hoist into.
+        assert_eq!(hoisted_params(calling, 4 + 2 + 1, 3), 0);
+    }
+
+    #[test]
+    fn hoisting_spends_the_spare_registers_on_words_and_keeps_one_for_the_pointer() {
+        assert_eq!(hoisted_params(14, 7, 3), 3);
+        assert_eq!(hoisted_params(14, 10, 4), 4);
+        assert_eq!(hoisted_params(14, 11, 4), 2);
+        assert_eq!(hoisted_params(14, 14, 4), 0);
+        assert_eq!(hoisted_params(14, 20, 4), 0);
     }
 }

@@ -132,7 +132,6 @@ pub fn eval_single_row_filter(
             .all(|(a, b)| a == b);
 
     if !cache_hit {
-        scratch.last_program_ptr = 0;
         scratch.last_single_prog_ptr = prog_ptr;
         scratch
             .state

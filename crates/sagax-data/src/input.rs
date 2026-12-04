@@ -586,6 +586,8 @@ fn slice_validity(bytes: &[u8], start: usize, end: usize) -> ValidityBitmap {
     if bytes.is_empty() {
         return ValidityBitmap::new_all_valid(count);
     }
+    // vertexia: allocates a fresh bitmap per chunk, so a lent column with a validity buffer
+    // allocates per chunk; read the lent validity in place through a bit offset instead.
     let mut bm = ValidityBitmap::new_all_valid(count);
     for (local, global) in (start..end).enumerate() {
         let byte_idx = global / 8;
@@ -604,6 +606,8 @@ fn slice_selected_validity(bytes: &[u8], start: usize, selected_local: &[u16]) -
     if bytes.is_empty() {
         return ValidityBitmap::new_all_valid(count);
     }
+    // vertexia: allocates a fresh bitmap per chunk, so a lent column with a validity buffer
+    // allocates per chunk; read the lent validity in place through a bit offset instead.
     let mut bm = ValidityBitmap::new_all_valid(count);
     for (pos, &loc) in selected_local.iter().enumerate() {
         let global = start + loc as usize;

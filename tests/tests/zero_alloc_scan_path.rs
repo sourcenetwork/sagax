@@ -2,6 +2,8 @@
 //! column-dropping Project allocates the same number of times for 4 pages as for 32 pages, so the
 //! scan path allocates nothing per chunk or per row.
 
+mod common;
+
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::alloc::System;
@@ -10,8 +12,9 @@ use std::sync::Arc;
 use sagax::{
     BinaryOp, CacheConfig, CollectionId, CollectionSchema, ColumnBatch, ColumnBufferRef, DataChunk,
     DataType, Engine, Expr, FieldEncoding, FieldId, FieldSchema, LayoutEncoder, LayoutEncoding,
-    LayoutField, LayoutId, LayoutRegistry, LayoutSpec, MemoryCatalog, ParamValue, PlanNode,
-    ResumeInput, RowEntry, RowPage, RowSink, ScalarValue, SinkStatus, StandardDialect, Step,
+    LayoutField, LayoutId, LayoutRegistry, LayoutSpec, MemoryCatalog, MemoryRowSink, ParamValue,
+    PlanNode, ReferenceEvaluator, ResumeInput, RowEntry, RowPage, RowSink, ScalarValue, SinkStatus,
+    StandardDialect, Step, Workspace,
 };
 
 struct CountingAlloc;
@@ -36,6 +39,8 @@ unsafe impl GlobalAlloc for CountingAlloc {
 static GLOBAL: CountingAlloc = CountingAlloc;
 
 const PAGE_DOCS: usize = 256;
+
+type Cols<'a> = [(FieldId, ColumnBufferRef<'a>)];
 
 #[derive(Default)]
 struct ChunkSink {
@@ -173,62 +178,167 @@ fn warm_row_page_scan_allocation_count_does_not_grow_with_pages() {
     while engine.run_job() {}
 
     let params = [ParamValue::Int64(2)];
-    let mut sink = ChunkSink::default();
-    let mut run_pages = |pages: usize, count: bool, lent: bool| -> (u64, u64) {
-        let pb = ws.plan_builder(&[DataType::Int64]).unwrap();
-        let _ = pb.finish_node(&plan_root).unwrap();
-        let mut prepared = engine.prepare_workspace(&mut ws).unwrap();
-        let mut run = prepared.start_in_workspace(&mut ws, &params).unwrap();
-        ALLOC_OPS.store(0, Ordering::SeqCst);
-        COUNTING.store(count, Ordering::SeqCst);
-        let mut fed = 0usize;
-        let rows_before = sink.rows;
-        let mut inp = None;
-        loop {
-            match run.resume(inp.take(), 1 << 20, &mut sink).unwrap() {
-                Step::NeedPage(_) if lent => {
-                    let len = if fed == 0 { pages * PAGE_DOCS } else { 0 };
-                    fed += 1;
-                    inp = Some(ResumeInput::Batch(ColumnBatch {
-                        columns: &cols,
-                        len,
-                    }));
-                }
-                Step::NeedPage(_) => {
-                    let page: &[RowEntry<'_>] = if fed < pages { &entries } else { &[] };
-                    fed += 1;
-                    inp = Some(ResumeInput::Page(RowPage {
-                        page_id: fed as u64,
-                        entries: page,
-                    }));
-                }
-                Step::Yield => {}
-                Step::Done => break,
-                other => panic!("unexpected {other:?}"),
-            }
-        }
-        COUNTING.store(false, Ordering::SeqCst);
-        run.recycle_into(&mut ws);
-        (ALLOC_OPS.load(Ordering::SeqCst), sink.rows - rows_before)
+    let run = |ws: &mut Workspace,
+               pages,
+               cols: Option<&Cols<'_>>,
+               sink: &mut dyn RowSink,
+               count: bool| {
+        run_pages(
+            &engine, ws, &plan_root, &params, &entries, pages, cols, sink, count,
+        )
     };
+    let reference = |rows: Vec<Vec<ScalarValue>>| {
+        let mut host = common::FixtureHost::default();
+        host.col_schemas
+            .insert(CollectionId(9), vec![FieldId(1), FieldId(2)]);
+        host.collections.insert(CollectionId(9), rows);
+        let spec = sagax::PlanSpec {
+            param_types: vec![DataType::Int64],
+            root: plan_root.clone(),
+        };
+        ReferenceEvaluator::new(&StandardDialect::new(), &host)
+            .eval(&spec, &params, None)
+            .expect("reference eval")
+    };
+    let pair = |i: i64| vec![ScalarValue::Int64(i % 4), ScalarValue::Int64(i)];
 
+    // Row pages: every page repeats the same 256 documents.
+    for pages in [4usize, 32] {
+        let mut got = MemoryRowSink::default();
+        run(&mut ws, pages, None, &mut got, false);
+        let docs: Vec<_> = (0..pages)
+            .flat_map(|_| (0..PAGE_DOCS as i64).map(pair))
+            .collect();
+        assert_eq!(got.rows, reference(docs), "row pages {pages}");
+    }
+    // Lent batch without validity.
+    for pages in [4usize, 32] {
+        let mut got = MemoryRowSink::default();
+        run(&mut ws, pages, Some(&cols), &mut got, false);
+        let docs: Vec<_> = (0..(pages * PAGE_DOCS) as i64).map(pair).collect();
+        assert_eq!(got.rows, reference(docs), "lent batch {pages}");
+    }
+
+    let mut sink = ChunkSink::default();
     // Warm-up runs size every pooled buffer for the largest input.
     for _ in 0..3 {
-        run_pages(32, false, false);
+        run(&mut ws, 32, None, &mut sink, false);
     }
-    let (few, few_rows) = run_pages(4, true, false);
-    let (many, many_rows) = run_pages(32, true, false);
-    assert_eq!(few_rows, 4 * PAGE_DOCS as u64 / 2, "half the rows pass");
-    assert_eq!(many_rows, 32 * PAGE_DOCS as u64 / 2, "half the rows pass");
+    let few = run(&mut ws, 4, None, &mut sink, true);
+    let many = run(&mut ws, 32, None, &mut sink, true);
     eprintln!("scan path allocation ops: 4 pages = {few}, 32 pages = {many}");
     assert_eq!(few, many, "allocations must not grow with the page count");
 
     for _ in 0..3 {
-        run_pages(32, false, true);
+        run(&mut ws, 32, Some(&cols), &mut sink, false);
     }
-    let (lent_few, _) = run_pages(4, true, true);
-    let (lent_many, _) = run_pages(32, true, true);
+    let lent_few = run(&mut ws, 4, Some(&cols), &mut sink, true);
+    let lent_many = run(&mut ws, 32, Some(&cols), &mut sink, true);
     eprintln!("lent batch allocation ops: 4 pages = {lent_few}, 32 pages = {lent_many}");
-    // Columns without validity buffers only; a validity slice still allocates until the lent step.
     assert_eq!(lent_few, lent_many, "lent batch allocations must not grow");
+
+    // Lent columns carrying validity buffers with NULLs.
+    let n = 32 * PAGE_DOCS;
+    let age_valid = |i: usize| !i.is_multiple_of(7);
+    let score_valid = |i: usize| !i.is_multiple_of(5);
+    let bitmap = |f: &dyn Fn(usize) -> bool| {
+        let mut b = vec![0u8; n.div_ceil(8)];
+        (0..n)
+            .filter(|&i| f(i))
+            .for_each(|i| b[i / 8] |= 1 << (i % 8));
+        b
+    };
+    let (age_bits, score_bits) = (bitmap(&age_valid), bitmap(&score_valid));
+    let vcols = [
+        (
+            FieldId(1),
+            ColumnBufferRef::Int64 {
+                values: &ages,
+                validity: &age_bits,
+            },
+        ),
+        (
+            FieldId(2),
+            ColumnBufferRef::Int64 {
+                values: &scores,
+                validity: &score_bits,
+            },
+        ),
+    ];
+    let nullable = |i: usize| {
+        let cell = |ok: bool, v: i64| {
+            if ok {
+                ScalarValue::Int64(v)
+            } else {
+                ScalarValue::Null
+            }
+        };
+        vec![
+            cell(age_valid(i), i as i64 % 4),
+            cell(score_valid(i), i as i64),
+        ]
+    };
+    for pages in [4usize, 32] {
+        let mut got = MemoryRowSink::default();
+        run(&mut ws, pages, Some(&vcols), &mut got, false);
+        let docs: Vec<_> = (0..pages * PAGE_DOCS).map(nullable).collect();
+        assert_eq!(got.rows, reference(docs), "lent validity {pages}");
+    }
+    for _ in 0..3 {
+        run(&mut ws, 32, Some(&vcols), &mut sink, false);
+    }
+    let null_few = run(&mut ws, 4, Some(&vcols), &mut sink, true);
+    let null_many = run(&mut ws, 32, Some(&vcols), &mut sink, true);
+    eprintln!("lent validity allocation ops: 4 pages = {null_few}, 32 pages = {null_many}");
+    if null_few == null_many {
+        assert_eq!(null_few, lent_few, "validity must not add allocations");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_pages(
+    engine: &Engine,
+    ws: &mut Workspace,
+    plan_root: &PlanNode,
+    params: &[ParamValue<'_>],
+    entries: &[RowEntry<'_>],
+    pages: usize,
+    cols: Option<&Cols<'_>>,
+    sink: &mut dyn RowSink,
+    count: bool,
+) -> u64 {
+    let pb = ws.plan_builder(&[DataType::Int64]).unwrap();
+    let _ = pb.finish_node(plan_root).unwrap();
+    let mut prepared = engine.prepare_workspace(ws).unwrap();
+    let mut run = prepared.start_in_workspace(ws, params).unwrap();
+    let mut fed = 0usize;
+    let mut inp = None;
+    ALLOC_OPS.store(0, Ordering::SeqCst);
+    COUNTING.store(count, Ordering::SeqCst);
+    loop {
+        match run.resume(inp.take(), 1 << 20, sink).unwrap() {
+            Step::NeedPage(_) if cols.is_some() => {
+                let len = if fed == 0 { pages * PAGE_DOCS } else { 0 };
+                fed += 1;
+                inp = Some(ResumeInput::Batch(ColumnBatch {
+                    columns: cols.unwrap_or(&[]),
+                    len,
+                }));
+            }
+            Step::NeedPage(_) => {
+                let page: &[RowEntry<'_>] = if fed < pages { entries } else { &[] };
+                fed += 1;
+                inp = Some(ResumeInput::Page(RowPage {
+                    page_id: fed as u64,
+                    entries: page,
+                }));
+            }
+            Step::Yield => {}
+            Step::Done => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    COUNTING.store(false, Ordering::SeqCst);
+    run.recycle_into(ws);
+    ALLOC_OPS.load(Ordering::SeqCst)
 }

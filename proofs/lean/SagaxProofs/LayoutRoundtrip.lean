@@ -10,6 +10,7 @@ Plain-language formalization of wire layout primitive round-trips matching
 - Fixed little-endian 64-bit unsigned word (`u64`) encode and decode round-trip.
 - Length-prefixed variable byte slice (`u32` LE length + bytes) encode and decode round-trip.
 - Tagged field framing (`tagByte + FixedU64Le / LenBytes`) round-trip preserving suffix bytes.
+- Unsigned LEB128 varint (the length, tag and count prefix of tagged layouts) round-trip.
 -/
 
 namespace SagaxProofs.LayoutRoundtrip
@@ -119,5 +120,41 @@ theorem decodeLenBytes_encodeLenBytes (payload rest : List UInt8)
     simp [Nat.mod_eq_of_lt hlt]
   rw [hnat]
   exact takeExactBytes_append payload rest
+
+/-- Unsigned LEB128: seven low bits per byte, low group first, high bit set on all but the last.
+The Rust reader accepts at most ten bytes, so a value below `2^64`; the model has no bound. -/
+def encodeUVarint (v : Nat) : List UInt8 :=
+  if h : v < 128 then [UInt8.ofNat v]
+  else UInt8.ofNat (v % 128 + 128) :: encodeUVarint (v / 128)
+termination_by v
+decreasing_by omega
+
+/-- Decode an unsigned LEB128 varint preserving trailing bytes. -/
+def decodeUVarint : List UInt8 → Option (Nat × List UInt8)
+  | [] => none
+  | b :: rest =>
+    if b.toNat < 128 then some (b.toNat, rest)
+    else
+      match decodeUVarint rest with
+      | some (v, tail) => some (b.toNat % 128 + 128 * v, tail)
+      | none => none
+
+theorem decodeUVarint_encodeUVarint (v : Nat) (rest : List UInt8) :
+    decodeUVarint (encodeUVarint v ++ rest) = some (v, rest) := by
+  induction v using Nat.strongRecOn with
+  | _ v ih =>
+    unfold encodeUVarint
+    by_cases h : v < 128
+    · have hb : (UInt8.ofNat v).toNat = v := by
+        simp [Nat.mod_eq_of_lt (by omega : v < 256)]
+      simp [h, decodeUVarint, hb]
+    · have hb : (UInt8.ofNat (v % 128 + 128)).toNat = v % 128 + 128 := by
+        simp [UInt8.toNat_ofNat, Nat.mod_eq_of_lt (by omega : v % 128 + 128 < 256)]
+      have hih := ih (v / 128) (by omega)
+      simp only [h, dite_false, List.cons_append, decodeUVarint, hb]
+      have hnot : ¬ (v % 128 + 128 < 128) := by omega
+      simp only [hnot, ite_false, hih]
+      simp
+      omega
 
 end SagaxProofs.LayoutRoundtrip

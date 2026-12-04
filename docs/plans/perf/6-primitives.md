@@ -6,7 +6,7 @@ Built by other specs and used here:
 - Spec 1 ([1-scan-path.md](1-scan-path.md)): index-based `PreparedInList` and range-based `PreparedLike` (step 5); borrowed arguments as `ParamValue` through the interpreter, and the per-run `ParamCache` for dialect plugs (step 6, D:18); `ValidityBitmap::word` and `abi`, `LentBits`, lent `Buf<T>`, Lean `ValidityWindow.lean` with `wordAt_bits` (step 10). `Operand` and `EvalCtx` exist today (interpreter/pool.rs:28-35, interpreter/eval.rs:148-155); spec 1 step 4 extends them.
 - Spec 7 ([7-row-decode.md](7-row-decode.md)): `DecodeProgram`, `walk_chunk`, `SlotTable`, `RowState`, `convert_slot` and Lean `RowDecode.lean` (steps 3 and 4).
 
-Used by other specs: spec 4 puts its hash and aggregate primitives in this table under the same gate rule (its steps 3, 4, 7); spec 8 puts the table in the native context table (its step 7) and seeds the first chunk's choices from the record (its step 18).
+Used by other specs: spec 4 puts its hash and aggregate primitives in this table under the same gate rule (its steps 3, 4, 7); spec 8 puts the table in the native context table (its step 7) and seeds the first chunk's choices from the record (its step 19).
 
 ## Plan text restored
 
@@ -81,7 +81,7 @@ pub struct PrimError { pub row: u16, pub kind: PrimErrorKind }          // DivZe
 ### D4. Conjunctions, form choice, reordering
 
 - Every filter part runs on the survivors of the parts before it, through the primitives (D3, D5, D6); a part without a primitive evaluates its expression under the current selection as today.
-- Form per part, per chunk: the run keeps, per filter and part position, the share of the chunk that entered that part in the previous chunk (from the evals and drops it already counts). If that share is at or above the gate's crossover for that part's primitive on this tier, the part gets the block body and the part before it writes bits; otherwise indices. A primitive with no measured crossover always runs indexed. The first chunk of a run runs indexed until spec 8 step 18 seeds it from the record's averages. `ExecutionKnobs::bitmap_threshold` and `selection_mode` (sagax-vm/src/state.rs:66, 68) become test overrides that force a form.
+- Form per part, per chunk: the run keeps, per filter and part position, the share of the chunk that entered that part in the previous chunk (from the evals and drops it already counts). If that share is at or above the gate's crossover for that part's primitive on this tier, the part gets the block body and the part before it writes bits; otherwise indices. A primitive with no measured crossover always runs indexed. The first chunk of a run runs indexed until spec 8 step 19 seeds it from the record's averages. `ExecutionKnobs::bitmap_threshold` and `selection_mode` (sagax-vm/src/state.rs:66, 68) become test overrides that force a form.
 - Reordering keeps today's rule: drops per evaluated row divided by the part's weight, fallible parts fixed and fencing their segment. The weight of a cost class comes from the gate per tier (D:43), replacing the constants 1, 4, 16. The sort becomes `sort_unstable_by` with the part index as last key, which never allocates.
 
 ### D5. Bool as packed bits (D:43)
@@ -169,7 +169,7 @@ Lean, under proofs/lean/SagaxProofs, imported from SagaxProofs.lean, no `sorry`,
 - `FusedCompare.lean` (steps 26 and 27): `fusedColCmp_eq`: a fused part's selection equals the compare's Bool output turned into a selection, for every selection form and validity (from `cmp_block_eq_map`); `fusedSlotCmp_eq`: over spec 7's `RowDecode` model, comparing a decoded slot equals `convert_slot` followed by the compare, with `Miss` rows sent to the fallback first.
 - Proved about the model only: element types and the compare are abstract, `i64` is `Int` in range, views are byte lists, floats are as above. Tested against the Rust only: every SIMD body against the scalar body; the canonical f64 order (IEEE is not modelled); the streaming LIKE matchers against `like_match`; Rust's `checked_*` against the model's operations; the zero padding of inline views; the hash functions' agreement with `eq`.
 
-TLA+: no new model. The form choice, the fused-shape choice and the part order carry state across chunks and calls, but each is a function of the run's own counts, each chunk is filtered inside one call, and the Lean theorems above show the result does not depend on any of them, so there is no interleaving whose outcome a model could catch. Spec 1's `PipelineDriver` model is unchanged. Record-seeded choices (spec 8 step 18) add a read at start only.
+TLA+: no new model. The form choice, the fused-shape choice and the part order carry state across chunks and calls, but each is a function of the run's own counts, each chunk is filtered inside one call, and the Lean theorems above show the result does not depend on any of them, so there is no interleaving whose outcome a model could catch. Spec 1's `PipelineDriver` model is unchanged. Record-seeded choices (spec 8 step 19) add a read at start only.
 
 ## Public API changes
 
@@ -246,7 +246,7 @@ Method (performance-conformance.md, measurement method and no-regression rule; D
 
 ## Deferred
 
-- Seeding the first chunk's forms and part order from the record's averages (2.12 "The next run starts from the record's averages"): spec 8 step 18, which folds run counts into the record for the compile policy; one mechanism.
+- Seeding the first chunk's forms and part order from the record's averages (2.12 "The next run starts from the record's averages"): spec 8 step 19, which folds run counts into the record the way its step 2 folds the compile policy's counters; one mechanism.
 - `TimeBucket`, `TupleCmp`, JSON, list and `Distance` instructions keep their loops. Plan-deferred: racing primitive versions, dictionary and run-length columns.
 - AVX-512 compress instructions outside the detected feature set (`avx512f`, `dq`, `vl`, sagax-simd/src/lib.rs:108-110).
 

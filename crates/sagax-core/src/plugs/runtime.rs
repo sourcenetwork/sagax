@@ -540,6 +540,30 @@ pub trait KeyBounds: Send + Sync {
         }
         Ok(range)
     }
+
+    /// Build composite key bounds into `out`. A host may override this to refill the buffers
+    /// of `out` instead of allocating a new range.
+    #[allow(clippy::too_many_arguments)]
+    fn build_composite_bounds_into(
+        &self,
+        index: IndexId,
+        lower: Option<&[ParamValue<'_>]>,
+        lower_inclusive: bool,
+        upper: Option<&[ParamValue<'_>]>,
+        upper_inclusive: bool,
+        reverse: bool,
+        out: &mut ScanRange,
+    ) -> Result<()> {
+        *out = self.build_composite_bounds(
+            index,
+            lower,
+            lower_inclusive,
+            upper,
+            upper_inclusive,
+            reverse,
+        )?;
+        Ok(())
+    }
 }
 
 /// Per-operator execution counters emitted by every query run for adaptivity and `EXPLAIN`.

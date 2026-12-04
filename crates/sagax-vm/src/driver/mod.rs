@@ -699,6 +699,7 @@ impl DriverCore<'_> {
                             }
                         }
                     }
+                    let range = self.page_range(None, None, *reverse)?;
                     let cursor = self.page_cursor;
                     self.page_cursor += 1;
                     let req = PageRequest {
@@ -707,10 +708,7 @@ impl DriverCore<'_> {
                         index: None,
                         source_id: None,
                         projection: Arc::clone(&self.scratch.proj_arcs[pipe_idx]),
-                        range: ScanRange {
-                            reverse: *reverse,
-                            ..ScanRange::default()
-                        },
+                        range,
                         cursor,
                     };
                     self.wait = PipeStageWait::WaitingPage { cursor };
@@ -738,7 +736,7 @@ impl DriverCore<'_> {
                             }
                         }
                     }
-                    let range = self.build_index_scan_range(*index, *bound_params, *reverse);
+                    let range = self.page_range(Some(*index), *bound_params, *reverse)?;
                     let cursor = self.page_cursor;
                     self.page_cursor += 1;
                     let req = PageRequest {
@@ -769,6 +767,7 @@ impl DriverCore<'_> {
                             }
                         }
                     }
+                    let range = self.page_range(None, None, false)?;
                     let cursor = self.page_cursor;
                     self.page_cursor += 1;
                     let req = PageRequest {
@@ -777,7 +776,7 @@ impl DriverCore<'_> {
                         index: None,
                         source_id: Some(*source_id),
                         projection: Arc::clone(&self.scratch.empty_proj),
-                        range: ScanRange::default(),
+                        range,
                         cursor,
                     };
                     self.wait = PipeStageWait::WaitingPage { cursor };
@@ -799,6 +798,7 @@ impl DriverCore<'_> {
                             }
                         }
                     }
+                    let range = self.page_range(None, None, false)?;
                     let cursor = self.page_cursor;
                     self.page_cursor += 1;
                     let req = PageRequest {
@@ -807,7 +807,7 @@ impl DriverCore<'_> {
                         index: None,
                         source_id: None,
                         projection: Arc::clone(&self.scratch.empty_proj),
-                        range: ScanRange::default(),
+                        range,
                         cursor,
                     };
                     self.wait = PipeStageWait::WaitingPage { cursor };
@@ -818,43 +818,58 @@ impl DriverCore<'_> {
         }
     }
 
-    fn build_index_scan_range(
-        &self,
-        index: IndexId,
+    /// The range of this pipeline's scan, built at its first page request and shared by
+    /// `Arc::clone` afterwards. Refills in place when the host dropped its old request.
+    fn page_range(
+        &mut self,
+        index: Option<IndexId>,
         bound_params: Option<(u16, u16)>,
         reverse: bool,
-    ) -> ScanRange {
-        let mut range = ScanRange {
-            reverse,
-            ..ScanRange::default()
-        };
-        let Some((lo_p, hi_p)) = bound_params else {
-            return range;
-        };
-        let lo_val = self.params[lo_p as usize];
-        let hi_val = self.params[hi_p as usize];
-
-        if let Some(kb) = &self.key_bounds {
-            let lo_param = (!matches!(lo_val, ParamValue::Null)).then_some([lo_val]);
-            let hi_param = (!matches!(hi_val, ParamValue::Null)).then_some([hi_val]);
-            if let Ok(built) = kb.build_composite_bounds(
-                index,
-                lo_param.as_ref().map(|a| a.as_slice()),
-                true,
-                hi_param.as_ref().map(|a| a.as_slice()),
-                true,
-                reverse,
-            ) {
-                return built;
+    ) -> Result<Arc<ScanRange>> {
+        if !self.scratch.scan_range_built {
+            let params = self.params;
+            let key_bounds = self.key_bounds.as_deref();
+            let build = |out: &mut ScanRange| -> Result<()> {
+                *out = ScanRange {
+                    reverse,
+                    ..ScanRange::default()
+                };
+                let (Some(index), Some((lo_p, hi_p))) = (index, bound_params) else {
+                    return Ok(());
+                };
+                let lo_val = params[lo_p as usize];
+                let hi_val = params[hi_p as usize];
+                if let Some(kb) = key_bounds {
+                    let lo_param = (!matches!(lo_val, ParamValue::Null)).then_some([lo_val]);
+                    let hi_param = (!matches!(hi_val, ParamValue::Null)).then_some([hi_val]);
+                    return kb.build_composite_bounds_into(
+                        index,
+                        lo_param.as_ref().map(|a| a.as_slice()),
+                        true,
+                        hi_param.as_ref().map(|a| a.as_slice()),
+                        true,
+                        reverse,
+                        out,
+                    );
+                }
+                if let ParamValue::Bytes(b) = lo_val {
+                    out.lower = sagax_core::ScanBound::Included(b.to_vec());
+                }
+                if let ParamValue::Bytes(b) = hi_val {
+                    out.upper = sagax_core::ScanBound::Included(b.to_vec());
+                }
+                Ok(())
+            };
+            match Arc::get_mut(&mut self.scratch.scan_range) {
+                Some(out) => build(out)?,
+                None => {
+                    let mut fresh = ScanRange::default();
+                    build(&mut fresh)?;
+                    self.scratch.scan_range = Arc::new(fresh);
+                }
             }
+            self.scratch.scan_range_built = true;
         }
-
-        if let ParamValue::Bytes(b) = lo_val {
-            range.lower = sagax_core::ScanBound::Included(b.to_vec());
-        }
-        if let ParamValue::Bytes(b) = hi_val {
-            range.upper = sagax_core::ScanBound::Included(b.to_vec());
-        }
-        range
+        Ok(Arc::clone(&self.scratch.scan_range))
     }
 }

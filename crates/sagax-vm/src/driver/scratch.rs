@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use sagax_core::{DataType, FieldId, ParamValue, Result, SagaxError, ScalarValue};
+use sagax_core::{DataType, FieldId, ParamValue, Result, SagaxError, ScalarValue, ScanRange};
 use sagax_data::{DataChunk, DecodeScratch};
 
 use super::pools::{ChunkPools, schemas_match};
@@ -45,6 +45,9 @@ pub struct DriverScratch {
     pub(super) last_single_prog_ptr: usize,
     pub(super) proj_arcs: Vec<Arc<[FieldId]>>,
     pub(super) empty_proj: Arc<[FieldId]>,
+    /// Range of the current pipeline's scan, built at its first page request.
+    pub(super) scan_range: Arc<ScanRange>,
+    pub(super) scan_range_built: bool,
 }
 
 impl Default for DriverScratch {
@@ -82,6 +85,8 @@ impl Default for DriverScratch {
             last_single_prog_ptr: 0,
             proj_arcs: Vec::new(),
             empty_proj: Arc::from([]),
+            scan_range: Arc::new(ScanRange::default()),
+            scan_range_built: false,
         }
     }
 }
@@ -119,6 +124,7 @@ impl DriverScratch {
         self.param_tables.clear();
         self.filter_scratch.clear();
         self.pack_active = false;
+        self.scan_range_built = false;
         self.pools.reset_packs();
         self.emit_row_buf.clear();
         self.sort_key_buf.clear();

@@ -185,7 +185,7 @@ pub struct PageRequest {
     /// Fields needed by the pipeline (shared immutable slice for zero-alloc `NeedPage`).
     pub projection: Arc<[FieldId]>,
     /// Index/scan key range bounds.
-    pub range: ScanRange,
+    pub range: Arc<ScanRange>,
     /// Host pagination cursor / token passed back on next request.
     pub cursor: u64,
 }

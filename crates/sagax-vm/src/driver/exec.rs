@@ -28,6 +28,7 @@ impl DriverCore<'_> {
         self.spilled_join_nulls_done = false;
         self.right_outer_drained = false;
         self.scratch.pack_active = false;
+        self.scratch.scan_range_built = false;
         self.wait = PipeStageWait::Idle;
     }
 

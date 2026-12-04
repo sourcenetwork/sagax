@@ -17,18 +17,18 @@
 //! Pointers are 64-bit: a 32-bit target has no native tier.
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::{F64, I8, I32, I64};
+use cranelift_codegen::ir::types::{F64, I8, I16, I32, I64};
 use cranelift_codegen::ir::{
     AbiParam, Block, InstBuilder, MemFlagsData, SigRef, Signature, UserFuncName, Value,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
 use sagax_core::{Result, SagaxError};
 use sagax_data::native::{
-    FORM_BITMAP, FORM_FLAT, FORM_INDICES, FilterArgs, FilterPart, FilterShape, NativeCtx, PartKind,
-    PartOp,
+    FORM_BITMAP, FilterArgs, FilterPart, FilterShape, NativeCtx, PartKind, PartOp,
 };
 
 use super::JitCompiler;
+use super::selection::Selection;
 use crate::HelperTable;
 
 /// Generate the filter stage of `shape`:
@@ -124,25 +124,12 @@ pub(super) fn build_filter_loop(
             core::mem::offset_of!(HelperTable, cmp_canon_f64) as i32,
         );
 
-        let row = b.declare_var(I64);
-        let pos = b.declare_var(I64);
-        let wi = b.declare_var(I64);
-        let word = b.declare_var(I64);
         let out_n = b.declare_var(I64);
         let p = b.declare_var(I64);
-        let (fetch, body, done, bad) = (
-            b.create_block(),
-            b.create_block(),
-            b.create_block(),
-            b.create_block(),
-        );
+        let (body, done, bad) = (b.create_block(), b.create_block(), b.create_block());
 
         let zero = b.ins().iconst(I64, 0);
-        for v in [pos, word, out_n] {
-            b.def_var(v, zero);
-        }
-        let minus1 = b.ins().iconst(I64, -1);
-        b.def_var(wi, minus1);
+        b.def_var(out_n, zero);
 
         // Clear the leave histogram (order_len + 1 words) and, for a bitmap output, its words.
         let one = b.ins().iconst(I64, 1);
@@ -160,100 +147,12 @@ pub(super) fn build_filter_loop(
         zero_words(&mut b, nt, out_ptr, nwords);
         b.ins().jump(started, &[]);
         b.switch_to_block(started);
+        let sel = Selection::new(&mut b, in_form, in_count, in_ptr, rows, nwords);
+        let (row, fetch) = (sel.row, sel.fetch);
         b.ins().jump(fetch, &[]);
 
         // Fetch the next selected row into `row`, or finish.
-        b.switch_to_block(fetch);
-        let (f_flat, f_idx, f_bm, f_check) = (
-            b.create_block(),
-            b.create_block(),
-            b.create_block(),
-            b.create_block(),
-        );
-        let flat_c = b.ins().iconst(I32, i64::from(FORM_FLAT));
-        let idx_c = b.ins().iconst(I32, i64::from(FORM_INDICES));
-        let is_flat = b.ins().icmp(IntCC::Equal, in_form, flat_c);
-        let not_flat = b.create_block();
-        b.ins().brif(is_flat, f_flat, &[], not_flat, &[]);
-        b.switch_to_block(not_flat);
-        let is_idx = b.ins().icmp(IntCC::Equal, in_form, idx_c);
-        b.ins().brif(is_idx, f_idx, &[], f_bm, &[]);
-
-        b.switch_to_block(f_flat);
-        let pv = b.use_var(pos);
-        let more = b.ins().icmp(IntCC::UnsignedLessThan, pv, in_count);
-        let take = b.create_block();
-        b.ins().brif(more, take, &[], done, &[]);
-        b.switch_to_block(take);
-        let pv = b.use_var(pos);
-        b.def_var(row, pv);
-        let np = b.ins().iadd(pv, one);
-        b.def_var(pos, np);
-        b.ins().jump(f_check, &[]);
-
-        b.switch_to_block(f_idx);
-        let pv = b.use_var(pos);
-        let more = b.ins().icmp(IntCC::UnsignedLessThan, pv, in_count);
-        let take = b.create_block();
-        b.ins().brif(more, take, &[], done, &[]);
-        b.switch_to_block(take);
-        let pv = b.use_var(pos);
-        let two = b.ins().iconst(I64, 2);
-        let off = b.ins().imul(pv, two);
-        let a = b.ins().iadd(in_ptr, off);
-        let r16 = b.ins().load(cranelift_codegen::ir::types::I16, nt, a, 0);
-        let r = b.ins().uextend(I64, r16);
-        b.def_var(row, r);
-        let np = b.ins().iadd(pv, one);
-        b.def_var(pos, np);
-        b.ins().jump(f_check, &[]);
-
-        // A row of the flat or index form past the domain is a bad argument block.
-        b.switch_to_block(f_check);
-        let r = b.use_var(row);
-        let inside = b.ins().icmp(IntCC::UnsignedLessThan, r, rows);
-        b.ins().brif(inside, body, &[], bad, &[]);
-
-        // Bitmap: the lowest set bit of the current word, then the next word.
-        b.switch_to_block(f_bm);
-        let (bm_loop, bm_take, bm_adv, bm_load) = (
-            b.create_block(),
-            b.create_block(),
-            b.create_block(),
-            b.create_block(),
-        );
-        b.ins().jump(bm_loop, &[]);
-        b.switch_to_block(bm_loop);
-        let w = b.use_var(word);
-        let z = b.ins().iconst(I64, 0);
-        let has = b.ins().icmp(IntCC::NotEqual, w, z);
-        b.ins().brif(has, bm_take, &[], bm_adv, &[]);
-        b.switch_to_block(bm_take);
-        let w = b.use_var(word);
-        let tz = b.ins().ctz(w);
-        let wm1 = b.ins().isub(w, one);
-        let rest = b.ins().band(w, wm1);
-        b.def_var(word, rest);
-        let wv = b.use_var(wi);
-        let base = b.ins().ishl_imm_u(wv, 6);
-        let r = b.ins().iadd(base, tz);
-        b.def_var(row, r);
-        let inside = b.ins().icmp(IntCC::UnsignedLessThan, r, rows);
-        b.ins().brif(inside, body, &[], done, &[]);
-        b.switch_to_block(bm_adv);
-        let wv = b.use_var(wi);
-        let nw = b.ins().iadd(wv, one);
-        b.def_var(wi, nw);
-        let more = b.ins().icmp(IntCC::UnsignedLessThan, nw, nwords);
-        b.ins().brif(more, bm_load, &[], done, &[]);
-        b.switch_to_block(bm_load);
-        let wv = b.use_var(wi);
-        let eight = b.ins().iconst(I64, 8);
-        let off = b.ins().imul(wv, eight);
-        let a = b.ins().iadd(in_ptr, off);
-        let w = b.ins().load(I64, nt, a, 0);
-        b.def_var(word, w);
-        b.ins().jump(bm_loop, &[]);
+        sel.emit_fetch(&mut b, nt, body, done, bad);
 
         // Row: parts in the run's order until one fails.
         b.switch_to_block(body);
@@ -331,7 +230,7 @@ pub(super) fn build_filter_loop(
         let two = b.ins().iconst(I64, 2);
         let off = b.ins().imul(n, two);
         let a = b.ins().iadd(out_ptr, off);
-        let r16 = b.ins().ireduce(cranelift_codegen::ir::types::I16, r);
+        let r16 = b.ins().ireduce(I16, r);
         b.ins().store(nt, r16, a, 0);
         b.ins().jump(kept, &[]);
         b.switch_to_block(keep_bm);
@@ -543,7 +442,7 @@ fn emit_part(b: &mut FunctionBuilder<'_>, nt: MemFlagsData, part: &FilterPart, e
             let a = b.ins().iadd(base, off);
             match part.op {
                 PartOp::Eq | PartOp::Ne => {
-                    let eq = view_eq(b, nt, env, a, param);
+                    let eq = view_eq(b, nt, env.view_sig, env.sv_eq_fn, a, param);
                     let want = i64::from(part.op == PartOp::Eq);
                     b.ins().icmp_imm_s(IntCC::Equal, eq, want)
                 }
@@ -560,10 +459,11 @@ fn emit_part(b: &mut FunctionBuilder<'_>, nt: MemFlagsData, part: &FilterPart, e
 /// Equality of the view at `a` and the view at `bptr` as an `I8` 0 or 1: length first, then the
 /// 4-byte prefix, then (up to 12 bytes) the inline bytes; only two long views with equal prefix
 /// call the element function.
-fn view_eq(
+pub(super) fn view_eq(
     b: &mut FunctionBuilder<'_>,
     nt: MemFlagsData,
-    env: &Env,
+    view_sig: SigRef,
+    sv_eq_fn: Value,
     a: Value,
     bptr: Value,
 ) -> Value {
@@ -604,9 +504,7 @@ fn view_eq(
     let same_prefix = b.ins().icmp(IntCC::Equal, pa, pb);
     b.ins().brif(same_prefix, prefix_ok, &[], join, &[]);
     b.switch_to_block(prefix_ok);
-    let call = b
-        .ins()
-        .call_indirect(env.view_sig, env.sv_eq_fn, &[a, bptr]);
+    let call = b.ins().call_indirect(view_sig, sv_eq_fn, &[a, bptr]);
     let rc = b.inst_results(call)[0];
     let eq = b.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
     b.def_var(res, eq);

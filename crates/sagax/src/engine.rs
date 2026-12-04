@@ -856,7 +856,7 @@ pub(crate) fn hooks_for_kernel(engine: &EngineInner, kernel: &LoadedKernel) -> N
                 >(ptr));
             }
             // These run through the stage table of a compiled plan, not through a hook.
-            KernelClass::LayoutWalk | KernelClass::FilterLoop => {}
+            KernelClass::LayoutWalk | KernelClass::FilterLoop | KernelClass::KeyLoop => {}
         }
     }
     hooks

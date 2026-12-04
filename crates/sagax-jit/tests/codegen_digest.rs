@@ -14,8 +14,8 @@
 use sagax_core::{CODEGEN_EPOCH, Result};
 use sagax_data::layout::FieldEncoding;
 use sagax_data::native::{
-    FilterPart, FilterShape, KernelClass, NativePlan, NativeStage, PartKind, PartOp, WalkFraming,
-    WalkShape, WalkSlotKey,
+    FilterPart, FilterShape, KernelClass, KeyKind, KeyShape, NativePlan, NativeStage, PartKind,
+    PartOp, WalkFraming, WalkShape, WalkSlotKey,
 };
 use sagax_jit::compiler::{NativeFilterTerm, NativeTermKind, TaggedDecodeSpec};
 use sagax_jit::{JitCompiler, StageShape};
@@ -220,6 +220,38 @@ fn plan_digests(c: &JitCompiler) -> Vec<(String, [u8; 32])> {
     out.push(digest_of(c, "filterloop/mixed", |c| {
         c.compile_plan(&filter_plan, &[StageShape::FilterLoop(&mixed)])
     }));
+    // KeyLoop: every kind alone, all of them together, and the sides that differ in kind
+    let key_plan = NativePlan {
+        entries: Box::new([NativeStage {
+            op_index: 0,
+            class: KernelClass::KeyLoop,
+        }]),
+    };
+    let key_kinds = [
+        KeyKind::Int64,
+        KeyKind::Timestamp,
+        KeyKind::Float64,
+        KeyKind::Bool,
+        KeyKind::String,
+        KeyKind::Bytes,
+    ];
+    let mut key_shapes: Vec<(String, KeyShape)> = key_kinds
+        .iter()
+        .map(|&k| (format!("{k:?}"), KeyShape::same_sides(vec![k])))
+        .collect();
+    key_shapes.push(("mixed".to_owned(), KeyShape::same_sides(key_kinds.to_vec())));
+    key_shapes.push((
+        "int_float".to_owned(),
+        KeyShape {
+            cols: vec![KeyKind::Int64, KeyKind::Float64, KeyKind::String],
+            build_cols: vec![KeyKind::Float64, KeyKind::Int64, KeyKind::Bytes],
+        },
+    ));
+    for (name, shape) in &key_shapes {
+        out.push(digest_of(c, &format!("keyloop/{name}"), |c| {
+            c.compile_plan(&key_plan, &[StageShape::KeyLoop(shape)])
+        }));
+    }
     out
 }
 

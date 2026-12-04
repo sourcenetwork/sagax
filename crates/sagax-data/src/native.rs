@@ -32,23 +32,27 @@ pub enum KernelClass {
     /// Generated filter loop over a stage with at least one string or bytes part: one pass over
     /// the rows, each leaving at its first failing part.
     FilterLoop = 4,
+    /// Generated key loop over the key columns of one key shape: the hash array of
+    /// `hash_key_columns` in one pass over the rows, and the key equality of a probe.
+    KeyLoop = 5,
 }
 
 impl KernelClass {
     /// Size of a table indexed by [`Self::index`]: one past the largest class byte (retired
     /// bytes leave a slot that no class uses).
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
 
     /// Class bytes that were used and are retired for good: the multi-column key hash kernel.
     /// A stored entry of one is read and its code is ignored.
     pub const RETIRED_BYTES: [u8; 1] = [2];
 
     /// Every class, in discriminant order.
-    pub const ALL: [KernelClass; 4] = [
+    pub const ALL: [KernelClass; 5] = [
         Self::LayoutDecode,
         Self::MultiFilter,
         Self::LayoutWalk,
         Self::FilterLoop,
+        Self::KeyLoop,
     ];
 
     /// Position of the class in a table of [`Self::COUNT`] entries.
@@ -64,6 +68,7 @@ impl KernelClass {
             1 => Some(Self::MultiFilter),
             3 => Some(Self::LayoutWalk),
             4 => Some(Self::FilterLoop),
+            5 => Some(Self::KeyLoop),
             _ => None,
         }
     }
@@ -350,4 +355,95 @@ pub struct FilterArgs {
     pub drops: *mut u64,
     /// Per part id: rows that reached the part, added to.
     pub evals: *mut u64,
+}
+
+/// The type of a key column as a `KeyLoop` generator reads it. Only fixed-width columns and
+/// string or bytes views are eligible; a Null, Json, List, Tuple or FixedVector key column keeps
+/// the interpreter's scalar hash and its stage has no entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum KeyKind {
+    /// `i64` column.
+    Int64 = 0,
+    /// Timestamp column of `i64` words: it hashes as its `i64` and equals only a timestamp.
+    Timestamp = 1,
+    /// `f64` column: hashed and compared as `hash_f64` and `total_cmp` do.
+    Float64 = 2,
+    /// One-byte boolean column.
+    Bool = 3,
+    /// String column of 16-byte views.
+    String = 4,
+    /// Bytes column of 16-byte views.
+    Bytes = 5,
+}
+
+/// The key columns a `KeyLoop` generator reads: one kind per column, in key order. The hash of a
+/// row mixes the columns in this order; the equality of a pair compares `cols[i]` of the probe
+/// row with `build_cols[i]` of the build row.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KeyShape {
+    /// Kind of each key column of the side whose rows are hashed (the probe or the build side).
+    pub cols: Vec<KeyKind>,
+    /// Kind of each key column of the build side, for the equality; the same length as `cols`.
+    /// Two kinds are equal when the same or when one is Int64 and the other Float64; any other
+    /// pair never matches, as `total_cmp` orders them by type.
+    pub build_cols: Vec<KeyKind>,
+}
+
+impl KeyShape {
+    /// A shape whose two sides have the same column kinds.
+    pub fn same_sides(cols: Vec<KeyKind>) -> Self {
+        Self {
+            build_cols: cols.clone(),
+            cols,
+        }
+    }
+}
+
+/// [`KeyArgs::mode`]: write the hash of every selected row.
+pub const KEY_MODE_HASH: u32 = 0;
+/// [`KeyArgs::mode`]: compare the key of each (probe row, build row) pair.
+pub const KEY_MODE_EQ: u32 = 1;
+
+/// Argument block of a `KeyLoop` stage. Pointers refer to the run's chunks and scratch for the
+/// duration of the call. The fields of the mode that is not run are not read.
+#[repr(C)]
+pub struct KeyArgs {
+    /// [`KEY_MODE_HASH`] or [`KEY_MODE_EQ`].
+    pub mode: u32,
+    /// Hash mode: form of the selection read, one of the `FORM_*` constants.
+    pub in_form: u32,
+    /// Equality mode: nonzero when a NULL key cell equals another NULL (a group by), zero when a
+    /// NULL never matches (a join).
+    pub null_equal: u32,
+    /// Keeps the next field aligned; zero.
+    pub reserved: u32,
+    /// Data pointer per key column of the probe side: words, bytes, or 16-byte views.
+    pub cols: *const *const u8,
+    /// Validity per key column of the probe side: `[bytes pointer, bit offset of row 0]`, a null
+    /// pointer for all valid.
+    pub valids: *const [usize; 2],
+    /// Rows of the probe-side columns (the domain of the selection and of the hash array).
+    pub rows: usize,
+    /// Hash mode: rows of the selection read (positions of an index list, rows of a flat one).
+    pub in_count: usize,
+    /// Hash mode: the selection read, `*const u16` or `*const u64`, unread for a flat one.
+    pub in_ptr: *const u8,
+    /// Hash mode: the hash array of `rows` words; each selected row is set to its hash, the others
+    /// are not written.
+    pub hashes: *mut u64,
+    /// Equality mode: data pointer per key column of the build side.
+    pub build_cols: *const *const u8,
+    /// Equality mode: validity per key column of the build side.
+    pub build_valids: *const [usize; 2],
+    /// Equality mode: rows of the build-side columns.
+    pub build_rows: usize,
+    /// Equality mode: number of (probe row, build row) pairs.
+    pub pairs: usize,
+    /// Equality mode: the probe row of each pair.
+    pub probe_idx: *const u32,
+    /// Equality mode: the build row of each pair.
+    pub build_idx: *const u32,
+    /// Equality mode: one byte per pair, 1 when the keys match and 0 otherwise.
+    pub matches: *mut u8,
 }

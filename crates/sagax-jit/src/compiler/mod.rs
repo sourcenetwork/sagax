@@ -5,13 +5,16 @@ mod filter;
 #[cfg(feature = "jit")]
 mod filter_loop;
 #[cfg(feature = "jit")]
+mod key_loop;
+#[cfg(feature = "jit")]
 mod layout_walk;
 #[cfg(feature = "jit")]
 mod place;
+mod selection;
 
 use sagax_core::{Result, SagaxError};
 pub use sagax_data::native::KernelClass;
-use sagax_data::native::{FilterShape, NativePlan, WalkShape};
+use sagax_data::native::{FilterShape, KeyShape, NativePlan, WalkShape};
 use sagax_plan::BinaryOp;
 
 use crate::tag::CodeTag;
@@ -63,6 +66,8 @@ pub enum StageShape<'a> {
     LayoutWalk(&'a WalkShape),
     /// The parts of a [`KernelClass::FilterLoop`] stage.
     FilterLoop(&'a FilterShape),
+    /// The key columns of a [`KernelClass::KeyLoop`] stage.
+    KeyLoop(&'a KeyShape),
 }
 
 /// Scalar column representation supported by [`KernelClass::MultiFilter`].
@@ -254,6 +259,9 @@ impl JitCompiler {
                     }
                     (KernelClass::FilterLoop, StageShape::FilterLoop(parts)) => {
                         filter_loop::build_filter_loop(self, parts)?
+                    }
+                    (KernelClass::KeyLoop, StageShape::KeyLoop(keys)) => {
+                        key_loop::build_key_loop(self, keys)?
                     }
                     _ => {
                         return Err(SagaxError::JitRejected(

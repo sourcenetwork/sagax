@@ -16,9 +16,10 @@ use sagax_data::DecodeTarget;
 use sagax_data::StringView;
 use sagax_data::layout::{DecodeProgram, NativeWalk, SlotTable, Stage};
 use sagax_data::native::{
-    FORM_FLAT, FORM_INDICES, FilterArgs, FilterPart, FilterShape, NativePlan, NativeStage,
-    NativeStageFn, PartKind, PartOp,
+    FORM_FLAT, FORM_INDICES, FilterArgs, FilterPart, FilterShape, KEY_MODE_HASH, KeyArgs, KeyKind,
+    KeyShape, NativePlan, NativeStage, NativeStageFn, PartKind, PartOp,
 };
+use sagax::{HASH_START, RawView, SimdTable};
 
 fn mix(h: u64, x: u64) -> u64 {
     h.wrapping_mul(31).wrapping_add(x)
@@ -216,6 +217,103 @@ fn filter_lines(comp: &JitCompiler, helpers: &HelperTable, filter: &str) {
     }
 }
 
+/// The key hash over one page of `ROWS` rows with 1 to 4 key columns of Int64, String and mixed
+/// kinds: the generated `KeyLoop` stage (hash and view lowered inline) against the interpreter's
+/// per-column primitives (a call per column). Each line first checks the two hash arrays agree.
+fn key_lines(comp: &JitCompiler, helpers: &HelperTable, filter: &str) {
+    const ROWS: usize = 2048;
+    let ctx = helpers.native_ctx();
+    let ints: Vec<i64> = (0..ROWS as i64).map(|i| i.wrapping_mul(0x9E37_79B9)).collect();
+    let texts: Vec<Vec<u8>> = (0..ROWS).map(|i| format!("key-{:08}", i * 7).into_bytes()).collect();
+    // SAFETY: `texts` outlives every use of the views below.
+    let views: Vec<StringView> = texts.iter().map(|t| unsafe { StringView::from_borrowed(t) }).collect();
+    let simd = SimdTable::scalar();
+    for (label, mix_kind) in [("int64", 0u8), ("string", 1), ("mixed", 2)] {
+        for ncols in 1usize..=4 {
+            let name = format!("native_tier/key_loop/{label}/c{ncols}");
+            if !filter.is_empty() && !name.contains(filter) {
+                continue;
+            }
+            let kinds: Vec<KeyKind> = (0..ncols)
+                .map(|c| match mix_kind {
+                    0 => KeyKind::Int64,
+                    1 => KeyKind::String,
+                    _ if c % 2 == 0 => KeyKind::Int64,
+                    _ => KeyKind::String,
+                })
+                .collect();
+            let plan = NativePlan {
+                entries: Box::new([NativeStage { op_index: 0, class: KernelClass::KeyLoop }]),
+            };
+            let shape = KeyShape::same_sides(kinds.clone());
+            let compiled = comp
+                .compile_plan(&plan, &[StageShape::KeyLoop(&shape)])
+                .expect("compile the key loop");
+            let map = ExecutableMapping::from_copied_bytes(&compiled.code).expect("map the key loop");
+            // SAFETY: the entry is the single KeyLoop function of the blob; the mapping outlives the calls.
+            let entry: NativeStageFn = unsafe {
+                core::mem::transmute::<*const u8, NativeStageFn>(
+                    map.as_ptr().add(compiled.entries[0].offset as usize),
+                )
+            };
+            let cols: Vec<*const u8> = kinds
+                .iter()
+                .map(|k| match k {
+                    KeyKind::Int64 => ints.as_ptr().cast::<u8>(),
+                    _ => views.as_ptr().cast::<u8>(),
+                })
+                .collect();
+            let valids = vec![[0usize; 2]; ncols];
+            let mut hashes = vec![0u64; ROWS];
+            let mut native = || -> u64 {
+                let args = KeyArgs {
+                    mode: KEY_MODE_HASH,
+                    in_form: FORM_FLAT,
+                    null_equal: 0,
+                    reserved: 0,
+                    cols: cols.as_ptr(),
+                    valids: valids.as_ptr(),
+                    rows: ROWS,
+                    in_count: ROWS,
+                    in_ptr: core::ptr::null(),
+                    hashes: hashes.as_mut_ptr(),
+                    build_cols: core::ptr::null(),
+                    build_valids: core::ptr::null(),
+                    build_rows: 0,
+                    pairs: 0,
+                    probe_idx: core::ptr::null(),
+                    build_idx: core::ptr::null(),
+                    matches: core::ptr::null_mut(),
+                };
+                // SAFETY: every pointer refers to a live buffer sized as the block documents.
+                let rc = unsafe { entry(&ctx, (&raw const args).cast()) };
+                assert_eq!(rc, 0);
+                hashes.iter().fold(0u64, |a, &h| a ^ h)
+            };
+            let mut h2 = vec![0u64; ROWS];
+            let mut call = || -> u64 {
+                h2.fill(HASH_START);
+                for k in &kinds {
+                    match k {
+                        KeyKind::Int64 => (simd.hash_i64)(&ints, None, None, &mut h2),
+                        // SAFETY: `StringView` and `RawView` share one 16-byte layout; the bytes behind `texts` are alive.
+                        _ => unsafe {
+                            let raw = core::slice::from_raw_parts(views.as_ptr().cast::<RawView>(), ROWS);
+                            (simd.hash_view)(raw, None, None, &mut h2);
+                        },
+                    }
+                }
+                h2.iter().fold(0u64, |a, &h| a ^ h)
+            };
+            assert_eq!(native(), call(), "the key loop disagrees with the primitives on {name}");
+            let nat: &'static str = Box::leak(format!("{name}/native").into_boxed_str());
+            let cl: &'static str = Box::leak(format!("{name}/call").into_boxed_str());
+            run_bench(nat, ROWS as u64, 2, 9, 50, &mut native);
+            run_bench(cl, ROWS as u64, 2, 9, 50, call);
+        }
+    }
+}
+
 fn main() {
     let filter = std::env::args()
         .skip(1)
@@ -227,6 +325,7 @@ fn main() {
     };
     let helpers = HelperTable::new();
     filter_lines(&comp, &helpers, &filter);
+    key_lines(&comp, &helpers, &filter);
     let ctx = helpers.native_ctx();
     for kind in [Kind::Dfv1, Kind::Tagged, Kind::Fixed] {
         for (n, k) in [(10usize, 3usize), (20, 10)] {

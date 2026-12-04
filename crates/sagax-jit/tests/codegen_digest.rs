@@ -22,7 +22,7 @@ use sagax_jit::{JitCompiler, StageShape};
 use sagax_plan::BinaryOp;
 
 /// The epoch the recorded digests were taken under.
-const RECORDED_EPOCH: u32 = 7;
+const RECORDED_EPOCH: u32 = 8;
 
 /// The recorded digest per target triple CI runs the tests on (CI's `aarch64` job only
 /// type-checks and lints, so that triple is not run and not recorded).

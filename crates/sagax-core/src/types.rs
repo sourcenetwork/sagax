@@ -359,6 +359,32 @@ impl ScalarValue {
         }
     }
 
+    /// Mix this key cell into the running key hash `h` (the scalar form of the vector hash
+    /// primitives, and their test oracle).
+    ///
+    /// Contract: `total_cmp` equal implies equal result, with no type tag mixed: Int64 3 and
+    /// Float64 3.0 agree, `-0.0` and `0.0` agree, all NaNs agree. Values of other types with equal
+    /// words (Bool false and Int64 0, a String and Bytes of the same bytes) only collide, and the
+    /// key compare rejects them. A NULL mixes [`NULL_WORD`](crate::hash::NULL_WORD).
+    pub fn key_hash(&self, h: u64) -> u64 {
+        use crate::hash::{NULL_WORD, hash_bytes, hash_word};
+        match self {
+            Self::Null => hash_word(h, NULL_WORD),
+            Self::Bool(b) => hash_word(h, u64::from(*b)),
+            Self::Int64(v) | Self::Timestamp(v) => hash_word(h, *v as u64),
+            Self::Float64(v) => hash_word(h, f64_key_word(*v)),
+            Self::String(s) => hash_bytes(h, s.as_bytes()),
+            Self::Bytes(b) => hash_bytes(h, b),
+            Self::Json(_) | Self::List(_) | Self::FixedVector(_) => {
+                // The cell's own byte stream is the existing equality-respecting one.
+                use core::hash::Hasher;
+                let mut st = rapidhash::fast::RapidHasher::default_const();
+                self.hash_into(&mut st);
+                hash_word(h, st.finish())
+            }
+        }
+    }
+
     /// Hash a scalar value deterministically into `hasher`.
     pub fn hash_into<H>(&self, state: &mut H)
     where
@@ -741,6 +767,16 @@ pub fn exact_f64_as_i64(v: f64) -> Option<i64> {
         return None;
     }
     Some(v as i64)
+}
+
+/// The 64-bit word a Float64 key cell mixes into the hash: an exact `i64` as that integer (so 3.0
+/// and Int64 3 hash alike), `-0.0` as 0 and every NaN as one NaN.
+#[inline]
+pub fn f64_key_word(v: f64) -> u64 {
+    match exact_f64_as_i64(v) {
+        Some(i) => i as u64,
+        None => canon_f64_bits(v),
+    }
 }
 
 /// Exact transitive comparison between `i64` and `f64` (consistent with [`canon_f64_cmp`] and `hash_into`).

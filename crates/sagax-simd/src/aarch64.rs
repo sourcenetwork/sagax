@@ -38,6 +38,11 @@ pub fn neon_table() -> SimdTable {
         dot_f32: dot_f32_neon,
         euclidean_f32: euclidean_f32_neon,
         cosine_f32: cosine_f32_neon,
+        hash_i64: scalar::hash_i64,
+        hash_f64: scalar::hash_f64,
+        hash_ts: scalar::hash_ts,
+        hash_bool: scalar::hash_bool,
+        hash_view: scalar::hash_view,
     }
 }
 

@@ -6,10 +6,12 @@
 //! execution counters.
 
 pub mod error;
+pub mod hash;
 pub mod plugs;
 pub mod types;
 
 pub use error::{Result, SagaxError};
+pub use hash::{HASH_SECRETS, HASH_SEED, HASH_START, NULL_WORD, hash_bytes, hash_word};
 pub use plugs::{
     CappedLedger, Catalog, CollectionSchema, CustomScalarFn, Dialect, FieldSchema, FuncMeta,
     IndexSchema, JobNotifier, KeyBounds, KeyRanker, KeyWriter, Ledger, MemoryCatalog, MemoryGrant,

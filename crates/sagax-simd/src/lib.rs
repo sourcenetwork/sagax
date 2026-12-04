@@ -27,6 +27,7 @@ macro_rules! dispatch_cmp {
 
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
+pub mod hash;
 pub mod scalar;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub mod wasm;
@@ -139,6 +140,19 @@ pub struct SimdTable {
     pub euclidean_f32: fn(&[f32], &[f32]) -> f64,
     /// `f32` cosine distance `1.0 - dot / (||a|| * ||b||)`.
     pub cosine_f32: fn(&[f32], &[f32]) -> f64,
+    /// Key hash of an `i64` column: `h[i] = hash_word(h[i], v[i])` for each selected row, a NULL
+    /// row mixing `NULL_WORD`.
+    pub hash_i64: hash::HashFixed<i64>,
+    /// Key hash of a `f64` column: an exact `i64` hashes as that integer, `-0.0` as 0, every NaN
+    /// as one NaN, so values `total_cmp` equal to an `i64` hash equal to it.
+    pub hash_f64: hash::HashFixed<f64>,
+    /// Key hash of a timestamp column (its `i64`).
+    pub hash_ts: hash::HashFixed<i64>,
+    /// Key hash of a Bool column (0 or 1 per byte).
+    pub hash_bool: hash::HashFixed<u8>,
+    /// Key hash of a string or bytes view column, the nano form over the value's bytes at every
+    /// length. Unsafe: the pointer of every selected valid view longer than 12 bytes must be valid.
+    pub hash_view: hash::HashView,
 }
 
 impl SimdTable {

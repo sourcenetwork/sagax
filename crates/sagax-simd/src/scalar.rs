@@ -5,6 +5,7 @@ use core::cmp::Ordering;
 use sagax_core::types::canon_f64_cmp;
 use sagax_core::{Result, SagaxError, SimdTier};
 
+use crate::hash::{hash_bool, hash_f64, hash_i64, hash_ts, hash_view};
 use crate::{CmpKind, SimdTable};
 
 /// Return the portable scalar [`SimdTable`].
@@ -39,6 +40,11 @@ pub const fn scalar_table() -> SimdTable {
         dot_f32,
         euclidean_f32,
         cosine_f32,
+        hash_i64,
+        hash_f64,
+        hash_ts,
+        hash_bool,
+        hash_view,
     }
 }
 

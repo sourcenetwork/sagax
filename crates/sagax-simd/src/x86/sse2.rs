@@ -43,6 +43,11 @@ pub(crate) fn sse2_table() -> SimdTable {
         dot_f32: dot_f32_entry,
         euclidean_f32: euclidean_f32_entry,
         cosine_f32: cosine_f32_entry,
+        hash_i64: scalar::hash_i64,
+        hash_f64: scalar::hash_f64,
+        hash_ts: scalar::hash_ts,
+        hash_bool: scalar::hash_bool,
+        hash_view: scalar::hash_view,
     }
 }
 

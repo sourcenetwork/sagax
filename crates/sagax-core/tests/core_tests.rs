@@ -207,3 +207,84 @@ fn read_spill_into_reads_ranges_without_a_copy_of_the_slot() {
 fn read_spill_into_default_matches_read_spill() {
     check_read_spill_into(&ForwardingSpill(MemorySpillStore::new()));
 }
+
+fn key_cells() -> Vec<ScalarValue> {
+    vec![
+        ScalarValue::Null,
+        ScalarValue::Bool(false),
+        ScalarValue::Bool(true),
+        ScalarValue::Int64(0),
+        ScalarValue::Int64(3),
+        ScalarValue::Int64(-7),
+        ScalarValue::Int64(i64::MIN),
+        ScalarValue::Int64(i64::MAX),
+        ScalarValue::Int64(1 << 53),
+        ScalarValue::Float64(0.0),
+        ScalarValue::Float64(-0.0),
+        ScalarValue::Float64(3.0),
+        ScalarValue::Float64(-7.0),
+        ScalarValue::Float64(3.5),
+        ScalarValue::Float64(f64::NAN),
+        ScalarValue::Float64(-f64::NAN),
+        ScalarValue::Float64(f64::INFINITY),
+        ScalarValue::Float64(-9_223_372_036_854_775_808.0),
+        ScalarValue::Float64(9_223_372_036_854_775_808.0),
+        ScalarValue::Timestamp(3),
+        ScalarValue::Timestamp(-1),
+        ScalarValue::String(String::new()),
+        ScalarValue::String("abc".to_owned()),
+        ScalarValue::String("twelve bytes".to_owned()),
+        ScalarValue::String("a string of more than sixteen bytes".to_owned()),
+        ScalarValue::Bytes(b"abc".to_vec()),
+        ScalarValue::Bytes(vec![0, 0xff, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+        ScalarValue::List(vec![ScalarValue::Int64(3), ScalarValue::Null]),
+        ScalarValue::List(vec![ScalarValue::Float64(3.0), ScalarValue::Null]),
+        ScalarValue::FixedVector(vec![0.0, 1.5]),
+        ScalarValue::FixedVector(vec![-0.0, 1.5]),
+    ]
+}
+
+#[test]
+fn total_cmp_equal_keys_hash_equal() {
+    let cells = key_cells();
+    for h in [0, sagax_core::HASH_START, u64::MAX] {
+        for a in &cells {
+            for b in &cells {
+                if a.total_cmp(b) == Ordering::Equal {
+                    assert_eq!(a.key_hash(h), b.key_hash(h), "{a:?} vs {b:?}");
+                }
+            }
+        }
+    }
+    let h = sagax_core::HASH_START;
+    assert_eq!(
+        ScalarValue::Int64(3).key_hash(h),
+        ScalarValue::Float64(3.0).key_hash(h)
+    );
+    assert_eq!(
+        ScalarValue::Float64(-0.0).key_hash(h),
+        ScalarValue::Float64(0.0).key_hash(h)
+    );
+    assert_eq!(
+        ScalarValue::Float64(f64::NAN).key_hash(h),
+        ScalarValue::Float64(-f64::NAN).key_hash(h)
+    );
+}
+
+#[test]
+fn key_hash_of_each_type_is_the_documented_word_mix() {
+    use sagax_core::{NULL_WORD, hash_bytes, hash_word};
+    let h = 0x1234_5678;
+    assert_eq!(ScalarValue::Null.key_hash(h), hash_word(h, NULL_WORD));
+    assert_eq!(ScalarValue::Bool(true).key_hash(h), hash_word(h, 1));
+    assert_eq!(ScalarValue::Int64(-5).key_hash(h), hash_word(h, (-5i64) as u64));
+    assert_eq!(ScalarValue::Timestamp(-5).key_hash(h), hash_word(h, (-5i64) as u64));
+    assert_eq!(
+        ScalarValue::String("abc".to_owned()).key_hash(h),
+        hash_bytes(h, b"abc")
+    );
+    assert_eq!(
+        ScalarValue::Bytes(b"abc".to_vec()).key_hash(h),
+        hash_bytes(h, b"abc")
+    );
+}

@@ -21,10 +21,7 @@ pub(super) fn infer_engine_compile_spec(
 ) -> Option<CompileSpec> {
     let is_avx512 = engine.simd.tier == SimdTier::Avx512;
     let spec = infer_compile_spec_for_program(program, is_avx512, engine.force_jit_multi_filter);
-    if matches!(
-        spec,
-        Some(CompileSpec::MultiFilter(_) | CompileSpec::KeyHash(_))
-    ) {
+    if matches!(spec, Some(CompileSpec::MultiFilter(_))) {
         return spec;
     }
     for pipe in &program.pipelines {

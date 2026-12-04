@@ -1,6 +1,6 @@
 //! Guards the code generation epoch: the digest of the IR handed to Cranelift for a fixed set of
 //! kernel inputs (every term kind, operator and term count from 1 to 8, helper-calling kinds
-//! mixed with plain ones, key hashes, and both decoders) must match the one recorded here for the
+//! mixed with plain ones, and both decoders) must match the one recorded here for the
 //! target triple. A change to what sagax hands Cranelift for those inputs changes the digest and
 //! fails the test until `CODEGEN_EPOCH` is raised and the new digest is recorded, so code built
 //! by older generators is never run.
@@ -17,7 +17,7 @@ use sagax_data::native::{
     FilterPart, FilterShape, KernelClass, NativePlan, NativeStage, PartKind, PartOp, WalkFraming,
     WalkShape, WalkSlotKey,
 };
-use sagax_jit::compiler::{NativeFilterTerm, NativeKeyKind, NativeTermKind, TaggedDecodeSpec};
+use sagax_jit::compiler::{NativeFilterTerm, NativeTermKind, TaggedDecodeSpec};
 use sagax_jit::{JitCompiler, StageShape};
 use sagax_plan::BinaryOp;
 
@@ -46,12 +46,6 @@ const TERM_KINDS: [NativeTermKind; 4] = [
     NativeTermKind::Float64,
     NativeTermKind::Bool,
     NativeTermKind::StringView,
-];
-const KEY_KINDS: [NativeKeyKind; 4] = [
-    NativeKeyKind::Int64,
-    NativeKeyKind::Float64,
-    NativeKeyKind::Bool,
-    NativeKeyKind::StringView,
 ];
 
 fn term(i: u16, op: BinaryOp, kind: NativeTermKind) -> NativeFilterTerm {
@@ -117,15 +111,6 @@ fn plan_digests(c: &JitCompiler) -> Vec<(String, [u8; 32])> {
         .collect();
     out.push(digest_of(c, "filter/mixed", |c| {
         c.compile_multi_filter(&mixed)
-    }));
-
-    for kind in KEY_KINDS {
-        out.push(digest_of(c, &format!("keyhash/{kind:?}"), |c| {
-            c.compile_key_hash(&[kind])
-        }));
-    }
-    out.push(digest_of(c, "keyhash/mixed", |c| {
-        c.compile_key_hash(&KEY_KINDS)
     }));
 
     for n in [1u16, 3, 8] {

@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 
 use sagax_data::{ChunkArena, StringView, ValidityBitmap};
-use sagax_jit::compiler::{NativeFilterTerm, NativeKeyKind, NativeTermKind, TaggedDecodeSpec};
+use sagax_jit::compiler::{NativeFilterTerm, NativeTermKind, TaggedDecodeSpec};
 use sagax_jit::{
     CodeTag, ExecutableMapping, HelperTable, JitCompiler, KernelClass, LoadMode,
     SegmentReservation, probe_load_mode, probe_load_mode_with_reason,
@@ -102,50 +102,7 @@ fn cranelift_emits_zero_relocs_and_zero_traps_and_executes_correctly() {
     assert_eq!(rc, 0);
     assert_eq!(out_mask, [0, 1, 0, 0, 0]);
 
-    // 2. Multi-column key-hash kernel covering Int64, Float64, Bool, StringView, and nulls.
-    let key_kinds = [
-        NativeKeyKind::Int64,
-        NativeKeyKind::Float64,
-        NativeKeyKind::Bool,
-        NativeKeyKind::StringView,
-    ];
-    let hash_kernel = compiler.compile_key_hash(&key_kinds).unwrap();
-    let map_h = ExecutableMapping::from_copied_bytes(&hash_kernel.code).unwrap();
-    let h_fn: unsafe extern "C" fn(
-        *const c_void,
-        *const *const u8,
-        *const *const u64,
-        usize,
-        *mut u64,
-    ) -> i32 = unsafe { core::mem::transmute(map_h.as_ptr()) };
-
-    let hk0 = [100i64, 100, 100];
-    let hk1 = [-0.0f64, 0.0f64, f64::NAN];
-    let hk2 = [1u8, 1, 1];
-    let hk3 = [sv_ok, sv_ok, sv_long_ok];
-    let h_cols = [
-        hk0.as_ptr().cast::<u8>(),
-        hk1.as_ptr().cast::<u8>(),
-        hk2.as_ptr().cast::<u8>(),
-        hk3.as_ptr().cast::<u8>(),
-    ];
-    let h_valids = [core::ptr::null::<u64>(); 4];
-    let mut hashes = [0u64; 3];
-    let rc_h = unsafe {
-        h_fn(
-            (&helpers as *const HelperTable).cast(),
-            h_cols.as_ptr(),
-            h_valids.as_ptr(),
-            3,
-            hashes.as_mut_ptr(),
-        )
-    };
-    assert_eq!(rc_h, 0);
-    // -0.0 and +0.0 canonicalize to the exact same hash!
-    assert_eq!(hashes[0], hashes[1]);
-    assert_ne!(hashes[0], hashes[2]);
-
-    // 3. Fixed decode kernel with bounds check guard.
+    // 2. Fixed decode kernel with bounds check guard.
     let dec_kernel = compiler.compile_fixed_decode(2).unwrap();
     let map_d = ExecutableMapping::from_copied_bytes(&dec_kernel.code).unwrap();
     let d_fn: unsafe extern "C" fn(*const c_void, *const u8, usize, *mut i64, *mut u8) -> i32 =
@@ -184,7 +141,7 @@ fn cranelift_emits_zero_relocs_and_zero_traps_and_executes_correctly() {
         1
     );
 
-    // 4. TaggedPartList (DFV\x01) decode kernel with guard fallback.
+    // 3. TaggedPartList (DFV\x01) decode kernel with guard fallback.
     let tag_spec = TaggedDecodeSpec {
         magic: b"DFV\x01".to_vec(),
         has_priority: false,
@@ -263,7 +220,14 @@ fn load_mode_probe_and_file_backed_execution() {
         let _ = std::fs::remove_dir_all(&tmp);
         return;
     };
-    let kernel = compiler.compile_key_hash(&[NativeKeyKind::Int64]).unwrap();
+    let kernel = compiler
+        .compile_multi_filter(&[NativeFilterTerm {
+            col_idx: 0,
+            op: BinaryOp::Gt,
+            param_idx: 0,
+            kind: NativeTermKind::Int64,
+        }])
+        .unwrap();
     let page = sagax_jit::loader::os_page_size() as usize;
     let mut padded = vec![0u8; page];
     padded[..kernel.code.len()].copy_from_slice(&kernel.code);
@@ -281,30 +245,33 @@ fn load_mode_probe_and_file_backed_execution() {
             .map_readonly_file_at(&ro, 0, 0, kernel.code.len(), false)
             .unwrap();
         let helpers = HelperTable::new();
-        let h_fn: unsafe extern "C" fn(
+        let f_fn: unsafe extern "C" fn(
             *const c_void,
             *const *const u8,
-            *const *const u64,
+            *const [usize; 2],
             usize,
-            *mut u64,
+            *const u64,
+            *mut u8,
         ) -> i32 = unsafe { core::mem::transmute(mapping.as_ptr()) };
-        let vals = [7i64];
+        let vals = [7i64, 12];
         let cols = [vals.as_ptr().cast::<u8>()];
-        let valids = [core::ptr::null::<u64>()];
-        let mut out = [0u64];
+        let valids = [[0usize, 0usize]];
+        let params = [10i64 as u64];
+        let mut mask = [0u8; 2];
         assert_eq!(
             unsafe {
-                h_fn(
+                f_fn(
                     (&helpers as *const HelperTable).cast(),
                     cols.as_ptr(),
                     valids.as_ptr(),
-                    1,
-                    out.as_mut_ptr(),
+                    2,
+                    params.as_ptr(),
+                    mask.as_mut_ptr(),
                 )
             },
             0
         );
-        assert_eq!(out[0], (helpers.hash_mix_u64)(0x517c_c1b7_2722_0a95, 7));
+        assert_eq!(mask, [0, 1]);
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }

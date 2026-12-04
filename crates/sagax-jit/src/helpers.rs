@@ -28,10 +28,6 @@ pub struct HelperTable {
     pub string_view_cmp: extern "C" fn(a: *const StringView, b: *const StringView) -> i32,
     /// Canonical total comparison of two `f64` values (`-1`, `0`, `1`), normalizing `-0.0` and `NaN`.
     pub cmp_canon_f64: extern "C" fn(a: f64, b: f64) -> i32,
-    /// Mix a 64-bit key value into a running rapidhash-style 64-bit hash.
-    pub hash_mix_u64: extern "C" fn(acc: u64, val: u64) -> u64,
-    /// Hash a [`StringView`]'s bytes into `u64`.
-    pub hash_string_view: extern "C" fn(acc: u64, view: *const StringView) -> u64,
     /// Decode an unsigned LEB128 varint from `buf[pos..len]`, storing value and advancing `*pos`.
     /// Returns `0` on ok, `1` to fall back to host decoder.
     pub read_uvarint:
@@ -61,8 +57,6 @@ impl HelperTable {
             string_view_eq: helper_string_view_eq,
             string_view_cmp: helper_string_view_cmp,
             cmp_canon_f64: helper_cmp_canon_f64,
-            hash_mix_u64: helper_hash_mix_u64,
-            hash_string_view: helper_hash_string_view,
             read_uvarint: helper_read_uvarint,
             read_uvarint_ex: helper_read_uvarint_ex,
             utf8_valid: helper_utf8_valid,
@@ -83,7 +77,7 @@ impl HelperTable {
 
 /// Stable digest identifying [`HelperTable`]'s layout and helper contract.
 pub fn helper_table_digest() -> Digest32 {
-    Digest32::of(b"sagax-helper-table-v3:div:rem:sveq:svcmp:cmpf64:hash64:hashsv:uvarint:uvarintex:utf8:byteseq")
+    Digest32::of(b"sagax-helper-table-v4:div:rem:sveq:svcmp:cmpf64:uvarint:uvarintex:utf8:byteseq")
 }
 
 extern "C" fn helper_checked_div_i64(a: i64, b: i64, out: *mut i64) -> i32 {
@@ -148,35 +142,6 @@ extern "C" fn helper_cmp_canon_f64(a: f64, b: f64) -> i32 {
         core::cmp::Ordering::Equal => 0,
         core::cmp::Ordering::Greater => 1,
     }
-}
-
-extern "C" fn helper_hash_mix_u64(acc: u64, val: u64) -> u64 {
-    let x = acc ^ val.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    let x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
-
-extern "C" fn helper_hash_string_view(acc: u64, view: *const StringView) -> u64 {
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        if view.is_null() {
-            return acc;
-        }
-        let bytes = unsafe { (*view).as_bytes() };
-        let mut h = acc ^ (bytes.len() as u64);
-        let (chunks, tail_slice) = bytes.as_chunks::<8>();
-        for chunk in chunks {
-            let v = u64::from_le_bytes(*chunk);
-            h = helper_hash_mix_u64(h, v);
-        }
-        if !tail_slice.is_empty() {
-            let mut tail = [0u8; 8];
-            tail[..tail_slice.len()].copy_from_slice(tail_slice);
-            h = helper_hash_mix_u64(h, u64::from_le_bytes(tail));
-        }
-        h
-    }));
-    res.unwrap_or(acc)
 }
 
 extern "C" fn helper_read_uvarint(

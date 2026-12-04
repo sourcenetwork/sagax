@@ -240,8 +240,14 @@ impl SegmentRecord {
                 .get(pos)
                 .ok_or_else(|| SagaxError::CacheCorrupt("EOF kernel class".to_owned()))?;
             pos += 1;
-            let class = KernelClass::from_byte(class_byte)
-                .ok_or_else(|| SagaxError::CacheCorrupt(format!("bad KernelClass {class_byte}")))?;
+            // A retired class keeps its framing but its code is never loaded: the record stays
+            // with its bytecode and earns code again.
+            let class = KernelClass::from_byte(class_byte);
+            if class.is_none() && !KernelClass::RETIRED_BYTES.contains(&class_byte) {
+                return Err(SagaxError::CacheCorrupt(format!(
+                    "bad KernelClass {class_byte}"
+                )));
+            }
             let code_offset = read_u64(body, &mut pos)?;
             let code_len = read_u32(body, &mut pos)?;
             let d_slice = body
@@ -250,7 +256,7 @@ impl SegmentRecord {
             pos += 32;
             let mut d = [0u8; 32];
             d.copy_from_slice(d_slice);
-            Some(SegmentNativeRef {
+            class.map(|class| SegmentNativeRef {
                 tag,
                 class,
                 code_offset,
@@ -508,5 +514,58 @@ impl DirLock {
             }
         }
         Ok(Self { _file: file })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(class: KernelClass) -> SegmentRecord {
+        SegmentRecord {
+            segment_id: 3,
+            record_offset: 8192,
+            plan_key: PlanKey::from_bytes(b"key"),
+            plan_bytes: b"plan".to_vec(),
+            bytecode_bytes: b"bytecode".to_vec(),
+            native: Some(SegmentNativeRef {
+                tag: CodeTag::current("opt=speed", "x86_64-unknown-linux-gnu", "avx2"),
+                class,
+                code_offset: 4096,
+                code_len: 16,
+                code_digest: Digest32::of(b"code"),
+            }),
+        }
+    }
+
+    /// Rewrite the class byte of an encoded record and its digest (no integrity key).
+    fn with_class_byte(mut enc: Vec<u8>, byte: u8) -> Vec<u8> {
+        // The entry ends with class (1), offset (8), length (4), digest (32), then the trailer.
+        let at = enc.len() - RECORD_TRAILER_BYTES - 32 - 4 - 8 - 1;
+        enc[at] = byte;
+        let end = enc.len() - 32;
+        let digest = compute_digest(None, &enc[..end]);
+        enc[end..].copy_from_slice(digest.as_bytes());
+        enc
+    }
+
+    #[test]
+    fn a_stored_entry_of_the_retired_key_hash_class_loads_its_record_without_code() {
+        let rec = record(KernelClass::LayoutDecode);
+        let enc = with_class_byte(rec.encode(None, None).unwrap(), 2);
+        let got = SegmentRecord::decode_at(&enc, 3, 8192, None, None).unwrap();
+        assert!(got.native.is_none());
+        assert_eq!(got.bytecode_bytes, b"bytecode");
+        assert_eq!(got.plan_bytes, b"plan");
+    }
+
+    #[test]
+    fn an_unknown_class_byte_is_still_corrupt_and_a_live_class_keeps_its_code() {
+        let rec = record(KernelClass::MultiFilter);
+        let enc = rec.encode(None, None).unwrap();
+        let got = SegmentRecord::decode_at(&enc, 3, 8192, None, None).unwrap();
+        assert_eq!(got.native.map(|n| n.class), Some(KernelClass::MultiFilter));
+        let bad = with_class_byte(enc, 200);
+        assert!(SegmentRecord::decode_at(&bad, 3, 8192, None, None).is_err());
     }
 }

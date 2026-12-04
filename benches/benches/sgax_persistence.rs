@@ -6,7 +6,7 @@ use std::sync::Arc;
 use sagax::jit::JitCompiler;
 use sagax::{
     BinaryOp, CacheConfig, CollectionId, DataType, Engine, Expr, FieldId, NativeFilterTerm,
-    NativeKeyKind, NativeTermKind, PlanBuilder, PlanNode, StandardDialect,
+    NativeTermKind, PlanBuilder, PlanNode, StandardDialect,
 };
 use sagax_benches::{DfvUserDataset, run_bench};
 
@@ -40,11 +40,6 @@ fn main() {
     ];
     run_bench("cranelift_compile_multi_filter_3terms", 1, 2, 15, 1, || {
         let k = comp.compile_multi_filter(&terms).expect("compile mf");
-        k.code.len() as u64
-    });
-
-    run_bench("cranelift_compile_key_hash", 1, 2, 15, 1, || {
-        let k = comp.compile_key_hash(&[NativeKeyKind::Int64]).expect("compile kh");
         k.code.len() as u64
     });
 

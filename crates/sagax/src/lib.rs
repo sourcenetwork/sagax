@@ -81,7 +81,7 @@ pub use sagax_data::{
 pub use sagax_jit as jit;
 pub use sagax_jit::{
     CodeTag, ExecutableMapping, HelperTable, JitCompiler, KernelClass, LoadMode, NativeFilterTerm,
-    NativeKeyKind, NativeTermKind, SegmentReservation, TaggedDecodeSpec,
+    NativeTermKind, SegmentReservation, TaggedDecodeSpec,
     probe_load_mode_with_reason,
 };
 pub use sagax_plan::{

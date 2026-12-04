@@ -855,18 +855,6 @@ pub(crate) fn hooks_for_kernel(engine: &EngineInner, kernel: &LoadedKernel) -> N
                     ) -> i32,
                 >(ptr));
             }
-            KernelClass::KeyHash => {
-                hooks.key_hash = Some(core::mem::transmute::<
-                    *const u8,
-                    unsafe extern "C" fn(
-                        *const core::ffi::c_void,
-                        *const *const u8,
-                        *const *const u64,
-                        usize,
-                        *mut u64,
-                    ) -> i32,
-                >(ptr));
-            }
             // These run through the stage table of a compiled plan, not through a hook.
             KernelClass::LayoutWalk | KernelClass::FilterLoop => {}
         }

@@ -169,12 +169,10 @@ fn run_e1() {
             NativeFilterTerm { col_idx: 2, op: BinaryOp::Eq, param_idx: 2, kind: sagax::NativeTermKind::Int64 },
         ])
         .expect("mf");
-    let kh = comp.compile_key_hash(&[sagax::NativeKeyKind::Int64]).expect("kh");
     let fd = comp.compile_fixed_decode(6).expect("fd");
     println!(
-        "host x86_64 JitCompiler: mf={}B (0 reloc, 0 trap), kh={}B (0 reloc, 0 trap), fd={}B (0 reloc, 0 trap)",
+        "host x86_64 JitCompiler: mf={}B (0 reloc, 0 trap), fd={}B (0 reloc, 0 trap)",
         mf.code.len(),
-        kh.code.len(),
         fd.code.len()
     );
     for triple in [
@@ -207,10 +205,12 @@ fn run_e2() {
     let mode = probe_load_mode(Some(&dir));
     println!("probe_load_mode({}): {mode:?}", dir.display());
 
-    // 1. Preallocate 64 KiB segment, write compiled KeyHash to page 1, map RO FD RX, test RO mprotect EACCES,
+    // 1. Preallocate 64 KiB segment, write a compiled kernel to page 1, map RO FD RX, test RO mprotect EACCES,
     // and concurrently append dummy records at the back while executing.
     let comp = JitCompiler::new().expect("jit");
-    let kh = comp.compile_key_hash(&[sagax::NativeKeyKind::Int64]).expect("kh");
+    let kh = comp
+        .compile_multi_filter(&[NativeFilterTerm { col_idx: 0, op: BinaryOp::Ge, param_idx: 0, kind: sagax::NativeTermKind::Int64 }])
+        .expect("kernel");
     let page = sagax::jit::loader::os_page_size() as usize;
     let seg_path = dir.join("e2_seg.sgax");
     let seg_size = 64 * 1024usize;
@@ -251,7 +251,7 @@ fn run_e2() {
     }
 
     let helpers = HelperTable::new();
-    let h_fn: unsafe extern "C" fn(*const HelperTable, *const *const u8, *const *const u64, usize, *mut u64) -> i32 =
+    let h_fn: unsafe extern "C" fn(*const HelperTable, *const *const u8, *const [usize; 2], usize, *const u64, *mut u8) -> i32 =
         unsafe { core::mem::transmute(map.as_ptr()) };
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -272,10 +272,11 @@ fn run_e2() {
     let mut exec_calls = 0u64;
     let vals = [11i64, 22, 33];
     let v_cols = [vals.as_ptr().cast::<u8>()];
-    let v_valids = [core::ptr::null::<u64>()];
-    let mut hashes = [0u64; 3];
+    let v_valids = [[0usize, 0usize]];
+    let v_params = [0i64 as u64];
+    let mut mask = [0u8; 3];
     while !stop.load(Ordering::Acquire) || exec_calls < 1_000 {
-        let rc = unsafe { h_fn(&helpers, v_cols.as_ptr(), v_valids.as_ptr(), 3, hashes.as_mut_ptr()) };
+        let rc = unsafe { h_fn(&helpers, v_cols.as_ptr(), v_valids.as_ptr(), 3, v_params.as_ptr(), mask.as_mut_ptr()) };
         assert_eq!(rc, 0);
         exec_calls += 1;
     }

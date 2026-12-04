@@ -1,9 +1,9 @@
 //! Compile-eligibility heuristics selecting the highest-value kernel for a [`BytecodeProgram`].
 
 use sagax_core::DataType;
-use sagax_jit::compiler::{NativeFilterTerm, NativeKeyKind, NativeTermKind, TaggedDecodeSpec};
+use sagax_jit::compiler::{NativeFilterTerm, NativeTermKind, TaggedDecodeSpec};
 use sagax_plan::BinaryOp;
-use sagax_vm::bytecode::{PipelineSink, StageOp};
+use sagax_vm::bytecode::StageOp;
 use sagax_vm::{BytecodeProgram, RegInst};
 
 /// Compilation hint telling the background compiler which kernel shape to compile.
@@ -18,8 +18,6 @@ pub enum CompileSpec {
     },
     /// Compile a `TaggedPartList` varint+fixed-i64 decode kernel.
     TaggedDecode(TaggedDecodeSpec),
-    /// Compile a multi-column key hash kernel.
-    KeyHash(Vec<NativeKeyKind>),
 }
 
 /// Extract the first `Filter` stage's operator index and native terms if eligible.
@@ -89,22 +87,10 @@ pub fn infer_compile_spec_for_program(
             return Some(CompileSpec::MultiFilter(terms));
         }
     }
-    for pipe in &program.pipelines {
-        // No FixedDecode here: that kernel reads bare back-to-back i64 words, which no registered
-        // layout encoding produces (FixedTuple rows start with a presence bitmap), so choosing it
-        // from the plan alone would return wrong values.
-        if let PipelineSink::HashJoinBuild { right_keys, .. } = &pipe.sink
-            && !right_keys.is_empty()
-        {
-            let kinds: Option<Vec<NativeKeyKind>> = right_keys
-                .iter()
-                .map(|e| dtype_to_key(&e.result_type))
-                .collect();
-            if let Some(k) = kinds {
-                return Some(CompileSpec::KeyHash(k));
-            }
-        }
-    }
+    // No FixedDecode here: that kernel reads bare back-to-back i64 words, which no registered
+    // layout encoding produces (FixedTuple rows start with a presence bitmap), so choosing it
+    // from the plan alone would return wrong values. No key hash kernel either: join and group
+    // tables hash through one primitive in the interpreter.
     None
 }
 
@@ -118,12 +104,3 @@ fn dtype_to_term(dt: &DataType) -> Option<NativeTermKind> {
     }
 }
 
-fn dtype_to_key(dt: &DataType) -> Option<NativeKeyKind> {
-    match dt {
-        DataType::Int64 | DataType::Timestamp => Some(NativeKeyKind::Int64),
-        DataType::Float64 => Some(NativeKeyKind::Float64),
-        DataType::Bool => Some(NativeKeyKind::Bool),
-        DataType::String => Some(NativeKeyKind::StringView),
-        _ => None,
-    }
-}

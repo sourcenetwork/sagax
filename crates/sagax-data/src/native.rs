@@ -17,7 +17,8 @@ use crate::layout::FieldEncoding;
 /// Kernel class targeted by the native tier.
 ///
 /// The discriminant is the class byte stored with a cached kernel; a retired class keeps its
-/// byte and the byte is never reused, so one byte names one code format forever.
+/// byte ([`KernelClass::RETIRED_BYTES`]) and the byte is never reused, so one byte names one code
+/// format forever.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum KernelClass {
@@ -25,8 +26,6 @@ pub enum KernelClass {
     LayoutDecode = 0,
     /// Compiled short-circuiting multi-part filter loop over `i64` / `f64` / `bool` / `StringView` columns.
     MultiFilter = 1,
-    /// Compiled multi-column key hash loop calling `HelperTable` hash primitives.
-    KeyHash = 2,
     /// Generated row walk of one decode program: framing, slot keys, candidate masks, and the
     /// per-stage conversion calls.
     LayoutWalk = 3,
@@ -36,14 +35,18 @@ pub enum KernelClass {
 }
 
 impl KernelClass {
-    /// Number of classes: the size of a table indexed by [`Self::index`].
+    /// Size of a table indexed by [`Self::index`]: one past the largest class byte (retired
+    /// bytes leave a slot that no class uses).
     pub const COUNT: usize = 5;
 
+    /// Class bytes that were used and are retired for good: the multi-column key hash kernel.
+    /// A stored entry of one is read and its code is ignored.
+    pub const RETIRED_BYTES: [u8; 1] = [2];
+
     /// Every class, in discriminant order.
-    pub const ALL: [KernelClass; Self::COUNT] = [
+    pub const ALL: [KernelClass; 4] = [
         Self::LayoutDecode,
         Self::MultiFilter,
-        Self::KeyHash,
         Self::LayoutWalk,
         Self::FilterLoop,
     ];
@@ -59,7 +62,6 @@ impl KernelClass {
         match byte {
             0 => Some(Self::LayoutDecode),
             1 => Some(Self::MultiFilter),
-            2 => Some(Self::KeyHash),
             3 => Some(Self::LayoutWalk),
             4 => Some(Self::FilterLoop),
             _ => None,

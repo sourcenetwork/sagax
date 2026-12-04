@@ -88,7 +88,7 @@ pub struct CacheMetrics {
     pub disk_verifications: u64,
     /// Recovered records queued for background recompilation due to `CodeTag` mismatch.
     pub stale_tag_recompiles: u64,
-    /// Average compile latency (ns) per [`sagax_jit::KernelClass`] (`[LayoutDecode, MultiFilter, KeyHash]`).
+    /// Average compile latency (ns) per [`sagax_jit::KernelClass`] (indexed by class byte).
     pub avg_compile_ns_by_class: [u64; KernelClass::COUNT],
     /// Diagnostic reason for resolved [`LoadMode`].
     pub load_mode_reason: &'static str,
@@ -806,7 +806,6 @@ impl QueryCache {
             CompileSpec::MultiFilter(terms) => comp.compile_multi_filter(terms),
             CompileSpec::FixedDecode { num_fields } => comp.compile_fixed_decode(*num_fields),
             CompileSpec::TaggedDecode(tspec) => comp.compile_tagged_varint_decode(tspec),
-            CompileSpec::KeyHash(kinds) => comp.compile_key_hash(kinds),
         };
         let elapsed_ns = t0.elapsed().as_nanos() as u64;
         let kernel = match compiled {

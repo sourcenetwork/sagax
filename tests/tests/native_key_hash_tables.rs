@@ -1,15 +1,16 @@
-//! Hash join and group-by tables must hash every insert and probe with one function, whether or
-//! not the native KeyHash kernel is loaded.
+//! Hash join and group-by tables hash every insert and probe with one function, and no native
+//! code is compiled for a join build: the key hash kernel is gone.
 
 mod common;
 
+use std::sync::Arc;
+
 use sagax::{
-    AggSpec, AggregateKind, CollectionId, Expr, FieldId, JoinKind, NullOrder, PlanNode, PlanSpec,
-    SortDir, SortKeySpec,
+    AggSpec, AggregateKind, CacheConfig, CollectionId, Engine, Expr, FieldId, JoinKind, NullOrder,
+    PlanNode, PlanSpec, SortDir, SortKeySpec,
 };
 
-/// Users self-join on id; the string build column keeps the build pipeline off FixedDecode so the
-/// compile heuristic picks KeyHash.
+/// Users self-join on id; the string build column keeps the build pipeline off FixedDecode.
 fn join() -> PlanNode {
     PlanNode::HashJoin {
         left: Box::new(PlanNode::Scan {
@@ -47,7 +48,7 @@ fn sorted(input: PlanNode, cols: &[u16]) -> PlanNode {
 }
 
 #[test]
-fn hash_join_matches_with_native_key_hash() {
+fn hash_join_matches_the_reference() {
     let fx = common::TestFixture::build(3000);
     let spec = PlanSpec {
         param_types: vec![],
@@ -58,7 +59,7 @@ fn hash_join_matches_with_native_key_hash() {
 }
 
 #[test]
-fn group_by_has_one_group_per_key_with_native_key_hash() {
+fn group_by_has_one_group_per_key() {
     let fx = common::TestFixture::build(3000);
     let spec = PlanSpec {
         param_types: vec![],
@@ -77,4 +78,35 @@ fn group_by_has_one_group_per_key_with_native_key_hash() {
         ),
     };
     common::assert_three_way_parity(&fx, &spec, &[]);
+}
+
+#[test]
+fn no_native_code_is_compiled_for_a_join_build() {
+    let fx = common::TestFixture::build(300);
+    let eng = Engine::builder()
+        .catalog(Arc::clone(&fx.catalog) as Arc<dyn sagax::Catalog>)
+        .dialect(Arc::clone(&fx.dialect) as Arc<dyn sagax::Dialect>)
+        .layouts(Arc::clone(&fx.layouts))
+        .cache(
+            CacheConfig::memory()
+                .max_memory(8 * 1024 * 1024)
+                .build()
+                .unwrap(),
+        )
+        .compile_threshold_ns(1)
+        .build()
+        .unwrap();
+    let spec = PlanSpec {
+        param_types: vec![],
+        root: sorted(join(), &[0, 3]),
+    };
+    let bytes = common::encode_spec(&spec);
+    let mut ws = eng.workspace();
+    let _ = eng.prepare(&mut ws, &bytes).unwrap();
+    while eng.run_job() {}
+    // Run to the end so the policy has every chance to ask for code, then let the jobs finish.
+    let rows = common::drive_engine(&eng, &mut ws, &bytes, &[], &fx, 64);
+    assert_eq!(rows.len(), 300);
+    while eng.run_job() {}
+    assert!(!eng.prepare(&mut ws, &bytes).unwrap().has_native_code());
 }

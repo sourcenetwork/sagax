@@ -15,7 +15,7 @@ pub mod tag;
 
 pub use compiler::{
     CompiledEntry, CompiledKernel, CompiledPlan, JitCompiler, KernelClass, NativeFilterTerm,
-    NativeKeyKind, NativeTermKind, StageShape, TaggedDecodeSpec,
+    NativeTermKind, StageShape, TaggedDecodeSpec,
 };
 pub use helpers::{HelperTable, helper_table_digest};
 pub use loader::{

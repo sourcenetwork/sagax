@@ -4,7 +4,6 @@ mod decode;
 mod filter;
 #[cfg(feature = "jit")]
 mod filter_loop;
-mod hash;
 #[cfg(feature = "jit")]
 mod layout_walk;
 #[cfg(feature = "jit")]
@@ -91,20 +90,6 @@ pub struct NativeFilterTerm {
     pub param_idx: u16,
     /// Column & parameter value representation.
     pub kind: NativeTermKind,
-}
-
-/// Column key representation supported by multi-column [`KernelClass::KeyHash`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum NativeKeyKind {
-    /// 64-bit signed integer (`i64` or `Timestamp`).
-    Int64 = 0,
-    /// Canonicalized 64-bit float (`canon_f64_bits`).
-    Float64 = 1,
-    /// Single-byte boolean.
-    Bool = 2,
-    /// 16-byte [`sagax_data::StringView`].
-    StringView = 3,
 }
 
 /// Wire layout specification for compiling a [`KernelClass::LayoutDecode`] kernel
@@ -225,12 +210,6 @@ impl JitCompiler {
     /// `extern "C" fn(helpers: *const c_void, cols: *const *const u8, valids: *const [usize; 2], len: usize, param_words: *const u64, out_mask: *mut u8) -> i32`.
     pub fn compile_multi_filter(&self, terms: &[NativeFilterTerm]) -> Result<CompiledKernel> {
         filter::compile_multi_filter_impl(self, terms)
-    }
-
-    /// Compile a multi-column key hashing kernel calling `HelperTable` hash primitives indirectly:
-    /// `extern "C" fn(helpers: *const c_void, cols: *const *const u8, valids: *const *const u64, len: usize, out_hashes: *mut u64) -> i32`.
-    pub fn compile_key_hash(&self, kinds: &[NativeKeyKind]) -> Result<CompiledKernel> {
-        hash::compile_key_hash_impl(self, kinds)
     }
 
     /// Compile a fixed-width little-endian `i64` layout decode kernel with bounds check guard:

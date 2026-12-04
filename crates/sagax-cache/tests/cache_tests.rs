@@ -12,7 +12,7 @@ use sagax_core::{
     MemoryCatalog, NoopNotifier, Result, SGAX_FORMAT_VERSION, SagaxError, StandardDialect,
 };
 use sagax_data::LayoutRegistry;
-use sagax_jit::{JitCompiler, NativeKeyKind};
+use sagax_jit::JitCompiler;
 use sagax_plan::{BinaryOp, Expr, PlanKey, PlanNode, PlanSpec, encode_plan};
 use sagax_vm::PlanLowerer;
 
@@ -181,7 +181,7 @@ fn sgax_persistence_restart_recovery_and_eviction() {
     if compiler.is_some() {
         assert!(cache.request_compile(
             Arc::clone(&hit0),
-            CompileSpec::KeyHash(vec![NativeKeyKind::Int64])
+            CompileSpec::FixedDecode { num_fields: 1 }
         ));
         while cache.run_job(compiler.as_ref(), 1, &dialect, &layouts) {}
         assert!(hit0.native_slot.load().is_some());
@@ -328,14 +328,14 @@ fn failed_write_stops_repeated_compiles() {
     assert!(cache.submit_add(Arc::clone(&rec)));
     assert!(cache.request_compile(
         Arc::clone(&rec),
-        CompileSpec::KeyHash(vec![NativeKeyKind::Int64])
+        CompileSpec::FixedDecode { num_fields: 1 }
     ));
     while cache.run_job(Some(&comp), 1, &plugs().0, &plugs().1) {}
 
     // A second request_compile must be a no-op because `compile_requested` remains set.
     assert!(!cache.request_compile(
         Arc::clone(&rec),
-        CompileSpec::KeyHash(vec![NativeKeyKind::Int64])
+        CompileSpec::FixedDecode { num_fields: 1 }
     ));
     assert_eq!(cache.metrics().write_failures, 1);
     drop(cache);

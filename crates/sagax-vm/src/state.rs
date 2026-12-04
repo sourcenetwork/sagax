@@ -38,20 +38,6 @@ pub struct NativeHooks {
     /// `fn(helpers: *const c_void, raw_ptr: *const u8, raw_len: usize, out_i64: *mut i64, out_valid: *mut u8) -> i32`.
     pub layout_decode:
         Option<unsafe extern "C" fn(*const c_void, *const u8, usize, *mut i64, *mut u8) -> i32>,
-    /// Optional compiled multi-column key hash kernel:
-    /// `fn(helpers: *const c_void, col_ptrs: *const *const u8, valid_ptrs: *const *const u64, len: usize, out_hashes: *mut u64) -> i32`.
-    // vertexia: join and group tables hash with rapidhash on insert and probe, so this kernel's
-    // hashes are not consumed; a native probe-side batch hash would let both sides use it.
-    #[allow(clippy::type_complexity)]
-    pub key_hash: Option<
-        unsafe extern "C" fn(
-            *const c_void,
-            *const *const u8,
-            *const *const u64,
-            usize,
-            *mut u64,
-        ) -> i32,
-    >,
 }
 
 // SAFETY: Function pointers and immutable HelperTable pointer are process-global and `Send + Sync`.

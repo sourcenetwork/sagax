@@ -5,7 +5,7 @@ use std::sync::Arc;
 use sagax::jit::CompiledKernel;
 use sagax::{
     BinaryOp, CodeTag, CollectionId, DEFAULT_CHUNK_CAP, DataType, ExecutionKnobs, Expr, FieldId,
-    JitCompiler, LoadMode, NativeFilterTerm, NativeKeyKind, NativeTermKind, PlanNode, PlanSpec,
+    JitCompiler, LoadMode, NativeFilterTerm, NativeTermKind, PlanNode, PlanSpec,
     TaggedDecodeSpec, probe_load_mode_with_reason,
 };
 
@@ -40,11 +40,6 @@ fn cranelift_zero_reloc_zero_trap_and_full_code_tag() {
         }])
         .unwrap();
     assert!(!mf.code.is_empty());
-
-    let kh = comp
-        .compile_key_hash(&[NativeKeyKind::Int64, NativeKeyKind::StringView])
-        .unwrap();
-    assert!(!kh.code.is_empty());
 
     let td = comp
         .compile_tagged_varint_decode(&TaggedDecodeSpec {

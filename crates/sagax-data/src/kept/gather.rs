@@ -46,24 +46,65 @@ impl KeptStore {
             out.row_count = 0;
             out.arena.reset();
         }
+        let n = addrs.len();
+        let rows_buf;
+        let rows: &[Row<'_>] = if let Some(first) = addrs.first() {
+            rows_buf = self.resolve(addrs, Row::at(self.mem_page(first.page())?, 0))?;
+            rows_buf.get(..n).ok_or_else(damaged)?
+        } else {
+            &[]
+        };
         let DataChunk { columns, arena, .. } = out;
         for (col, &k) in columns.iter_mut().zip(cols) {
-            self.gather_col(k, addrs, col, arena)?;
+            self.gather_col(k, rows, col, arena)?;
         }
-        out.row_count = addrs.len();
-        out.selection.reset_flat(addrs.len());
+        out.row_count = n;
+        out.selection.reset_flat(n);
         Ok(())
+    }
+
+    /// Resolve every address to its page and row slot, once for all columns: the page is looked
+    /// up when it changes, and its fixed part is checked to lie inside the buffer once per page.
+    /// `pad` fills the unused tail of the array.
+    fn resolve<'a>(
+        &'a self,
+        addrs: &[RowAddr],
+        pad: Row<'a>,
+    ) -> Result<[Row<'a>; DEFAULT_CHUNK_CAP]> {
+        let mut rows = [pad; DEFAULT_CHUNK_CAP];
+        let heap_start = self.layout.heap_start as usize;
+        let mut last: Option<(usize, &Page)> = None;
+        for (r, a) in rows.iter_mut().zip(addrs) {
+            let p = match last {
+                Some((n, p)) if n == a.page() => p,
+                _ => {
+                    let p = self.mem_page(a.page())?;
+                    if p.buf.len_bytes() < heap_start {
+                        return Err(damaged());
+                    }
+                    last = Some((a.page(), p));
+                    p
+                }
+            };
+            if a.slot() >= usize::from(p.rows) {
+                return Err(SagaxError::Execution(
+                    "a row address is outside this store".to_owned(),
+                ));
+            }
+            *r = Row::at(p, a.slot());
+        }
+        Ok(rows)
     }
 
     fn gather_col(
         &self,
         k: usize,
-        addrs: &[RowAddr],
+        rows: &[Row<'_>],
         col: &mut ColumnVector,
         arena: &mut crate::string_view::ChunkArena,
     ) -> Result<()> {
         let kc = self.col(k)?;
-        let n = addrs.len();
+        let n = rows.len();
         match kc.kind {
             Kind::Null
             | Kind::Bool
@@ -78,56 +119,57 @@ impl KeptStore {
         }
         let ColumnVector { data, validity, .. } = col;
         let at = kc.data_off as usize;
-        // Each address resolved to its page and validity once; the type is matched once, then one
-        // loop per kind.
-        let rows = addrs.iter().enumerate().map(|(i, a)| {
-            let (p, slot) = self.locate(*a)?;
-            let valid = kc.kind != Kind::Null && self.is_valid(p, kc, slot)?;
-            Ok::<_, SagaxError>((i, p, slot, valid))
-        });
-        let word = |p: &Page, at: usize| -> Result<[u8; 8]> {
-            p.buf.region(at, 8)?.try_into().map_err(|_| damaged())
+        let valid_at = kc.valid_off as usize;
+        // A row is valid when its bit is set. SAFETY: a resolved row is a slot below the page's
+        // row count, which is at most the rows per page; the layout puts the validity bits of
+        // that many rows, then their value slots, inside the fixed part, and `resolve` checked
+        // the fixed part lies inside the page buffer.
+        let is_valid = |r: &Row<'_>| -> bool {
+            kc.kind != Kind::Null
+                && (unsafe { r.p.buf.read_array::<1>(valid_at + r.slot / 8) }[0] >> (r.slot % 8))
+                    & 1
+                    == 1
         };
+        // SAFETY (both): as above for the value slot of a valid row.
+        let word = |r: &Row<'_>| -> [u8; 8] { unsafe { r.p.buf.read_array::<8>(at + r.slot * 8) } };
         match data {
             ColumnData::Null => {}
             ColumnData::Bool(v) => {
-                for r in rows {
-                    let (i, p, slot, valid) = r?;
-                    if valid {
-                        *v.get_mut(i).ok_or_else(damaged)? = p.buf.region(at + slot, 1)?[0];
+                let v = v.get_mut(..n).ok_or_else(damaged)?;
+                for (i, (d, r)) in v.iter_mut().zip(rows).enumerate() {
+                    if is_valid(r) {
+                        // SAFETY: as above.
+                        *d = unsafe { r.p.buf.read_array::<1>(at + r.slot) }[0];
                         validity.set(i, true);
                     }
                 }
             }
             ColumnData::Int64(v) | ColumnData::Timestamp(v) => {
-                for r in rows {
-                    let (i, p, slot, valid) = r?;
-                    if valid {
-                        *v.get_mut(i).ok_or_else(damaged)? =
-                            i64::from_le_bytes(word(p, at + slot * 8)?);
+                let v = v.get_mut(..n).ok_or_else(damaged)?;
+                for (i, (d, r)) in v.iter_mut().zip(rows).enumerate() {
+                    if is_valid(r) {
+                        *d = i64::from_le_bytes(word(r));
                         validity.set(i, true);
                     }
                 }
             }
             ColumnData::Float64(v) => {
-                for r in rows {
-                    let (i, p, slot, valid) = r?;
-                    if valid {
-                        *v.get_mut(i).ok_or_else(damaged)? =
-                            f64::from_le_bytes(word(p, at + slot * 8)?);
+                let v = v.get_mut(..n).ok_or_else(damaged)?;
+                for (i, (d, r)) in v.iter_mut().zip(rows).enumerate() {
+                    if is_valid(r) {
+                        *d = f64::from_le_bytes(word(r));
                         validity.set(i, true);
                     }
                 }
             }
             ColumnData::String(v) | ColumnData::Bytes(v) => {
-                for r in rows {
-                    let (i, p, slot, valid) = r?;
-                    if valid {
-                        let b = self.slot_bytes(p, kc, slot)?;
+                let v = v.get_mut(..n).ok_or_else(damaged)?;
+                for (i, (d, r)) in v.iter_mut().zip(rows).enumerate() {
+                    if is_valid(r) {
+                        let b = self.slot_bytes(r.p, kc, r.slot)?;
                         // SAFETY: `b` lies in a page or large value that stays in memory while
                         // the chunk is held (the fence), and the page never moves.
-                        *v.get_mut(i).ok_or_else(damaged)? =
-                            unsafe { StringView::from_borrowed(b) };
+                        *d = unsafe { StringView::from_borrowed(b) };
                         validity.set(i, true);
                     }
                 }
@@ -135,10 +177,10 @@ impl KeptStore {
             ColumnData::FixedVector { dim, data } => {
                 let d = *dim as usize;
                 for r in rows {
-                    let (_, p, slot, valid) = r?;
+                    let valid = is_valid(r);
                     validity.push(valid);
                     if valid {
-                        let raw = p.buf.region(at + slot * d * 4, d * 4)?;
+                        let raw = r.p.buf.region(at + r.slot * d * 4, d * 4)?;
                         data.extend(
                             raw.as_chunks::<4>()
                                 .0
@@ -152,10 +194,10 @@ impl KeptStore {
             }
             ColumnData::Json(v) => {
                 for r in rows {
-                    let (_, p, slot, valid) = r?;
+                    let valid = is_valid(r);
                     validity.push(valid);
                     v.push(if valid {
-                        read_json_value(self.slot_bytes(p, kc, slot)?)?
+                        read_json_value(self.slot_bytes(r.p, kc, r.slot)?)?
                     } else {
                         sagax_core::JsonValue::Null
                     });
@@ -163,10 +205,11 @@ impl KeptStore {
             }
             ColumnData::List { offsets, child, .. } => {
                 for r in rows {
-                    let (_, p, slot, valid) = r?;
+                    let valid = is_valid(r);
                     validity.push(valid);
                     if valid {
-                        let ScalarValue::List(items) = read_value(self.slot_bytes(p, kc, slot)?)?
+                        let ScalarValue::List(items) =
+                            read_value(self.slot_bytes(r.p, kc, r.slot)?)?
                         else {
                             return Err(damaged());
                         };
@@ -179,10 +222,11 @@ impl KeptStore {
             }
             ColumnData::Tuple { rows: out, .. } => {
                 for r in rows {
-                    let (_, p, slot, valid) = r?;
+                    let valid = is_valid(r);
                     validity.push(valid);
                     out.push(if valid {
-                        let ScalarValue::List(items) = read_value(self.slot_bytes(p, kc, slot)?)?
+                        let ScalarValue::List(items) =
+                            read_value(self.slot_bytes(r.p, kc, r.slot)?)?
                         else {
                             return Err(damaged());
                         };
@@ -194,5 +238,18 @@ impl KeptStore {
             }
         }
         Ok(())
+    }
+}
+
+/// One resolved address: its in-memory page and a row slot below the page's row count.
+#[derive(Clone, Copy)]
+struct Row<'a> {
+    p: &'a Page,
+    slot: usize,
+}
+
+impl<'a> Row<'a> {
+    fn at(p: &'a Page, slot: usize) -> Self {
+        Self { p, slot }
     }
 }

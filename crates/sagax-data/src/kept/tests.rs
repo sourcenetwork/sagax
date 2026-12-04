@@ -1234,3 +1234,37 @@ fn keys_of_every_type_equal_the_dialect_encoding_of_the_full_values() {
         }
     }
 }
+
+#[test]
+fn gather_checks_every_address_before_it_reads_a_slot() {
+    let schema = [DataType::Int64, DataType::Bool, DataType::String];
+    let rows: Vec<_> = (0..6)
+        .map(|i| {
+            vec![
+                ScalarValue::Int64(i),
+                ScalarValue::Bool(i % 2 == 0),
+                ScalarValue::String(text(20, i as u8)),
+            ]
+        })
+        .collect();
+    let c = build(&schema, &rows);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(4, 1 << 30)).unwrap();
+    let addrs = append_all(&mut s, &c, &mut mem, &sp);
+    let cols = [0, 1, 2];
+    let mut out = DataChunk::empty();
+    // A slot at or past the page's rows, and a page that does not exist, are errors.
+    let past = RowAddr::new(1, 2);
+    assert!(s.gather(&[addrs[0], past], &cols, &mut out).is_err());
+    let gone = RowAddr::new(9, 0);
+    assert!(s.gather(&[addrs[0], gone], &cols, &mut out).is_err());
+    // Rows from two pages in an interleaved order resolve each time the page changes.
+    let mixed = [addrs[5], addrs[0], addrs[4], addrs[1]];
+    let want: Vec<_> = [5, 0, 4, 1].iter().map(|&i| rows[i].clone()).collect();
+    assert_eq!(gather(&s, &mixed), want);
+    assert!(gather(&s, &[]).is_empty());
+    // A spilled page is an error for the whole gather.
+    s.spill_page(0, &mut mem, &sp).unwrap();
+    assert!(s.gather(&addrs, &cols, &mut out).is_err());
+}

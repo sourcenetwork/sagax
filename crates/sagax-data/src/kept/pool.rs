@@ -102,6 +102,19 @@ impl PageBuf {
         })
     }
 
+    /// Read `N` bytes at `at` without a bounds check.
+    ///
+    /// # Safety
+    /// `at + N` must not pass [`PageBuf::len_bytes`]; the caller checked the range once for a
+    /// whole page or chunk.
+    pub(super) unsafe fn read_array<const N: usize>(&self, at: usize) -> [u8; N] {
+        // SAFETY: the range lies inside the allocation (the caller's contract), every byte is
+        // initialized, and an unaligned read of `N` bytes has no alignment requirement.
+        unsafe {
+            std::ptr::read_unaligned(self.words.as_ptr().cast::<u8>().add(at).cast::<[u8; N]>())
+        }
+    }
+
     /// Copy `src` to byte offset `at` and return the address of the copy, which stays valid until
     /// the buffer is dropped. A write past the end is an error.
     pub fn write_at(&mut self, at: usize, src: &[u8]) -> Result<*const u8> {

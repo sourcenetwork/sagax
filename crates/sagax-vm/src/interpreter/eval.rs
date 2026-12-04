@@ -242,7 +242,7 @@ pub(super) fn eval_core(
         simd,
         intern_views,
     } = ctx;
-    scratch.fit(expr);
+    scratch.fit(expr, row_count);
     let ExprScratch {
         regs,
         kinds,
@@ -250,6 +250,7 @@ pub(super) fn eval_core(
         matched,
         ..
     } = &mut **scratch;
+    matched.reserve(row_count);
     let active_bmp = prepare_active_bitmap(view.selection, row_count, active);
     let env = Env {
         view,

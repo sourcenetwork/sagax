@@ -141,14 +141,16 @@ impl Default for ExprScratch {
 
 impl ExprScratch {
     /// Shape the registers for `expr`: one pooled column per register, rebuilt only when its type
-    /// differs from the declared one. Every register starts as computed.
-    pub(super) fn fit(&mut self, expr: &ExprCode) {
+    /// differs from the declared one, and sized for `rows` rows when built. Every register starts as computed.
+    pub(super) fn fit(&mut self, expr: &ExprCode, rows: usize) {
         self.regs.truncate(expr.reg_types.len());
         for (i, ty) in expr.reg_types.iter().enumerate() {
             match self.regs.get_mut(i) {
                 Some(c) if c.data_type == *ty => {}
-                Some(c) => *c = ColumnVector::with_capacity(ty.clone(), 0),
-                None => self.regs.push(ColumnVector::with_capacity(ty.clone(), 0)),
+                Some(c) => *c = ColumnVector::with_capacity(ty.clone(), rows),
+                None => self
+                    .regs
+                    .push(ColumnVector::with_capacity(ty.clone(), rows)),
             }
         }
         self.kinds.clear();
@@ -188,7 +190,7 @@ impl ExprPool {
                 _ => continue,
             };
             for (slot, expr) in self.exprs(op_index, exprs.len()).iter_mut().zip(exprs) {
-                slot.fit(expr);
+                slot.fit(expr, 0);
             }
         }
     }

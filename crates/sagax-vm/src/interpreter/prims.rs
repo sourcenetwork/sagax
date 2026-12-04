@@ -93,10 +93,12 @@ pub(super) fn bits_of(v: &ValidityBitmap, rows: usize) -> Option<BitsRef> {
 
 /// One side of a primitive: Int64 and Timestamp values read as `i64`, Float64, or String or Bytes
 /// views (the flag is true for Bytes; the reference compares a String only with a String).
+/// A Timestamp is not an Int64 against a Float64: the exact integer compare and the cast of the
+/// mixed forms are Int64's, so the flag of an `Int` side (true for Timestamp) keeps them off it.
 #[derive(Clone, Copy)]
 pub(super) enum Side<'a> {
-    /// Int64 or Timestamp.
-    Int(NumIn<'a, i64>),
+    /// Int64, or Timestamp when the flag is true.
+    Int(NumIn<'a, i64>, bool),
     /// Float64.
     Flt(NumIn<'a, f64>),
     /// String or Bytes views.
@@ -109,9 +111,8 @@ impl<'a> Side<'a> {
     pub(super) fn of_col(c: &'a ColumnVector, rows: usize) -> Option<Self> {
         let valid = bits_of(&c.validity, rows)?;
         match &c.data {
-            ColumnData::Int64(v) | ColumnData::Timestamp(v) => {
-                Some(Self::Int(NumIn::Col(v.get(..rows)?, valid)))
-            }
+            ColumnData::Int64(v) => Some(Self::Int(NumIn::Col(v.get(..rows)?, valid), false)),
+            ColumnData::Timestamp(v) => Some(Self::Int(NumIn::Col(v.get(..rows)?, valid), true)),
             ColumnData::Float64(v) => Some(Self::Flt(NumIn::Col(v.get(..rows)?, valid))),
             ColumnData::String(v) => Some(Self::Str(NumIn::Col(v.get(..rows)?, valid), false)),
             ColumnData::Bytes(v) => Some(Self::Str(NumIn::Col(v.get(..rows)?, valid), true)),
@@ -125,7 +126,8 @@ impl<'a> Side<'a> {
         // SAFETY: the view borrows the argument, which every caller holds for the whole call.
         let view = |b: &[u8]| NumIn::Scalar(unsafe { StringView::from_borrowed(b) });
         match p {
-            ParamValue::Int64(v) | ParamValue::Timestamp(v) => Some(Self::Int(NumIn::Scalar(v))),
+            ParamValue::Int64(v) => Some(Self::Int(NumIn::Scalar(v), false)),
+            ParamValue::Timestamp(v) => Some(Self::Int(NumIn::Scalar(v), true)),
             ParamValue::Float64(v) => Some(Self::Flt(NumIn::Scalar(v))),
             ParamValue::String(s) => Some(Self::Str(view(s.as_bytes()), false)),
             ParamValue::Bytes(b) => Some(Self::Str(view(b), true)),
@@ -144,7 +146,7 @@ impl<'a> Side<'a> {
     fn is_scalar(&self) -> bool {
         matches!(
             self,
-            Self::Int(NumIn::Scalar(_))
+            Self::Int(NumIn::Scalar(_), _)
                 | Self::Flt(NumIn::Scalar(_))
                 | Self::Str(NumIn::Scalar(_), _)
         )
@@ -237,7 +239,7 @@ fn arith(
 ) -> Result<bool> {
     let sel = sel_of(selection, rows);
     match (a, b) {
-        (Side::Int(a), Side::Int(b)) => {
+        (Side::Int(a, _), Side::Int(b, _)) => {
             begin(dst, &DataType::Int64);
             let ColumnData::Int64(out) = &mut dst.data else {
                 return Err(not_covered("Int64 result"));
@@ -263,10 +265,10 @@ fn arith(
                 return Err(into_error(e));
             }
         }
-        (Side::Int(a), Side::Flt(b)) => {
+        (Side::Int(a, false), Side::Flt(b)) => {
             return arith_mixed(kind, a, b, true, rows, selection, simd, bufs, dst);
         }
-        (Side::Flt(a), Side::Int(b)) => {
+        (Side::Flt(a), Side::Int(b, false)) => {
             return arith_mixed(kind, b, a, false, rows, selection, simd, bufs, dst);
         }
         _ => return Ok(false),
@@ -286,12 +288,12 @@ fn run_cmp(
     out: CmpOut<'_>,
 ) -> Result<Option<usize>> {
     match (a, b) {
-        (Side::Int(a), Side::Int(b)) => simd.cmp_i64(ck, a, b, sel, out).map(Some),
+        (Side::Int(a, _), Side::Int(b, _)) => simd.cmp_i64(ck, a, b, sel, out).map(Some),
         // An Int64 column against a Float64 argument compares exactly, as an integer compare.
-        (Side::Int(NumIn::Col(v, bits)), Side::Flt(NumIn::Scalar(x))) => {
+        (Side::Int(NumIn::Col(v, bits), false), Side::Flt(NumIn::Scalar(x))) => {
             int_col_float_arg(simd, ck, v, bits, x, false, sel, out).map(Some)
         }
-        (Side::Flt(NumIn::Scalar(x)), Side::Int(NumIn::Col(v, bits))) => {
+        (Side::Flt(NumIn::Scalar(x)), Side::Int(NumIn::Col(v, bits), false)) => {
             int_col_float_arg(simd, ck, v, bits, x, true, sel, out).map(Some)
         }
         (Side::Flt(a), Side::Flt(b)) => simd.cmp_f64(ck, a, b, sel, out).map(Some),
@@ -373,10 +375,10 @@ pub(super) fn unary(
 ) -> Result<bool> {
     match op {
         UnaryOp::Neg => match Side::of_col(src, rows) {
-            Some(side @ Side::Int(_)) => arith(
+            Some(side @ Side::Int(..)) => arith(
                 ArithKind::Neg,
                 side,
-                Side::Int(NumIn::Scalar(0)),
+                Side::Int(NumIn::Scalar(0), false),
                 rows,
                 selection,
                 simd,
@@ -568,7 +570,7 @@ pub(super) fn in_probe(
     let (vals, valid) = bufs.sized(rows);
     let out = CmpOut::Bool { vals, valid };
     match side {
-        Side::Int(NumIn::Col(v, bits)) => simd.in_i64(tbl, has_null, v, bits, sel, out)?,
+        Side::Int(NumIn::Col(v, bits), _) => simd.in_i64(tbl, has_null, v, bits, sel, out)?,
         Side::Flt(NumIn::Col(v, bits)) => simd.in_f64(tbl, has_null, v, bits, sel, out)?,
         Side::Str(NumIn::Col(v, bits), _) => simd.in_view(tbl, has_null, v, bits, sel, out)?,
         _ => return Ok(false),
@@ -589,7 +591,7 @@ pub(super) fn cast_int_to_float(
     bufs: &mut PrimBufs,
     dst: &mut ColumnVector,
 ) -> Result<bool> {
-    let (ColumnData::Int64(_), Some(Side::Int(NumIn::Col(vals, bits)))) =
+    let (ColumnData::Int64(_), Some(Side::Int(NumIn::Col(vals, bits), _))) =
         (&src.data, Side::of_col(src, rows))
     else {
         return Ok(false);

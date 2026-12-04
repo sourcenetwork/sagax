@@ -116,7 +116,7 @@ struct StageRow {
 }
 
 /// The stages of a run that have native code, found by operator: filled from the record's
-/// [`NativePlan`] at a run's start (so the rows a stage needs are known before any code exists) and
+/// [`sagax_data::native::NativePlan`] at a run's start (so the rows a stage needs are known before any code exists) and
 /// from the loaded code whenever the kernel generation changes. Both tiers read the same table at
 /// every stage call, so a tier switch is a refill and never a copy of run state.
 ///

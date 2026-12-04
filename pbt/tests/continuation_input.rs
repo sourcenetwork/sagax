@@ -279,3 +279,54 @@ fn full_on_last_row_after_limit_finishes() {
         offset_param: 1,
     });
 }
+
+fn key_lookup_plan() -> PlanSpec {
+    PlanSpec {
+        param_types: vec![sagax::DataType::String],
+        root: PlanNode::KeyLookup {
+            collection: CollectionId(1),
+            key_param: 0,
+            projection: vec![FieldId(0), FieldId(1), FieldId(2), FieldId(3)],
+        },
+    }
+}
+
+#[test]
+fn first_call_page_on_a_key_lookup_is_a_protocol_error() {
+    let host = SampleHost::new(long_rows('A', 3));
+    let ents = entries(&host);
+    let params = vec![ScalarValue::String("k1".to_owned())];
+    let p_refs = borrow_params(&params);
+    let prog = lower(&key_lookup_plan());
+    let mut d = driver(&prog, &p_refs, &host, 4).expect("driver");
+    let mut sink = MemoryRowSink::new();
+    let r = d.resume(
+        Some(ResumeInput::Page(RowPage {
+            page_id: 1,
+            entries: &ents,
+        })),
+        100,
+        &mut sink,
+    );
+    assert!(matches!(r, Err(sagax::SagaxError::Protocol(_))), "{r:?}");
+    assert!(sink.rows.is_empty());
+}
+
+#[test]
+fn first_call_batch_on_a_key_lookup_runs() {
+    let cols = OwnedColumns::from_rows(&long_rows('A', 3));
+    let refs = cols.as_refs();
+    let host = SampleHost::new(long_rows('A', 1));
+    let params = vec![ScalarValue::String("k1".to_owned())];
+    let p_refs = borrow_params(&params);
+    let prog = lower(&key_lookup_plan());
+    let mut d = driver(&prog, &p_refs, &host, 4).expect("driver");
+    let mut sink = MemoryRowSink::new();
+    finish(&mut d, &mut sink, || {
+        ResumeInput::Batch(ColumnBatch {
+            columns: &refs,
+            len: cols.len,
+        })
+    });
+    assert_eq!(firsts(&sink), rows_of(3, 'A'));
+}

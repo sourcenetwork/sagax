@@ -702,7 +702,7 @@ impl DriverCore<'_> {
                     ..
                 } => {
                     if let Some(inp) = input.take() {
-                        match self.process_source_input(prog, inp, false, &mut budget_left, sink)? {
+                        match self.process_source_input(prog, inp, fresh, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
                                 if let Some(step) =

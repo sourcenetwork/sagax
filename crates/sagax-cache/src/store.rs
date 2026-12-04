@@ -316,13 +316,13 @@ impl SegmentStore {
             act.mappings.push(Arc::clone(&mapping));
         }
 
-        Ok(LoadedKernel {
+        Ok(LoadedKernel::new(
             mapping,
-            entry_offset: 0,
-            code_len: loc.code_len,
-            tag: loc.code_tag.clone(),
-            class: loc.kernel_class,
-        })
+            0,
+            loc.code_len,
+            loc.code_tag.clone(),
+            loc.kernel_class,
+        ))
     }
 
     /// Persist a batch of newly compiled kernels + their records into `.sgax` segments,
@@ -387,7 +387,7 @@ impl SegmentStore {
             for item in carry_items {
                 if let Ok((_, lk)) = self.write_raw_into_active(&item.record, &item.kernel, ledger)
                 {
-                    item.record.native_slot.store_some(lk);
+                    item.record.publish_kernel(lk);
                     self.carried_over_records += 1;
                 }
             }
@@ -506,13 +506,13 @@ impl SegmentStore {
 
         Ok((
             path,
-            LoadedKernel {
+            LoadedKernel::new(
                 mapping,
-                entry_offset: 0,
-                code_len: kernel.code.len(),
-                tag: kernel.tag.clone(),
-                class: kernel.class,
-            },
+                0,
+                kernel.code.len(),
+                kernel.tag.clone(),
+                kernel.class,
+            ),
         ))
     }
 

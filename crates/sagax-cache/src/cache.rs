@@ -751,7 +751,7 @@ impl QueryCache {
         match res {
             Some(Ok(loaded)) => {
                 self.disk_verifications.fetch_add(1, Ordering::Relaxed);
-                record.native_slot.store_some(loaded);
+                record.publish_kernel(loaded);
                 self.emit_dissemination(&record, PlanEventKind::LoadedFromDisk, 0);
             }
             Some(Err(_)) => {
@@ -855,14 +855,14 @@ impl QueryCache {
                     aligned,
                     Arc::clone(&self.release_queue),
                 ));
-                let loaded = LoadedKernel {
+                let loaded = LoadedKernel::new(
                     mapping,
-                    entry_offset: 0,
-                    code_len: kernel.code.len(),
-                    tag: kernel.tag,
-                    class: kernel.class,
-                };
-                record.native_slot.store_some(loaded);
+                    0,
+                    kernel.code.len(),
+                    kernel.tag,
+                    kernel.class,
+                );
+                record.publish_kernel(loaded);
                 self.emit_dissemination(&record, PlanEventKind::Compiled, elapsed_ns);
             } else {
                 self.ledger.release(aligned);
@@ -903,7 +903,7 @@ impl QueryCache {
         match res {
             Some(Ok(loaded_list)) => {
                 for (r, lk) in loaded_list {
-                    r.native_slot.store_some(lk);
+                    r.publish_kernel(lk);
                     self.emit_dissemination(&r, PlanEventKind::Compiled, 0);
                 }
             }

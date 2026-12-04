@@ -6,7 +6,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use kovan::Atom;
-use sagax_cache::cache::infer_multi_filter_terms;
 use sagax_cache::{
     CacheConfig, CacheMetrics, FileOps, FnPlanCallback, LoadedKernel, PlanDisseminationCallback,
     PlanEvent, PlanRecord, QueryCache, RecordPins,
@@ -722,12 +721,12 @@ pub(crate) fn begin_run<'p>(
     scratch: Box<DriverScratch<'static>>,
     shadow_seq: &Cell<u64>,
 ) -> Result<QueryRun<'p>> {
-    let (native_hooks, held_kernel) = load_native_hooks(engine, record.get());
+    let (native_hooks, generation) = load_native_hooks(engine, record.get());
 
     let mut shadow_rec = None;
     if let Some(shadow) = engine.shadow
         && shadow.sample_every > 0
-        && held_kernel.is_some()
+        && generation != 0
         && take_shadow_sample(shadow_seq, shadow.sample_every)
     {
         let owned_params: Vec<ScalarValue> = params.iter().map(|p| p.to_owned()).collect();
@@ -755,7 +754,7 @@ pub(crate) fn begin_run<'p>(
         engine,
         record,
         driver,
-        _held_kernel: held_kernel,
+        generation,
         shadow: shadow_rec,
         finished: false,
     })
@@ -795,31 +794,18 @@ pub(crate) fn run_env_of<'e>(engine: &'e EngineInner, record: &RunRecord<'e>) ->
     }
 }
 
-fn load_native_hooks(
-    engine: &EngineInner,
-    record: &PlanRecord,
-) -> (NativeHooks, Option<LoadedKernel>) {
-    let Some(guard) = record.native_slot.load() else {
-        return (NativeHooks::default(), None);
-    };
-    let kernel = (*guard).clone();
-    drop(guard);
-    match hooks_for_kernel(engine, &record.program, &kernel) {
-        Some(hooks) => (hooks, Some(kernel)),
-        None => (NativeHooks::default(), None),
+/// The stage table of the code in `record`'s slot and the generation it was built from, or no
+/// hooks and generation 0 when the slot is empty. The kernel is read under a guard and not kept.
+fn load_native_hooks(engine: &EngineInner, record: &PlanRecord) -> (NativeHooks, u64) {
+    match record.native_slot.load() {
+        Some(kernel) => (hooks_for_kernel(engine, &kernel), kernel.generation),
+        None => (NativeHooks::default(), 0),
     }
 }
 
-pub(crate) fn hooks_for_kernel(
-    engine: &EngineInner,
-    program: &BytecodeProgram,
-    kernel: &LoadedKernel,
-) -> Option<NativeHooks> {
-    if let Some(comp) = &engine.compiler
-        && !kernel.tag.matches(comp.tag())
-    {
-        return None;
-    }
+/// The hooks for `kernel`: its entry points, and the per-plan facts the cache derived when it
+/// published the kernel. Nothing is derived or checked here, so a tier switch allocates nothing.
+pub(crate) fn hooks_for_kernel(engine: &EngineInner, kernel: &LoadedKernel) -> NativeHooks {
     let helpers_ptr = (&*engine.helpers as *const HelperTable).cast();
     let mut hooks = NativeHooks {
         helpers_ptr,
@@ -829,7 +815,7 @@ pub(crate) fn hooks_for_kernel(
     unsafe {
         match kernel.class {
             KernelClass::MultiFilter => {
-                hooks.multi_filter_op = infer_multi_filter_terms(program).map(|(op_idx, _)| op_idx);
+                hooks.multi_filter_op = kernel.multi_filter_op;
                 hooks.multi_filter = Some(core::mem::transmute::<
                     *const u8,
                     unsafe extern "C" fn(
@@ -868,7 +854,7 @@ pub(crate) fn hooks_for_kernel(
             }
         }
     }
-    Some(hooks)
+    hooks
 }
 
 #[cfg(test)]

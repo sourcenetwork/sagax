@@ -16,6 +16,8 @@ use sagax_jit::{CodeTag, KernelClass};
 use sagax_plan::PlanKey;
 use sagax_vm::BytecodeProgram;
 
+use crate::heuristic::infer_multi_filter_terms;
+
 /// Deferred unmap descriptor queued when the last reference to a [`SegmentMapping`] drops.
 #[derive(Clone, Copy, Debug)]
 pub struct MappingRelease {
@@ -135,6 +137,11 @@ pub struct DiskCodeLoc {
     pub verified: bool,
 }
 
+/// Source of [`LoadedKernel::generation`]: one number per published kernel, never reused and never
+/// zero, so a run that remembers the number of the code its stage table was filled from can tell
+/// by one compare whether the slot now holds other code.
+static KERNEL_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 /// Live executable native kernel published into [`PlanRecord::native_slot`].
 #[derive(Clone, Debug)]
 pub struct LoadedKernel {
@@ -148,9 +155,33 @@ pub struct LoadedKernel {
     pub tag: CodeTag,
     /// Kernel class.
     pub class: KernelClass,
+    /// Number given when the kernel is published by [`PlanRecord::publish_kernel`]; `0` before.
+    pub generation: u64,
+    /// For a [`KernelClass::MultiFilter`] kernel, the pipeline operator whose predicates it
+    /// matches, derived once at publish so a run derives nothing per start.
+    pub multi_filter_op: Option<u16>,
 }
 
 impl LoadedKernel {
+    /// A kernel not yet published: [`PlanRecord::publish_kernel`] gives it its generation.
+    pub fn new(
+        mapping: Arc<SegmentMapping>,
+        entry_offset: usize,
+        code_len: usize,
+        tag: CodeTag,
+        class: KernelClass,
+    ) -> Self {
+        Self {
+            mapping,
+            entry_offset,
+            code_len,
+            tag,
+            class,
+            generation: 0,
+            multi_filter_op: None,
+        }
+    }
+
     /// Compute the executable function pointer for this loaded kernel.
     #[inline]
     pub fn entry_ptr(&self) -> *const u8 {
@@ -253,6 +284,20 @@ impl PlanRecord {
         self.rows_processed.fetch_add(rows, Ordering::Relaxed);
         self.interp_cost_ns.fetch_add(est_ns, Ordering::Relaxed);
         self.last_used_tick.store(tick, Ordering::Relaxed);
+    }
+
+    /// Publish `kernel` into [`PlanRecord::native_slot`] with a fresh generation and the
+    /// per-plan derivations a run would otherwise make at every start. Every publish site has
+    /// already matched the kernel's tag against the compiler of this process, so a run checks none.
+    pub fn publish_kernel(&self, mut kernel: LoadedKernel) {
+        kernel.generation = KERNEL_GENERATION.fetch_add(1, Ordering::Relaxed);
+        kernel.multi_filter_op = match kernel.class {
+            KernelClass::MultiFilter => {
+                infer_multi_filter_terms(&self.program).map(|(op_index, _)| op_index)
+            }
+            _ => None,
+        };
+        self.native_slot.store_some(kernel);
     }
 
     /// Try to claim the single in-flight compile request for this record.

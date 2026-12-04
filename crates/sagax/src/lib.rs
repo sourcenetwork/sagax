@@ -37,6 +37,8 @@ mod epoch_tests;
 mod run;
 mod settled;
 mod single_doc;
+#[cfg(test)]
+mod tier_switch_tests;
 
 pub use engine::{
     Engine, Engine as SagaxEngine, EngineBuilder, EngineMetricsSnapshot, KeptPlan, PreparedPlan,

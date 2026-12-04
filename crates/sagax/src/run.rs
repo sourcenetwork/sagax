@@ -4,7 +4,7 @@
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use sagax_cache::{LoadedKernel, PlanRecord};
+use sagax_cache::PlanRecord;
 use sagax_core::{DataType, ParamValue, Result, RunStats, SagaxError, ScalarValue};
 use sagax_data::{RowEntry, RowPage};
 use sagax_jit::LoadMode;
@@ -113,7 +113,8 @@ pub struct QueryRun<'p> {
     pub(crate) engine: &'p EngineInner,
     pub(crate) record: RunRecord<'p>,
     pub(crate) driver: PipelineDriver<'p>,
-    pub(crate) _held_kernel: Option<LoadedKernel>,
+    /// Generation of the native code the driver's hooks were filled from; `0` for none.
+    pub(crate) generation: u64,
     pub(crate) shadow: Option<ShadowRecorder>,
     pub(crate) finished: bool,
 }
@@ -134,30 +135,17 @@ impl QueryRun<'_> {
         budget_rows: usize,
         sink: &mut dyn RowSink,
     ) -> Result<Step> {
-        // Bidirectional tier switch check at step boundary.
-        match self.record.get().native_slot.load() {
-            Some(guard) => {
-                let entry_changed = self
-                    ._held_kernel
-                    .as_ref()
-                    .is_none_or(|h| h.entry_ptr() != guard.entry_ptr());
-                if entry_changed {
-                    let kernel = (*guard).clone();
-                    drop(guard);
-                    if let Some(hooks) =
-                        hooks_for_kernel(self.engine, &self.record.get().program, &kernel)
-                    {
-                        self.driver.set_native_hooks(hooks);
-                        self._held_kernel = Some(kernel);
-                    }
-                }
-            }
-            None => {
-                if self._held_kernel.is_some() {
-                    self.driver.set_native_hooks(NativeHooks::default());
-                    self._held_kernel = None;
-                }
-            }
+        // Bidirectional tier switch check at step boundary. The slot is read under a guard held
+        // for this call only, so reclamation waits for at most one page of work; the run keeps the
+        // generation its stage table was filled from, never the kernel.
+        let guard = self.record.get().native_slot.load();
+        let generation = guard.as_ref().map_or(0, |k| k.generation);
+        if generation != self.generation {
+            let hooks = guard
+                .as_ref()
+                .map_or_else(NativeHooks::default, |k| hooks_for_kernel(self.engine, k));
+            self.driver.set_native_hooks(hooks);
+            self.generation = generation;
         }
 
         if let Some(rec) = &mut self.shadow {
@@ -184,6 +172,7 @@ impl QueryRun<'_> {
         } else {
             self.driver.resume(input, budget_rows, sink)
         };
+        drop(guard);
 
         if let Some(rec) = &mut self.shadow {
             rec.expect_new = matches!(

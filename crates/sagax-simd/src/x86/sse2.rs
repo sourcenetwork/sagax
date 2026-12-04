@@ -298,7 +298,7 @@ unsafe fn filter_i64_param_bitmap_sse2<const OP: u8>(
     param: i64,
     out_words: &mut [u64],
 ) {
-    let op = CmpKind::from_u8(OP);
+    let op = const { CmpKind::from_u8(OP) };
     for w in out_words.iter_mut() {
         *w = 0;
     }
@@ -335,7 +335,7 @@ unsafe fn cmp_mask2_f64_sse2(va: __m128d, vb: __m128d, op: CmpKind) -> (u32, u32
 
 #[target_feature(enable = "sse2")]
 unsafe fn filter_f64_param_sse2<const OP: u8>(vals: &[f64], param: f64, out_idx: &mut Vec<u16>) {
-    let op = CmpKind::from_u8(OP);
+    let op = const { CmpKind::from_u8(OP) };
     if param.is_nan() {
         scalar::filter_f64_param(vals, op, param, out_idx);
         return;
@@ -370,7 +370,7 @@ unsafe fn filter_f64_param_bitmap_sse2<const OP: u8>(
     param: f64,
     out_words: &mut [u64],
 ) {
-    let op = CmpKind::from_u8(OP);
+    let op = const { CmpKind::from_u8(OP) };
     if param.is_nan() {
         scalar::filter_f64_param_bitmap(vals, op, param, out_words);
         return;
@@ -399,7 +399,7 @@ unsafe fn filter_f64_param_bitmap_sse2<const OP: u8>(
 
 #[target_feature(enable = "sse2")]
 unsafe fn filter_f64_col_sse2<const OP: u8>(a: &[f64], b: &[f64], out_idx: &mut Vec<u16>) {
-    let op = CmpKind::from_u8(OP);
+    let op = const { CmpKind::from_u8(OP) };
     out_idx.clear();
     let n = a.len().min(b.len()).min(u16::MAX as usize);
     let mut i = 0usize;

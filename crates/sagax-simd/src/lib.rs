@@ -54,7 +54,7 @@ pub enum CmpKind {
 }
 
 impl CmpKind {
-    /// The kind whose discriminant is `k`, for kernels monomorphised per kind (see `dispatch_cmp`).
+    /// The kind whose discriminant is `k` (a compile error in a const context otherwise), for kernels monomorphised per kind (see `dispatch_cmp`).
     #[cfg(any(
         target_arch = "x86_64",
         target_arch = "aarch64",
@@ -68,7 +68,8 @@ impl CmpKind {
             2 => Self::Lt,
             3 => Self::Le,
             4 => Self::Gt,
-            _ => Self::Ge,
+            5 => Self::Ge,
+            _ => panic!("not a CmpKind discriminant"),
         }
     }
 }

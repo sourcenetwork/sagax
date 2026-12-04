@@ -275,7 +275,7 @@ unsafe fn cmp_mask8_i64_avx512(v: __m512i, p: __m512i, op: CmpKind) -> u8 {
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 unsafe fn filter_i64_param_avx512<const OP: u8>(vals: &[i64], param: i64, out_idx: &mut Vec<u16>) {
-    let op = CmpKind::from_u8(OP);
+    let op = const { CmpKind::from_u8(OP) };
     out_idx.clear();
     let n = vals.len().min(u16::MAX as usize);
     let vp = _mm512_set1_epi64(param);
@@ -303,7 +303,7 @@ unsafe fn filter_i64_param_bitmap_avx512<const OP: u8>(
     param: i64,
     out_words: &mut [u64],
 ) {
-    let op = CmpKind::from_u8(OP);
+    let op = const { CmpKind::from_u8(OP) };
     for w in out_words.iter_mut() {
         *w = 0;
     }
@@ -325,7 +325,7 @@ unsafe fn filter_i64_param_bitmap_avx512<const OP: u8>(
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 unsafe fn filter_i64_col_avx512<const OP: u8>(a: &[i64], b: &[i64], out_idx: &mut Vec<u16>) {
-    let op = CmpKind::from_u8(OP);
+    let op = const { CmpKind::from_u8(OP) };
     out_idx.clear();
     let n = a.len().min(b.len()).min(u16::MAX as usize);
     let mut i = 0usize;
@@ -364,7 +364,7 @@ unsafe fn cmp_mask8_f64_avx512(va: __m512d, vb: __m512d, op: CmpKind) -> (u8, u8
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 unsafe fn filter_f64_param_avx512<const OP: u8>(vals: &[f64], param: f64, out_idx: &mut Vec<u16>) {
-    let op = CmpKind::from_u8(OP);
+    let op = const { CmpKind::from_u8(OP) };
     if param.is_nan() {
         scalar::filter_f64_param(vals, op, param, out_idx);
         return;
@@ -405,7 +405,7 @@ unsafe fn filter_f64_param_bitmap_avx512<const OP: u8>(
     param: f64,
     out_words: &mut [u64],
 ) {
-    let op = CmpKind::from_u8(OP);
+    let op = const { CmpKind::from_u8(OP) };
     if param.is_nan() {
         scalar::filter_f64_param_bitmap(vals, op, param, out_words);
         return;
@@ -440,7 +440,7 @@ unsafe fn filter_f64_param_bitmap_avx512<const OP: u8>(
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 unsafe fn filter_f64_col_avx512<const OP: u8>(a: &[f64], b: &[f64], out_idx: &mut Vec<u16>) {
-    let op = CmpKind::from_u8(OP);
+    let op = const { CmpKind::from_u8(OP) };
     out_idx.clear();
     let n = a.len().min(b.len()).min(u16::MAX as usize);
     let mut i = 0usize;

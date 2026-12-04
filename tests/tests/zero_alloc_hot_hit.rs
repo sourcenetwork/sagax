@@ -2,7 +2,7 @@
 //! on a warm 1-row hot cache hit using `Workspace` pooling.
 
 use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::alloc::System;
 use std::sync::Arc;
 
@@ -14,7 +14,11 @@ use sagax::{
 
 struct CountingAlloc;
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Set on the thread that measures. The harness reports a finished test from its own thread,
+    /// which allocates, so a process-wide switch would count that as the run's.
+    static COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 static ALLOC_OPS: AtomicU64 = AtomicU64::new(0);
 static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The counter is global, so the tests of this binary run one at a time.
@@ -22,7 +26,7 @@ static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
+        if COUNTING.try_with(std::cell::Cell::get).unwrap_or(false) {
             ALLOC_OPS.fetch_add(1, Ordering::Relaxed);
             ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
         }
@@ -159,7 +163,7 @@ fn warm_1row_hot_hit_allocates_zero_heap_bytes() {
 
     ALLOC_OPS.store(0, Ordering::SeqCst);
     ALLOC_BYTES.store(0, Ordering::SeqCst);
-    COUNTING.store(true, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(true));
     for _ in 0..200 {
         let pb = ws.plan_builder(&[DataType::Int64]).unwrap();
         let _ = pb.finish_node(&plan_root).unwrap();
@@ -184,7 +188,7 @@ fn warm_1row_hot_hit_allocates_zero_heap_bytes() {
         }
         run.recycle_into(&mut ws);
     }
-    COUNTING.store(false, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(false));
 
     assert_eq!(
         ALLOC_OPS.load(Ordering::SeqCst),
@@ -321,11 +325,11 @@ fn warm_1row_hit_with_native_code_loaded_allocates_zero_heap_bytes() {
 
     ALLOC_OPS.store(0, Ordering::SeqCst);
     ALLOC_BYTES.store(0, Ordering::SeqCst);
-    COUNTING.store(true, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(true));
     for _ in 0..200 {
         let _ = hit(&mut ws, &mut sink);
     }
-    COUNTING.store(false, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(false));
 
     assert_eq!(
         ALLOC_OPS.load(Ordering::SeqCst),

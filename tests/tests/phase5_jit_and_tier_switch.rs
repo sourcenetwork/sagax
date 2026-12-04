@@ -19,6 +19,14 @@ fn tier_switch_setup_with(
     params: &[ParamValue<'_>],
     knobs: sagax::ExecutionKnobs,
 ) -> (common::TestFixture, Engine, Vec<u8>, Vec<Vec<ScalarValue>>) {
+    tier_switch_setup_sampled(params, knobs, 1)
+}
+
+fn tier_switch_setup_sampled(
+    params: &[ParamValue<'_>],
+    knobs: sagax::ExecutionKnobs,
+    sample_every: u64,
+) -> (common::TestFixture, Engine, Vec<u8>, Vec<Vec<ScalarValue>>) {
     let fx = common::TestFixture::build(20);
     let eng = Engine::builder()
         .catalog(Arc::clone(&fx.catalog) as Arc<dyn sagax::Catalog>)
@@ -32,7 +40,7 @@ fn tier_switch_setup_with(
         )
         .compile_threshold_ns(1)
         .force_jit_multi_filter(true)
-        .shadow(ShadowConfig { sample_every: 1 })
+        .shadow(ShadowConfig { sample_every })
         .knobs(knobs)
         .build()
         .unwrap();
@@ -653,4 +661,97 @@ fn native_layout_decode_fallback_increments_fallback_decodes() {
     );
     assert_eq!(sink.rows[1], vec![ScalarValue::Null, ScalarValue::Null]);
     assert!(run.stats().fallback_decodes >= 1);
+}
+
+/// Records whether the host sink saw a chunk: a sampled run reaches it only through `emit_row`,
+/// because the shadow proxy keeps the default `emit_chunk`.
+#[derive(Default)]
+struct ChunkWatch {
+    chunk_calls: usize,
+}
+
+impl sagax::RowSink for ChunkWatch {
+    fn emit_chunk(&mut self, _chunk: &sagax::DataChunk) -> sagax::Result<Option<usize>> {
+        self.chunk_calls += 1;
+        Ok(None)
+    }
+
+    fn emit_row(&mut self, _row: &[ScalarValue]) -> sagax::Result<sagax::SinkStatus> {
+        Ok(sagax::SinkStatus::Ok)
+    }
+}
+
+/// Run the plan to completion natively on `ws` and say whether the shadow sampled the run.
+fn native_run_was_sampled(
+    prep: &sagax::PreparedPlan<'_>,
+    ws: &mut sagax::Workspace,
+    params: &[ParamValue<'_>],
+    entries: &[RowEntry<'_>],
+) -> bool {
+    let mut run = prep.start_in_workspace(ws, params).unwrap();
+    let mut sink = ChunkWatch::default();
+    assert!(matches!(
+        run.resume(None, 64, &mut sink).unwrap(),
+        Step::NeedPage(_)
+    ));
+    let page = RowPage {
+        page_id: 1,
+        entries,
+    };
+    assert!(matches!(
+        run.resume(Some(ResumeInput::Page(page)), 64, &mut sink)
+            .unwrap(),
+        Step::NeedPage(_)
+    ));
+    let eof = ResumeInput::DecodedRows {
+        rows: Vec::new(),
+        eof: true,
+    };
+    assert!(matches!(
+        run.resume(Some(eof), 64, &mut sink).unwrap(),
+        Step::Done
+    ));
+    run.recycle_into(ws);
+    sink.chunk_calls == 0
+}
+
+#[test]
+fn shadow_sampling_counts_native_runs_per_workspace() {
+    let params = [
+        ParamValue::Int64(0),
+        ParamValue::Float64(1e9),
+        ParamValue::Bool(true),
+        ParamValue::String("US"),
+    ];
+    let (fx, eng, bytes, _) =
+        tier_switch_setup_sampled(&params, sagax::ExecutionKnobs::default(), 3);
+    let entries: Vec<RowEntry<'_>> = fx
+        .dfv_user_blobs
+        .iter()
+        .map(|b| RowEntry {
+            key: b"k",
+            value: b,
+            doc_id: Some(b"d"),
+            deleted: false,
+            version: 1,
+        })
+        .collect();
+    let mut ws_a = eng.workspace();
+    let prep = eng.prepare(&mut ws_a, &bytes).unwrap();
+    while eng.run_job() {}
+    // A first run warms the interpreter stats so the native tier compiles in the background.
+    native_run_was_sampled(&prep, &mut ws_a, &params, &entries);
+    while eng.run_job() {}
+    assert!(prep.has_native_code());
+
+    // The warm run was interpreted and counted nothing, so these are workspace A's runs 0 to 3.
+    let a: Vec<bool> = (0..4)
+        .map(|_| native_run_was_sampled(&prep, &mut ws_a, &params, &entries))
+        .collect();
+    assert_eq!(a, [true, false, false, true]);
+    let mut ws_b = eng.workspace();
+    assert!(
+        native_run_was_sampled(&prep, &mut ws_b, &params, &entries),
+        "a fresh workspace samples its first native run"
+    );
 }

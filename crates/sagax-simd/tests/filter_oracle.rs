@@ -223,6 +223,12 @@ fn bitmap_kernels_equal_reference_with_oversized_outputs() {
                     let mut out = vec![u64::MAX; words];
                     (t.filter_i64_param_bitmap)(&ai, op, 5, &mut out);
                     assert_eq!(out, want, "short i64 bitmap {:?} {op:?} len {len}", t.tier);
+                    for p in [1.5, f64::NAN] {
+                        let want = ref_bitmap(&af, p, op, words, cmp_f64_op);
+                        let mut out = vec![u64::MAX; words];
+                        (t.filter_f64_param_bitmap)(&af, op, p, &mut out);
+                        assert_eq!(out, want, "short f64 bitmap {:?} {op:?} len {len}", t.tier);
+                    }
                 }
             }
         }

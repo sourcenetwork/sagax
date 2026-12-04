@@ -5,7 +5,7 @@
 //! as not available and measured nowhere.
 
 use sagax::{
-    ArithKind, ArithOut, BitsRef, CmpKind, CmpOut, NumIn, Sel, SelOut, SimdTable, SimdTier, StringView,
+    ArithKind, ArithOut, BitsRef, CmpKind, CmpOut, LikeShape, NumIn, Sel, SelOut, SimdTable, SimdTier, StringView,
 };
 use sagax_benches::{FastRng, run_bench};
 
@@ -194,6 +194,24 @@ fn main() {
                                         CmpOut::Filter(SelOut::Idx(&mut idx_out)),
                                     )
                                     .map_or(u64::MAX, |k| k as u64)
+                                },
+                            );
+                        }
+                        for (label, shape, piece) in [
+                            ("prefix", LikeShape::Prefix, &b"key-0"[..]),
+                            ("contains", LikeShape::Contains, &b"00025"[..]),
+                            ("wildcard", LikeShape::Wildcard, &b"key-%5%"[..]),
+                            ("wildcard_ci", LikeShape::WildcardCi, &b"KEY-%5%"[..]),
+                        ] {
+                            run_bench(
+                                name(&format!("like_{label}"), tier, n, pct, body, vname),
+                                items,
+                                20,
+                                60,
+                                20,
+                                || {
+                                    t.like(shape, NumIn::Col(&views, valid), piece, sel, CmpOut::Filter(SelOut::Idx(&mut idx_out)))
+                                        .map_or(u64::MAX, |k| k as u64)
                                 },
                             );
                         }

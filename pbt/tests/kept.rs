@@ -167,6 +167,8 @@ mod store {
             DataType::String,
             DataType::Bytes,
             DataType::List(Box::new(DataType::Int64)),
+            DataType::Float64,
+            DataType::Timestamp,
         ]
     }
 
@@ -217,6 +219,16 @@ mod store {
                         .map(|i| ScalarValue::Int64(i as i64))
                         .collect(),
                 )
+            },
+            if null(g) {
+                ScalarValue::Null
+            } else {
+                ScalarValue::Float64(f64::from(g.int(-1000i32..=1000)) / 8.0)
+            },
+            if null(g) {
+                ScalarValue::Null
+            } else {
+                ScalarValue::Timestamp(g.int(-1_000_000i64..=1_000_000))
             },
         ]
     }
@@ -311,22 +323,31 @@ mod store {
                 },
             )
             .expect("store");
-            let chunk = build(&rows);
+            let mut chunk = build(&rows);
+            // A random selection of the rows, in ascending order, so the store sees positions
+            // that are not 0..n.
+            let kept: Vec<usize> = (0..n).filter(|_| g.bool_with(0.7)).collect();
+            if kept.len() < n {
+                let idx: Vec<u16> = kept.iter().map(|i| *i as u16).collect();
+                chunk.selection.set_indices(&idx);
+            }
             let addrs = append_all(&mut s, &chunk, &mut mem, &sp);
             reload(&mut s, &addrs, &mut mem, &sp);
-            // Any order, with repeats: a random permutation prefix.
-            let mut order: Vec<usize> = (0..n).collect();
-            for i in (1..n).rev() {
+            let m = kept.len();
+            // Any order: a random permutation prefix of the selected rows (no repeats).
+            let mut order: Vec<usize> = (0..m).collect();
+            for i in (1..m).rev() {
                 order.swap(i, g.int(0..=i));
             }
-            order.truncate(g.int(1usize..=n));
+            order.truncate(if m == 0 { 0 } else { g.int(1usize..=m) });
             let picked: Vec<RowAddr> = order.iter().map(|i| addrs[*i]).collect();
             let cols: Vec<usize> = (0..schema().len()).collect();
             let mut out = DataChunk::empty();
             s.gather(&picked, &cols, &mut out).expect("gather");
-            let want: Vec<_> = order.iter().map(|i| rows[*i].clone()).collect();
+            let want: Vec<_> = order.iter().map(|i| rows[kept[*i]].clone()).collect();
             assert_eq!(rows_of(&out), want);
             s.release(&mut mem, &sp).expect("release");
+            assert_eq!(mem.held(), 0, "release returns every charged byte");
             mem.end_run(0);
             assert_eq!(ledger.used_bytes(), 0, "release returns every charged byte");
             Ok(())

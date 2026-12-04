@@ -117,13 +117,13 @@ impl ChunkPools {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use sagax_plan::{SinkMode, UnnestMode};
 
     use super::*;
     use crate::bytecode::{PipelineCode, PipelineSink, PipelineSource, StageOp};
 
-    fn program(mode: UnnestMode) -> BytecodeProgram {
+    pub(in crate::driver) fn program(mode: UnnestMode) -> BytecodeProgram {
         let schema = vec![DataType::Int64, DataType::List(Box::new(DataType::Int64))];
         BytecodeProgram {
             version: 0,

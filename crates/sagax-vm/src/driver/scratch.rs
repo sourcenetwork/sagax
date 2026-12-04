@@ -190,3 +190,34 @@ fn pipe_fields(pipe: &PipelineCode) -> &[FieldId] {
         | PipelineSource::KeptInput { .. } => &[],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use sagax_plan::UnnestMode;
+
+    use super::*;
+    use crate::bytecode::StageOp;
+    use crate::driver::pools::tests::program;
+
+    #[test]
+    fn same_address_program_with_another_schema_is_not_matched() {
+        let knobs = ExecutionKnobs::default();
+        let mut scratch = DriverScratch::default();
+        let mut prog = program(UnnestMode::List);
+        scratch
+            .prepare_for_run(&prog, &[], knobs, NativeHooks::default())
+            .unwrap();
+        assert!(scratch.matches_program(&prog));
+        // Same slot, same column counts, but the exploded column now keeps its list type.
+        prog.pipelines[0].stages[0] = StageOp::Unnest {
+            op_index: 0,
+            col_idx: 1,
+            mode: UnnestMode::JsonLeaves,
+        };
+        assert!(!scratch.matches_program(&prog));
+        scratch
+            .prepare_for_run(&prog, &[], knobs, NativeHooks::default())
+            .unwrap();
+        assert!(scratch.matches_program(&prog));
+    }
+}

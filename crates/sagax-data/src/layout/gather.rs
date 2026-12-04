@@ -53,8 +53,8 @@ impl Gather {
         // call (pooled capacity kept) reserves nothing.
         self.raw.reserve(rows.valid);
         self.dst.reserve(rows.valid);
-        let raw_spare = self.raw.spare_capacity_mut();
-        let dst_spare = self.dst.spare_capacity_mut();
+        let raw_ptr = self.raw.as_mut_ptr();
+        let dst_ptr = self.dst.as_mut_ptr();
         let mut n = 0usize;
         for pos in 0..rows.valid {
             let r = rows.phys(pos);
@@ -72,12 +72,13 @@ impl Gather {
                 .and_then(|payload| want(kind, payload));
             match loaded {
                 Some(x) => {
-                    // `n` is below `pos + 1 <= rows.valid`, the length reserved above.
-                    if let (Some(r), Some(w)) = (raw_spare.get_mut(n), dst_spare.get_mut(n)) {
-                        r.write(x);
-                        w.write(d);
-                        n += 1;
+                    // SAFETY: `n <= pos < rows.valid <= capacity` of both lists after the reserve
+                    // above, and this function is the only writer of them during the loop.
+                    unsafe {
+                        raw_ptr.add(n).write(x);
+                        dst_ptr.add(n).write(d);
                     }
+                    n += 1;
                 }
                 None => self.residual.push(pos),
             }

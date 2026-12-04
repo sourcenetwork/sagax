@@ -1,10 +1,11 @@
 //! One walk per chunk per stage: frame every row once into a slot table, then convert the table
 //! column at a time into the destination, with the host fallback patching the rows that missed.
 //!
-//! Invariants: the framing is matched once per chunk, and so is the conversion of each slot, every
-//! arm running one row loop of its own (the fixed-width pairs run the gather pass instead); the
-//! walk checks every frame to the end of the row (a row's validity never depends on which fields
-//! are wanted) while matching stops once every wanted field is found; a row reaches the fallback
+//! Invariants: the framing is matched once per chunk, and so is the conversion of each flat
+//! slot, each arm running one row loop (a fixed-width pair runs the gather pass first, then the
+//! arm's loop over the rows it leaves); non-flat slots convert per row in row order; the walk
+//! checks every frame to the end of the row (a row's validity never depends on which fields are
+//! wanted) while matching stops once every wanted field is found; a row reaches the fallback
 //! once per selection position, as a whole (once per row for `All` and `AtSelectedRows`, where a
 //! row has one position; a `Dense` selection naming a row twice calls it twice, as the reference
 //! does); flat columns are sized to the chunk and written at their row, the rest append in row
@@ -764,7 +765,7 @@ mod tests {
                 encoding: FieldEncoding::FixedF64Le,
             }],
         };
-        let blobs: Vec<Vec<u8>> = (0..64)
+        let blobs: Vec<Vec<u8>> = (0..100)
             .map(|i| {
                 let mut raw = Vec::new();
                 LayoutEncoder::encode_row(&spec, &[ScalarValue::Float64(i as f64)], &mut raw)
@@ -800,7 +801,8 @@ mod tests {
         };
         run(&mut scratch);
         let cold = scratch.gather.capacities();
-        assert!(cold.0 >= 64 && cold.1 >= 64, "cold capacities {cold:?}");
+        // An exact reserve: per-row growth would double past 100 to 128.
+        assert_eq!(cold, (100, 100));
         run(&mut scratch);
         assert_eq!(scratch.gather.capacities(), cold);
     }

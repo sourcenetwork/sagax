@@ -232,3 +232,55 @@ fn a_dense_selection_naming_a_row_twice_sends_each_position_to_the_fallback() {
         ScalarValue::String("fallback".to_owned())
     );
 }
+
+#[test]
+fn a_warm_fixed_width_page_runs_the_gather_pass_without_allocating() {
+    let field = |id: u32, data_type, encoding| LayoutField {
+        field_id: FieldId(id),
+        wire_tag: id,
+        data_type,
+        encoding,
+    };
+    let spec = LayoutSpec {
+        id: LayoutId::CollectionValue(CollectionId(1)),
+        encoding: LayoutEncoding::FixedTuple,
+        fields: vec![
+            field(1, DataType::Int64, FieldEncoding::FixedI64Le),
+            field(2, DataType::Float64, FieldEncoding::FixedF64Le),
+        ],
+    };
+    let blobs: Vec<Vec<u8>> = (0..100)
+        .map(|i| {
+            let mut raw = Vec::new();
+            let vals = [ScalarValue::Int64(i), ScalarValue::Float64(i as f64)];
+            LayoutEncoder::encode_row(&spec, &vals, &mut raw).unwrap();
+            raw
+        })
+        .collect();
+    let entries: Vec<RowEntry<'_>> = blobs.iter().map(|r| entry(r)).collect();
+    let mut chunk = sagax_data::layout::empty_chunk_for_fields(&spec, &WANTED, 100).unwrap();
+    let mut scratch = DecodeScratch::default();
+    let mut run = |chunk: &mut DataChunk| {
+        LayoutDecoder::decode_stage_with_scratch(
+            &spec,
+            &entries,
+            &WANTED,
+            DecodeTarget::All,
+            &mut chunk.columns,
+            &mut chunk.arena,
+            None,
+            &mut scratch,
+        )
+        .unwrap();
+    };
+    for _ in 0..3 {
+        run(&mut chunk);
+    }
+    let before = allocs();
+    run(&mut chunk);
+    assert_eq!(
+        allocs() - before,
+        0,
+        "allocations on a warm fixed-width page"
+    );
+}

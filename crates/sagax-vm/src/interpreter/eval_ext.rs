@@ -80,18 +80,21 @@ pub(super) fn eval_extended_inst(
                 if bufs.undecided.is_empty() {
                     break;
                 }
-                // An infallible condition cannot raise an error, so it keeps the flat parent
-                // view (and its SIMD kernels) and only the undecided rows are read.
-                if arm_idx == 0 || !w.fallible {
-                    eval_child(
-                        slot(children, arm_idx)?,
-                        w,
-                        view,
-                        env,
-                        scratch_arena,
-                        tables,
-                    )?;
-                } else {
+                // Speculate over the parent view (and its SIMD kernels): evaluation is pure, so a
+                // success equals the selected-rows result. Only a fallible condition that failed
+                // is run again over the undecided rows, so an error comes only from such a row.
+                let flat = eval_child(
+                    slot(children, arm_idx)?,
+                    w,
+                    view,
+                    env,
+                    scratch_arena,
+                    tables,
+                );
+                if let Err(e) = flat {
+                    if arm_idx == 0 || !w.fallible {
+                        return Err(e);
+                    }
                     bufs.sel.reset_flat(row_count);
                     bufs.sel.set_indices(&bufs.undecided);
                     let sub = view.with_selection(&bufs.sel);

@@ -23,6 +23,7 @@ use super::miss::{DecodeMiss, Miss, check_row_len};
 use super::program::{Conv, DecodeProgram, Framing, RowState, SlotKey, SlotTable};
 use super::{
     DecodeScratch, DecodeTarget, FallbackDecoder, FallbackRow, FieldEncoding, LayoutDecoder,
+    NativeWalk,
 };
 use crate::input::RowEntry;
 use crate::vector::{ColumnData, ColumnVector};
@@ -47,7 +48,7 @@ pub(super) struct Rows<'a> {
 
 impl<'a> Rows<'a> {
     /// The rows of `target` over a page of `page` rows, with the selection validated once.
-    fn new(target: DecodeTarget<'a>, page: usize) -> Self {
+    pub(super) fn new(target: DecodeTarget<'a>, page: usize) -> Self {
         let mut rows = Self {
             target,
             page,
@@ -60,6 +61,18 @@ impl<'a> Rows<'a> {
                 .count(),
         };
         rows
+    }
+
+    /// Which rows a native stage works on and where its selected rows are: `(0, null)` for every
+    /// row (a flat selection included, whose row at each position is the position), else 1 and the
+    /// selected physical rows, of which the first [`Self::valid`] are valid.
+    pub(super) fn native_target(&self) -> (u32, *const u16) {
+        match self.target {
+            DecodeTarget::All => (0, core::ptr::null()),
+            DecodeTarget::Dense(sel) | DecodeTarget::AtSelectedRows { selection: sel, .. } => {
+                sel.indices().map_or((0, core::ptr::null()), |i| (1, i.as_ptr()))
+            }
+        }
     }
 
     fn len(&self) -> usize {
@@ -334,7 +347,7 @@ fn convert_payload(
 /// The slot's conversion and the column type are matched once per chunk: a fixed-width pair runs
 /// the gather pass, every other pair (and every row the gather leaves) the generic row loop.
 #[allow(clippy::too_many_arguments)]
-fn convert_slot(
+pub(super) fn convert_slot(
     program: &DecodeProgram,
     slot: usize,
     entries: &[RowEntry<'_>],
@@ -562,6 +575,54 @@ impl LayoutDecoder {
         table: &mut SlotTable,
         scratch: &mut DecodeScratch,
     ) -> Result<()> {
+        Self::decode_staged_with(
+            program, entries, stage, target, dst, arena, fallback, table, scratch, None,
+        )
+    }
+
+    /// [`Self::decode_staged`] with the framing and the slot conversions of the stage run by a
+    /// generated `LayoutWalk` entry. Everything else (fallback, padding, errors, the state left
+    /// in `table` and `dst`) is the interpreter's, so the two tiers continue each other's stages.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_staged_native<'p>(
+        program: &DecodeProgram,
+        entries: &[RowEntry<'p>],
+        stage: Stage,
+        target: DecodeTarget<'_>,
+        dst: &mut [ColumnVector],
+        arena: &mut crate::ChunkArena,
+        fallback: Option<&dyn FallbackDecoder>,
+        table: &mut SlotTable,
+        scratch: &mut DecodeScratch,
+        native: &NativeWalk<'_>,
+    ) -> Result<()> {
+        Self::decode_staged_with(
+            program,
+            entries,
+            stage,
+            target,
+            dst,
+            arena,
+            fallback,
+            table,
+            scratch,
+            Some(native),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_staged_with<'p>(
+        program: &DecodeProgram,
+        entries: &[RowEntry<'p>],
+        stage: Stage,
+        target: DecodeTarget<'_>,
+        dst: &mut [ColumnVector],
+        arena: &mut crate::ChunkArena,
+        fallback: Option<&dyn FallbackDecoder>,
+        table: &mut SlotTable,
+        scratch: &mut DecodeScratch,
+        native: Option<&NativeWalk<'_>>,
+    ) -> Result<()> {
         if dst.len() != program.slots.len() {
             return Err(SagaxError::Layout(format!(
                 "destination columns ({}) do not match wanted fields ({})",
@@ -604,13 +665,27 @@ impl LayoutDecoder {
                     col.reset_all_null(width);
                 }
             }
-            walk_chunk(program, entries, rows, table);
+            if native.is_none() {
+                walk_chunk(program, entries, rows, table);
+            }
         } else if !table.fits(program, entries.len()) {
             return Err(SagaxError::Layout(
                 "the second decode stage needs the page and program of the first".to_owned(),
             ));
         }
-        for slot in range.clone() {
+        if let Some(native) = native {
+            native.run(
+                program,
+                entries,
+                rows,
+                stage,
+                &mut *table,
+                dst,
+                arena,
+                &mut scratch.gather,
+            )?;
+        }
+        for slot in range.clone().filter(|_| native.is_none()) {
             if let Some(col) = dst.get_mut(slot)
                 && col.is_flat()
             {

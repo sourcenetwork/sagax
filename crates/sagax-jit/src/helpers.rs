@@ -7,8 +7,12 @@
 use core::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 
+use core::ffi::c_void;
+
 use sagax_core::Digest32;
 use sagax_data::StringView;
+use sagax_data::layout::native_convert_slot;
+use sagax_data::native::NativeCtx;
 
 /// Fixed ABI table of panic-safe `extern "C"` helper functions reachable from native code.
 #[repr(C)]
@@ -32,6 +36,14 @@ pub struct HelperTable {
     /// Returns `0` on ok, `1` to fall back to host decoder.
     pub read_uvarint:
         extern "C" fn(buf: *const u8, len: usize, pos: *mut usize, out_val: *mut u64) -> i32,
+    /// [`Self::read_uvarint`] with the interpreter's miss: `0` ok, `1` the buffer ended, `2` the
+    /// varint is longer than 10 bytes. The one-byte case is read in generated code.
+    pub read_uvarint_ex:
+        extern "C" fn(buf: *const u8, len: usize, pos: *mut usize, out_val: *mut u64) -> i32,
+    /// `1` when `buf[..len]` is valid UTF-8, `0` otherwise.
+    pub utf8_valid: extern "C" fn(buf: *const u8, len: usize) -> i32,
+    /// `1` when the `len` bytes at `a` and `b` are equal, `0` otherwise.
+    pub bytes_eq: extern "C" fn(a: *const u8, b: *const u8, len: usize) -> i32,
 }
 
 impl Default for HelperTable {
@@ -52,13 +64,26 @@ impl HelperTable {
             hash_mix_u64: helper_hash_mix_u64,
             hash_string_view: helper_hash_string_view,
             read_uvarint: helper_read_uvarint,
+            read_uvarint_ex: helper_read_uvarint_ex,
+            utf8_valid: helper_utf8_valid,
+            bytes_eq: helper_bytes_eq,
+        }
+    }
+
+    /// The context table a native stage runs with, pointing at this helper table: the table must
+    /// outlive every call made with the context.
+    pub fn native_ctx(&self) -> NativeCtx {
+        NativeCtx {
+            helpers: (self as *const Self).cast::<c_void>(),
+            convert_slot: native_convert_slot,
+            primitives: core::ptr::null(),
         }
     }
 }
 
 /// Stable digest identifying [`HelperTable`]'s layout and helper contract.
 pub fn helper_table_digest() -> Digest32 {
-    Digest32::of(b"sagax-helper-table-v2:div:rem:sveq:svcmp:cmpf64:hash64:hashsv:uvarint")
+    Digest32::of(b"sagax-helper-table-v3:div:rem:sveq:svcmp:cmpf64:hash64:hashsv:uvarint:uvarintex:utf8:byteseq")
 }
 
 extern "C" fn helper_checked_div_i64(a: i64, b: i64, out: *mut i64) -> i32 {
@@ -186,4 +211,69 @@ extern "C" fn helper_read_uvarint(
         1
     }));
     res.unwrap_or(1)
+}
+
+extern "C" fn helper_read_uvarint_ex(
+    buf: *const u8,
+    len: usize,
+    pos: *mut usize,
+    out_val: *mut u64,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if buf.is_null() || pos.is_null() || out_val.is_null() {
+            return 1;
+        }
+        // SAFETY: the caller passes a buffer of `len` bytes and a live position and value slot.
+        let slice = unsafe { core::slice::from_raw_parts(buf, len) };
+        let mut cur = unsafe { *pos };
+        let mut acc = 0u64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let Some(&b) = slice.get(cur) else {
+                return 1;
+            };
+            cur += 1;
+            acc |= u64::from(b & 0x7F) << shift;
+            if (b & 0x80) == 0 {
+                unsafe {
+                    *pos = cur;
+                    *out_val = acc;
+                }
+                return 0;
+            }
+            shift += 7;
+        }
+        2
+    }));
+    res.unwrap_or(1)
+}
+
+extern "C" fn helper_utf8_valid(buf: *const u8, len: usize) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if len == 0 {
+            return 1;
+        }
+        if buf.is_null() {
+            return 0;
+        }
+        // SAFETY: the caller passes a buffer of `len` bytes.
+        i32::from(core::str::from_utf8(unsafe { core::slice::from_raw_parts(buf, len) }).is_ok())
+    }));
+    res.unwrap_or(0)
+}
+
+extern "C" fn helper_bytes_eq(a: *const u8, b: *const u8, len: usize) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if len == 0 {
+            return 1;
+        }
+        if a.is_null() || b.is_null() {
+            return 0;
+        }
+        // SAFETY: the caller passes two buffers of `len` bytes.
+        i32::from(unsafe {
+            core::slice::from_raw_parts(a, len) == core::slice::from_raw_parts(b, len)
+        })
+    }));
+    res.unwrap_or(0)
 }

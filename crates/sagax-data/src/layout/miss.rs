@@ -160,6 +160,75 @@ pub(super) fn check_row_len(len: usize) -> Miss<()> {
     Ok(())
 }
 
+/// One-byte framing miss reasons written by generated code, and their static text (the upgrade
+/// of a miss to a one-byte reason: the driver maps the byte back to a [`DecodeMiss`] only when a
+/// message is built). Code 0 means "no native reason"; code `n` has the text `WALK_MISSES[n - 1]`,
+/// except [`walk_miss::UNKNOWN_SCALAR_TAG`], whose argument byte is the tag.
+pub mod walk_miss {
+    macro_rules! reasons {
+        ($($name:ident = $code:literal => $text:literal),+ $(,)?) => {
+            $(
+                #[doc = $text]
+                pub const $name: u8 = $code;
+            )+
+            /// Text of reason `code`, `None` for code 0 and for the unknown scalar tag, whose text
+            /// carries its argument.
+            pub const fn text(code: u8) -> Option<&'static str> {
+                match code {
+                    $($code => Some($text),)+
+                    _ => None,
+                }
+            }
+            /// Number of codes with a fixed text.
+            pub const COUNT: usize = [$($code),+].len();
+        };
+    }
+    reasons! {
+        ROW_LEN = 1 => "row is longer than 4 GiB",
+        UNEXPECTED_EOF = 2 => "unexpected EOF",
+        VARINT_LONG = 3 => "varint exceeds 10 bytes",
+        DFV_MAGIC = 4 => "not a DFV\\x01 blob",
+        DFV_COUNT = 5 => "DFV01 part count exceeds bounds",
+        DFV_TRUNC_ID = 6 => "DFV01 truncated id",
+        DFV_CUSTOM_LEN = 7 => "DFV01 truncated custom len",
+        DFV_CUSTOM_NAME = 8 => "DFV01 truncated custom name",
+        DFV_PRIORITY = 9 => "DFV01 truncated priority",
+        DFV_U32 = 10 => "DFV01 truncated u32",
+        DFV_NAME = 11 => "DFV01 truncated name",
+        DFV_VALUE = 12 => "DFV01 truncated value",
+        DFV_TRAILING = 13 => "trailing bytes in DFV01 row",
+        TAG_MAGIC = 14 => "bad TaggedPartList magic",
+        TAG_COUNT = 15 => "unreasonable part count",
+        TAG_NAME_OVERFLOW = 16 => "part name overflow",
+        TAG_NAME_TRUNC = 17 => "truncated part name",
+        TAG_NAME_UTF8 = 18 => "invalid UTF-8 part name",
+        TAG_LEN_OVERFLOW = 19 => "part length overflow",
+        TAG_PAYLOAD = 20 => "truncated part payload in TaggedPartList",
+        TAG_TRAILING = 21 => "trailing bytes in TaggedPartList row",
+        FIXED_BITMAP = 22 => "FixedTuple truncated before presence bitmap",
+        TRUNC_8 = 23 => "truncated 8-byte field",
+        TRUNC_LP = 24 => "truncated length-prefixed field",
+        LEN_OVERFLOW = 25 => "length overflow",
+        TRUNC_VEC = 26 => "truncated FixedVector field",
+        TRUNC_SCALAR = 27 => "truncated scalar",
+        TRUNC_SCALAR_STR = 28 => "truncated scalar string",
+        SCALAR_STR_OVERFLOW = 29 => "scalar string length overflow",
+        CBOR_ONLY = 30 => "DefraCborScalar is only valid inside DefraDfv1",
+        FIXED_TAIL = 31 => "trailing bytes in FixedTuple row",
+        KEY_TAIL = 32 => "trailing bytes in KeyTuple row",
+    }
+    /// A `SelfDescribingScalar` framed with an undefined tag; the tag is the argument byte.
+    pub const UNKNOWN_SCALAR_TAG: u8 = 33;
+}
+
+/// The [`DecodeMiss`] of a one-byte framing reason written by generated code.
+pub(super) fn miss_from_walk_reason(code: u8, arg: u8) -> Option<DecodeMiss> {
+    if code == walk_miss::UNKNOWN_SCALAR_TAG {
+        return Some(DecodeMiss::UnknownScalarTag(arg));
+    }
+    walk_miss::text(code).map(DecodeMiss::Msg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +260,22 @@ mod tests {
         assert!(text(DecodeMiss::DfvKind(7)).contains("part kind 7"));
         let column = DecodeMiss::Column { col, child: false };
         assert!(text(column).contains("type mismatch pushing a value into Int64"));
+    }
+
+    #[test]
+    fn every_framing_reason_has_its_own_text_and_maps_back_to_a_miss() {
+        let mut seen = std::collections::HashSet::new();
+        for code in 1..=walk_miss::COUNT as u8 {
+            let text = walk_miss::text(code).expect("a code below the count has a text");
+            assert!(seen.insert(text), "duplicate text {text}");
+            assert_eq!(miss_from_walk_reason(code, 0), Some(DecodeMiss::Msg(text)));
+        }
+        assert_eq!(walk_miss::text(0), None);
+        assert_eq!(miss_from_walk_reason(0, 0), None);
+        assert_eq!(
+            miss_from_walk_reason(walk_miss::UNKNOWN_SCALAR_TAG, 9),
+            Some(DecodeMiss::UnknownScalarTag(9))
+        );
     }
 
     #[test]

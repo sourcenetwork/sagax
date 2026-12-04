@@ -14,8 +14,9 @@
 
 use sagax_core::{FieldId, Result, SagaxError};
 
-use super::miss::DecodeMiss;
+use super::miss::{DecodeMiss, miss_from_walk_reason};
 use super::{FieldEncoding, LayoutEncoding, LayoutId, LayoutSpec};
+use crate::native::{WalkFraming, WalkShape, WalkSlotKey};
 
 /// How a row is cut into fields; matched once per chunk, never per row.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -223,6 +224,41 @@ impl DecodeProgram {
         }
     }
 
+    /// The plain data a `LayoutWalk` generator reads, resolved from this program.
+    pub fn walk_shape(&self) -> WalkShape {
+        WalkShape {
+            framing: match &self.framing {
+                Framing::Dfv1 => WalkFraming::Dfv1,
+                Framing::Tagged {
+                    has_priority,
+                    has_name,
+                } => WalkFraming::Tagged {
+                    magic: self.magic.clone(),
+                    has_priority: *has_priority,
+                    has_name: *has_name,
+                },
+                Framing::Fixed { bitmap } => WalkFraming::Fixed { bitmap: *bitmap },
+                Framing::Key => WalkFraming::Key,
+            },
+            use_key: self.use_key,
+            slots: self
+                .slots
+                .iter()
+                .enumerate()
+                .map(|(i, s)| match s.key {
+                    SlotKey::Name { .. } => WalkSlotKey::Name(self.name(i).to_vec()),
+                    SlotKey::Tag(t) => WalkSlotKey::Tag(t),
+                    SlotKey::Position(p) => WalkSlotKey::Position(p),
+                })
+                .collect(),
+            stage1: self.stage1,
+            n_fields: self.n_fields,
+            walk_limit: self.walk_limit,
+            stream: self.stream.clone(),
+            by_pos: self.by_pos.clone(),
+        }
+    }
+
     /// Number of slots: the union of both stages, one per destination column.
     pub fn slot_count(&self) -> usize {
         self.slots.len()
@@ -260,17 +296,18 @@ fn to_u32(n: usize) -> Result<u32> {
 }
 
 /// Progress of one row through the stages. A miss carries its reason in the slot table
-/// ([`SlotTable::miss_of`]), so the state stays one byte.
+/// ([`SlotTable::miss_of`]), so the state stays one byte, which generated code writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum RowState {
     /// The row was not framed.
-    Unwalked,
+    Unwalked = 0,
     /// Framed; slots not yet converted or all converted.
-    Pending,
+    Pending = 1,
     /// Framing or a conversion missed: the host fallback decodes the row.
-    Miss,
+    Miss = 2,
     /// The fallback wrote every slot of the row.
-    Filled,
+    Filled = 3,
 }
 
 /// Byte range of every wanted field of every walked row, column major (`slot * rows + row`).
@@ -282,8 +319,13 @@ pub struct SlotTable {
     pub(super) kind: Vec<u8>,
     pub(super) row: Vec<RowState>,
     pub(super) unmatched: Vec<u64>,
-    /// Reason and slot of a row in state `Miss`; stale for every other row.
+    /// Reason and slot of a row in state `Miss` whose `reason` byte is 0; stale for every other row.
     miss: Vec<(DecodeMiss, u32)>,
+    /// One-byte framing miss reason per row, written by generated code (0: the row's miss, if
+    /// any, is in `miss`). Indexes `WALK_MISSES`.
+    pub(super) reason: Vec<u8>,
+    /// Argument of the reason (the tag of an unknown scalar), one byte per row.
+    pub(super) reason_arg: Vec<u8>,
     /// The program the table was filled for: layout, first-stage length and wanted fields.
     shape: Option<(LayoutId, usize)>,
     fields: Vec<FieldId>,
@@ -304,6 +346,10 @@ impl SlotTable {
         if self.miss.len() < rows {
             self.miss.resize(rows, NO_MISS);
         }
+        self.reason.clear();
+        self.reason.resize(rows, 0);
+        self.reason_arg.clear();
+        self.reason_arg.resize(rows, 0);
         self.unmatched.clear();
         self.unmatched.resize(program.words, 0);
         self.shape = program.layout.map(|l| (l, program.stage1));
@@ -328,12 +374,21 @@ impl SlotTable {
         if let (Some(s), Some(m)) = (self.row.get_mut(r), self.miss.get_mut(r)) {
             *s = RowState::Miss;
             *m = (miss, slot);
+            if let Some(code) = self.reason.get_mut(r) {
+                *code = 0;
+            }
         }
     }
 
     /// Reason and slot of row `r`, meaningful when its state is [`RowState::Miss`] (slot 0 for a
     /// framing miss).
     pub fn miss_of(&self, r: usize) -> (DecodeMiss, u32) {
+        let code = self.reason.get(r).copied().unwrap_or(0);
+        if code != 0
+            && let Some(miss) = miss_from_walk_reason(code, self.reason_arg.get(r).copied().unwrap_or(0))
+        {
+            return (miss, 0);
+        }
         self.miss.get(r).copied().unwrap_or(NO_MISS)
     }
 

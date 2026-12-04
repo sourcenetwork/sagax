@@ -284,3 +284,159 @@ fn prop_decode_equals_reference_for_any_layout_target_wanted_fields_and_damaged_
     })
     .assert_passed();
 }
+
+/// Everything one staged run leaves behind: the columns, and the table's state, miss, and range
+/// of every row and slot.
+fn staged_outcome(
+    table: &SlotTable,
+    out: &sagax_data::DataChunk,
+    slots: usize,
+    n: usize,
+) -> String {
+    let mut text = format!("{:?}", cells(out));
+    for r in 0..n {
+        text.push_str(&format!("|{:?}{:?}", table.state(r), table.miss_of(r)));
+        for s in 0..slots {
+            text.push_str(&format!("{:?}", table.range(s, r)));
+        }
+    }
+    text
+}
+
+#[test]
+fn prop_native_walk_equals_the_interpreter_walk_in_both_stages() {
+    use sagax::jit::{HelperTable, JitCompiler, StageShape};
+    use sagax::{ExecutableMapping, KernelClass};
+    use sagax_data::layout::NativeWalk;
+    use sagax_data::native::{NativePlan, NativeStage, NativeStageFn};
+
+    let Ok(comp) = JitCompiler::new() else {
+        return;
+    };
+    let helpers = HelperTable::new();
+    let ctx = helpers.native_ctx();
+    check_source(&Config::default().tests(200), |g: &mut Source| {
+        let kind = g.index(4);
+        let spec = layout_of(kind);
+        let mut scratch = DecodeScratch::default();
+        let rows = gen_rows(g, 10);
+        let mut encoded = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let mut buf = Vec::new();
+            let mut r = r.clone();
+            if kind == 3 {
+                fill_nulls(&mut r, &spec.fields);
+            }
+            LayoutEncoder::encode_row(&spec, &r, &mut buf).map_err(|e| e.to_string())?;
+            if g.bool_with(0.3) {
+                buf = mangle(&buf, g);
+            }
+            if g.bool_with(0.1) {
+                buf.extend_from_slice(&[0, 1, 2]);
+            }
+            encoded.push(buf);
+        }
+        let entries: Vec<RowEntry<'_>> = encoded
+            .iter()
+            .map(|b| RowEntry {
+                key: if kind == 3 { b } else { &[] },
+                value: if kind == 3 { &[] } else { b },
+                doc_id: None,
+                deleted: false,
+                version: 1,
+            })
+            .collect();
+        let n = entries.len();
+        let wanted: Vec<FieldId> = (0..g.int(1usize..=6))
+            .map(|_| FieldId(g.int(0u32..=3)))
+            .collect();
+        let stage1 = g.int(0usize..=wanted.len());
+        let program = DecodeProgram::build(&spec, &wanted, stage1).map_err(|e| e.to_string())?;
+        let shape = program.walk_shape();
+        let plan = NativePlan {
+            entries: Box::new([NativeStage {
+                op_index: 0,
+                class: KernelClass::LayoutWalk,
+            }]),
+        };
+        let compiled = comp
+            .compile_plan(&plan, &[StageShape::LayoutWalk(&shape)])
+            .map_err(|e| e.to_string())?;
+        let map = ExecutableMapping::from_copied_bytes(&compiled.code).map_err(|e| e.to_string())?;
+        // SAFETY: the entry is the start of the single LayoutWalk function of the blob, which has
+        // the `NativeStageFn` signature, and the mapping outlives every call below.
+        let entry: NativeStageFn = unsafe {
+            core::mem::transmute::<*const u8, NativeStageFn>(
+                map.as_ptr().add(compiled.entries[0].offset as usize),
+            )
+        };
+        let native = NativeWalk {
+            ctx: &ctx,
+            entry,
+        };
+        let consistent = Consistent(spec.clone());
+        let fallback: Option<&dyn FallbackDecoder> = g.bool().then_some(&consistent);
+        let ascending: Vec<u16> = (0..n as u16).filter(|_| g.bool()).collect();
+        let survivors = selection(n, &ascending);
+
+        let mut run = |native: Option<&NativeWalk<'_>>| -> Result<(String, String), String> {
+            let mut out = sagax_data::layout::empty_chunk_for_fields(&spec, &wanted, n)
+                .map_err(|e| e.to_string())?;
+            let mut table = SlotTable::default();
+            let mut errors = String::new();
+            for (stage, target) in [
+                (Stage::First, DecodeTarget::All),
+                (
+                    Stage::Second,
+                    DecodeTarget::AtSelectedRows {
+                        selection: &survivors,
+                        row_count: n,
+                    },
+                ),
+            ] {
+                let res = match native {
+                    Some(w) => LayoutDecoder::decode_staged_native(
+                        &program,
+                        &entries,
+                        stage,
+                        target,
+                        &mut out.columns,
+                        &mut out.arena,
+                        fallback,
+                        &mut table,
+                        &mut scratch,
+                        w,
+                    ),
+                    None => LayoutDecoder::decode_staged(
+                        &program,
+                        &entries,
+                        stage,
+                        target,
+                        &mut out.columns,
+                        &mut out.arena,
+                        fallback,
+                        &mut table,
+                        &mut scratch,
+                    ),
+                };
+                if let Err(e) = res {
+                    errors.push_str(&e.to_string());
+                    break;
+                }
+            }
+            Ok((
+                errors,
+                staged_outcome(&table, &out, shape.slots.len(), n),
+            ))
+        };
+        let want = run(None)?;
+        let got = run(Some(&native))?;
+        if want != got {
+            return Err(format!(
+                "kind {kind} wanted {wanted:?} stage1 {stage1}: interpreter {want:?} native {got:?}"
+            ));
+        }
+        Ok(())
+    })
+    .assert_passed();
+}

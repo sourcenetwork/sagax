@@ -14,7 +14,8 @@ use kovan_queue::array_queue::ArrayQueue;
 use sagax_core::{Dialect, JobNotifier, Ledger, Result};
 use sagax_data::LayoutRegistry;
 use sagax_jit::{
-    CompiledKernel, ExecutableMapping, JitCompiler, LoadMode, probe_load_mode_with_reason,
+    CompiledKernel, ExecutableMapping, JitCompiler, KernelClass, LoadMode,
+    probe_load_mode_with_reason,
 };
 use sagax_plan::PlanKey;
 use sagax_vm::BytecodeProgram;
@@ -88,7 +89,7 @@ pub struct CacheMetrics {
     /// Recovered records queued for background recompilation due to `CodeTag` mismatch.
     pub stale_tag_recompiles: u64,
     /// Average compile latency (ns) per [`sagax_jit::KernelClass`] (`[LayoutDecode, MultiFilter, KeyHash]`).
-    pub avg_compile_ns_by_class: [u64; 3],
+    pub avg_compile_ns_by_class: [u64; KernelClass::COUNT],
     /// Diagnostic reason for resolved [`LoadMode`].
     pub load_mode_reason: &'static str,
 }
@@ -115,8 +116,8 @@ pub struct QueryCache {
     write_failures: AtomicU64,
     disk_verifications: AtomicU64,
     stale_tag_recompiles: AtomicU64,
-    compile_ns_sum: [AtomicU64; 3],
-    compile_ns_cnt: [AtomicU64; 3],
+    compile_ns_sum: [AtomicU64; KernelClass::COUNT],
+    compile_ns_cnt: [AtomicU64; KernelClass::COUNT],
     evicted_segments_snap: AtomicU64,
     carried_over_snap: AtomicU64,
     stray_files: u64,
@@ -197,8 +198,8 @@ impl QueryCache {
             write_failures: AtomicU64::new(0),
             disk_verifications: AtomicU64::new(0),
             stale_tag_recompiles: AtomicU64::new(0),
-            compile_ns_sum: [const { AtomicU64::new(0) }; 3],
-            compile_ns_cnt: [const { AtomicU64::new(0) }; 3],
+            compile_ns_sum: [const { AtomicU64::new(0) }; KernelClass::COUNT],
+            compile_ns_cnt: [const { AtomicU64::new(0) }; KernelClass::COUNT],
             evicted_segments_snap: AtomicU64::new(0),
             carried_over_snap: AtomicU64::new(0),
             stray_files,
@@ -810,7 +811,7 @@ impl QueryCache {
         let kernel = match compiled {
             Ok(k) => {
                 self.compiles.fetch_add(1, Ordering::Relaxed);
-                let c_idx = k.class as usize;
+                let c_idx = k.class.index();
                 self.compile_ns_sum[c_idx].fetch_add(elapsed_ns, Ordering::Relaxed);
                 self.compile_ns_cnt[c_idx].fetch_add(1, Ordering::Relaxed);
                 k
@@ -921,7 +922,7 @@ impl QueryCache {
 
     /// Return current atomic metrics snapshot.
     pub fn metrics(&self) -> CacheMetrics {
-        let mut avg = [0u64; 3];
+        let mut avg = [0u64; KernelClass::COUNT];
         for i in 0..3 {
             let cnt = self.compile_ns_cnt[i].load(Ordering::Relaxed);
             if let Some(a) = self.compile_ns_sum[i]

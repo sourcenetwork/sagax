@@ -31,6 +31,10 @@ name = "row_decode"
 harness = false
 
 [[bench]]
+name = "native_tier"
+harness = false
+
+[[bench]]
 name = "plan_cache"
 harness = false
 

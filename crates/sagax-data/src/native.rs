@@ -1,0 +1,251 @@
+//! Types shared by the native tier: the kernel classes, the selected stages of a plan, the
+//! context table generated code is handed, and the argument blocks of each class.
+//!
+//! A native stage is `unsafe extern "C" fn(ctx: *const NativeCtx, args: *const StageArgs) -> u32`
+//! that runs one interpreter stage's body over one chunk, reading and writing exactly the state
+//! the interpreter stage reads and writes. Invariants: every type generated code reads or writes
+//! is `#[repr(C)]` and holds no absolute address of its own (generated code carries no
+//! relocation), an argument block holds only pointers into the run's state and counters, and the
+//! return is a status (0 ok, an error written into the block otherwise). These types live here
+//! because sagax-jit, sagax-vm and sagax-cache all reach sagax-data without a cycle.
+
+use core::ffi::c_void;
+
+use crate::input::RowEntry;
+use crate::layout::FieldEncoding;
+
+/// Kernel class targeted by the native tier.
+///
+/// The discriminant is the class byte stored with a cached kernel; a retired class keeps its
+/// byte and the byte is never reused, so one byte names one code format forever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum KernelClass {
+    /// Compiled fixed/varint row decode kernel for a declared collection layout.
+    LayoutDecode = 0,
+    /// Compiled short-circuiting multi-part filter loop over `i64` / `f64` / `bool` / `StringView` columns.
+    MultiFilter = 1,
+    /// Compiled multi-column key hash loop calling `HelperTable` hash primitives.
+    KeyHash = 2,
+    /// Generated row walk of one decode program: framing, slot keys, candidate masks, and the
+    /// per-stage conversion calls.
+    LayoutWalk = 3,
+    /// Generated filter loop over a stage with at least one string or bytes part: one pass over
+    /// the rows, each leaving at its first failing part.
+    FilterLoop = 4,
+}
+
+impl KernelClass {
+    /// Number of classes: the size of a table indexed by [`Self::index`].
+    pub const COUNT: usize = 5;
+
+    /// Every class, in discriminant order.
+    pub const ALL: [KernelClass; Self::COUNT] = [
+        Self::LayoutDecode,
+        Self::MultiFilter,
+        Self::KeyHash,
+        Self::LayoutWalk,
+        Self::FilterLoop,
+    ];
+
+    /// Position of the class in a table of [`Self::COUNT`] entries.
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The class stored as `byte`, `None` for a byte no class of this build uses.
+    pub const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::LayoutDecode),
+            1 => Some(Self::MultiFilter),
+            2 => Some(Self::KeyHash),
+            3 => Some(Self::LayoutWalk),
+            4 => Some(Self::FilterLoop),
+            _ => None,
+        }
+    }
+}
+
+/// One stage of a plan that has a native entry: the pipeline operator and its class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeStage {
+    /// Pipeline operator the entry runs in place of the interpreter stage.
+    pub op_index: u16,
+    /// Class of the entry.
+    pub class: KernelClass,
+}
+
+/// The stages of a plan that get native code, in operator order. An empty plan never asks for a
+/// compile.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativePlan {
+    /// The selected stages.
+    pub entries: Box<[NativeStage]>,
+}
+
+/// The context table every native stage receives as its first argument (M:341-342): the helper
+/// table of scalar element functions, the conversion callback of the walk class, and the
+/// engine's selected primitive table. Generated code reads it only through fixed offsets.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeCtx {
+    /// The helper table of scalar element functions (`sagax_jit::HelperTable`).
+    pub helpers: *const c_void,
+    /// Convert one slot of the chunk being walked: `(convert_state, slot)`. The state is the
+    /// opaque pointer of [`WalkArgs::convert`]; the callback converts every pending row of the
+    /// slot and records a miss per row that fails.
+    pub convert_slot: unsafe extern "C" fn(state: *mut c_void, slot: u32),
+    /// The engine's selected primitive table, an opaque pointer owned by the engine; null until
+    /// the engine installs one. No generated stage reads it today.
+    pub primitives: *const c_void,
+}
+
+// SAFETY: the pointers refer to process-global tables that are immutable once built, and the
+// callback is a plain function.
+unsafe impl Send for NativeCtx {}
+unsafe impl Sync for NativeCtx {}
+
+/// Signature of a native stage entry point; `args` is the class's argument block.
+pub type NativeStageFn = unsafe extern "C" fn(ctx: *const NativeCtx, args: *const c_void) -> u32;
+
+/// Status of a native stage that completed.
+pub const STATUS_OK: u32 = 0;
+
+/// Where the bytes of a row entry sit, read once per chunk because `RowEntry` has no fixed C
+/// layout: generated code reads `entries + row * stride + ptr_off` and `... + len_off`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowEntryAbi {
+    /// Size of one entry in bytes.
+    pub stride: usize,
+    /// Offset of the data pointer of the key slice.
+    pub key_ptr: u32,
+    /// Offset of the length of the key slice.
+    pub key_len: u32,
+    /// Offset of the data pointer of the value slice.
+    pub value_ptr: u32,
+    /// Offset of the length of the value slice.
+    pub value_len: u32,
+}
+
+impl RowEntryAbi {
+    /// Probe the layout of [`RowEntry`] in this build.
+    pub fn probe() -> Self {
+        // A slice reference is two words; which one is the pointer is read off a probe slice.
+        let probe: &[u8] = &[0u8; 3];
+        // SAFETY: `&[u8]` is two machine words; the transmute only reads them.
+        let words: [usize; 2] = unsafe { core::mem::transmute::<&[u8], [usize; 2]>(probe) };
+        let (p, l) = if words[0] == probe.as_ptr() as usize {
+            (0usize, core::mem::size_of::<usize>())
+        } else {
+            (core::mem::size_of::<usize>(), 0usize)
+        };
+        let key = core::mem::offset_of!(RowEntry<'static>, key);
+        let value = core::mem::offset_of!(RowEntry<'static>, value);
+        Self {
+            stride: core::mem::size_of::<RowEntry<'static>>(),
+            key_ptr: (key + p) as u32,
+            key_len: (key + l) as u32,
+            value_ptr: (value + p) as u32,
+            value_len: (value + l) as u32,
+        }
+    }
+}
+
+/// How a row is cut into fields, with the parameters generated code bakes in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WalkFraming {
+    /// `DFV\x01` document: parts carry names, first occurrence of a name wins.
+    Dfv1,
+    /// Tagged part list: the last occurrence of a tag wins.
+    Tagged {
+        /// Magic bytes every row starts with, empty for none.
+        magic: Vec<u8>,
+        /// Whether each part carries a priority varint.
+        has_priority: bool,
+        /// Whether each part carries a UTF-8 name.
+        has_name: bool,
+    },
+    /// Presence bitmap of `bitmap` bytes, then the present fields in declared order.
+    Fixed {
+        /// Bytes of the presence bitmap.
+        bitmap: usize,
+    },
+    /// Declared fields back to back.
+    Key,
+}
+
+/// What identifies a slot's field inside a row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WalkSlotKey {
+    /// DFV1 part name.
+    Name(Vec<u8>),
+    /// Tagged part wire tag.
+    Tag(u32),
+    /// Declared position in a fixed or key tuple.
+    Position(u32),
+}
+
+/// The part of a decode program a `LayoutWalk` generator reads: plain data, built once per
+/// program by `DecodeProgram::walk_shape`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalkShape {
+    /// Framing of the layout.
+    pub framing: WalkFraming,
+    /// Whether rows are framed from the storage key instead of the value.
+    pub use_key: bool,
+    /// The key of each slot, in slot order.
+    pub slots: Vec<WalkSlotKey>,
+    /// Slots `[..stage1]` belong to the first decode stage, the rest to the second.
+    pub stage1: usize,
+    /// Declared fields of the layout.
+    pub n_fields: usize,
+    /// One past the largest wanted position of a fixed or key tuple, 0 for another framing.
+    pub walk_limit: usize,
+    /// Encoding of each declared field up to `walk_limit` (fixed and key tuples).
+    pub stream: Vec<FieldEncoding>,
+    /// `(declared position, slot)` pairs of a fixed or key tuple, sorted.
+    pub by_pos: Vec<(u32, u32)>,
+}
+
+/// Argument block of a `LayoutWalk` stage. Every pointer refers to the run's slot table and
+/// page for the duration of the call; the stage writes only through the output pointers.
+#[repr(C)]
+pub struct WalkArgs {
+    /// First row entry of the page.
+    pub entries: *const u8,
+    /// Rows in the page.
+    pub entry_count: usize,
+    /// Layout of an entry (see [`RowEntryAbi`]), for the slice the program frames.
+    pub stride: usize,
+    /// Offset of the data pointer of the framed slice inside an entry.
+    pub raw_ptr_off: usize,
+    /// Offset of the length of the framed slice inside an entry.
+    pub raw_len_off: usize,
+    /// Which rows the stage works on: 0 every row, 1 or 2 the rows of `sel` (dense or at their
+    /// own page row). Only 0 differs from the others, which index `sel`.
+    pub target: u32,
+    /// Which stage runs: 0 frames every row and converts the first-stage slots, 1 converts the
+    /// second-stage slots.
+    pub stage: u32,
+    /// Leading selection positions that are valid.
+    pub valid: usize,
+    /// Selected physical rows (`u16`), read when `target` is not 0.
+    pub sel: *const u16,
+    /// Rows of the slot table: the column stride of `start`, `end` and `kind`.
+    pub rows: usize,
+    /// Slot table output: first byte of each slot of each row (`slot * rows + row`).
+    pub start: *mut u32,
+    /// Slot table output: one past the last byte.
+    pub end: *mut u32,
+    /// Slot table output: part kind.
+    pub kind: *mut u8,
+    /// Row state output, one `RowState` byte per row.
+    pub row_state: *mut u8,
+    /// Miss reason output, one byte per row (see `layout::WALK_MISSES`).
+    pub reason: *mut u8,
+    /// Miss argument output, one byte per row.
+    pub reason_arg: *mut u8,
+    /// Opaque pointer handed to [`NativeCtx::convert_slot`].
+    pub convert: *mut c_void,
+}

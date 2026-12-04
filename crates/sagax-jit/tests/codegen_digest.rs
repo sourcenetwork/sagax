@@ -13,11 +13,13 @@
 
 use sagax_core::{CODEGEN_EPOCH, Result};
 use sagax_jit::compiler::{NativeFilterTerm, NativeKeyKind, NativeTermKind, TaggedDecodeSpec};
-use sagax_jit::{CompiledKernel, JitCompiler};
+use sagax_data::native::{KernelClass, NativePlan, NativeStage, WalkFraming, WalkShape, WalkSlotKey};
+use sagax_data::layout::FieldEncoding;
+use sagax_jit::{JitCompiler, StageShape};
 use sagax_plan::BinaryOp;
 
 /// The epoch the recorded digests were taken under.
-const RECORDED_EPOCH: u32 = 2;
+const RECORDED_EPOCH: u32 = 3;
 
 /// The recorded digest per target triple CI runs the tests on (CI's `aarch64` job only
 /// type-checks and lints, so that triple is not run and not recorded).
@@ -58,10 +60,10 @@ fn term(i: u16, op: BinaryOp, kind: NativeTermKind) -> NativeFilterTerm {
     }
 }
 
-fn digest_of(
+fn digest_of<T>(
     c: &JitCompiler,
     name: &str,
-    compile: impl FnOnce(&JitCompiler) -> Result<CompiledKernel>,
+    compile: impl FnOnce(&JitCompiler) -> Result<T>,
 ) -> (String, [u8; 32]) {
     let (_, d) = c.with_ir_digest(compile).expect("kernel compiles");
     (name.to_owned(), d)
@@ -152,7 +154,78 @@ fn plan_digests(c: &JitCompiler) -> Vec<(String, [u8; 32])> {
             }));
         }
     }
+    // LayoutWalk: every framing, one and two stages
+    for (framing, slots, stream, by_pos, limit) in walk_cases() {
+        for stage1 in [1usize, 0] {
+            let shape = WalkShape {
+                framing: framing.clone(),
+                use_key: matches!(framing, WalkFraming::Key),
+                n_fields: stream.len(),
+                walk_limit: limit,
+                stage1: stage1.min(slots.len()),
+                slots: slots.clone(),
+                stream: stream.clone(),
+                by_pos: by_pos.clone(),
+            };
+            let plan = NativePlan {
+                entries: Box::new([NativeStage {
+                    op_index: 0,
+                    class: KernelClass::LayoutWalk,
+                }]),
+            };
+            out.push(digest_of(
+                c,
+                &format!("walk/{framing:?}/{}slots/stage1_{stage1}", slots.len()),
+                |c| c.compile_plan(&plan, &[StageShape::LayoutWalk(&shape)]),
+            ));
+        }
+    }
     out
+}
+
+#[allow(clippy::type_complexity)]
+fn walk_cases() -> Vec<(
+    WalkFraming,
+    Vec<WalkSlotKey>,
+    Vec<FieldEncoding>,
+    Vec<(u32, u32)>,
+    usize,
+)> {
+    let stream = vec![
+        FieldEncoding::FixedI64Le,
+        FieldEncoding::LengthPrefixedString,
+        FieldEncoding::VarIntUnsigned,
+        FieldEncoding::SelfDescribingScalar,
+    ];
+    let pos_slots = vec![WalkSlotKey::Position(0), WalkSlotKey::Position(2)];
+    vec![
+        (
+            WalkFraming::Dfv1,
+            vec![WalkSlotKey::Name(b"a".to_vec()), WalkSlotKey::Name(b"title".to_vec())],
+            vec![],
+            vec![],
+            0,
+        ),
+        (
+            WalkFraming::Tagged {
+                magic: b"DFV\x01".to_vec(),
+                has_priority: true,
+                has_name: true,
+            },
+            vec![WalkSlotKey::Tag(1), WalkSlotKey::Tag(200)],
+            vec![],
+            vec![],
+            0,
+        ),
+        (
+            WalkFraming::Fixed { bitmap: 1 },
+            pos_slots.clone(),
+            stream.clone(),
+            vec![(0, 0), (2, 1)],
+            3,
+        ),
+        (WalkFraming::Key, pos_slots, stream, vec![(0, 0), (2, 1)], 3),
+    ]
 }
 
 fn hex(b: &[u8]) -> String {

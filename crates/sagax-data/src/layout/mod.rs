@@ -11,6 +11,7 @@ mod dfv1;
 mod fallback_row;
 mod gather;
 mod miss;
+mod native_walk;
 mod program;
 #[cfg(feature = "reference-decoder")]
 pub mod reference;
@@ -18,7 +19,8 @@ mod staged;
 pub use codec::{LayoutEncoder, allocate_vectors_for_fields, empty_chunk_for_fields};
 use dfv1::{decode_cbor_scalar_into, encode_defra_dfv1};
 pub use fallback_row::FallbackRow;
-pub use miss::DecodeMiss;
+pub use miss::{DecodeMiss, walk_miss};
+pub use native_walk::{NativeWalk, native_convert_slot};
 pub use program::{DecodeProgram, RowState, SlotTable};
 pub use staged::Stage;
 

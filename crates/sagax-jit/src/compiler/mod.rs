@@ -3,8 +3,12 @@
 mod decode;
 mod filter;
 mod hash;
+#[cfg(feature = "jit")]
+mod layout_walk;
 
 use sagax_core::{Result, SagaxError};
+pub use sagax_data::native::KernelClass;
+use sagax_data::native::{NativePlan, WalkShape};
 use sagax_plan::BinaryOp;
 
 use crate::tag::CodeTag;
@@ -16,18 +20,6 @@ thread_local! {
     static IR_DIGEST: std::cell::Cell<Option<Option<[u8; 32]>>> = const { std::cell::Cell::new(None) };
 }
 
-/// Kernel class targeted by the native tier (the three hotspots where interpretation lags).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum KernelClass {
-    /// Compiled fixed/varint row decode kernel for a declared collection layout.
-    LayoutDecode = 0,
-    /// Compiled short-circuiting multi-part filter loop over `i64` / `f64` / `bool` / `StringView` columns.
-    MultiFilter = 1,
-    /// Compiled multi-column key hash loop calling `HelperTable` hash primitives.
-    KeyHash = 2,
-}
-
 /// Output of compiling one native kernel before loading into executable memory.
 #[derive(Clone, Debug)]
 pub struct CompiledKernel {
@@ -37,6 +29,35 @@ pub struct CompiledKernel {
     pub tag: CodeTag,
     /// Reloc-free, trap-free machine code bytes.
     pub code: Vec<u8>,
+}
+
+/// Output of compiling a whole plan: one blob holding one function per selected stage.
+#[derive(Clone, Debug)]
+pub struct CompiledPlan {
+    /// Full [`CodeTag`] describing the exact target, Cranelift settings, and page size.
+    pub tag: CodeTag,
+    /// Reloc-free, trap-free machine code of every entry, each starting at a 16-byte boundary.
+    pub code: Vec<u8>,
+    /// The entry of each stage, in plan order.
+    pub entries: Box<[CompiledEntry]>,
+}
+
+/// Where the native function of one stage starts inside a [`CompiledPlan`] blob.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompiledEntry {
+    /// Pipeline operator the entry runs in place of the interpreter stage.
+    pub op_index: u16,
+    /// Class of the entry.
+    pub class: KernelClass,
+    /// Byte offset of the function inside the blob.
+    pub offset: u32,
+}
+
+/// What a generator needs to know about one stage, in plan order.
+#[derive(Clone, Copy, Debug)]
+pub enum StageShape<'a> {
+    /// The decode program of a [`KernelClass::LayoutWalk`] stage.
+    LayoutWalk(&'a WalkShape),
 }
 
 /// Scalar column representation supported by [`KernelClass::MultiFilter`].
@@ -161,10 +182,10 @@ impl JitCompiler {
     /// the code generator (the codegen digest test). The digest costs one IR print, paid only
     /// inside this call on this thread, so a plain compile pays nothing and the kernel stays
     /// as small as it is.
-    pub fn with_ir_digest(
+    pub fn with_ir_digest<T>(
         &self,
-        compile: impl FnOnce(&Self) -> Result<CompiledKernel>,
-    ) -> Result<(CompiledKernel, [u8; 32])> {
+        compile: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<(T, [u8; 32])> {
         #[cfg(feature = "jit")]
         {
             IR_DIGEST.with(|c| c.set(Some(None)));
@@ -214,15 +235,101 @@ impl JitCompiler {
         decode::compile_tagged_varint_decode_impl(self, spec)
     }
 
+    /// Compile every stage of `plan` into one blob: one function per entry, each checked for
+    /// relocations and trap sites, none calling another, so the blob needs no relocation. Any
+    /// failure discards the blob and the plan stays interpreted. `shapes[i]` describes
+    /// `plan.entries[i]`; the generated entry of a stage is
+    /// `extern "C" fn(ctx: *const NativeCtx, args: *const <class argument block>) -> u32`.
+    pub fn compile_plan(&self, plan: &NativePlan, shapes: &[StageShape<'_>]) -> Result<CompiledPlan> {
+        #[cfg(feature = "jit")]
+        {
+            if plan.entries.is_empty() {
+                return Err(SagaxError::JitRejected(
+                    "a plan with no native stage has nothing to compile".to_owned(),
+                ));
+            }
+            if plan.entries.len() != shapes.len() {
+                return Err(SagaxError::JitRejected(
+                    "the plan and its stage shapes do not match".to_owned(),
+                ));
+            }
+            let mut stages = Vec::with_capacity(shapes.len());
+            for (stage, shape) in plan.entries.iter().zip(shapes) {
+                let ctx = match (stage.class, shape) {
+                    (KernelClass::LayoutWalk, StageShape::LayoutWalk(walk)) => {
+                        layout_walk::build_layout_walk(self, walk)?
+                    }
+                    _ => {
+                        return Err(SagaxError::JitRejected(
+                            "a stage shape does not match its kernel class".to_owned(),
+                        ));
+                    }
+                };
+                stages.push((stage.op_index, stage.class, ctx));
+            }
+            self.assemble(stages)
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = (plan, shapes);
+            Err(SagaxError::Unsupported(
+                "jit feature is disabled on this build".to_owned(),
+            ))
+        }
+    }
+
+    /// Compile each function and lay the results end to end at 16-byte boundaries.
+    #[cfg(feature = "jit")]
+    fn assemble(
+        &self,
+        stages: Vec<(u16, KernelClass, cranelift_codegen::Context)>,
+    ) -> Result<CompiledPlan> {
+        let mut code = Vec::new();
+        let mut entries = Vec::with_capacity(stages.len());
+        for (op_index, class, ctx) in stages {
+            let bytes = self.compile_function(ctx)?;
+            code.resize(code.len().next_multiple_of(16), 0);
+            let offset = u32::try_from(code.len())
+                .map_err(|_| SagaxError::JitRejected("the native code is too large".to_owned()))?;
+            code.extend_from_slice(&bytes);
+            entries.push(CompiledEntry {
+                op_index,
+                class,
+                offset,
+            });
+        }
+        Ok(CompiledPlan {
+            tag: self.tag.clone(),
+            code,
+            entries: entries.into_boxed_slice(),
+        })
+    }
+
     #[cfg(feature = "jit")]
     pub(super) fn compile_and_verify(
         &self,
-        mut ctx: cranelift_codegen::Context,
+        ctx: cranelift_codegen::Context,
         class: KernelClass,
     ) -> Result<CompiledKernel> {
+        let code = self.compile_function(ctx)?;
+        Ok(CompiledKernel {
+            class,
+            tag: self.tag.clone(),
+            code,
+        })
+    }
+
+    /// Compile one function and reject it if it lists a relocation or a trap site.
+    #[cfg(feature = "jit")]
+    fn compile_function(&self, mut ctx: cranelift_codegen::Context) -> Result<Vec<u8>> {
         IR_DIGEST.with(|c| {
-            if c.get().is_some() {
-                let d = *blake3::hash(ctx.func.display().to_string().as_bytes()).as_bytes();
+            if let Some(prev) = c.get() {
+                let this = *blake3::hash(ctx.func.display().to_string().as_bytes()).as_bytes();
+                // The digest of a plan chains its functions in order.
+                let d = match prev {
+                    Some(p) => *blake3::Hasher::new().update(&p).update(&this).finalize().as_bytes(),
+                    None => this,
+                };
                 c.set(Some(Some(d)));
             }
         });
@@ -244,11 +351,111 @@ impl JitCompiler {
                 compiled.buffer.traps().len()
             )));
         }
+        Ok(compiled.buffer.data().to_vec())
+    }
+}
 
-        Ok(CompiledKernel {
-            class,
-            tag: self.tag.clone(),
-            code: compiled.buffer.data().to_vec(),
-        })
+#[cfg(all(test, feature = "jit"))]
+mod tests {
+    use super::*;
+    use cranelift_codegen::ir::types::I64;
+    use cranelift_codegen::ir::{
+        AbiParam, ExtFuncData, ExternalName, InstBuilder, Signature, UserExternalName,
+        UserFuncName,
+    };
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+
+    /// A function that returns its argument.
+    fn identity(c: &JitCompiler) -> cranelift_codegen::Context {
+        let mut sig = Signature::new(c.isa.default_call_conv());
+        sig.params.push(AbiParam::new(I64));
+        sig.returns.push(AbiParam::new(I64));
+        let mut ctx = cranelift_codegen::Context::new();
+        ctx.func = cranelift_codegen::ir::Function::with_name_signature(UserFuncName::user(0, 90), sig);
+        let mut fb = FunctionBuilderContext::new();
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            let x = b.block_params(entry)[0];
+            b.ins().return_(&[x]);
+            b.seal_all_blocks();
+            b.finalize(c.isa.frontend_config());
+        }
+        ctx
+    }
+
+    /// A function that calls an absolute (non-colocated) function: its code lists a relocation.
+    fn absolute_call(c: &JitCompiler) -> cranelift_codegen::Context {
+        let mut sig = Signature::new(c.isa.default_call_conv());
+        sig.params.push(AbiParam::new(I64));
+        sig.returns.push(AbiParam::new(I64));
+        let mut ctx = cranelift_codegen::Context::new();
+        ctx.func = cranelift_codegen::ir::Function::with_name_signature(
+            UserFuncName::user(0, 91),
+            sig.clone(),
+        );
+        let name_ref = ctx
+            .func
+            .declare_imported_user_function(UserExternalName::new(0, 7));
+        let sig_ref = ctx.func.import_signature(sig);
+        let callee = ctx.func.import_function(ExtFuncData {
+            name: ExternalName::user(name_ref),
+            signature: sig_ref,
+            colocated: false,
+            patchable: false,
+        });
+        let mut fb = FunctionBuilderContext::new();
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            let x = b.block_params(entry)[0];
+            let call = b.ins().call(callee, &[x]);
+            let r = b.inst_results(call)[0];
+            b.ins().return_(&[r]);
+            b.seal_all_blocks();
+            b.finalize(c.isa.frontend_config());
+        }
+        ctx
+    }
+
+    #[test]
+    fn a_blob_in_which_one_function_lists_a_relocation_is_discarded_whole() {
+        let Ok(c) = JitCompiler::new() else { return };
+        let ok = c
+            .assemble(vec![
+                (0, KernelClass::LayoutWalk, identity(&c)),
+                (1, KernelClass::LayoutWalk, identity(&c)),
+            ])
+            .expect("two clean functions make a blob");
+        assert_eq!(ok.entries.len(), 2);
+        assert_eq!(ok.entries[0].offset, 0);
+        assert_eq!(ok.entries[1].offset % 16, 0);
+        assert!(ok.entries[1].offset > 0);
+
+        let err = c
+            .assemble(vec![
+                (0, KernelClass::LayoutWalk, identity(&c)),
+                (1, KernelClass::LayoutWalk, absolute_call(&c)),
+            ])
+            .expect_err("a function with a relocation discards the blob");
+        assert!(err.to_string().contains("relocation"), "{err}");
+    }
+
+    #[test]
+    fn a_plan_that_does_not_match_its_shapes_is_rejected() {
+        let Ok(c) = JitCompiler::new() else { return };
+        let plan = NativePlan {
+            entries: vec![sagax_data::native::NativeStage {
+                op_index: 0,
+                class: KernelClass::LayoutWalk,
+            }]
+            .into_boxed_slice(),
+        };
+        assert!(c.compile_plan(&plan, &[]).is_err());
+        assert!(c.compile_plan(&NativePlan::default(), &[]).is_err());
     }
 }

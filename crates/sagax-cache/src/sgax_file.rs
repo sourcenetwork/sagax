@@ -240,14 +240,9 @@ impl SegmentRecord {
                 .get(pos)
                 .ok_or_else(|| SagaxError::CacheCorrupt("EOF kernel class".to_owned()))?;
             pos += 1;
-            let class = match class_byte {
-                0 => KernelClass::LayoutDecode,
-                1 => KernelClass::MultiFilter,
-                2 => KernelClass::KeyHash,
-                other => {
-                    return Err(SagaxError::CacheCorrupt(format!("bad KernelClass {other}")));
-                }
-            };
+            let class = KernelClass::from_byte(class_byte).ok_or_else(|| {
+                SagaxError::CacheCorrupt(format!("bad KernelClass {class_byte}"))
+            })?;
             let code_offset = read_u64(body, &mut pos)?;
             let code_len = read_u32(body, &mut pos)?;
             let d_slice = body

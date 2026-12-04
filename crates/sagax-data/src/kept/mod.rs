@@ -13,6 +13,7 @@ mod gather;
 mod layout;
 mod place;
 mod pool;
+mod region;
 mod sink;
 mod spill;
 mod store;
@@ -20,6 +21,8 @@ mod store;
 mod tests;
 #[cfg(test)]
 mod tests_more;
+#[cfg(test)]
+mod tests_region;
 
 pub use append::{AppendSrc, KeyCol, KeySpec};
 pub use layout::{NO_CUT, RowAddr};

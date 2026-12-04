@@ -128,12 +128,21 @@ pub(super) fn push_charged<T>(v: &mut ChargedVec<T>, mem: &mut RunMemory, x: T) 
 impl KeptStore {
     /// An empty store for rows of `schema`.
     pub fn new(schema: &[DataType], cfg: KeptConfig) -> Result<Self> {
+        Self::with_regions(schema, &[], cfg)
+    }
+
+    /// An empty store for rows of `schema` that also keeps a state region per entry of `regions`
+    /// (bytes per row, a multiple of 8) after the value columns, as columns `schema.len()` on.
+    /// A region is zero when its row is appended and is read and written only through
+    /// [`KeptStore::region`] and [`KeptStore::region_mut`]; `append_selected` takes one source
+    /// column per value column.
+    pub fn with_regions(schema: &[DataType], regions: &[usize], cfg: KeptConfig) -> Result<Self> {
         if cfg.key_bound > usize::from(u16::MAX) {
             return Err(SagaxError::Execution(
                 "a sort key may be at most 64 KiB".to_owned(),
             ));
         }
-        let layout = Layout::new(schema, cfg.rows_per_page, cfg.key_bound > 0)?;
+        let layout = Layout::new(schema, regions, cfg.rows_per_page, cfg.key_bound > 0)?;
         Ok(Self {
             layout,
             key_bound: cfg.key_bound,
@@ -153,9 +162,9 @@ impl KeptStore {
         })
     }
 
-    /// Number of columns kept.
+    /// Number of value columns kept (the state regions are not counted).
     pub fn width(&self) -> usize {
-        self.layout.cols.len()
+        self.layout.data_cols
     }
 
     /// Type of kept column `i`.
@@ -368,14 +377,20 @@ impl KeptStore {
             Kind::Str => {
                 let b = self.slot_bytes(p, kc, slot)?;
                 // SAFETY: `append_selected` requires every valid String value to be UTF-8, the
-                // page is never written again, and a page or large value read back from spill is
-                // checked before it is used.
+                // bytes of a value column are never written again (only state regions are, by
+                // `region_mut`), and a page or large value read back from spill is checked before
+                // it is used.
                 CellRef::Str(unsafe { core::str::from_utf8_unchecked(b) })
             }
             Kind::Bytes => CellRef::Bytes(self.slot_bytes(p, kc, slot)?),
             Kind::Json | Kind::List | Kind::Tuple => {
                 return Err(SagaxError::Execution(
                     "a nested kept value is read as an owned value".to_owned(),
+                ));
+            }
+            Kind::Region(_) => {
+                return Err(SagaxError::Execution(
+                    "a kept state region is read as bytes, not as a value".to_owned(),
                 ));
             }
         })

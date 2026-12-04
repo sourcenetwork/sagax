@@ -106,7 +106,7 @@ impl KeptStore {
             let phys = sel.get(pos + i) as usize;
             let mark = self.larges.len();
             let mut nci = 0;
-            for k in 0..self.layout.cols.len() {
+            for k in 0..src.cols.len() {
                 let kc = self.layout.cols.get(k).ok_or_else(mismatch)?;
                 let (kind, data_off, width) = (kc.kind, kc.data_off as usize, kc.width());
                 let col = src

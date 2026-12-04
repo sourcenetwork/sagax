@@ -74,6 +74,10 @@ pub(super) enum Kind {
     List,
     /// `(loc, len)` of the serialized value.
     Tuple,
+    /// `w` bytes per row of caller-owned state (a multiple of 8), zero when the row is created,
+    /// written only through [`super::KeptStore::region_mut`]. An `i128` total is two
+    /// little-endian words of a region.
+    Region(u32),
 }
 
 impl Kind {
@@ -98,6 +102,11 @@ impl Kind {
         matches!(self, Self::Str | Self::Bytes)
     }
 
+    /// Whether the column is a state region rather than a value column.
+    pub(super) fn is_region(self) -> bool {
+        matches!(self, Self::Region(_))
+    }
+
     /// Whether the value is a serialized nested value.
     pub(super) fn is_nested(self) -> bool {
         matches!(self, Self::Json | Self::List | Self::Tuple)
@@ -112,6 +121,7 @@ impl Kind {
             Self::Fixed(d) => (d as usize).checked_mul(4)?,
             Self::Str | Self::Bytes => VIEW,
             Self::Json | Self::List | Self::Tuple => 8,
+            Self::Region(w) => w as usize,
         })
     }
 }
@@ -144,7 +154,10 @@ fn align8(n: usize) -> Option<usize> {
 
 /// The fixed part of a page for a schema: column regions for `rpp` rows, then the key slots.
 pub(super) struct Layout {
+    /// The value columns (one per schema entry), then the state regions.
     pub(super) cols: Box<[KeptCol]>,
+    /// Number of value columns: the leading entries of `cols`.
+    pub(super) data_cols: usize,
     /// Rows a page holds.
     pub(super) rpp: u16,
     /// Offset of the key slots, when the store is keyed.
@@ -156,9 +169,21 @@ pub(super) struct Layout {
 impl Layout {
     /// Lay out `schema` for at most `rows_per_page` rows, fewer when a row is so wide that
     /// `rows_per_page` rows would pass half of [`PAGE_MAX`]. A keyed store reserves a key slot per
-    /// row.
-    pub(super) fn new(schema: &[DataType], rows_per_page: u16, keyed: bool) -> Result<Self> {
-        let kinds: Vec<Kind> = schema.iter().map(Kind::of).collect();
+    /// row. After the value columns come one state region per entry of `regions`, each that many
+    /// bytes per row (a multiple of 8).
+    pub(super) fn new(
+        schema: &[DataType],
+        regions: &[usize],
+        rows_per_page: u16,
+        keyed: bool,
+    ) -> Result<Self> {
+        let mut kinds: Vec<Kind> = schema.iter().map(Kind::of).collect();
+        for &w in regions {
+            if w == 0 || w & 7 != 0 {
+                return Err(too_wide());
+            }
+            kinds.push(Kind::Region(u32::try_from(w).map_err(|_| too_wide())?));
+        }
         let mut row_bytes = if keyed { KEY_SLOT } else { 0 };
         for k in &kinds {
             row_bytes = k
@@ -170,7 +195,8 @@ impl Layout {
         let rpp = usize::from(rows_per_page.max(1)).min(fit);
         let mut at = HEADER;
         let mut cols = Vec::with_capacity(kinds.len());
-        for (ty, kind) in schema.iter().zip(kinds) {
+        for (i, kind) in kinds.into_iter().enumerate() {
+            let ty = schema.get(i).cloned().unwrap_or(DataType::Null);
             let valid_off = at;
             at = align8(rpp.div_ceil(8))
                 .and_then(|b| at.checked_add(b))
@@ -183,7 +209,7 @@ impl Layout {
                 .and_then(|b| at.checked_add(b))
                 .ok_or_else(too_wide)?;
             cols.push(KeptCol {
-                ty: ty.clone(),
+                ty,
                 kind,
                 valid_off: u32::try_from(valid_off).map_err(|_| too_wide())?,
                 data_off: u32::try_from(data_off).map_err(|_| too_wide())?,
@@ -198,6 +224,7 @@ impl Layout {
         }
         Ok(Self {
             cols: cols.into_boxed_slice(),
+            data_cols: schema.len(),
             rpp: u16::try_from(rpp).map_err(|_| too_wide())?,
             key_off: key_off.map(|k| k as u32),
             heap_start: at as u32,
@@ -231,7 +258,7 @@ mod tests {
             DataType::FixedVector(3),
             DataType::Json,
         ];
-        let l = Layout::new(&schema, 100, true).unwrap();
+        let l = Layout::new(&schema, &[], 100, true).unwrap();
         let mut end = HEADER;
         for c in l.cols.iter() {
             assert_eq!(c.valid_off as usize % 8, 0);
@@ -247,13 +274,24 @@ mod tests {
 
     #[test]
     fn a_wide_row_lowers_the_rows_per_page() {
-        let l = Layout::new(&[DataType::FixedVector(1536)], 1024, false).unwrap();
+        let l = Layout::new(&[DataType::FixedVector(1536)], &[], 1024, false).unwrap();
         assert!(l.rpp < 1024 && l.rpp >= 1);
         assert!(l.heap_start as usize <= PAGE_MAX);
     }
 
     #[test]
+    fn regions_follow_the_value_columns_and_must_be_whole_words() {
+        let l = Layout::new(&[DataType::Int64, DataType::String], &[24, 16], 64, false).unwrap();
+        assert_eq!((l.data_cols, l.cols.len()), (2, 4));
+        assert_eq!(l.cols[2].kind, Kind::Region(24));
+        assert_eq!(l.cols[3].width(), 16);
+        assert!(l.cols[3].data_off > l.cols[2].data_off);
+        assert!(Layout::new(&[DataType::Int64], &[12], 64, false).is_err());
+        assert!(Layout::new(&[DataType::Int64], &[0], 64, false).is_err());
+    }
+
+    #[test]
     fn a_row_past_the_offset_range_is_an_error() {
-        assert!(Layout::new(&[DataType::FixedVector(u32::MAX)], 1, false).is_err());
+        assert!(Layout::new(&[DataType::FixedVector(u32::MAX)], &[], 1, false).is_err());
     }
 }

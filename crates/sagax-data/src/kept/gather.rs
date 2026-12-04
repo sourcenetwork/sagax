@@ -55,20 +55,48 @@ impl KeptStore {
             out.row_count = 0;
             out.arena.reset();
         }
+        self.gather_cols(addrs, cols, out, 0)?;
+        out.row_count = addrs.len();
+        out.selection.reset_flat(addrs.len());
+        Ok(())
+    }
+
+    /// Gather the rows at `addrs` (at most [`DEFAULT_CHUNK_CAP`]) of the kept columns `cols` into
+    /// columns `first..first + cols.len()` of `out`, which the caller has shaped (types equal to
+    /// the kept columns') and sized: this sets neither the row count nor the selection, and
+    /// leaves every other column of `out` alone. The rest of the contract is [`KeptStore::gather`]'s.
+    pub fn gather_cols(
+        &self,
+        addrs: &[RowAddr],
+        cols: &[usize],
+        out: &mut DataChunk,
+        first: usize,
+    ) -> Result<()> {
+        if addrs.len() > DEFAULT_CHUNK_CAP {
+            return Err(SagaxError::Execution(
+                "a chunk holds at most 1,024 rows".to_owned(),
+            ));
+        }
         let n = addrs.len();
         let rows_buf;
-        let rows: &[Row<'_>] = if let Some(first) = addrs.first() {
-            rows_buf = self.resolve(addrs, Row::at(self.mem_page(first.page())?, 0))?;
+        let rows: &[Row<'_>] = if let Some(a0) = addrs.first() {
+            rows_buf = self.resolve(addrs, Row::at(self.mem_page(a0.page())?, 0))?;
             rows_buf.get(..n).ok_or_else(damaged)?
         } else {
             &[]
         };
         let DataChunk { columns, arena, .. } = out;
-        for (col, &k) in columns.iter_mut().zip(cols) {
+        let dst = columns
+            .get_mut(first..first + cols.len())
+            .ok_or_else(|| SagaxError::Execution("a kept column does not exist".to_owned()))?;
+        for (col, &k) in dst.iter_mut().zip(cols) {
+            if self.col_type(k).is_none_or(|t| *t != col.data_type) {
+                return Err(SagaxError::Execution(
+                    "a column does not match the kept row layout".to_owned(),
+                ));
+            }
             self.gather_col(k, rows, col, arena)?;
         }
-        out.row_count = n;
-        out.selection.reset_flat(n);
         Ok(())
     }
 
@@ -113,6 +141,11 @@ impl KeptStore {
         arena: &mut crate::string_view::ChunkArena,
     ) -> Result<()> {
         let kc = self.col(k)?;
+        if kc.kind.is_region() {
+            return Err(SagaxError::Execution(
+                "a kept state region is read as bytes, not as a value".to_owned(),
+            ));
+        }
         let n = rows.len();
         match kc.kind {
             Kind::Null

@@ -212,7 +212,7 @@ impl KeptStore {
     }
 
     fn check_source(&self, src: &AppendSrc<'_>, n: usize, room: usize) -> Result<()> {
-        if src.from > n || src.cols.len() != self.layout.cols.len() {
+        if src.from > n || src.cols.len() != self.layout.data_cols {
             return Err(mismatch());
         }
         if room < n - src.from {
@@ -583,6 +583,7 @@ impl KeptStore {
                         }
                     }
                 }
+                Kind::Region(_) => return Err(mismatch()),
                 Kind::Json | Kind::List | Kind::Tuple => {
                     let base = nci * rpp + off;
                     nci += 1;

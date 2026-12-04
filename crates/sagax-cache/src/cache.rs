@@ -369,15 +369,21 @@ impl QueryCache {
         }
     }
 
-    /// Request asynchronous verification/mapping of an unverified on-disk kernel.
-    pub fn request_verify_disk(&self, record: Arc<PlanRecord>) -> bool {
-        if self.load_mode == LoadMode::InterpreterOnly {
+    /// Request asynchronous verification/mapping of an unverified on-disk kernel. At most one
+    /// request is queued per record: later calls return `false` without cloning the handle.
+    pub fn request_verify_disk(&self, record: &Arc<PlanRecord>) -> bool {
+        if self.load_mode == LoadMode::InterpreterOnly || !record.try_claim_verify() {
             return false;
         }
-        if self.jobs.push(CacheJob::VerifyDiskCode(record)).is_ok() {
+        if self
+            .jobs
+            .push(CacheJob::VerifyDiskCode(Arc::clone(record)))
+            .is_ok()
+        {
             self.notifier.nudge();
             true
         } else {
+            record.verify_requested.store(false, Ordering::Release);
             false
         }
     }

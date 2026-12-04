@@ -190,10 +190,7 @@ impl QueryRun<'_> {
                 && self.record.native_slot.load().is_none()
             {
                 if self.record.disk_loc.load().is_some() {
-                    let _ = self
-                        .engine
-                        .cache
-                        .request_verify_disk(Arc::clone(self.record));
+                    let _ = self.engine.cache.request_verify_disk(self.record);
                 } else if self.engine.cache.load_mode() != LoadMode::InterpreterOnly
                     && !self.record.compile_requested.load(Ordering::Acquire)
                     && let Some(spec) = infer_engine_compile_spec(

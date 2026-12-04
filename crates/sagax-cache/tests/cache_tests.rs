@@ -453,3 +453,26 @@ fn epoch_advances_once_per_job_that_works() {
     assert!(cache.lookup(key.key.as_bytes()).is_some());
     assert_eq!(cache.epoch(), start + 2);
 }
+
+#[test]
+fn a_record_queues_one_disk_verification() {
+    let cache = QueryCache::open(
+        CacheConfig::memory()
+            .max_memory(1024 * 1024)
+            .build()
+            .unwrap(),
+        Arc::new(CappedLedger::new(1024 * 1024)),
+        Arc::new(NoopNotifier),
+        None,
+    )
+    .unwrap();
+    let (dialect, layouts) = plugs();
+    let rec = make_test_record(1, &dialect, &layouts, 0);
+    let can_load = cache.load_mode() != sagax_jit::LoadMode::InterpreterOnly;
+    assert_eq!(cache.request_verify_disk(&rec), can_load);
+    assert!(
+        !cache.request_verify_disk(&rec),
+        "the request is claimed once"
+    );
+    assert_eq!(Arc::strong_count(&rec), if can_load { 2 } else { 1 });
+}

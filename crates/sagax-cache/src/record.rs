@@ -188,6 +188,8 @@ pub struct PlanRecord {
     pub in_index: AtomicBool,
     /// Flag set by the first worker requesting native compilation (or permanently on rejection/I/O error).
     pub compile_requested: AtomicBool,
+    /// Flag set by the first worker requesting verification of this record's on-disk kernel.
+    pub verify_requested: AtomicBool,
     /// Single-flight gate set before invoking the native JIT compiler so a plan compiles at most once.
     pub compile_started: AtomicBool,
     /// Cumulative number of query executions.
@@ -226,6 +228,7 @@ impl PlanRecord {
             memory_bytes,
             in_index: AtomicBool::new(false),
             compile_requested: AtomicBool::new(false),
+            verify_requested: AtomicBool::new(false),
             compile_started: AtomicBool::new(false),
             use_count: AtomicU64::new(0),
             rows_processed: AtomicU64::new(0),
@@ -255,6 +258,13 @@ impl PlanRecord {
     /// Try to claim the single in-flight compile request for this record.
     pub fn try_claim_compile(&self) -> bool {
         self.compile_requested
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Try to claim the single verification request for this record's on-disk kernel.
+    pub fn try_claim_verify(&self) -> bool {
+        self.verify_requested
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }

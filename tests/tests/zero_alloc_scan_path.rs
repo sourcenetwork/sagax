@@ -25,6 +25,8 @@ struct CountingAlloc;
 
 static COUNTING: AtomicBool = AtomicBool::new(false);
 static ALLOC_OPS: AtomicU64 = AtomicU64::new(0);
+/// The counter is global, so the tests of this binary run one at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -120,6 +122,9 @@ fn field(id: u32, tag: u32, name: &str) -> (FieldSchema, LayoutField) {
 
 #[test]
 fn warm_scan_allocation_counts_do_not_grow_with_pages() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (age_schema, age_layout) = field(1, 1, "age");
     let (score_schema, score_layout) = field(2, 2, "score");
     let mut catalog = MemoryCatalog::new(1);
@@ -528,6 +533,9 @@ impl RowSink for StringChunkSink {
 /// length and also when a sink stops the run inside the batch over and over.
 #[test]
 fn warm_lent_batch_with_nulls_allocates_nothing() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut catalog = MemoryCatalog::new(1);
     let field = |id: u32, name: &str, data_type: DataType| FieldSchema {
         id: FieldId(id),

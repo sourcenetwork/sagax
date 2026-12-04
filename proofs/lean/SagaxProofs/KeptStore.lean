@@ -9,8 +9,10 @@ Formalizes the value placement and the spill image of `crates/sagax-data/src/kep
    (`gather_append_roundtrip`, in all three classes). A later append never changes what an
    earlier location reads (`get_ext`, `gather_all_append_all`), so a whole chunk of appended
    values gathers back in order.
-2. A page holds offsets, never pointers: moving its heap to a later offset in another buffer and
-   shifting each heap location by the move reads the same values (`gather_rebase`).
+2. A page is bytes: fixed regions, then a heap, and a heap location is an offset from the start
+   of the buffer, never an address (`page_read_is_heap_read`). Moving the page to another base
+   with its bytes unchanged reads every in-page location the same, so no location is rewritten
+   (`gather_rebase`).
 3. A spilled page is its fixed part (the locations, as words) and its heap bytes. Reading the
    image back gives the same page (`read_write_page`), so the rows of the page, gathered with the
    same large value table, are the same (`spill_readback_same_rows`). A large value is written
@@ -147,30 +149,48 @@ theorem gather_all_append_all (s : Store) (vs : List Bytes) :
     simp only [this]
     rfl
 
-/-- Move a heap location by `n` bytes. -/
-def shift (n : Nat) : Loc → Loc
-  | .heap len off => .heap len (off + n)
-  | l => l
+/-- A page buffer: the fixed regions (validity bits and value slots) of `heapStart` bytes, then
+the heap. A heap location holds its offset from the start of the buffer, never an address. -/
+structure PageBytes where
+  fixed : Bytes
+  heap : Bytes
 
-/-- Place the heap after `pre` bytes (another buffer's start) and shift the locations by the
-move: every read is the same. -/
-theorem gather_rebase (pre : Bytes) (s : Store) (l : Loc) :
-    get { s with heap := pre ++ s.heap } (shift pre.length l) = get s l := by
-  cases l with
-  | inline bs => rfl
-  | large i => rfl
-  | heap len off =>
-    simp only [shift, get, List.length_append]
-    by_cases hb : off + len ≤ s.heap.length
-    · have hb2 : pre.length + off + len ≤ pre.length + s.heap.length := by omega
-      have hb3 : off + pre.length + len ≤ pre.length + s.heap.length := by omega
-      simp only [hb, hb3, ↓reduceIte]
-      have : (pre ++ s.heap).drop (off + pre.length) = s.heap.drop off := by
-        rw [Nat.add_comm off pre.length]
-        simp
-      rw [this]
-    · have hb3 : ¬ off + pre.length + len ≤ pre.length + s.heap.length := by omega
-      simp only [hb, hb3, ↓reduceIte]
+def PageBytes.bytes (p : PageBytes) : Bytes := p.fixed ++ p.heap
+
+/-- Read `len` bytes at offset `off` from the buffer that starts at `base` in memory `mem`. -/
+def readAt (mem : Bytes) (base len off : Nat) : Option Bytes :=
+  if base + off + len ≤ mem.length then some ((mem.drop (base + off)).take len) else none
+
+/-- A heap location read in the page buffer is a heap-relative read of the heap part: the
+offset counts the fixed regions, which the heap read does not. -/
+theorem page_read_is_heap_read (p : PageBytes) (len off : Nat) (h : p.fixed.length ≤ off) :
+    readAt p.bytes 0 len off = get ⟨p.heap, []⟩ (.heap len (off - p.fixed.length)) := by
+  obtain ⟨k, rfl⟩ : ∃ k, off = p.fixed.length + k := ⟨off - p.fixed.length, by omega⟩
+  have hk : p.fixed.length + k - p.fixed.length = k := by omega
+  simp only [readAt, get, hk, PageBytes.bytes, List.length_append, Nat.zero_add]
+  have hd : (p.fixed ++ p.heap).drop (p.fixed.length + k) = p.heap.drop k := by
+    simp
+  by_cases hb : k + len ≤ p.heap.length
+  · have hb' : p.fixed.length + k + len ≤ p.fixed.length + p.heap.length := by omega
+    simp [hb, hb', hd]
+  · have hb' : ¬ p.fixed.length + k + len ≤ p.fixed.length + p.heap.length := by omega
+    simp [hb, hb']
+
+/-- Move the page to another base in memory with its bytes unchanged: a location that lies
+inside the page reads the same, so the location needs no shift. -/
+theorem gather_rebase (pre post : Bytes) (p : PageBytes) (len off : Nat)
+    (hin : off + len ≤ p.bytes.length) :
+    readAt (pre ++ p.bytes ++ post) pre.length len off = readAt p.bytes 0 len off := by
+  have hb : pre.length + off + len ≤ (pre ++ p.bytes ++ post).length := by
+    simp only [List.length_append]; omega
+  have hb0 : off + len ≤ p.bytes.length := by omega
+  have hd : (pre ++ p.bytes ++ post).drop (pre.length + off) = p.bytes.drop off ++ post := by
+    rw [List.append_assoc, List.drop_append, List.drop_eq_nil_of_le (by omega),
+      List.nil_append, Nat.add_sub_cancel_left,
+      List.drop_append_of_le_length (by omega)]
+  have hl : (p.bytes.drop off).length ≥ len := by simp; omega
+  simp only [readAt, hb, ↓reduceIte, Nat.zero_add, hd, hb0]
+  rw [List.take_append_of_le_length hl]
 
 /-- A page: the locations of its rows and its heap bytes. -/
 structure Page where

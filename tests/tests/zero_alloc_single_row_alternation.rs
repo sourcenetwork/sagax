@@ -7,11 +7,11 @@ use std::alloc::System;
 use std::sync::Arc;
 
 use sagax::{
-    BinaryOp, CacheConfig, CollectionId, CollectionSchema, DataChunk, DataType, Engine, Expr,
-    FieldEncoding, FieldId, FieldSchema, IndexId, LayoutEncoder, LayoutEncoding, LayoutField,
-    LayoutId, LayoutRegistry, LayoutSpec, MemoryCatalog, ParamValue, PlanNode, PlanSpec,
-    ReferenceEvaluator, ReferenceHost, ResumeInput, RowEntry, RowPage, RowSink, ScalarValue,
-    SinkStatus, SourceId, StandardDialect, Step,
+    BinaryOp, CacheConfig, CollectionId, CollectionSchema, ColumnData, ColumnVector, DataChunk,
+    DataType, Engine, Expr, FieldEncoding, FieldId, FieldSchema, IndexId, LayoutEncoder,
+    LayoutEncoding, LayoutField, LayoutId, LayoutRegistry, LayoutSpec, MemoryCatalog, ParamValue,
+    PlanNode, PlanSpec, ReferenceEvaluator, ReferenceHost, ResumeInput, RowEntry, RowPage, RowSink,
+    ScalarValue, SinkStatus, SourceId, StandardDialect, Step,
 };
 
 struct CountingAlloc;
@@ -37,18 +37,35 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 
 #[derive(Default)]
 struct ChunkSink {
-    rows: u64,
+    rows: Vec<[i64; 2]>,
+}
+
+fn int64(col: &ColumnVector) -> sagax::Result<&[i64]> {
+    match &col.data {
+        ColumnData::Int64(v) => Ok(v),
+        other => panic!("expected Int64 column, got {other:?}"),
+    }
 }
 
 impl RowSink for ChunkSink {
     fn emit_chunk(&mut self, chunk: &DataChunk) -> sagax::Result<Option<usize>> {
+        let (a, b) = (int64(&chunk.columns[0])?, int64(&chunk.columns[1])?);
         let n = chunk.selection.len();
-        self.rows += n as u64;
+        for pos in 0..n {
+            let r = chunk.selection.get(pos) as usize;
+            self.rows.push([a[r], b[r]]);
+        }
         Ok(Some(n))
     }
 
-    fn emit_row(&mut self, _row: &[ScalarValue]) -> sagax::Result<SinkStatus> {
-        self.rows += 1;
+    fn emit_row(&mut self, row: &[ScalarValue]) -> sagax::Result<SinkStatus> {
+        let ScalarValue::Int64(a) = row[0] else {
+            panic!("expected Int64")
+        };
+        let ScalarValue::Int64(b) = row[1] else {
+            panic!("expected Int64")
+        };
+        self.rows.push([a, b]);
         Ok(SinkStatus::Ok)
     }
 }
@@ -190,20 +207,27 @@ fn alternating_scan_and_single_doc_allocates_nothing_after_first_pair() {
     let params = [ParamValue::Int64(2)];
     let host = Rows(rows.clone());
     let dialect = StandardDialect::new();
-    let expected_rows = ReferenceEvaluator::new(&dialect, &host)
+    let expected_rows: Vec<[i64; 2]> = ReferenceEvaluator::new(&dialect, &host)
         .eval(&spec, &params, None)
         .unwrap()
-        .len() as u64;
+        .iter()
+        .map(|r| match (&r[0], &r[1]) {
+            (ScalarValue::Int64(a), ScalarValue::Int64(b)) => [*a, *b],
+            other => panic!("unexpected row {other:?}"),
+        })
+        .collect();
 
     let mut ws = engine.workspace();
     let mut prepared = engine.prepare(&mut ws, &bytes).unwrap();
-    let mut sink = ChunkSink::default();
+    let mut sink = ChunkSink {
+        rows: Vec::with_capacity(entries.len()),
+    };
 
     let mut pair = |ws: &mut sagax::Workspace, count: bool| -> u64 {
-        let mut run = prepared.start_in_workspace(ws, &params).unwrap();
-        sink.rows = 0;
+        sink.rows.clear();
         ALLOC_OPS.store(0, Ordering::SeqCst);
         COUNTING.store(count, Ordering::SeqCst);
+        let mut run = prepared.start_in_workspace(ws, &params).unwrap();
         let mut fed = false;
         let mut inp = None;
         loop {
@@ -221,8 +245,8 @@ fn alternating_scan_and_single_doc_allocates_nothing_after_first_pair() {
                 other => panic!("unexpected {other:?}"),
             }
         }
-        COUNTING.store(false, Ordering::SeqCst);
         run.recycle_into(ws);
+        COUNTING.store(false, Ordering::SeqCst);
         assert_eq!(sink.rows, expected_rows, "scan rows equal the reference");
 
         let mut got = Vec::with_capacity(entries.len());

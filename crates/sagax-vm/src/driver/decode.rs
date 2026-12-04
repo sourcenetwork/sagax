@@ -3,15 +3,23 @@
 use sagax_core::{DataType, Result, SagaxError, ScalarValue};
 use sagax_data::layout::{LayoutEncoding, NoFallbackDecoder};
 use sagax_data::vector::ColumnData;
-use sagax_data::{DecodeTarget, FallbackDecoder, LayoutDecoder, LayoutId, RowEntry, RowPage};
+use sagax_data::{DataChunk, FallbackDecoder, LayoutId, RowEntry, RowPage};
 
 use super::cursor::{HeldChunk, HeldSource, InputCursor, InputId};
 use super::pools::Slot;
+use super::row_program::PipeProgram;
 use super::sinks::{chunk_to_rows, fill_chunk_from_rows, fill_meta_cols};
 use super::stages::emit_shape;
 use super::{DriverCore, KeysRequest, PipeStageWait, ResumeInput, RowSink, Step};
 use crate::bytecode::{BytecodeProgram, PipelineSource, StageOp};
 use crate::interpreter::eval_filter_stage_with_scratch;
+
+/// Size a pooled source chunk for `rows` rows of `schema`, every row selected.
+fn reset_source_chunk(chunk: &mut DataChunk, schema: &[DataType], rows: usize) {
+    chunk.reset_for_schema(schema, rows);
+    chunk.row_count = rows;
+    chunk.selection.reset_flat(rows);
+}
 
 impl DriverCore<'_> {
     pub(super) fn process_source_input(
@@ -554,6 +562,9 @@ impl DriverCore<'_> {
         ))
     }
 
+    /// Decode a chunk of a row page straight into the pooled source chunk through the pipeline's
+    /// decode program, and return the stage index the chunk continues from: `1` when the leading
+    /// filter already ran, `0` otherwise.
     pub(super) fn decode_row_chunk_into_scratch(
         &mut self,
         prog: &BytecodeProgram,
@@ -565,6 +576,7 @@ impl DriverCore<'_> {
             prog.pipelines[pipe_idx].stages.first(),
             Some(StageOp::Filter { .. })
         );
+        let digest = self.layouts.digest();
         match source {
             PipelineSource::Scan {
                 collection,
@@ -579,65 +591,19 @@ impl DriverCore<'_> {
                 let spec = self.layouts.get(layout_id).ok_or_else(|| {
                     SagaxError::Layout(format!("no layout registered for {:?}", layout_id))
                 })?;
-                self.scratch
-                    .pools
-                    .chunk(pipe_idx, Slot::Source)
-                    .reset_for_schema(schema, entries.len());
-                self.scratch.pools.chunk(pipe_idx, Slot::Source).row_count = entries.len();
-                self.scratch
-                    .pools
-                    .chunk(pipe_idx, Slot::Source)
-                    .selection
-                    .reset_flat(entries.len());
+                reset_source_chunk(
+                    self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                    schema,
+                    entries.len(),
+                );
 
                 let pred_has_meta = pred_cols.iter().any(|&c| (c as usize) >= projection.len());
                 let out_has_fields = out_cols.iter().any(|&c| (c as usize) < projection.len());
+                let fb_before = self.scratch.decode_scratch.fallback_rows();
 
                 if out_has_fields && has_leading_filter {
                     let fb: &dyn FallbackDecoder =
                         self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
-                    let fb_before = self.scratch.decode_scratch.fallback_rows();
-                    self.scratch.staged_pred_cols.clear();
-                    self.scratch.pred_fids.clear();
-                    self.scratch.pred_fid_schema.clear();
-                    for &c in pred_cols {
-                        if let Some(&fid) = projection.get(c as usize) {
-                            self.scratch.staged_pred_cols.push(c);
-                            self.scratch.pred_fids.push(fid);
-                            self.scratch
-                                .pred_fid_schema
-                                .push(schema[c as usize].clone());
-                        }
-                    }
-
-                    self.scratch
-                        .batch_pred_chunk
-                        .reset_for_schema(&self.scratch.pred_fid_schema, entries.len());
-                    LayoutDecoder::decode_stage_with_scratch(
-                        spec,
-                        entries,
-                        &self.scratch.pred_fids,
-                        DecodeTarget::All,
-                        &mut self.scratch.batch_pred_chunk.columns,
-                        &mut self.scratch.pools.chunk(pipe_idx, Slot::Source).arena,
-                        Some(fb),
-                        &mut self.scratch.decode_scratch,
-                    )?;
-                    for (idx, &ci) in self.scratch.staged_pred_cols.iter().enumerate() {
-                        core::mem::swap(
-                            &mut self.scratch.pools.chunk(pipe_idx, Slot::Source).columns
-                                [ci as usize],
-                            &mut self.scratch.batch_pred_chunk.columns[idx],
-                        );
-                    }
-                    if *include_meta && pred_has_meta {
-                        fill_meta_cols(
-                            self.scratch.pools.chunk(pipe_idx, Slot::Source),
-                            projection.len(),
-                            entries,
-                        )?;
-                    }
-
                     let StageOp::Filter {
                         op_index,
                         predicates,
@@ -647,6 +613,34 @@ impl DriverCore<'_> {
                             "staged decode requires a leading Filter stage".to_owned(),
                         ));
                     };
+                    {
+                        let s = &mut *self.scratch;
+                        let program = Self::row_program(&mut s.row_programs, pipe_idx)?;
+                        let chunk = s.pools.chunk(pipe_idx, Slot::Source);
+                        program.ensure_scan(
+                            spec,
+                            digest,
+                            projection,
+                            &chunk.columns,
+                            pred_cols,
+                            out_cols,
+                        )?;
+                        program.first_stage(
+                            entries,
+                            chunk,
+                            Some(fb),
+                            &mut s.row_table,
+                            &mut s.decode_scratch,
+                            &mut s.col_perm,
+                        )?;
+                    }
+                    if *include_meta && pred_has_meta {
+                        fill_meta_cols(
+                            self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                            projection.len(),
+                            entries,
+                        )?;
+                    }
                     eval_filter_stage_with_scratch(
                         *op_index,
                         predicates,
@@ -658,47 +652,19 @@ impl DriverCore<'_> {
                         &mut self.scratch.filter_scratch,
                         &mut self.scratch.param_tables,
                     )?;
-
-                    self.scratch.staged_out_cols.clear();
-                    self.scratch.out_fids.clear();
-                    self.scratch.out_fid_schema.clear();
-                    for &c in out_cols {
-                        if let Some(&fid) = projection.get(c as usize) {
-                            self.scratch.staged_out_cols.push(c);
-                            self.scratch.out_fids.push(fid);
-                            self.scratch.out_fid_schema.push(schema[c as usize].clone());
-                        }
-                    }
-                    if !self.scratch.out_fids.is_empty()
-                        && !self
-                            .scratch
-                            .pools
-                            .chunk(pipe_idx, Slot::Source)
-                            .selection
-                            .is_empty()
                     {
-                        self.scratch
-                            .batch_out_chunk
-                            .reset_for_schema(&self.scratch.out_fid_schema, entries.len());
-                        let chunk = self.scratch.pools.chunk(pipe_idx, Slot::Source);
-                        LayoutDecoder::decode_stage_with_scratch(
-                            spec,
-                            entries,
-                            &self.scratch.out_fids,
-                            DecodeTarget::AtSelectedRows {
-                                selection: &chunk.selection,
-                                row_count: entries.len(),
-                            },
-                            &mut self.scratch.batch_out_chunk.columns,
-                            &mut chunk.arena,
-                            Some(fb),
-                            &mut self.scratch.decode_scratch,
-                        )?;
-                        for (idx, &ci) in self.scratch.staged_out_cols.iter().enumerate() {
-                            core::mem::swap(
-                                &mut chunk.columns[ci as usize],
-                                &mut self.scratch.batch_out_chunk.columns[idx],
-                            );
+                        let s = &mut *self.scratch;
+                        let program = Self::row_program(&mut s.row_programs, pipe_idx)?;
+                        let chunk = s.pools.chunk(pipe_idx, Slot::Source);
+                        if program.has_second_stage() && !chunk.selection.is_empty() {
+                            program.second_stage(
+                                entries,
+                                chunk,
+                                Some(fb),
+                                &mut s.row_table,
+                                &mut s.decode_scratch,
+                                &mut s.col_perm,
+                            )?;
                         }
                     }
                     if *include_meta && !pred_has_meta {
@@ -722,7 +688,6 @@ impl DriverCore<'_> {
                     && schema[..projection.len()]
                         .iter()
                         .all(|t| *t == DataType::Int64);
-                let _ = spec;
                 if let Some(ld_fn) = self.scratch.state.native.layout_decode
                     && can_native
                     && self.try_native_layout_decode(ld_fn, entries, projection.len())
@@ -737,30 +702,23 @@ impl DriverCore<'_> {
                     return Ok(0);
                 }
 
+                // The native call took `self` mutably, so the layout and the fallback are fetched again.
                 let spec = self.layouts.get(layout_id).ok_or_else(|| {
                     SagaxError::Layout(format!("no layout registered for {:?}", layout_id))
                 })?;
-                let fb: &dyn FallbackDecoder =
-                    self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
-                let fb_before = self.scratch.decode_scratch.fallback_rows();
-                self.scratch
-                    .batch_pred_chunk
-                    .reset_for_schema(&schema[..projection.len()], entries.len());
-                LayoutDecoder::decode_stage_with_scratch(
-                    spec,
-                    entries,
-                    projection,
-                    DecodeTarget::All,
-                    &mut self.scratch.batch_pred_chunk.columns,
-                    &mut self.scratch.pools.chunk(pipe_idx, Slot::Source).arena,
-                    Some(fb),
-                    &mut self.scratch.decode_scratch,
-                )?;
-                for i in 0..self.scratch.batch_pred_chunk.columns.len() {
-                    core::mem::swap(
-                        &mut self.scratch.pools.chunk(pipe_idx, Slot::Source).columns[i],
-                        &mut self.scratch.batch_pred_chunk.columns[i],
-                    );
+                let fb: &dyn FallbackDecoder = self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
+                {
+                    let s = &mut *self.scratch;
+                    let program = Self::row_program(&mut s.row_programs, pipe_idx)?;
+                    program.ensure_identity(spec, digest, projection)?;
+                    program.first_stage(
+                        entries,
+                        s.pools.chunk(pipe_idx, Slot::Source),
+                        Some(fb),
+                        &mut s.row_table,
+                        &mut s.decode_scratch,
+                        &mut s.col_perm,
+                    )?;
                 }
                 if *include_meta {
                     fill_meta_cols(
@@ -784,30 +742,26 @@ impl DriverCore<'_> {
                 let spec = self.layouts.get(layout_id).ok_or_else(|| {
                     SagaxError::Layout(format!("no layout registered for {:?}", layout_id))
                 })?;
-                self.scratch
-                    .pools
-                    .chunk(pipe_idx, Slot::Source)
-                    .reset_for_schema(schema, entries.len());
-                self.scratch.pools.chunk(pipe_idx, Slot::Source).row_count = entries.len();
-                self.scratch
-                    .pools
-                    .chunk(pipe_idx, Slot::Source)
-                    .selection
-                    .reset_flat(entries.len());
-                let fb: &dyn FallbackDecoder =
-                    self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
+                reset_source_chunk(
+                    self.scratch.pools.chunk(pipe_idx, Slot::Source),
+                    schema,
+                    entries.len(),
+                );
+                let fb: &dyn FallbackDecoder = self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
                 let fb_before = self.scratch.decode_scratch.fallback_rows();
-                let chunk = self.scratch.pools.chunk(pipe_idx, Slot::Source);
-                LayoutDecoder::decode_stage_with_scratch(
-                    spec,
-                    entries,
-                    key_fields,
-                    DecodeTarget::All,
-                    &mut chunk.columns,
-                    &mut chunk.arena,
-                    Some(fb),
-                    &mut self.scratch.decode_scratch,
-                )?;
+                {
+                    let s = &mut *self.scratch;
+                    let program = Self::row_program(&mut s.row_programs, pipe_idx)?;
+                    program.ensure_identity(spec, digest, key_fields)?;
+                    program.first_stage(
+                        entries,
+                        s.pools.chunk(pipe_idx, Slot::Source),
+                        Some(fb),
+                        &mut s.row_table,
+                        &mut s.decode_scratch,
+                        &mut s.col_perm,
+                    )?;
+                }
                 self.scratch
                     .state
                     .record_fallback(self.scratch.decode_scratch.fallback_rows() - fb_before);
@@ -817,6 +771,16 @@ impl DriverCore<'_> {
                 "RowPage provided for non-row-layout source".to_owned(),
             )),
         }
+    }
+
+    /// The decode program slot of pipeline `pipe_idx`, sized when the run was prepared.
+    fn row_program(
+        programs: &mut [PipeProgram],
+        pipe_idx: usize,
+    ) -> Result<&mut PipeProgram> {
+        programs.get_mut(pipe_idx).ok_or_else(|| {
+            SagaxError::Execution("the run has no decode program for this pipeline".to_owned())
+        })
     }
 
     fn try_native_layout_decode(

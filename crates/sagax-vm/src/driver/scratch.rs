@@ -3,11 +3,13 @@
 use std::sync::Arc;
 
 use sagax_core::{DataType, FieldId, ParamValue, Result, SagaxError, ScalarValue, ScanRange};
+use sagax_data::layout::SlotTable;
 use sagax_data::{DataChunk, DecodeScratch};
 use sagax_simd::SimdTable;
 
 use super::cursor::{InputCursor, PendingHold};
 use super::pools::{ChunkPools, schemas_match};
+use super::row_program::{ColPerm, PipeProgram};
 use super::sinks::JoinScratch;
 use super::{BlockingSinkState, PipeStageWait, SpilledPartition};
 use crate::bytecode::{BytecodeProgram, PipelineCode, PipelineSource};
@@ -26,10 +28,20 @@ pub struct DriverScratch<'p> {
     pub(super) pools: ChunkPools,
     pub(super) stage_schema: Vec<Vec<Arc<[DataType]>>>,
     pub(super) pack_active: bool,
+    /// Lent-batch binding targets: the row path decodes straight into the source chunk and no
+    /// longer uses them.
     pub(super) batch_pred_chunk: DataChunk,
     pub(super) batch_out_chunk: DataChunk,
     pub(super) state: PipelineState,
     pub(super) decode_scratch: DecodeScratch,
+    /// Decode programs of each pipeline's row source, rebuilt at the first chunk of every run.
+    pub(super) row_programs: Vec<PipeProgram>,
+    /// The program of the single-document filter, kept while its program and layouts stay the same.
+    pub(super) single_program: PipeProgram,
+    /// Where the first stage of a row decode recorded each field of each row.
+    pub(super) row_table: SlotTable,
+    /// Column order scratch of the staged row decode.
+    pub(super) col_perm: ColPerm,
     pub(super) filter_scratch: FilterScratch,
     pub(super) param_tables: PreparedParamTables,
     pub(super) param_cache: ParamCache,
@@ -38,8 +50,6 @@ pub struct DriverScratch<'p> {
     pub(super) emit_row_buf: Vec<ScalarValue>,
     /// Address and length words of the bytes a held chunk points into, refilled at each stop.
     pub(super) held_ident: Vec<usize>,
-    pub(super) staged_pred_cols: Vec<u16>,
-    pub(super) staged_out_cols: Vec<u16>,
     pub(super) pred_fids: Vec<FieldId>,
     pub(super) out_fids: Vec<FieldId>,
     pub(super) pred_fid_schema: Vec<DataType>,
@@ -85,6 +95,10 @@ impl Default for DriverScratch<'_> {
             batch_out_chunk: DataChunk::empty(),
             state: PipelineState::new(0, ExecutionKnobs::default(), NativeHooks::default()),
             decode_scratch: DecodeScratch::default(),
+            row_programs: Vec::new(),
+            single_program: PipeProgram::default(),
+            row_table: SlotTable::default(),
+            col_perm: ColPerm::default(),
             filter_scratch: FilterScratch::default(),
             param_tables: PreparedParamTables::default(),
             param_cache: ParamCache::default(),
@@ -92,8 +106,6 @@ impl Default for DriverScratch<'_> {
             buffers: Vec::new(),
             emit_row_buf: Vec::new(),
             held_ident: Vec::new(),
-            staged_pred_cols: Vec::new(),
-            staged_out_cols: Vec::new(),
             pred_fids: Vec::new(),
             out_fids: Vec::new(),
             pred_fid_schema: Vec::new(),
@@ -246,6 +258,13 @@ impl<'p> DriverScratch<'p> {
         self.pack_active = false;
         self.scan_range_built = false;
         self.pools.reset_packs();
+        // A program decodes with the layouts of this run and the columns of this program's scans:
+        // each pipeline builds its own again at its first chunk (no allocation once warm).
+        if self.row_programs.len() < program.pipelines.len() {
+            self.row_programs
+                .resize_with(program.pipelines.len(), PipeProgram::default);
+        }
+        self.row_programs.iter_mut().for_each(PipeProgram::invalidate);
         self.emit_row_buf.clear();
         self.sort_key_buf.clear();
         self.sort_tie_buf.clear();

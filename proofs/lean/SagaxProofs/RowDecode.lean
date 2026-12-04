@@ -22,6 +22,10 @@ over the record framing of `Dfv1Record.lean`:
    them) slices the record to that part's value, and the parts found are the reference's
    (`recordedOffset_reframes`, over `walkRecordAt`).
 
+6. Two stages over one walk: the walk records the union of the predicate and output names once;
+   the predicate stage reads the first slots and the output stage the rest from the recorded
+   ranges, each equal to the reference decode of its own names (`twoStage_eq_union`).
+
 Values are `Dfv1Record.Part`s (name, kind, value bytes); UTF-8 and CBOR of values are not modelled.
 -/
 
@@ -735,5 +739,37 @@ theorem recordedOffset_reframes (ws : List (List UInt8)) (b : List UInt8)
                 (by rw [hq]; simp) hw x (List.mem_of_find?_eq_some hw')
       · simp [hb] at h
   · simp at h
+
+/-! ### Two stages over one walk -/
+
+/-- Decoding the wanted names of both stages is decoding each stage's names from the one framed
+record: a record that frames serves every stage, and one that does not is a miss for both. -/
+theorem decodeFull_split (wp wo : List (List UInt8)) (b : List UInt8) (L : List (Option Part))
+    (h : decodeFull (wp ++ wo) b = some L) :
+    decodeFull wp b = some (L.take wp.length) ∧ decodeFull wo b = some (L.drop wp.length) := by
+  unfold decodeFull at h ⊢
+  cases hf : frameRecord b with
+  | none => simp [hf] at h
+  | some ps =>
+    simp only [hf, Option.map_some, Option.some.injEq] at h ⊢
+    subst h
+    rw [List.map_append]
+    exact ⟨(List.take_left' (by simp)).symm, (List.drop_left' (by simp)).symm⟩
+
+/-- The staged driver: one walk records the union `wp ++ wo`; stage 1 reads the slots of `wp`
+and stage 2 the slots of `wo` from the same record, with no second walk. Each stage equals the
+reference decode of its own names, the union equals the reference decode of the union, and a
+stage-2 value read from its recorded range is the value of the part the reference finds. Fixed
+and key layouts are the same statement with positional slots: their walk already stops where the
+reference does. -/
+theorem twoStage_eq_union (wp wo : List (List UInt8)) (b : List UInt8)
+    (rs : List (Option (Part × Nat × Nat))) (h : walkRecordAt (wp ++ wo) b = some rs) :
+    decodeFull wp b = some ((rs.map (Option.map Prod.fst)).take wp.length) ∧
+    decodeFull wo b = some ((rs.map (Option.map Prod.fst)).drop wp.length) ∧
+    decodeFull (wp ++ wo) b = some (rs.map (Option.map Prod.fst)) ∧
+    ∀ x, some x ∈ rs.drop wp.length → (b.drop x.2.1).take (x.2.2 - x.2.1) = x.1.val := by
+  obtain ⟨hfull, hslice⟩ := recordedOffset_reframes (wp ++ wo) b rs h
+  obtain ⟨h1, h2⟩ := decodeFull_split wp wo b _ hfull
+  exact ⟨h1, h2, hfull, fun x hx => hslice x (List.mem_of_mem_drop hx)⟩
 
 end SagaxProofs.RowDecode

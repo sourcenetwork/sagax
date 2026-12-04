@@ -1,9 +1,7 @@
 //! Zero-allocation single-document filter evaluator reusing [`DriverScratch`] in place.
 
 use sagax_core::{Dialect, ParamValue, Result, SagaxError};
-use sagax_data::{
-    DataChunk, DecodeTarget, FallbackDecoder, LayoutDecoder, LayoutId, LayoutRegistry, RowEntry,
-};
+use sagax_data::{FallbackDecoder, LayoutId, LayoutRegistry, RowEntry};
 use sagax_simd::SimdTable;
 
 use super::DriverScratch;
@@ -113,6 +111,7 @@ pub fn eval_single_row_filter(
         .ok_or_else(|| SagaxError::Layout(format!("no layout registered for {:?}", layout_id)))?;
 
     let prog_ptr = (program as *const BytecodeProgram) as usize;
+    let digest = layouts.digest();
     let cache_hit = scratch.last_single_prog_ptr == prog_ptr
         && scratch.state.filter_orders.len() == program.num_ops as usize
         && scratch.chunk.columns.len() == projection.len()
@@ -122,43 +121,27 @@ pub fn eval_single_row_filter(
             .iter()
             .zip(schema[..projection.len()].iter())
             .all(|(col, ty)| &col.data_type == ty)
-        && scratch.pred_fids.len() == pred_cols.len()
-        && scratch.staged_pred_cols.iter().copied().eq(pred_cols
-            .iter()
-            .copied()
-            .filter(|&c| (c as usize) < projection.len()))
         && scratch
-            .pred_fids
-            .iter()
-            .copied()
-            .zip(
-                pred_cols
-                    .iter()
-                    .filter_map(|&c| projection.get(c as usize).copied()),
-            )
-            .all(|(a, b)| a == b);
+            .single_program
+            .matches_scan(digest, projection, pred_cols, &[]);
 
     if !cache_hit {
         scratch.last_single_prog_ptr = prog_ptr;
         scratch
             .state
             .reset_for_program(program.num_ops, knobs, NativeHooks::default());
-        scratch.staged_pred_cols.clear();
-        scratch.pred_fids.clear();
-        scratch.pred_fid_schema.clear();
-        for &c in pred_cols {
-            if let Some(&fid) = projection.get(c as usize) {
-                scratch.staged_pred_cols.push(c);
-                scratch.pred_fids.push(fid);
-                scratch.pred_fid_schema.push(schema[c as usize].clone());
-            }
-        }
-        scratch
-            .batch_pred_chunk
-            .reset_for_schema(&scratch.pred_fid_schema, 1);
         scratch
             .chunk
             .reset_for_schema(&schema[..projection.len()], 1);
+        scratch.single_program.invalidate();
+        scratch.single_program.ensure_scan(
+            spec,
+            digest,
+            projection,
+            &scratch.chunk.columns,
+            pred_cols,
+            &[],
+        )?;
     } else {
         scratch.state.knobs = knobs;
         scratch.state.native = NativeHooks::default();
@@ -170,46 +153,15 @@ pub fn eval_single_row_filter(
     scratch.chunk.row_count = 1;
     scratch.chunk.selection.reset_flat(1);
 
-    let pred_is_direct = scratch.pred_fids.len() == projection.len()
-        && scratch
-            .staged_pred_cols
-            .iter()
-            .enumerate()
-            .all(|(i, &c)| i == c as usize);
-
-    let entry_slice = std::slice::from_ref(entry);
-    if !scratch.pred_fids.is_empty() {
-        if pred_is_direct {
-            let chunk: &mut DataChunk = &mut scratch.chunk;
-            LayoutDecoder::decode_stage_with_scratch(
-                spec,
-                entry_slice,
-                &scratch.pred_fids,
-                DecodeTarget::All,
-                &mut chunk.columns,
-                &mut chunk.arena,
-                fallback,
-                &mut scratch.decode_scratch,
-            )?;
-        } else {
-            scratch.batch_pred_chunk.reset();
-            LayoutDecoder::decode_stage_with_scratch(
-                spec,
-                entry_slice,
-                &scratch.pred_fids,
-                DecodeTarget::All,
-                &mut scratch.batch_pred_chunk.columns,
-                &mut scratch.chunk.arena,
-                fallback,
-                &mut scratch.decode_scratch,
-            )?;
-            for (idx, &ci) in scratch.staged_pred_cols.iter().enumerate() {
-                core::mem::swap(
-                    &mut scratch.chunk.columns[ci as usize],
-                    &mut scratch.batch_pred_chunk.columns[idx],
-                );
-            }
-        }
+    if scratch.single_program.has_slots() {
+        scratch.single_program.first_stage(
+            std::slice::from_ref(entry),
+            &mut scratch.chunk,
+            fallback,
+            &mut scratch.row_table,
+            &mut scratch.decode_scratch,
+            &mut scratch.col_perm,
+        )?;
     }
 
     let mut matched = true;
@@ -219,7 +171,7 @@ pub fn eval_single_row_filter(
             predicates,
         } = stage
         {
-            let filter_res = eval_filter_stage_with_scratch(
+            eval_filter_stage_with_scratch(
                 *op_index,
                 predicates,
                 &mut scratch.chunk,
@@ -229,31 +181,11 @@ pub fn eval_single_row_filter(
                 &mut scratch.state,
                 &mut scratch.filter_scratch,
                 &mut scratch.param_tables,
-            );
-            if let Err(e) = filter_res {
-                if !pred_is_direct && !scratch.pred_fids.is_empty() {
-                    for (idx, &ci) in scratch.staged_pred_cols.iter().enumerate() {
-                        core::mem::swap(
-                            &mut scratch.chunk.columns[ci as usize],
-                            &mut scratch.batch_pred_chunk.columns[idx],
-                        );
-                    }
-                }
-                return Err(e);
-            }
+            )?;
             if scratch.chunk.selection.is_empty() {
                 matched = false;
                 break;
             }
-        }
-    }
-
-    if !pred_is_direct && !scratch.pred_fids.is_empty() {
-        for (idx, &ci) in scratch.staged_pred_cols.iter().enumerate() {
-            core::mem::swap(
-                &mut scratch.chunk.columns[ci as usize],
-                &mut scratch.batch_pred_chunk.columns[idx],
-            );
         }
     }
 

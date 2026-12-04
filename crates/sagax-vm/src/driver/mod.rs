@@ -5,6 +5,7 @@ mod decode;
 mod exec;
 mod pools;
 use pools::Slot;
+mod row_program;
 mod scratch;
 mod shared;
 mod single_row;

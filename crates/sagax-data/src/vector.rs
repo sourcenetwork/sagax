@@ -234,7 +234,10 @@ impl ColumnVector {
     }
 
     /// Whether every row is one fixed-width slot, so a row can be written at its own index.
-    pub(crate) fn is_flat(&self) -> bool {
+    ///
+    /// A staged row decode that fills the columns of a chunk at their page rows needs every
+    /// destination column to be flat; the driver asks the columns themselves.
+    pub fn is_flat(&self) -> bool {
         matches!(
             self.data,
             ColumnData::Null

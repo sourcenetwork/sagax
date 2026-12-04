@@ -11,7 +11,9 @@ mod append;
 mod codec;
 mod gather;
 mod layout;
+mod place;
 mod pool;
+mod sink;
 mod spill;
 mod store;
 #[cfg(test)]

@@ -79,11 +79,12 @@ pub struct KeptStore {
     pub(super) need: ChargedVec<u32>,
     /// Heap offset each row of the page being written was given.
     pub(super) offs: ChargedVec<u32>,
-    // vertexia: nested values (JSON, list, tuple) serialize into these scratch buffers, which are
-    // not charged and grow once to the largest window; charge them through RunMemory when nested
-    // kept columns matter for memory accounting.
-    pub(super) nested: Vec<u8>,
-    pub(super) spans: Vec<(u32, u32)>,
+    /// Serialized nested values of the window that fit a page, charged; a longer one is measured
+    /// only and serialized again into the buffer it goes to.
+    pub(super) nested: ChargedVec<u8>,
+    /// For each nested column and window row, its range in `nested`, or `(0, len)` for a value
+    /// kept out of line, or `(0, 0)` for none.
+    pub(super) spans: ChargedVec<(u32, u32)>,
 }
 
 pub(super) fn damaged() -> SagaxError {
@@ -145,8 +146,8 @@ impl KeptStore {
             heap_rows: 0,
             need: ChargedVec::default(),
             offs: ChargedVec::default(),
-            nested: Vec::new(),
-            spans: Vec::new(),
+            nested: ChargedVec::default(),
+            spans: ChargedVec::default(),
         })
     }
 

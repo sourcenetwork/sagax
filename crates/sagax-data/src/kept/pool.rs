@@ -412,6 +412,24 @@ impl<T> ChargedVec<T> {
         self.v.pop()
     }
 
+    /// Shorten to `len` elements, keeping the charged capacity.
+    pub fn truncate(&mut self, len: usize) {
+        self.v.truncate(len);
+    }
+
+    /// Append `xs` if the charged capacity has room for all of it, else change nothing and return
+    /// `false` so the caller reserves first.
+    pub fn extend_within(&mut self, xs: &[T]) -> bool
+    where
+        T: Copy,
+    {
+        if self.v.capacity() - self.v.len() < xs.len() {
+            return false;
+        }
+        self.v.extend_from_slice(xs);
+        true
+    }
+
     /// Set the length to `len` within the charged capacity, filling with `x`; `false` and no
     /// change when `len` exceeds it.
     pub fn resize_within(&mut self, len: usize, x: T) -> bool

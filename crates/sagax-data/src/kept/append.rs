@@ -12,10 +12,9 @@ use sagax_core::{Dialect, NullOrder, ParamValue, Result, SagaxError, SortDir, Sp
 use super::codec::write_cell;
 use super::layout::{KeptCol, Kind, LARGE_BIT, LARGE_MIN, NO_CUT, RowAddr};
 use super::pool::{PAGE_MAX, PageBuf, RunMemory, page_size_for};
-use super::spill::{put_header, write_large};
-use super::store::{
-    KeptStore, LargeSlot, Page, PageEntry, PageSlot, is_refusal, push_charged, value_len,
-};
+use super::sink::Probe;
+use super::spill::put_header;
+use super::store::{KeptStore, Page, PageEntry, PageSlot, is_refusal, push_charged, value_len};
 use crate::bitmap::SelectionVector;
 use crate::cell::CellRef;
 use crate::string_view::StringView;
@@ -66,18 +65,22 @@ pub struct AppendSrc<'a> {
 thread_local! {
     /// Rows measured by the current thread, so a test can see a chunk is measured once.
     pub(super) static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most bytes the nested scratch held at the end of a measuring pass.
+    pub(super) static SCRATCH_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct Measure {
     total: usize,
     any_large: bool,
+    /// Rows of the window measured, which is fewer than asked when the scratch filled.
+    rows: usize,
 }
 
-fn mismatch() -> SagaxError {
+pub(super) fn mismatch() -> SagaxError {
     SagaxError::Execution("a column does not match the kept row layout".to_owned())
 }
 
-fn outside() -> SagaxError {
+pub(super) fn outside() -> SagaxError {
     SagaxError::Execution("a row is outside its chunk".to_owned())
 }
 
@@ -97,7 +100,7 @@ fn param_of<'a>(c: &'a CellRef<'a>) -> Option<ParamValue<'a>> {
     })
 }
 
-fn view_data(col: &ColumnVector) -> Result<&[StringView]> {
+pub(super) fn view_data(col: &ColumnVector) -> Result<&[StringView]> {
     match &col.data {
         ColumnData::String(v) | ColumnData::Bytes(v) => Ok(v),
         _ => Err(mismatch()),
@@ -122,21 +125,8 @@ fn write_words<T: Copy>(
     Ok(())
 }
 
-/// A page row whose value is out of line: its slot names the large value `idx`.
-fn put_large_slot(slot: &mut [u8], kind: Kind, len: u32, prefix: [u8; 4], idx: u32) -> Result<()> {
-    let loc = (LARGE_BIT | idx).to_le_bytes();
-    if kind.is_view() {
-        put(slot, 0, &len.to_le_bytes())?;
-        put(slot, 4, &prefix)?;
-        put(slot, 8, &loc)
-    } else {
-        put(slot, 0, &loc)?;
-        put(slot, 4, &len.to_le_bytes())
-    }
-}
-
 /// Copy `bytes` to offset `at` of a slot, or fail when the slot is too short for it.
-fn put(slot: &mut [u8], at: usize, bytes: &[u8]) -> Result<()> {
+pub(super) fn put(slot: &mut [u8], at: usize, bytes: &[u8]) -> Result<()> {
     slot.get_mut(at..at + bytes.len())
         .ok_or_else(mismatch)?
         .copy_from_slice(bytes);
@@ -183,12 +173,20 @@ impl KeptStore {
         let mut m = Measure {
             total: 0,
             any_large: false,
+            rows: 0,
         };
         while pos < n {
             if pos >= base + len {
-                (base, len) = (pos, (n - pos).min(rpp));
+                base = pos;
                 // SAFETY: forwarded from this function's contract.
-                m = unsafe { self.measure(src, base, len)? };
+                let measured = unsafe { self.measure(src, base, (n - pos).min(rpp), mem) };
+                m = match measured {
+                    Ok(m) => m,
+                    // The scratch could not grow: spill or release, then call again.
+                    Err(e) if is_refusal(&e) && self.held > 0 => break,
+                    Err(e) => return Err(e),
+                };
+                len = m.rows;
             }
             let off = pos - base;
             let window = len - off;
@@ -251,13 +249,16 @@ impl KeptStore {
         }
     }
 
-    /// Heap bytes each of the next `window` rows needs, with nested values serialized into the
-    /// scratch.
+    /// Heap bytes each of the next `window` rows needs. A nested value is serialized once into the
+    /// scratch when it fits a page and only measured when it does not; the window ends early when
+    /// the scratch would pass a page, so it is bounded by heap bytes, not by rows. Returns the
+    /// rows measured.
     unsafe fn measure(
         &mut self,
         src: &AppendSrc<'_>,
         pos: usize,
         window: usize,
+        mem: &mut RunMemory,
     ) -> Result<Measure> {
         #[cfg(test)]
         MEASURED.with(|c| c.set(c.get() + window));
@@ -267,24 +268,32 @@ impl KeptStore {
             return Err(mismatch());
         }
         self.need.as_mut_slice().fill(fill);
-        self.nested.clear();
         let rpp = self.rows_per_page();
-        let nested_cols = self
-            .layout
-            .cols
-            .iter()
-            .filter(|c| c.kind.is_nested())
-            .count();
-        self.spans.clear();
-        self.spans.resize(nested_cols * rpp, (0, 0));
+        let Self {
+            layout,
+            need,
+            nested,
+            spans,
+            ..
+        } = self;
+        let nested_cols = layout.cols.iter().filter(|c| c.kind.is_nested()).count();
+        let want = nested_cols * rpp;
+        if spans.len() < want {
+            mem.reserve_vec(spans, want - spans.len())?;
+            if !spans.resize_within(want, (0, 0)) {
+                return Err(mismatch());
+            }
+        }
+        nested.clear();
+        let mut rows = window;
         let mut any_large = false;
         let mut nci = 0;
-        for (kc, &ci) in self.layout.cols.iter().zip(src.cols) {
+        for (kc, &ci) in layout.cols.iter().zip(src.cols) {
             let col = src.chunk.columns.get(ci).ok_or_else(mismatch)?;
-            let need = self.need.as_mut_slice();
+            let needs = need.as_mut_slice().get_mut(..rows).ok_or_else(outside)?;
             if kc.kind.is_view() {
                 let v = view_data(col)?;
-                for (i, n) in need.iter_mut().enumerate() {
+                for (i, n) in needs.iter_mut().enumerate() {
                     let phys = sel.get(pos + i) as usize;
                     if !col.validity.is_valid(phys) {
                         continue;
@@ -297,31 +306,48 @@ impl KeptStore {
                     }
                 }
             } else if kc.kind.is_nested() {
-                for (i, n) in need.iter_mut().enumerate() {
+                let col_spans = spans
+                    .as_mut_slice()
+                    .get_mut(nci * rpp..(nci + 1) * rpp)
+                    .ok_or_else(outside)?;
+                for (i, n) in needs.iter_mut().enumerate() {
                     let phys = sel.get(pos + i) as usize;
+                    let span = col_spans.get_mut(i).ok_or_else(outside)?;
+                    *span = (0, 0);
                     if !col.validity.is_valid(phys) {
                         continue;
                     }
+                    if i > 0 && nested.len() >= PAGE_MAX {
+                        rows = i;
+                        break;
+                    }
                     // SAFETY: forwarded from the caller's contract.
                     let cell = unsafe { col.cell(phys)? };
-                    let start = self.nested.len();
+                    let start = nested.len();
+                    let mut probe = Probe::new(nested, mem);
                     // SAFETY: as above.
-                    unsafe { write_cell(&mut self.nested, &cell, 0)? };
-                    let len = self.nested.len() - start;
-                    value_len(len)?;
-                    let end = u32::try_from(self.nested.len()).map_err(|_| mismatch())?;
-                    *self.spans.get_mut(nci * rpp + i).ok_or_else(outside)? = (start as u32, end);
-                    if len > LARGE_MIN {
+                    unsafe { write_cell(&mut probe, &cell, 0)? };
+                    let len = value_len(usize::try_from(probe.finish()).unwrap_or(usize::MAX))?;
+                    if len as usize > LARGE_MIN {
                         any_large = true;
+                        *span = (0, len);
                     } else {
-                        *n = n.saturating_add(len as u32);
+                        *span = (start as u32, start as u32 + len);
+                        *n = n.saturating_add(len);
                     }
                 }
                 nci += 1;
             }
         }
-        let total = self.need.as_slice().iter().map(|&n| n as usize).sum();
-        Ok(Measure { total, any_large })
+        need.truncate(rows);
+        #[cfg(test)]
+        SCRATCH_PEAK.with(|c| c.set(c.get().max(nested.len())));
+        let total = need.as_slice().iter().map(|&n| n as usize).sum();
+        Ok(Measure {
+            total,
+            any_large,
+            rows,
+        })
     }
 
     /// The open page and how many of the window's rows it takes, opening a page when the open one
@@ -426,194 +452,6 @@ impl KeptStore {
         push_charged(&mut self.pages, mem, entry)?;
         self.open = Some(self.pages.len() - 1);
         Ok(true)
-    }
-
-    /// Place the out of line values of the first `count` rows, in row order, writing their page
-    /// slots. Returns how many rows are complete and whether the store stalled at the next one
-    /// (what it placed for that row is undone).
-    unsafe fn place_larges(
-        &mut self,
-        src: &AppendSrc<'_>,
-        pi: usize,
-        at: (usize, usize),
-        count: usize,
-        mem: &mut RunMemory,
-        spill: &dyn SpillStore,
-    ) -> Result<(usize, bool)> {
-        let nested = std::mem::take(&mut self.nested);
-        // SAFETY: forwarded from the caller's contract.
-        let r = unsafe { self.place_larges_in(src, &nested, pi, at, count, mem, spill) };
-        self.nested = nested;
-        r
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn place_larges_in(
-        &mut self,
-        src: &AppendSrc<'_>,
-        nested: &[u8],
-        pi: usize,
-        (pos, off): (usize, usize),
-        count: usize,
-        mem: &mut RunMemory,
-        spill: &dyn SpillStore,
-    ) -> Result<(usize, bool)> {
-        let sel = &src.chunk.selection;
-        let rpp = self.rows_per_page();
-        let r0 = usize::from(self.mem_page(pi)?.rows);
-        for i in 0..count {
-            let phys = sel.get(pos + i) as usize;
-            let mark = self.larges.len();
-            let mut nci = 0;
-            for k in 0..self.layout.cols.len() {
-                let kc = self.layout.cols.get(k).ok_or_else(mismatch)?;
-                let (kind, data_off, width) = (kc.kind, kc.data_off as usize, kc.width());
-                let col = src
-                    .chunk
-                    .columns
-                    .get(*src.cols.get(k).ok_or_else(mismatch)?)
-                    .ok_or_else(mismatch)?;
-                let valid = col.validity.is_valid(phys);
-                let found = if kind.is_view() && valid {
-                    let view = view_data(col)?.get(phys).ok_or_else(outside)?;
-                    // SAFETY: forwarded from the caller's contract.
-                    (view.len() as usize > LARGE_MIN)
-                        .then(|| (unsafe { view.as_bytes() }, view.prefix_bytes()))
-                } else if kind.is_nested() {
-                    let (s, e) = *self.spans.get(nci * rpp + off + i).ok_or_else(outside)?;
-                    nci += 1;
-                    if valid && (e - s) as usize > LARGE_MIN {
-                        let b = nested.get(s as usize..e as usize).ok_or_else(outside)?;
-                        Some((b, [0; 4]))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let Some((bytes, prefix)) = found else {
-                    continue;
-                };
-                // Spilling cannot free what the open page and this row's own values hold when
-                // the page has no rows yet, so a store holding only those never stalls.
-                let floor = if i == 0 && r0 == 0 {
-                    self.mem_page(pi)?.buf.len_bytes() + self.larges_held_since(mark)
-                } else {
-                    0
-                };
-                let Some(idx) = self.place_large(bytes, pi, floor, mem, spill)? else {
-                    self.rollback_larges(mark, pi, mem)?;
-                    return Ok((i, true));
-                };
-                let page = self.mem_page_mut(pi)?;
-                let slot = page.buf.region_mut(data_off + (r0 + i) * width, width)?;
-                put_large_slot(slot, kind, bytes.len() as u32, prefix, idx)?;
-            }
-        }
-        Ok((count, false))
-    }
-
-    fn mem_page_mut(&mut self, pi: usize) -> Result<&mut Page> {
-        match self.pages.as_mut_slice().get_mut(pi).map(|e| &mut e.slot) {
-            Some(PageSlot::Mem(p)) => Ok(p),
-            _ => Err(SagaxError::Execution(
-                "a kept page is not in memory".to_owned(),
-            )),
-        }
-    }
-
-    /// Bytes of in-memory large values placed after table length `from`.
-    fn larges_held_since(&self, from: usize) -> usize {
-        self.larges
-            .as_slice()
-            .get(from..)
-            .into_iter()
-            .flatten()
-            .filter_map(|l| l.mem.as_ref().map(PageBuf::len_bytes))
-            .sum()
-    }
-
-    /// Drop the large values placed after table length `to`, freeing the memory they hold.
-    fn rollback_larges(&mut self, to: usize, pi: usize, mem: &mut RunMemory) -> Result<()> {
-        while self.larges.len() > to {
-            if let Some(l) = self.larges.pop()
-                && let Some(buf) = l.mem
-            {
-                self.held = self.held.saturating_sub(buf.len_bytes());
-                mem.give_page(buf)?;
-            }
-        }
-        if let Some(e) = self.pages.as_mut_slice().get_mut(pi) {
-            e.larges.1 = to as u32;
-        }
-        Ok(())
-    }
-
-    /// Store one value out of line and return its table index, or `None` to stall: the store is at
-    /// its budget, or the ledger refused, and it holds more than `floor` bytes, which is what
-    /// spilling cannot free. With nothing more held the value is taken (a budget overrun of at
-    /// most one value) or, when the ledger refuses it, written straight to spill.
-    fn place_large(
-        &mut self,
-        bytes: &[u8],
-        pi: usize,
-        floor: usize,
-        mem: &mut RunMemory,
-        spill: &dyn SpillStore,
-    ) -> Result<Option<u32>> {
-        let len = value_len(bytes.len())?;
-        if self.larges.len() >= (LARGE_BIT - 1) as usize {
-            return Err(SagaxError::Execution(
-                "a kept store holds at most 2^31 large values".to_owned(),
-            ));
-        }
-        let grow = self.larges.len().max(8);
-        if !self.larges.has_room()
-            && let Err(e) = mem.reserve_vec(&mut self.larges, grow)
-        {
-            return if is_refusal(&e) && self.held > floor {
-                Ok(None)
-            } else {
-                Err(e)
-            };
-        }
-        let mut slot = LargeSlot {
-            len,
-            mem: None,
-            spilled: None,
-        };
-        let mut direct = bytes.len() > self.budget;
-        if !direct {
-            if self.held > floor && self.held + ((bytes.len() + 7) & !7) > self.budget {
-                return Ok(None);
-            }
-            match mem.take_exact(bytes.len()) {
-                Ok(mut buf) => {
-                    if let Err(e) = buf.fill_exact(bytes) {
-                        mem.give_page(buf)?;
-                        return Err(e);
-                    }
-                    self.held += buf.len_bytes();
-                    slot.mem = Some(buf);
-                }
-                Err(e) if is_refusal(&e) => {
-                    if self.held > floor {
-                        return Ok(None);
-                    }
-                    direct = true;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        if direct {
-            slot.spilled = Some(write_large(&mut self.large_spill, spill, bytes)?);
-        }
-        push_charged(&mut self.larges, mem, slot)?;
-        let idx = self.larges.len() - 1;
-        if let Some(e) = self.pages.as_mut_slice().get_mut(pi) {
-            e.larges.1 = self.larges.len() as u32;
-        }
-        Ok(Some(idx as u32))
     }
 
     /// Write the first `count` rows of the window into page `pi`: validity, fixed values, heap
@@ -739,9 +577,12 @@ impl KeptStore {
                     let dst_at = at + r0 * 8;
                     for (i, n) in offs.as_mut_slice().iter_mut().enumerate().take(count) {
                         *n = 0;
-                        let (s, e) = *spans.get(base + off + i).ok_or_else(outside)?;
+                        let (s, e) = *spans.as_slice().get(base + off + i).ok_or_else(outside)?;
                         if e > s && (e - s) as usize <= LARGE_MIN {
-                            let b = nested.get(s as usize..e as usize).ok_or_else(outside)?;
+                            let b = nested
+                                .as_slice()
+                                .get(s as usize..e as usize)
+                                .ok_or_else(outside)?;
                             buf.write_at(top, b)?;
                             *n = top as u32;
                             top += (e - s) as usize;
@@ -749,7 +590,7 @@ impl KeptStore {
                     }
                     let dst = buf.region_mut(dst_at, count * 8)?;
                     for (i, slot) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-                        let (s, e) = *spans.get(base + off + i).ok_or_else(outside)?;
+                        let (s, e) = *spans.as_slice().get(base + off + i).ok_or_else(outside)?;
                         if e > s && (e - s) as usize <= LARGE_MIN {
                             let o = offs.as_slice().get(i).ok_or_else(outside)?;
                             put(slot, 0, &o.to_le_bytes())?;

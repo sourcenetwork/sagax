@@ -7,8 +7,10 @@
 
 use sagax_core::{Result, SpillHandle, SpillStore};
 
+use super::codec::Sink;
 use super::layout::{HEADER, Layout, MAGIC, RowAddr, rd_u32};
 use super::pool::RunMemory;
+use super::sink::{SpillSink, no_fit};
 use super::store::{KeptStore, Loc, Page, PageEntry, PageSlot, damaged, push_charged, released};
 use crate::kept::layout::Kind;
 
@@ -18,12 +20,29 @@ pub(super) fn write_large(
     spill: &dyn SpillStore,
     bytes: &[u8],
 ) -> Result<(SpillHandle, u64)> {
+    write_large_with(slot, spill, bytes.len(), |s| s.put(bytes))
+}
+
+/// Write a large value of `len` bytes, which `write` puts into the sink piece by piece, to the
+/// store's one spill slot and return where it landed. A value that writes any other length is an
+/// error.
+pub(super) fn write_large_with(
+    slot: &mut Option<(SpillHandle, u64)>,
+    spill: &dyn SpillStore,
+    len: usize,
+    write: impl FnOnce(&mut SpillSink<'_>) -> Result<()>,
+) -> Result<(SpillHandle, u64)> {
     let (h, off) = match *slot {
         Some(s) => s,
         None => (spill.create_spill()?, 0),
     };
-    spill.write_spill(h, bytes)?;
-    *slot = Some((h, off + bytes.len() as u64));
+    let mut sink = SpillSink::new(spill, h);
+    write(&mut sink)?;
+    let n = sink.finish()?;
+    if n != len as u64 {
+        return Err(no_fit());
+    }
+    *slot = Some((h, off + n));
     Ok((h, off))
 }
 
@@ -354,6 +373,8 @@ impl KeptStore {
         mem.release_vec(std::mem::take(&mut self.retired))?;
         mem.release_vec(std::mem::take(&mut self.need))?;
         mem.release_vec(std::mem::take(&mut self.offs))?;
+        mem.release_vec(std::mem::take(&mut self.nested))?;
+        mem.release_vec(std::mem::take(&mut self.spans))?;
         Ok(())
     }
 }

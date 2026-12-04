@@ -12,6 +12,19 @@ use crate::cell::CellRef;
 /// Deepest nesting written or read, so a damaged page cannot overflow the stack.
 const MAX_DEPTH: usize = 256;
 
+/// Where a stored form is written: a vector, a charged scratch, a page buffer or a spill slot.
+pub(super) trait Sink {
+    /// Append `bytes`.
+    fn put(&mut self, bytes: &[u8]) -> Result<()>;
+}
+
+impl Sink for Vec<u8> {
+    fn put(&mut self, bytes: &[u8]) -> Result<()> {
+        self.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
 fn too_deep() -> SagaxError {
     SagaxError::Execution("a nested value is too deep to be kept by this query".to_owned())
 }
@@ -20,67 +33,70 @@ fn damaged() -> SagaxError {
     SagaxError::Spill("a page read back from the spill store is damaged".to_owned())
 }
 
-fn put_len(out: &mut Vec<u8>, n: usize) -> Result<()> {
+fn put_len(out: &mut impl Sink, n: usize) -> Result<()> {
     let n = u32::try_from(n).map_err(|_| {
         SagaxError::Execution("a value longer than 4 GiB cannot be kept by this query".to_owned())
     })?;
-    out.extend_from_slice(&n.to_le_bytes());
-    Ok(())
+    out.put(&n.to_le_bytes())
 }
 
 /// Append the stored form of `cell`.
 ///
 /// # Safety
 /// Any non-inline string view the cell reaches must still have live backing memory.
-pub(super) unsafe fn write_cell(out: &mut Vec<u8>, cell: &CellRef<'_>, depth: usize) -> Result<()> {
+pub(super) unsafe fn write_cell(
+    out: &mut impl Sink,
+    cell: &CellRef<'_>,
+    depth: usize,
+) -> Result<()> {
     if depth > MAX_DEPTH {
         return Err(too_deep());
     }
     match cell {
-        CellRef::Null => out.push(0),
-        CellRef::Bool(b) => out.extend_from_slice(&[1, u8::from(*b)]),
+        CellRef::Null => out.put(&[0])?,
+        CellRef::Bool(b) => out.put(&[1, u8::from(*b)])?,
         CellRef::Int64(i) => {
-            out.push(2);
-            out.extend_from_slice(&i.to_le_bytes());
+            out.put(&[2])?;
+            out.put(&i.to_le_bytes())?;
         }
         CellRef::Float64(f) => {
-            out.push(3);
-            out.extend_from_slice(&f.to_le_bytes());
+            out.put(&[3])?;
+            out.put(&f.to_le_bytes())?;
         }
         CellRef::Timestamp(t) => {
-            out.push(4);
-            out.extend_from_slice(&t.to_le_bytes());
+            out.put(&[4])?;
+            out.put(&t.to_le_bytes())?;
         }
         CellRef::Str(s) => {
-            out.push(5);
+            out.put(&[5])?;
             put_len(out, s.len())?;
-            out.extend_from_slice(s.as_bytes());
+            out.put(s.as_bytes())?;
         }
         CellRef::Bytes(b) => {
-            out.push(6);
+            out.put(&[6])?;
             put_len(out, b.len())?;
-            out.extend_from_slice(b);
+            out.put(b)?;
         }
         CellRef::Json(j) => {
-            out.push(7);
+            out.put(&[7])?;
             write_json(out, j, depth + 1)?;
         }
         CellRef::FixedVector(v) => {
-            out.push(9);
+            out.put(&[9])?;
             put_len(out, v.len())?;
             for f in *v {
-                out.extend_from_slice(&f.to_le_bytes());
+                out.put(&f.to_le_bytes())?;
             }
         }
         CellRef::Tuple(fields) => {
-            out.push(8);
+            out.put(&[8])?;
             put_len(out, fields.len())?;
             for f in *fields {
                 write_scalar(out, f, depth + 1)?;
             }
         }
         CellRef::List { child, range } => {
-            out.push(8);
+            out.put(&[8])?;
             put_len(out, range.len())?;
             for i in range.clone() {
                 // SAFETY: the caller guarantees the views of the child stay live.
@@ -93,51 +109,51 @@ pub(super) unsafe fn write_cell(out: &mut Vec<u8>, cell: &CellRef<'_>, depth: us
     Ok(())
 }
 
-fn write_scalar(out: &mut Vec<u8>, v: &ScalarValue, depth: usize) -> Result<()> {
+fn write_scalar(out: &mut impl Sink, v: &ScalarValue, depth: usize) -> Result<()> {
     if depth > MAX_DEPTH {
         return Err(too_deep());
     }
     match v {
-        ScalarValue::Null => out.push(0),
-        ScalarValue::Bool(b) => out.extend_from_slice(&[1, u8::from(*b)]),
+        ScalarValue::Null => out.put(&[0])?,
+        ScalarValue::Bool(b) => out.put(&[1, u8::from(*b)])?,
         ScalarValue::Int64(i) => {
-            out.push(2);
-            out.extend_from_slice(&i.to_le_bytes());
+            out.put(&[2])?;
+            out.put(&i.to_le_bytes())?;
         }
         ScalarValue::Float64(f) => {
-            out.push(3);
-            out.extend_from_slice(&f.to_le_bytes());
+            out.put(&[3])?;
+            out.put(&f.to_le_bytes())?;
         }
         ScalarValue::Timestamp(t) => {
-            out.push(4);
-            out.extend_from_slice(&t.to_le_bytes());
+            out.put(&[4])?;
+            out.put(&t.to_le_bytes())?;
         }
         ScalarValue::String(s) => {
-            out.push(5);
+            out.put(&[5])?;
             put_len(out, s.len())?;
-            out.extend_from_slice(s.as_bytes());
+            out.put(s.as_bytes())?;
         }
         ScalarValue::Bytes(b) => {
-            out.push(6);
+            out.put(&[6])?;
             put_len(out, b.len())?;
-            out.extend_from_slice(b);
+            out.put(b)?;
         }
         ScalarValue::Json(j) => {
-            out.push(7);
+            out.put(&[7])?;
             write_json(out, j, depth + 1)?;
         }
         ScalarValue::List(items) => {
-            out.push(8);
+            out.put(&[8])?;
             put_len(out, items.len())?;
             for item in items {
                 write_scalar(out, item, depth + 1)?;
             }
         }
         ScalarValue::FixedVector(v) => {
-            out.push(9);
+            out.put(&[9])?;
             put_len(out, v.len())?;
             for f in v {
-                out.extend_from_slice(&f.to_le_bytes());
+                out.put(&f.to_le_bytes())?;
             }
         }
     }
@@ -145,39 +161,39 @@ fn write_scalar(out: &mut Vec<u8>, v: &ScalarValue, depth: usize) -> Result<()> 
 }
 
 /// Append the stored form of a JSON value (the body of tag 7).
-pub(super) fn write_json(out: &mut Vec<u8>, j: &JsonValue, depth: usize) -> Result<()> {
+pub(super) fn write_json(out: &mut impl Sink, j: &JsonValue, depth: usize) -> Result<()> {
     if depth > MAX_DEPTH {
         return Err(too_deep());
     }
     match j {
-        JsonValue::Null => out.push(0),
-        JsonValue::Bool(b) => out.extend_from_slice(&[1, u8::from(*b)]),
+        JsonValue::Null => out.put(&[0])?,
+        JsonValue::Bool(b) => out.put(&[1, u8::from(*b)])?,
         JsonValue::Int(i) => {
-            out.push(2);
-            out.extend_from_slice(&i.to_le_bytes());
+            out.put(&[2])?;
+            out.put(&i.to_le_bytes())?;
         }
         JsonValue::Float(f) => {
-            out.push(3);
-            out.extend_from_slice(&f.to_le_bytes());
+            out.put(&[3])?;
+            out.put(&f.to_le_bytes())?;
         }
         JsonValue::String(s) => {
-            out.push(4);
+            out.put(&[4])?;
             put_len(out, s.len())?;
-            out.extend_from_slice(s.as_bytes());
+            out.put(s.as_bytes())?;
         }
         JsonValue::Array(items) => {
-            out.push(5);
+            out.put(&[5])?;
             put_len(out, items.len())?;
             for item in items {
                 write_json(out, item, depth + 1)?;
             }
         }
         JsonValue::Object(entries) => {
-            out.push(6);
+            out.put(&[6])?;
             put_len(out, entries.len())?;
             for (k, v) in entries {
                 put_len(out, k.len())?;
-                out.extend_from_slice(k.as_bytes());
+                out.put(k.as_bytes())?;
                 write_json(out, v, depth + 1)?;
             }
         }

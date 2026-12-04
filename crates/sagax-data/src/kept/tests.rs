@@ -1008,3 +1008,116 @@ fn the_offsets_scratch_is_sized_once_not_rewritten_per_chunk() {
     assert_eq!(s.offs.as_slice()[3], 7);
     assert_eq!(s.offs.len(), 8);
 }
+
+fn json_text(n: usize, seed: u8) -> ScalarValue {
+    ScalarValue::Json(JsonValue::String(text(n, seed)))
+}
+
+#[test]
+fn the_nested_scratch_is_charged_to_the_ledger() {
+    let schema = [DataType::Json];
+    let rows: Vec<_> = (0..8).map(|i| vec![json_text(50_000, i)]).collect();
+    let c = build(&schema, &rows);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(8, 1 << 30)).unwrap();
+    let addrs = append_all(&mut s, &c, &mut mem, &sp);
+    assert!(s.nested.len() >= 8 * 50_000);
+    assert!(
+        mem.held() >= s.held() + s.nested.len(),
+        "the scratch is out with the run"
+    );
+    assert_eq!(gather(&s, &addrs), rows);
+    s.release(&mut mem, &sp).unwrap();
+    assert_eq!(mem.held(), 0);
+}
+
+#[test]
+fn a_large_nested_value_is_measured_not_copied_and_still_round_trips() {
+    let schema = [DataType::Json, DataType::Int64];
+    let rows: Vec<_> = (0..3)
+        .map(|i| {
+            vec![
+                json_text(LARGE_MIN + 5000 * (i as usize + 1), i),
+                ScalarValue::Int64(i as i64),
+            ]
+        })
+        .collect();
+    let c = build(&schema, &rows);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(8, 1 << 30)).unwrap();
+    let addrs = append_all(&mut s, &c, &mut mem, &sp);
+    assert_eq!(
+        s.nested.len(),
+        0,
+        "a large value never stays in the scratch"
+    );
+    assert_eq!(gather(&s, &addrs), rows);
+}
+
+#[test]
+fn a_large_nested_value_over_the_budget_goes_straight_to_spill() {
+    let schema = [DataType::Json];
+    let n = 3 * LARGE_MIN;
+    let rows = vec![vec![json_text(n, 1)], vec![json_text(n, 2)]];
+    let c = build(&schema, &rows);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(8, LARGE_MIN)).unwrap();
+    let addrs = append_all(&mut s, &c, &mut mem, &sp);
+    assert!(sp.write_bytes.load(Ordering::Relaxed) >= 2 * n);
+    for a in &addrs {
+        s.load_large(*a, 0, &mut mem, &sp).unwrap();
+    }
+    assert_eq!(gather(&s, &addrs), rows);
+}
+
+#[test]
+fn the_nested_scratch_is_bounded_by_heap_bytes_not_by_rows() {
+    let schema = [DataType::Json];
+    let rows: Vec<_> = (0..8).map(|i| vec![json_text(200_000, i)]).collect();
+    let c = build(&schema, &rows);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(8, 1 << 30)).unwrap();
+    super::append::SCRATCH_PEAK.with(|m| m.set(0));
+    let addrs = append_all(&mut s, &c, &mut mem, &sp);
+    let peak = super::append::SCRATCH_PEAK.with(|m| m.get());
+    assert!(peak <= super::PAGE_MAX + LARGE_MIN, "peak {peak}");
+    assert_eq!(gather(&s, &addrs), rows);
+}
+
+#[test]
+fn a_nested_value_past_4_gib_is_an_error_without_being_copied() {
+    use crate::string_view::StringView;
+    use crate::vector::ColumnData;
+    // Two views of 2 GiB over one zeroed (lazily mapped) buffer: a list of them is past u32.
+    let half = 1usize << 31;
+    let buf = vec![0u8; half];
+    let schema = [DataType::List(Box::new(DataType::Bytes))];
+    let row = vec![ScalarValue::List(vec![
+        ScalarValue::Bytes(Vec::new()),
+        ScalarValue::Bytes(Vec::new()),
+    ])];
+    let mut c = build(&schema, &[row]);
+    let ColumnData::List { child, .. } = &mut c.columns[0].data else {
+        panic!("a list column");
+    };
+    // SAFETY: `buf` outlives the chunk and is never written.
+    let view = unsafe { StringView::from_borrowed(&buf) };
+    child.data = ColumnData::Bytes(vec![view, view]);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(8, 1 << 30)).unwrap();
+    let mut addrs = [RowAddr::new(0, 0)];
+    let src = AppendSrc {
+        chunk: &c,
+        from: 0,
+        cols: &[0],
+        keys: None,
+    };
+    // SAFETY: the views point into `buf`, which is alive.
+    let e = unsafe { s.append_selected(&src, &mut mem, &sp, &mut addrs) }.unwrap_err();
+    assert!(e.to_string().contains("4 GiB"), "{e}");
+}

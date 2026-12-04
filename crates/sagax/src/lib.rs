@@ -7,20 +7,21 @@
 //! - Workers call [`Engine::prepare`], [`PreparedPlan::start`], and [`QueryRun::resume`]
 //!   touching memory only and never blocking, locking, or mutating the shared index.
 //! - A [`PreparedPlan`] and the [`QueryRun`] started from it borrow the [`Engine`] and the plan, so
-//!   a run clones none of the engine, program, dialect, layout, fallback, key-bound, ledger or
-//!   spill handles, and its blocking states borrow the ledger and spill too. The shared writes
-//!   that remain are the record's use counters and last-used epoch at the end of a run, the
-//!   record's reference count when a plan is prepared and dropped, the queue push for a record
-//!   not yet in the index, once per record the native flag and the compile or verify push, the
-//!   mapping count of a native kernel a run executes, and, once per plan handle whose record is
-//!   not the indexed one, a cache lookup that stores the indexed record in the handle (one
-//!   reference-count write, once per plan handle, once per thread when several make that first
-//!   start at the same time, and again for each clone; runs borrow the stored record after
-//!   that). A start whose record is in the index, or settled in the handle, writes nothing shared
-//!   for the record it runs. A handle whose settled record a memory trim removed looks the plan up
-//!   on each start and runs the shared record it finds through an owned reference (a
-//!   reference-count write for the record and one handle clone per environment part, per start) until it is
-//!   prepared again; it queues its own record when the index holds none.
+//!   a run on a record the handle lends clones none of the engine, program, dialect, layout,
+//!   fallback, key-bound, ledger or spill handles, and its blocking states borrow the ledger and
+//!   spill too. The shared writes that remain are the record's use counters and last-used epoch at
+//!   the end of a run, the record's reference count when a plan is prepared and dropped, the queue
+//!   push for a record not yet in the index, once per record the native flag and the compile or
+//!   verify push, the mapping count of a native kernel a run executes, and, once per plan handle
+//!   whose record is not the indexed one, a cache lookup that stores the indexed record in the
+//!   handle (one reference-count write, once per plan handle, once per thread when several make
+//!   that first start at the same time, and again for each clone; a start that finds another thread
+//!   storing it runs that once on its own reference and environment handles; runs borrow the stored
+//!   record after that). A start whose record is in the index, or settled in the handle and still
+//!   in the index, writes nothing shared for the record it runs. A handle whose settled record a
+//!   memory trim removed looks the plan up on each start and runs the shared record it finds
+//!   through an owned reference (a reference-count write for the record and one handle clone per
+//!   environment part, per start); it queues its own record when the index holds none.
 //!   [`PreparedPlan::keep`] makes an owned [`KeptPlan`] for a plan a host holds beyond that
 //!   borrow (a subscription), which may move between threads.
 //! - Each [`Workspace`] counts its own plan lookups ([`Workspace::metrics`]); [`Engine::metrics`]

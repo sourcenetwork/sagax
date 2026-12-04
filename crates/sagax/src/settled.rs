@@ -39,7 +39,7 @@ impl<T> SetOnce<T> {
 
     /// A cell another thread is in the middle of storing into.
     #[cfg(test)]
-    fn storing() -> Self {
+    pub(crate) fn storing() -> Self {
         let cell = Self::new();
         cell.state.store(STORING, Ordering::Relaxed);
         cell

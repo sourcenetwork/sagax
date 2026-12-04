@@ -606,7 +606,8 @@ impl Default for Workspace {
 ///
 /// A start costs nothing shared while the plan's record is in the index or the handle has settled
 /// on one. A handle whose settled record was trimmed looks the plan up on each start and runs the
-/// shared record through an owned reference until it is prepared again.
+/// shared record through an owned reference on each start, or runs and queues its own record
+/// when the index holds none; preparing the plan again gives a handle that borrows the shared record.
 #[derive(Clone)]
 pub struct PreparedPlan<'e> {
     pub(super) engine: &'e Engine,
@@ -656,8 +657,9 @@ impl KeptPlan {
 /// settled one, is lent from the handle: nothing is cloned or counted. A handle whose settled
 /// record memory trim removed looks the key up on each start and runs the record it finds through
 /// an owned reference, and queues its own record again when the index holds none; a handle with
-/// no settled record stores the first indexed record it finds, and a start that loses that race
-/// owns the record it found for this run only.
+/// no settled record stores the first indexed record it finds, and a start that finds another start
+/// storing it owns the record it found for this run only, and one that finds it already stored
+/// borrows the stored one.
 pub(crate) fn run_record<'p>(
     engine: &EngineInner,
     record: &'p Arc<PlanRecord>,
@@ -777,6 +779,9 @@ pub(crate) fn run_env_of<'e>(engine: &'e EngineInner, record: &RunRecord<'e>) ->
         }
         RunRecord::Owned(ref owned) => {
             let pins = owned.pins();
+            // vertexia: also clones the engine's fallback, key bounds, ledger and spill, one count
+            // up and down per part per start in this state; a DriverEnv that owns only the
+            // record's parts and borrows the engine's removes it.
             DriverEnv::owned(
                 Arc::clone(&owned.program),
                 Arc::clone(&pins.dialect),

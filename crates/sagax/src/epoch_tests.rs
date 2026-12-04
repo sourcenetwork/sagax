@@ -445,6 +445,10 @@ fn a_handle_whose_settled_record_was_trimmed_takes_the_shared_record_again() {
     assert!(!Arc::ptr_eq(&shared.record, &indexed));
     assert!(!Arc::ptr_eq(&shared.record, &prep.record));
 
+    let (record_refs, program_refs) = (
+        Arc::strong_count(&shared.record),
+        Arc::strong_count(&shared.record.program),
+    );
     let uses = shared
         .record
         .use_count
@@ -474,4 +478,45 @@ fn a_handle_whose_settled_record_was_trimmed_takes_the_shared_record_again() {
         uses + 1,
         "the start ran the record another handle indexed"
     );
+    assert_eq!(Arc::strong_count(&shared.record), record_refs);
+    assert_eq!(Arc::strong_count(&shared.record.program), program_refs);
+}
+
+#[test]
+fn a_start_that_finds_the_settled_cell_mid_store_runs_the_found_record_and_gives_it_back() {
+    let engine = engine(1 << 20);
+    let mut ws = engine.workspace();
+    let bytes = plan(&mut ws, 0);
+    let (mut prep, indexed) = plan_with_a_replaced_record(&engine, &mut ws, &bytes);
+    prep.settled = crate::settled::SetOnce::storing();
+    let (record_refs, program_refs) = (
+        Arc::strong_count(&indexed),
+        Arc::strong_count(&indexed.program),
+    );
+    let uses = indexed.use_count.load(std::sync::atomic::Ordering::Relaxed);
+    let rows: Vec<Vec<crate::ScalarValue>> =
+        (5..8).map(|v| vec![crate::ScalarValue::Int64(v)]).collect();
+    let got = run_rows(&prep, &mut ws, &rows);
+    let spec = crate::PlanSpec {
+        param_types: Vec::new(),
+        root: PlanNode::Scan {
+            collection: CollectionId(1),
+            projection: vec![FieldId(0)],
+            reverse: false,
+            include_meta: false,
+        },
+    };
+    let dialect = StandardDialect::new();
+    let want = crate::ReferenceEvaluator::new(&dialect, &Rows(rows))
+        .eval(&spec, &[], None)
+        .unwrap();
+    assert_eq!(got, want);
+    assert_eq!(
+        indexed.use_count.load(std::sync::atomic::Ordering::Relaxed),
+        uses + 1,
+        "the start ran the indexed record"
+    );
+    assert!(prep.settled.get().is_none());
+    assert_eq!(Arc::strong_count(&indexed), record_refs);
+    assert_eq!(Arc::strong_count(&indexed.program), program_refs);
 }

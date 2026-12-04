@@ -103,10 +103,12 @@ impl RowSink for ShadowSinkProxy<'_> {
 }
 
 /// Active query execution state machine driven by `resume`. It borrows the engine and the plan it
-/// runs, and `'p` also bounds the arguments, so starting a run clones no engine, program, dialect,
-/// layout, fallback or key-bound handle. A plan whose own record is not the indexed one stores the
-/// indexed record on the first start that finds it, and runs borrow that record from then on; only
-/// a plan whose settled record was trimmed owns the record it runs, one reference per start.
+/// runs, and `'p` also bounds the arguments, so starting a run on a record the handle lends clones
+/// no engine, program, dialect, layout, fallback or key-bound handle. A plan whose own record is
+/// not the indexed one stores the indexed record on the first start that finds it, and runs borrow
+/// that record from then on. A run owns its record, and one handle to each environment part, only
+/// when the handle's settled record was trimmed or the start found another thread storing the
+/// settled record.
 pub struct QueryRun<'p> {
     pub(crate) engine: &'p EngineInner,
     pub(crate) record: RunRecord<'p>,

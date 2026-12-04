@@ -716,6 +716,7 @@ dependencies = [
 name = "sagax-simd"
 version = "0.1.0"
 dependencies = [
+ "rapidhash",
  "sagax-core",
 ]
 

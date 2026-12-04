@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/sourcenetwork/sagax/master/art/sagax-banner.png" alt="SAGAX: Adaptive Query Compilation Engine" width="100%">
+  <img src="https://raw.githubusercontent.com/sourcenetwork/sagax/master/art/sagax-banner.png" alt="SAGAX: Adaptive Query Engine" width="100%">
 </p>
 <div align="center">
-  <strong>SAGAX: Adaptive Query Compilation Engine</strong>
+  <strong>SAGAX: Adaptive Query Engine</strong>
 <hr>
 
 [![Crates.io](https://img.shields.io/crates/v/sagax.svg)](https://crates.io/crates/sagax)

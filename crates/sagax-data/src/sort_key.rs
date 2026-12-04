@@ -4,7 +4,7 @@
 //! total order matching the dialect's ordering for every type, direction (`Asc`/`Desc`),
 //! and null placement (`NullsFirst`/`NullsLast`).
 
-use sagax_core::plugs::sort_key::{KeyWriter, default_encode_sort_key, encode_sort_key_unbounded};
+use sagax_core::plugs::sort_key::encode_sort_key_unbounded;
 use sagax_core::{NullOrder, ScalarValue, SortDir};
 
 /// Encoder appending normalized, lexicographically comparable sort key bytes.
@@ -13,33 +13,7 @@ pub struct SortKeyEncoder;
 impl SortKeyEncoder {
     /// Append the full normalized key bytes for `val` using `dir` and `nulls` into `out`.
     pub fn encode_one(val: &ScalarValue, dir: SortDir, nulls: NullOrder, out: &mut Vec<u8>) {
-        if matches!(
-            val,
-            ScalarValue::Null
-                | ScalarValue::Bool(_)
-                | ScalarValue::Int64(_)
-                | ScalarValue::Float64(_)
-                | ScalarValue::Timestamp(_)
-        ) {
-            encode_sort_key_unbounded(val.as_param(), dir, nulls, out);
-            return;
-        }
-        let start = out.len();
-        let mut cap = 64usize;
-        loop {
-            out.resize(start + cap, 0);
-            let mut w = KeyWriter::new(&mut out[start..]);
-            default_encode_sort_key(val.as_param(), dir, nulls, &mut w);
-            let (n, cut) = (w.len(), w.cut());
-            if !cut {
-                out.truncate(start + n);
-                return;
-            }
-            // vertexia: a variable-width key retries with a doubled buffer, so it encodes
-            // under 3x the key's bytes and zero-fills up to 2x; a size hint from the value
-            // would make the first attempt exact.
-            cap = cap.saturating_mul(2);
-        }
+        encode_sort_key_unbounded(val.as_param(), dir, nulls, out);
     }
 }
 
@@ -47,6 +21,7 @@ impl SortKeyEncoder {
 mod tests {
     use super::*;
     use sagax_core::JsonValue;
+    use sagax_core::plugs::sort_key::{KeyWriter, default_encode_sort_key};
 
     /// The key from a writer over a slice far larger than any value here.
     fn reference_key(v: &ScalarValue, dir: SortDir, nulls: NullOrder) -> Vec<u8> {

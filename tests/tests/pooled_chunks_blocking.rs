@@ -5,6 +5,7 @@ mod common;
 
 use std::sync::Arc;
 
+use sagax::ExecutionKnobs;
 use sagax::{
     BinaryOp, CacheConfig, CollectionId, CollectionSchema, DataType, Engine, Expr, FieldEncoding,
     FieldId, FieldSchema, JoinKind, LayoutEncoder, LayoutEncoding, LayoutField, LayoutId,
@@ -52,6 +53,10 @@ fn layout(id: CollectionId, second: DataType) -> LayoutSpec {
 }
 
 fn engine() -> Engine {
+    engine_with(ExecutionKnobs::default())
+}
+
+fn engine_with(knobs: ExecutionKnobs) -> Engine {
     let mut catalog = MemoryCatalog::new(1);
     catalog.insert_collection(schema(STRINGS, "strings", DataType::String));
     catalog.insert_collection(schema(
@@ -75,6 +80,7 @@ fn engine() -> Engine {
                 .unwrap(),
         )
         .compile_threshold_ns(u64::MAX)
+        .knobs(knobs)
         .build()
         .unwrap()
 }
@@ -183,7 +189,17 @@ fn run_with(
     budget: usize,
     poison: bool,
 ) -> Rows {
-    let eng = engine();
+    run_on(&engine(), spec, params, feeds, budget, poison)
+}
+
+fn run_on(
+    eng: &Engine,
+    spec: &PlanSpec,
+    params: &[ParamValue<'_>],
+    feeds: &[(CollectionId, Feed<'_>)],
+    budget: usize,
+    poison: bool,
+) -> Rows {
     let mut ws = eng.workspace();
     let bytes = common::encode_spec(spec);
     let prep = eng.prepare(&mut ws, &bytes).unwrap();
@@ -482,5 +498,109 @@ fn a_pack_of_arena_backed_long_views_is_handed_on_with_its_chunk() {
         let expected = reference(&spec, &p, &[(STRINGS, &data)]);
         let feeds = [(STRINGS, Feed::Decoded(&data))];
         assert_eq!(run_with(&spec, &p, &feeds, 256, true), expected);
+    }
+}
+
+/// Run `spec` over one lent batch, calling again with the same batch after every yield, at a
+/// work budget of `budget` rows per call.
+fn run_batch(
+    eng: &Engine,
+    spec: &PlanSpec,
+    cols: &[(FieldId, ColumnBufferRef<'_>)],
+    len: usize,
+    p: &[ParamValue<'_>],
+    budget: usize,
+) -> Rows {
+    let mut ws = eng.workspace();
+    let bytes = common::encode_spec(spec);
+    let prep = eng.prepare(&mut ws, &bytes).unwrap();
+    let mut run = prep.start_in_workspace(&mut ws, p).unwrap();
+    let mut sink = MemoryRowSink::default();
+    let mut sent = false;
+    let mut current: Option<sagax_data::ColumnBatch<'_>> = None;
+    let mut answer: Option<ResumeInput<'_>> = None;
+    loop {
+        let input = answer.take().or_else(|| current.map(ResumeInput::Batch));
+        match run.resume(input, budget, &mut sink).unwrap() {
+            Step::NeedPage(_) if !sent && len > 0 => {
+                sent = true;
+                current = Some(sagax_data::ColumnBatch { columns: cols, len });
+            }
+            Step::NeedPage(_) => {
+                current = None;
+                answer = Some(ResumeInput::DecodedRows {
+                    rows: Vec::new(),
+                    eof: true,
+                });
+            }
+            Step::Yield => {}
+            Step::Done => {
+                run.recycle_into(&mut ws);
+                return sink.rows;
+            }
+            other => panic!("unexpected step: {other:?}"),
+        }
+    }
+}
+
+/// A run that yields in the middle of an input while the pack holds long views into it hands
+/// the pack on before each call returns: the result is the reference's at every chunk cap and
+/// work budget, over row pages and over a lent batch.
+#[test]
+fn a_pack_is_handed_on_before_a_yield_in_the_middle_of_an_input() {
+    let n = 2000;
+    let data = string_rows(n);
+    let docs = encode(STRINGS, DataType::String, &data);
+    let ints: Vec<i64> = data
+        .iter()
+        .map(|r| match r[0] {
+            ScalarValue::Int64(v) => v,
+            _ => unreachable!(),
+        })
+        .collect();
+    let mut offsets = vec![0i32];
+    let mut bytes = Vec::new();
+    for r in &data {
+        if let ScalarValue::String(s) = &r[1] {
+            bytes.extend_from_slice(s.as_bytes());
+        }
+        offsets.push(bytes.len() as i32);
+    }
+    let cols = [
+        (
+            FIELDS[0],
+            ColumnBufferRef::Int64 {
+                values: &ints,
+                validity: &[],
+            },
+        ),
+        (
+            FIELDS[1],
+            ColumnBufferRef::Utf8 {
+                offsets: &offsets,
+                data: &bytes,
+                validity: &[],
+            },
+        ),
+    ];
+    let projected = PlanNode::Project {
+        input: Box::new(below(scan(STRINGS), 0)),
+        exprs: vec![col(1), col(0)],
+    };
+    for root in [sort(projected.clone(), &[0]), top_k(projected, &[0])] {
+        let spec = spec(root);
+        let p = params(100);
+        let expected = reference(&spec, &p, &[(STRINGS, &data)]);
+        for chunk_cap in [1, 2, 3, 7, 64] {
+            let eng = engine_with(ExecutionKnobs {
+                chunk_cap,
+                ..ExecutionKnobs::default()
+            });
+            for budget in [1, 2, 5, 17, 256] {
+                let feeds = [(STRINGS, Feed::Pages(docs.clone()))];
+                assert_eq!(run_on(&eng, &spec, &p, &feeds, budget, true), expected);
+                assert_eq!(run_batch(&eng, &spec, &cols, n, &p, budget), expected);
+            }
+        }
     }
 }

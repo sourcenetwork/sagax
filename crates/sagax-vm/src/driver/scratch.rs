@@ -28,8 +28,8 @@ pub struct DriverScratch<'p> {
     pub(super) pools: ChunkPools,
     pub(super) stage_schema: Vec<Vec<Arc<[DataType]>>>,
     pub(super) pack_active: bool,
-    /// The pack holds a long view that points into the input the host holds (see
-    /// `hand_on_pack`).
+    /// The pack holds a long view that points into the input the host holds; it is handed on
+    /// before the call returns (see `hand_on_pack`).
     pub(super) pack_input_views: bool,
     /// Lent-batch binding targets: the row path decodes straight into the source chunk and no
     /// longer uses them.

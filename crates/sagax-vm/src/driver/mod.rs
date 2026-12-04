@@ -3,6 +3,8 @@
 mod cursor;
 mod decode;
 mod exec;
+#[cfg(test)]
+mod pack_tests;
 mod pools;
 use pools::Slot;
 mod row_program;
@@ -320,8 +322,8 @@ impl DriverCore<'_> {
         Ok(None)
     }
 
-    /// One call of the run: the steps below, then the pack is handed on when the step releases
-    /// the input one of its views points into.
+    /// One call of the run: the steps below, then the pack is handed on whatever step they
+    /// return, since the host may release the input once the call returns.
     fn resume(
         &mut self,
         prog: &BytecodeProgram,
@@ -330,9 +332,7 @@ impl DriverCore<'_> {
         sink: &mut dyn RowSink,
     ) -> Result<Step> {
         let step = self.resume_steps(prog, input, budget_rows, sink)?;
-        if matches!(step, Step::NeedPage(_) | Step::NeedKeys(_) | Step::Done) {
-            self.hand_on_pack(prog)?;
-        }
+        self.hand_on_pack(prog)?;
         Ok(step)
     }
 

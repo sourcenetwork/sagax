@@ -454,8 +454,9 @@ impl DriverCore<'_> {
         res
     }
 
-    /// Hand the pack to its operator when one of its views points into the input the host is
-    /// about to release: the run calls this before it returns `NeedPage`, `NeedKeys` or `Done`.
+    /// Hand the pack to its operator when one of its views points into the input the host
+    /// may release once the call returns: the run calls this before the call returns, whatever
+    /// the step.
     /// A pack of fixed values and inline views carries across inputs.
     pub(super) fn hand_on_pack(&mut self, prog: &BytecodeProgram) -> Result<()> {
         if self.scratch.pack_input_views {

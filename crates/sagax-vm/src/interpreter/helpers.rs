@@ -199,12 +199,9 @@ pub(super) fn try_eval_native_multi_filter(
     }
 
     let mut col_ptrs = [core::ptr::null::<u8>(); 32];
-    let mut valid_ptrs = [core::ptr::null::<u64>(); 32];
+    let mut valid_ptrs = [core::ptr::null::<u8>(); 32];
+    let mut valid_offs = [0u32; 32];
     for (i, c) in chunk.columns.iter().enumerate() {
-        // A lent bitmap has no words for the native ABI; take the interpreter path.
-        if c.validity.is_lent() {
-            return false;
-        }
         col_ptrs[i] = match &c.data {
             ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.as_ptr().cast::<u8>(),
             ColumnData::Float64(v) => v.as_ptr().cast::<u8>(),
@@ -212,10 +209,7 @@ pub(super) fn try_eval_native_multi_filter(
             ColumnData::String(v) => v.as_ptr().cast::<u8>(),
             _ => core::ptr::null(),
         };
-        valid_ptrs[i] = c
-            .validity
-            .words()
-            .map_or(core::ptr::null(), <[u64]>::as_ptr);
+        (valid_ptrs[i], valid_offs[i]) = c.validity.abi();
     }
     let mut sv_params = [StringView::EMPTY; 32];
     let mut param_words = [0u64; 32];
@@ -238,6 +232,7 @@ pub(super) fn try_eval_native_multi_filter(
             native.helpers_ptr,
             col_ptrs.as_ptr(),
             valid_ptrs.as_ptr(),
+            valid_offs.as_ptr(),
             chunk.row_count,
             param_words.as_ptr(),
             scratch.native_mask.as_mut_ptr(),

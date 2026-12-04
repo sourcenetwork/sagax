@@ -17,13 +17,16 @@ pub struct NativeHooks {
     /// Opaque helper-table pointer passed as first argument to every native kernel.
     pub helpers_ptr: *const c_void,
     /// Optional compiled multi-part filter kernel:
-    /// `fn(helpers: *const c_void, col_ptrs: *const *const u8, valid_ptrs: *const *const u64, len: usize, param_words: *const u64, out_mask: *mut u8) -> i32`.
+    /// `fn(helpers: *const c_void, col_ptrs: *const *const u8, valid_ptrs: *const *const u8, valid_bit_offs: *const u32, len: usize, param_words: *const u64, out_mask: *mut u8) -> i32`.
+    /// Row `i` of column `c` is valid when bit `valid_bit_offs[c] + i` of `valid_ptrs[c]` is set;
+    /// a null `valid_ptrs[c]` means every row is valid ([`sagax_data::ValidityBitmap::abi`]).
     #[allow(clippy::type_complexity)]
     pub multi_filter: Option<
         unsafe extern "C" fn(
             *const c_void,
             *const *const u8,
-            *const *const u64,
+            *const *const u8,
+            *const u32,
             usize,
             *const u64,
             *mut u8,

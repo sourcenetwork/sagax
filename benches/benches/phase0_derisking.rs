@@ -831,7 +831,7 @@ fn run_e5_and_e0_proxy() {
             .collect();
         let kern = comp.compile_multi_filter(&terms).expect("mf compile");
         let map = ExecutableMapping::from_copied_bytes(&kern.code).expect("map");
-        let mf_fn: unsafe extern "C" fn(*const HelperTable, *const *const u8, *const *const u64, usize, *const u64, *mut u8) -> i32 =
+        let mf_fn: unsafe extern "C" fn(*const HelperTable, *const *const u8, *const *const u8, *const u32, usize, *const u64, *mut u8) -> i32 =
             unsafe { core::mem::transmute(map.as_ptr()) };
 
         for &(sel_name, p0) in &[("sel1pct", 99i64), ("sel10pct", 90), ("sel50pct", 50), ("sel90pct", 10)] {
@@ -860,7 +860,8 @@ fn run_e5_and_e0_proxy() {
             run_bench(lbl_jit, n as u64, 3, 15, 1, || {
                 let mut out_mask = [0u8; 1024];
                 let mut total = 0u64;
-                let valid_ptrs = [core::ptr::null::<u64>(); 5];
+                let valid_ptrs = [core::ptr::null::<u8>(); 5];
+                let valid_offs = [0u32; 5];
                 for chunk_start in (0..n).step_by(1024) {
                     let chunk_len = (chunk_start + 1024).min(n) - chunk_start;
                     let c_ptrs: Vec<*const u8> = col_ptrs_all[..num_preds]
@@ -868,7 +869,7 @@ fn run_e5_and_e0_proxy() {
                         .map(|&p| unsafe { p.add(chunk_start).cast::<u8>() })
                         .collect();
                     let rc = unsafe {
-                        mf_fn(&helpers, c_ptrs.as_ptr(), valid_ptrs.as_ptr(), chunk_len, params_arr.as_ptr(), out_mask.as_mut_ptr())
+                        mf_fn(&helpers, c_ptrs.as_ptr(), valid_ptrs.as_ptr(), valid_offs.as_ptr(), chunk_len, params_arr.as_ptr(), out_mask.as_mut_ptr())
                     };
                     debug_assert_eq!(rc, 0);
                     let mut hits = 0u64;

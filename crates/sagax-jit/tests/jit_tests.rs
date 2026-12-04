@@ -50,7 +50,8 @@ fn cranelift_emits_zero_relocs_and_zero_traps_and_executes_correctly() {
     let f_fn: unsafe extern "C" fn(
         *const c_void,
         *const *const u8,
-        *const *const u64,
+        *const *const u8,
+        *const u32,
         usize,
         *const u64,
         *mut u8,
@@ -67,7 +68,7 @@ fn cranelift_emits_zero_relocs_and_zero_traps_and_executes_correctly() {
     let col3 = [sv_ok, sv_ok, sv_ok, sv_ok, sv_long_ok];
     let mut valid0 = ValidityBitmap::new_all_valid(5);
     valid0.set(3, false); // Row 3 has null in col0 -> must fail predicate!
-    let valid_words0 = valid0.words().unwrap();
+    let (valid_ptr0, valid_bit0) = valid0.abi();
 
     let cols = [
         col0.as_ptr().cast::<u8>(),
@@ -76,11 +77,12 @@ fn cranelift_emits_zero_relocs_and_zero_traps_and_executes_correctly() {
         col3.as_ptr().cast::<u8>(),
     ];
     let valids = [
-        valid_words0.as_ptr(),
+        valid_ptr0,
         core::ptr::null(),
         core::ptr::null(),
         core::ptr::null(),
     ];
+    let valid_offs = [valid_bit0, 0, 0, 0];
     let params = [
         10i64 as u64,
         2.5f64.to_bits(),
@@ -94,6 +96,7 @@ fn cranelift_emits_zero_relocs_and_zero_traps_and_executes_correctly() {
             (&helpers as *const HelperTable).cast(),
             cols.as_ptr(),
             valids.as_ptr(),
+            valid_offs.as_ptr(),
             5,
             params.as_ptr(),
             out_mask.as_mut_ptr(),
@@ -333,4 +336,14 @@ fn encode_dfv_i64_row(parts: &[(u32, i64)]) -> Vec<u8> {
         out.extend_from_slice(&val.to_le_bytes());
     }
     out
+}
+
+#[test]
+fn code_tagged_with_the_word_validity_epoch_is_not_loaded() {
+    let tag = CodeTag::current("opt=speed", "x86_64-unknown-linux-gnu", "avx2");
+    // Epoch 1 stamped kernels that read validity by 64-bit word through `*const *const u64`.
+    let mut word_form = tag.clone();
+    word_form.codegen_epoch = 1;
+    assert!(!word_form.matches(&tag));
+    assert!(tag.codegen_epoch >= 2);
 }

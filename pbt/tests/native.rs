@@ -51,14 +51,16 @@ fn prop_native_filter_and_decode_equal_reference() {
         let f_fn: unsafe extern "C" fn(
             *const HelperTable,
             *const *const u8,
-            *const *const u64,
+            *const *const u8,
+            *const u32,
             usize,
             *const u64,
             *mut u8,
         ) -> i32 = unsafe { core::mem::transmute(map.as_ptr()) };
 
         let cols = [col0.as_ptr().cast::<u8>(), col1.as_ptr().cast::<u8>()];
-        let valids = [core::ptr::null::<u64>(); 2];
+        let valids = [core::ptr::null::<u8>(); 2];
+        let valid_offs = [0u32; 2];
         let params = [p0 as u64, p1 as u64];
         let mut mask = vec![0u8; len];
         let rc = unsafe {
@@ -66,6 +68,7 @@ fn prop_native_filter_and_decode_equal_reference() {
                 &helpers,
                 cols.as_ptr(),
                 valids.as_ptr(),
+                valid_offs.as_ptr(),
                 len,
                 params.as_ptr(),
                 mask.as_mut_ptr(),

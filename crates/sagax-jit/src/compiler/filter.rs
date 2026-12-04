@@ -37,7 +37,8 @@ pub(super) fn compile_multi_filter_impl(
         let mut sig = Signature::new(compiler.isa.default_call_conv());
         sig.params.push(AbiParam::new(ptr_ty)); // helpers
         sig.params.push(AbiParam::new(ptr_ty)); // col_ptrs: *const *const u8
-        sig.params.push(AbiParam::new(ptr_ty)); // valid_ptrs: *const *const u64
+        sig.params.push(AbiParam::new(ptr_ty)); // valid_ptrs: *const *const u8, null entry when all valid
+        sig.params.push(AbiParam::new(ptr_ty)); // valid_bit_offs: *const u32, bit of row 0 in its validity bytes
         sig.params.push(AbiParam::new(ptr_ty)); // len: usize
         sig.params.push(AbiParam::new(ptr_ty)); // param_words: *const u64
         sig.params.push(AbiParam::new(ptr_ty)); // out_mask: *mut u8
@@ -76,9 +77,10 @@ pub(super) fn compile_multi_filter_impl(
             let helpers = b.block_params(entry)[0];
             let cols_ptr = b.block_params(entry)[1];
             let valids_ptr = b.block_params(entry)[2];
-            let len = b.block_params(entry)[3];
-            let params_ptr = b.block_params(entry)[4];
-            let out_mask = b.block_params(entry)[5];
+            let valid_offs_ptr = b.block_params(entry)[3];
+            let len = b.block_params(entry)[4];
+            let params_ptr = b.block_params(entry)[5];
+            let out_mask = b.block_params(entry)[6];
 
             let sv_eq_fn = b.ins().load(ptr_ty, notrap, helpers, sv_eq_off);
             let sv_cmp_fn = b.ins().load(ptr_ty, notrap, helpers, sv_cmp_off);
@@ -90,11 +92,19 @@ pub(super) fn compile_multi_filter_impl(
 
             let mut col_bases = Vec::with_capacity(terms.len());
             let mut valid_bases = Vec::with_capacity(terms.len());
+            let mut valid_offs = Vec::with_capacity(terms.len());
             let mut param_words = Vec::with_capacity(terms.len());
             for t in terms {
                 let c_off = i32::from(t.col_idx) * ptr_bytes;
                 col_bases.push(b.ins().load(ptr_ty, notrap, cols_ptr, c_off));
                 valid_bases.push(b.ins().load(ptr_ty, notrap, valids_ptr, c_off));
+                let o_off = i32::from(t.col_idx) * 4;
+                let bit_off = b.ins().load(I32, notrap, valid_offs_ptr, o_off);
+                valid_offs.push(if ptr_ty == I64 {
+                    b.ins().uextend(I64, bit_off)
+                } else {
+                    bit_off
+                });
                 let p_off = i32::from(t.param_idx) * 8;
                 param_words.push(b.ins().load(I64, notrap, params_ptr, p_off));
             }
@@ -110,16 +120,6 @@ pub(super) fn compile_multi_filter_impl(
             b.seal_block(loop_body);
 
             let zero_ptr = b.ins().iconst(ptr_ty, 0);
-            let sixty_three = b.ins().iconst(ptr_ty, 63);
-            let word_idx = b.ins().ushr_imm_u(cur_i, 6);
-            let word_byte_off = b.ins().ishl_imm_u(word_idx, 3);
-            let bit_idx = b.ins().band(cur_i, sixty_three);
-            let bit_shift = if ptr_ty == I64 {
-                bit_idx
-            } else {
-                b.ins().uextend(I64, bit_idx)
-            };
-
             let off_8 = b.ins().imul_imm_u(cur_i, 8);
             let off_16 = b.ins().imul_imm_u(cur_i, 16);
 
@@ -131,9 +131,13 @@ pub(super) fn compile_multi_filter_impl(
 
                 b.switch_to_block(chk_blk);
                 b.seal_block(chk_blk);
-                let v_addr = b.ins().iadd(valid_bases[i], word_byte_off);
-                let v_word = b.ins().load(I64, notrap, v_addr, 0);
-                let v_bit = b.ins().ushr(v_word, bit_shift);
+                // Bit `bit_off + row` of the host bytes: one byte load, one shift, one mask.
+                let bit_pos = b.ins().iadd(cur_i, valid_offs[i]);
+                let byte_off = b.ins().ushr_imm_u(bit_pos, 3);
+                let bit_shift = b.ins().band_imm_u(bit_pos, 7);
+                let v_addr = b.ins().iadd(valid_bases[i], byte_off);
+                let v_byte = b.ins().load(I8, notrap, v_addr, 0);
+                let v_bit = b.ins().ushr(v_byte, bit_shift);
                 let v_masked = b.ins().band_imm_u(v_bit, 1);
                 let is_valid = b.ins().icmp_imm_s(IntCC::NotEqual, v_masked, 0);
                 b.ins().brif(is_valid, eval_blk, &[], fail_blk, &[]);

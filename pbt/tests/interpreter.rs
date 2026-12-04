@@ -465,6 +465,13 @@ fn prop_in_and_like_match_reference_over_many_chunks() {
                 drive_row_pages(&mut driver, &host, 700, 512, &mut sink)
             };
             let path = if columnar { "ColumnBatch" } else { "row pages" };
+            // Two argument lists and one pattern in both case modes: independent of the chunk count.
+            if driver.param_table_builds() > 4 {
+                return Err(format!(
+                    "{path} built {} parameter tables for one run\n  plan: {spec:?}",
+                    driver.param_table_builds()
+                ));
+            }
             match (&expected, &got) {
                 (Ok(want), Ok(())) if same(want, &sink.rows) => {}
                 (Err(a), Err(b)) if core::mem::discriminant(a) == core::mem::discriminant(b) => {}
@@ -489,7 +496,7 @@ fn rewrite_in_place(vals: &mut [ScalarValue], g: &mut Source) {
     fn swap_text(s: &mut String, g: &mut Source) {
         let flip = g.bool();
         // Map each ASCII letter or digit to another of the same width.
-        *s = s
+        let text: String = s
             .chars()
             .map(|c| match c {
                 'd' if flip => 'e',
@@ -498,6 +505,8 @@ fn rewrite_in_place(vals: &mut [ScalarValue], g: &mut Source) {
                 _ => c,
             })
             .collect();
+        s.clear();
+        s.push_str(&text);
     }
     for v in vals {
         match v {
@@ -579,4 +588,70 @@ fn prop_single_row_filter_follows_changing_arguments() {
         Ok(())
     })
     .assert_passed();
+}
+
+#[test]
+fn single_doc_switching_programs_uses_each_programs_list() {
+    let cat = Arc::new(sample_catalog(1));
+    let dialect = Arc::new(StandardDialect::new());
+    let host = SampleHost::new(vec![vec![
+        ScalarValue::String("d1".to_owned()),
+        ScalarValue::Int64(1),
+        ScalarValue::Float64(0.0),
+        ScalarValue::Bool(true),
+    ]]);
+    let spec = |extra: bool| {
+        let mut predicates = vec![Expr::InList {
+            expr: Box::new(Expr::Column(0)),
+            list_param: 0,
+        }];
+        if extra {
+            predicates.push(Expr::Unary {
+                op: UnaryOp::IsNotNull,
+                expr: Box::new(Expr::Column(1)),
+            });
+        }
+        PlanSpec {
+            param_types: vec![DataType::List(Box::new(DataType::String))],
+            root: PlanNode::Filter {
+                input: Box::new(PlanNode::Scan {
+                    collection: CollectionId(1),
+                    projection: vec![FieldId(0), FieldId(1)],
+                    reverse: false,
+                    include_meta: false,
+                }),
+                predicates,
+            },
+        }
+    };
+    let engine = Engine::builder()
+        .catalog(cat)
+        .dialect(Arc::clone(&dialect) as Arc<dyn sagax::Dialect>)
+        .layouts(host.registry())
+        .cache(CacheConfig::memory().max_memory(1024 * 1024).build().unwrap())
+        .build()
+        .unwrap();
+    let mut ws = engine.workspace();
+    let (mut bytes_a, mut bytes_b) = (Vec::new(), Vec::new());
+    sagax::encode_plan(&spec(false), &mut bytes_a).unwrap();
+    sagax::encode_plan(&spec(true), &mut bytes_b).unwrap();
+    let mut prep_a = engine.prepare(&mut ws, &bytes_a).unwrap();
+    let mut prep_b = engine.prepare(&mut ws, &bytes_b).unwrap();
+    let list_a = vec![ScalarValue::List(vec![ScalarValue::String("d1".to_owned())])];
+    let list_b = vec![ScalarValue::List(vec![ScalarValue::String("zz".to_owned())])];
+    let (pa, pb) = (borrow_params(&list_a), borrow_params(&list_b));
+    let entry = RowEntry {
+        key: &[],
+        value: &host.encoded[0],
+        doc_id: None,
+        deleted: false,
+        version: 1,
+    };
+    for _ in 0..2 {
+        assert!(prep_a.eval_single_doc(&mut ws, &pa, &entry).unwrap());
+        assert!(
+            !prep_b.eval_single_doc(&mut ws, &pb, &entry).unwrap(),
+            "program B read program A's IN table"
+        );
+    }
 }

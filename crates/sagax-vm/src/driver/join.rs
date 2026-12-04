@@ -359,7 +359,12 @@ impl<'p> DriverCore<'p> {
                 return Ok(None);
             }
         }
-        let mut first_call = first;
+        // A chunk met with no work left in the call waits for the next one, whole.
+        if first && self.scratch.join.allowance == 0 {
+            self.park_join(idx, cur, input_bound, cursor);
+            return Ok(Some(Step::Yield));
+        }
+        let mut first_call = !cursor.is_resolved();
         loop {
             let (probed, rows) = self.probe_once(prog, idx, cur, first_call, &mut cursor)?;
             first_call = false;

@@ -41,6 +41,13 @@ pub(crate) struct ProbeCursor {
     rows: usize,
 }
 
+impl ProbeCursor {
+    /// Whether the chunk's rows are resolved to entries, so the probe key columns are not read again.
+    pub(crate) fn is_resolved(&self) -> bool {
+        self.resolved
+    }
+}
+
 /// What a probe call left for the caller.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Probed {

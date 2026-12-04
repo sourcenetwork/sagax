@@ -391,7 +391,16 @@ fn prop_in_and_like_match_reference_over_many_chunks() {
     let cat = sample_catalog(1);
     let dialect = Arc::new(StandardDialect::new());
     check_source(&Config::default().tests(150), |g: &mut Source| {
-        let rows = gen_rows(g, 2500);
+        let mut rows = gen_rows(g, 2500);
+        // Texts that hold the wildcard characters themselves.
+        let wild = ["%", "%1", "d%1", "d1%x", "d_", "%%", "long%doc_prefix_1"];
+        for row in &mut rows {
+            if let ScalarValue::String(s) = &mut row[0]
+                && g.bool_with(0.1)
+            {
+                (*g.pick(&wild)).clone_into(s);
+            }
+        }
         let cols = OwnedColumns::from_rows(&rows);
         let param_vals = gen_in_like_params(g, &rows);
         let host = SampleHost::new(rows);

@@ -293,3 +293,33 @@ fn reference_evaluator_runs_filter_group_sort_and_join() {
     assert_eq!(joined.len(), 3);
     assert_eq!(joined[1][1], ScalarValue::Int64(35));
 }
+
+#[test]
+fn like_treats_percent_as_a_wildcard_where_the_text_holds_one() {
+    use sagax_plan::reference::like_match;
+    for (text, pattern, want) in [
+        ("%x", "%", true),
+        ("%xabc", "%abc", true),
+        ("abc%d", "abc%", true),
+        ("%%%", "%%", true),
+        ("a%xc", "a%c", true),
+        ("a%c", "a%c", true),
+        ("a%c", "a_c", true),
+        ("a_c", "a_c", true),
+        ("%", "_", true),
+        ("%", "", false),
+        ("abc", "a%d", false),
+        ("a%", "a%b", false),
+    ] {
+        assert_eq!(
+            like_match(text, pattern, false),
+            want,
+            "{text:?} LIKE {pattern:?}"
+        );
+        assert_eq!(
+            like_match(text, pattern, true),
+            want,
+            "{text:?} ILIKE {pattern:?}"
+        );
+    }
+}

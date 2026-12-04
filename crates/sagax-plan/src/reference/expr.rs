@@ -485,12 +485,13 @@ pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
     let (mut si, mut pi) = (0usize, 0usize);
     let (mut star_pi, mut match_si) = (None, 0usize);
     while si < s.len() {
-        if pi < p.len() && (p[pi] == '_' || p[pi] == s[si]) {
-            si += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '%' {
+        // `%` is tested first: it is a wildcard even where the text holds a `%` at this place.
+        if pi < p.len() && p[pi] == '%' {
             star_pi = Some(pi);
             match_si = si;
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '_' || p[pi] == s[si]) {
+            si += 1;
             pi += 1;
         } else if let Some(sp) = star_pi {
             pi = sp + 1;

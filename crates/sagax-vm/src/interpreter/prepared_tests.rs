@@ -347,6 +347,13 @@ const HAYSTACKS: &[&str] = &[
     "abXcdYef",
     "aXbYc",
     "%",
+    "%x",
+    "%xabc",
+    "abc%d",
+    "%%%",
+    "a%xc",
+    "_",
+    "a_",
 ];
 
 #[test]

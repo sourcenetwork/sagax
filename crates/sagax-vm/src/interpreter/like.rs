@@ -102,12 +102,12 @@ fn match_chars(s: &[char], p: &[char]) -> bool {
     let (mut si, mut pi) = (0usize, 0usize);
     let (mut star_pi, mut match_si) = (None, 0usize);
     while si < s.len() {
-        if pi < p.len() && (p[pi] == '_' || p[pi] == s[si]) {
-            si += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '%' {
+        if pi < p.len() && p[pi] == '%' {
             star_pi = Some(pi);
             match_si = si;
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '_' || p[pi] == s[si]) {
+            si += 1;
             pi += 1;
         } else if let Some(sp) = star_pi {
             pi = sp + 1;
@@ -138,13 +138,13 @@ fn match_str(s: &str, p: &str) -> bool {
             return false;
         };
         match char_at(p, pi) {
-            Some((pc, pl)) if pc == '_' || pc == sc => {
-                si += sl;
-                pi += pl;
-            }
             Some(('%', pl)) => {
                 star_pi = Some(pi + pl);
                 match_si = si;
+                pi += pl;
+            }
+            Some((pc, pl)) if pc == '_' || pc == sc => {
+                si += sl;
                 pi += pl;
             }
             _ => match star_pi {

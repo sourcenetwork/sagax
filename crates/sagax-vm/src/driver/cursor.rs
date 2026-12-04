@@ -264,12 +264,17 @@ impl DriverCore<'_> {
     /// Whether no page was requested or delivered yet in this run, so the first input opens the
     /// cursor as if a page request were outstanding.
     fn at_run_start(&self) -> bool {
-        self.scratch.state.pipeline_idx == 0 && self.page_cursor == 0 && self.scratch.cursor.is_none()
+        self.scratch.state.pipeline_idx == 0
+            && self.page_cursor == 0
+            && self.scratch.cursor.is_none()
     }
 
     /// Whether the current input still has rows to admit or emit.
     pub(super) fn input_open(&self) -> bool {
-        self.scratch.cursor.as_ref().is_some_and(InputCursor::rows_left)
+        self.scratch
+            .cursor
+            .as_ref()
+            .is_some_and(InputCursor::rows_left)
     }
 
     /// Whether the current pipeline's source is exhausted and all of its rows were taken.

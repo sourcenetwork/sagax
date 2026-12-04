@@ -7,7 +7,7 @@ mod common;
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::alloc::System;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use sagax::{
     BinaryOp, CacheConfig, CollectionId, CollectionSchema, ColumnBatch, ColumnBufferRef, DataChunk,
@@ -37,6 +37,9 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
+
+/// The counters are process-wide, so the counting tests run one at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 const PAGE_DOCS: usize = 256;
 const DOCS: CollectionId = CollectionId(9);
@@ -181,6 +184,7 @@ fn reference(pages: usize, params: &[ParamValue<'_>]) -> Vec<Vec<ScalarValue>> {
 
 #[test]
 fn warm_filter_and_computed_project_allocation_count_does_not_grow_with_pages() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (age_schema, age_layout) = schema(1, 1, "age", DataType::Int64);
     let (score_schema, score_layout) = schema(2, 2, "score", DataType::Int64);
     let (name_schema, name_layout) = schema(3, 3, "name", DataType::String);
@@ -335,4 +339,163 @@ fn warm_filter_and_computed_project_allocation_count_does_not_grow_with_pages() 
             "lent = {lent}: allocations must not grow with pages"
         );
     }
+}
+
+fn in_like_plan() -> PlanNode {
+    let in_list = || Expr::InList {
+        expr: Box::new(col(2)),
+        list_param: 0,
+    };
+    PlanNode::Project {
+        input: Box::new(PlanNode::Filter {
+            input: Box::new(PlanNode::Scan {
+                collection: DOCS,
+                projection: FIELDS.to_vec(),
+                reverse: false,
+                include_meta: false,
+            }),
+            predicates: vec![
+                in_list(),
+                Expr::Like {
+                    expr: Box::new(col(2)),
+                    pattern_param: 1,
+                    case_insensitive: false,
+                },
+            ],
+        }),
+        exprs: vec![col(2), in_list()],
+    }
+}
+
+fn in_like_param_types() -> Vec<DataType> {
+    vec![DataType::List(Box::new(DataType::String)), DataType::String]
+}
+
+fn in_like_reference(pages: usize, params: &[ParamValue<'_>]) -> Vec<Vec<ScalarValue>> {
+    let mut host = common::FixtureHost::default();
+    host.col_schemas.insert(DOCS, FIELDS.to_vec());
+    host.collections.insert(
+        DOCS,
+        (0..pages * PAGE_DOCS).map(|i| doc(i % PAGE_DOCS)).collect(),
+    );
+    let spec = PlanSpec {
+        param_types: in_like_param_types(),
+        root: in_like_plan(),
+    };
+    ReferenceEvaluator::new(&StandardDialect::new(), &host)
+        .eval(&spec, params, None)
+        .unwrap()
+}
+
+/// A Filter with IN over a String list and LIKE with an argument pattern, then a Project that
+/// uses IN again: no allocation per chunk or row, each table built once per run.
+#[test]
+fn warm_in_and_like_allocation_count_does_not_grow_with_pages() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (age_schema, age_layout) = schema(1, 1, "age", DataType::Int64);
+    let (score_schema, score_layout) = schema(2, 2, "score", DataType::Int64);
+    let (name_schema, name_layout) = schema(3, 3, "name", DataType::String);
+    let layout = LayoutSpec {
+        id: LayoutId::CollectionValue(DOCS),
+        encoding: LayoutEncoding::DefraDfv1(vec![
+            "age".to_owned(),
+            "score".to_owned(),
+            "name".to_owned(),
+        ]),
+        fields: vec![age_layout, score_layout, name_layout],
+    };
+    let engine = engine(&layout, vec![age_schema, score_schema, name_schema]);
+
+    let encoded: Vec<Vec<u8>> = (0..PAGE_DOCS)
+        .map(|i| {
+            let mut raw = Vec::new();
+            LayoutEncoder::encode_row(&layout, &doc(i), &mut raw).unwrap();
+            raw
+        })
+        .collect();
+    let entries: Vec<RowEntry<'_>> = encoded
+        .iter()
+        .enumerate()
+        .map(|(i, raw)| RowEntry {
+            key: &[],
+            value: raw,
+            doc_id: None,
+            deleted: false,
+            version: i as u64 + 1,
+        })
+        .collect();
+
+    let mut list: Vec<ScalarValue> = (0..PAGE_DOCS)
+        .filter(|i| i % 3 != 1)
+        .map(|i| ScalarValue::String(name(i)))
+        .collect();
+    list.push(ScalarValue::Null);
+    list.push(ScalarValue::String("zzz".to_owned()));
+    let params = [ParamValue::List(&list), ParamValue::String("%1%")];
+
+    let plan_root = in_like_plan();
+    let types = in_like_param_types();
+    let mut ws = engine.workspace();
+    {
+        let pb = ws.plan_builder(&types).unwrap();
+        let _ = pb.finish_node(&plan_root).unwrap();
+    }
+    let _ = engine.prepare_workspace(&mut ws).unwrap();
+    while engine.run_job() {}
+
+    let mut chunk_sink = ChunkSink::default();
+    let mut mem_sink = MemoryRowSink::default();
+    let mut run_pages =
+        |pages: usize, count: bool, collect: bool| -> (u64, u64, Vec<Vec<ScalarValue>>) {
+            let pb = ws.plan_builder(&types).unwrap();
+            let _ = pb.finish_node(&plan_root).unwrap();
+            let mut prepared = engine.prepare_workspace(&mut ws).unwrap();
+            let mut run = prepared.start_in_workspace(&mut ws, &params).unwrap();
+            let sink: &mut dyn RowSink = if collect {
+                &mut mem_sink
+            } else {
+                &mut chunk_sink
+            };
+            ALLOC_OPS.store(0, Ordering::SeqCst);
+            COUNTING.store(count, Ordering::SeqCst);
+            let mut fed = 0usize;
+            let mut inp = None;
+            loop {
+                match run.resume(inp.take(), 1 << 20, &mut *sink).unwrap() {
+                    Step::NeedPage(_) => {
+                        let page: &[RowEntry<'_>] = if fed < pages { &entries } else { &[] };
+                        fed += 1;
+                        inp = Some(ResumeInput::Page(RowPage {
+                            page_id: fed as u64,
+                            entries: page,
+                        }));
+                    }
+                    Step::Yield => {}
+                    Step::Done => break,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            COUNTING.store(false, Ordering::SeqCst);
+            let builds = run.param_table_builds();
+            run.recycle_into(&mut ws);
+            let ops = ALLOC_OPS.load(Ordering::SeqCst);
+            (ops, builds, core::mem::take(&mut mem_sink.rows))
+        };
+
+    for pages in [3, 32] {
+        let (_, builds, got) = run_pages(pages, false, true);
+        assert!(!got.is_empty());
+        assert_eq!(got, in_like_reference(pages, &params), "pages = {pages}");
+        assert_eq!(builds, 2, "one IN table and one LIKE table per run");
+    }
+
+    for _ in 0..3 {
+        run_pages(32, false, false);
+    }
+    let (few, few_builds, _) = run_pages(4, true, false);
+    let (many, many_builds, _) = run_pages(32, true, false);
+    eprintln!("IN and LIKE: allocation ops 4 pages = {few}, 32 pages = {many}");
+    assert_eq!((few_builds, many_builds), (2, 2));
+    assert_eq!(few, many, "allocations must not grow with pages");
+    assert_eq!(few, 0, "a warm run must not allocate");
 }

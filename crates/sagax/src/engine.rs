@@ -914,6 +914,11 @@ impl QueryRun {
     pub fn stats(&self) -> &RunStats {
         self.driver.stats()
     }
+
+    /// Number of `IN` and `LIKE` parameter tables built in this run.
+    pub fn param_table_builds(&self) -> u64 {
+        self.driver.param_table_builds()
+    }
 }
 
 fn snapshot_resume_input(inp: &ResumeInput<'_>) -> OwnedShadowInput {

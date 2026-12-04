@@ -5,6 +5,7 @@
 //! live in pooled [`ExprScratch`] storage and the result is written into the caller's column.
 
 use sagax_core::{DataType, Dialect, Result, SagaxError, ScalarValue};
+use sagax_data::vector::ColumnData;
 use sagax_data::{ChunkArena, ColumnVector, DataChunk};
 use sagax_plan::UnaryOp;
 use sagax_plan::reference::cast_value;
@@ -437,15 +438,18 @@ fn exec_inst(
         } => {
             let s = rf.col(*src);
             let list_val = &params[*list_param as usize];
+            let items = super::prepared::list_items(list_val);
             begin(out_col, &DataType::Bool);
             let out = &mut *out_col;
             for row in 0..row_count {
-                if !is_row_active(active_bmp, row_count, row) {
+                if !is_row_active(active_bmp, row_count, row) || !s.validity.is_valid(row) {
                     out.push_null();
                     continue;
                 }
-                let sv = unsafe { s.get_scalar(row) };
-                match tables.in_list_contains(*list_param, list_val, &sv, dialect)? {
+                // Built on the first live row; later rows find it by slot.
+                let tbl = tables.in_list(*list_param, list_val, dialect)?;
+                // SAFETY: the column's backing pages and arena outlive this evaluation.
+                match unsafe { tbl.contains_row(items, s, row, dialect) } {
                     Some(hit) => out.push_scalar(&ScalarValue::Bool(hit), scratch_arena)?,
                     None => out.push_null(),
                 }
@@ -466,26 +470,28 @@ fn exec_inst(
                     out.push_null();
                     continue;
                 }
-                match unsafe { s.get_scalar(row) } {
-                    ScalarValue::Null => out.push_null(),
-                    ScalarValue::String(text) => {
-                        if pat.is_null() {
-                            out.push_null();
-                        } else if let ScalarValue::String(_) = pat {
-                            match tables.like_matches(*pattern_param, pat, *case_insensitive, &text)
-                            {
-                                Some(hit) => {
-                                    out.push_scalar(&ScalarValue::Bool(hit), scratch_arena)?;
-                                }
-                                None => out.push_null(),
+                match (&s.data, s.validity.is_valid(row)) {
+                    (ColumnData::String(v), true) if row < v.len() => {
+                        let ScalarValue::String(pattern) = pat else {
+                            if pat.is_null() {
+                                out.push_null();
+                                continue;
                             }
-                        } else {
                             return Err(SagaxError::Execution(format!(
                                 "Like pattern {pat:?} is not String"
                             )));
-                        }
+                        };
+                        // SAFETY: the column's backing pages and arena outlive this evaluation.
+                        let bytes = unsafe { v[row].as_bytes() };
+                        let text = String::from_utf8_lossy(bytes);
+                        let hit =
+                            tables.like_matches(*pattern_param, pattern, *case_insensitive, &text);
+                        out.push_scalar(&ScalarValue::Bool(hit), scratch_arena)?;
                     }
-                    other => return Err(SagaxError::Execution(format!("Like on {other:?}"))),
+                    _ => match unsafe { s.get_scalar(row) } {
+                        ScalarValue::Null => out.push_null(),
+                        other => return Err(SagaxError::Execution(format!("Like on {other:?}"))),
+                    },
                 }
             }
         }

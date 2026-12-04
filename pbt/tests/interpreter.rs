@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use ephyra::{Config, Source};
 use sagax::{
-    BinaryOp, CappedLedger, CollectionId, DataType, ExecutionKnobs, Expr, FieldId, MemoryRowSink,
-    MemorySpillStore, NativeHooks, PipelineDriver, PlanLowerer, PlanNode, PlanSpec,
-    ReferenceEvaluator, ScalarValue, SimdTable, StandardDialect, UnaryOp,
+    BinaryOp, CacheConfig, CappedLedger, CollectionId, DataType, Engine, ExecutionKnobs, Expr,
+    FieldId, MemoryRowSink, MemorySpillStore, NativeHooks, PipelineDriver, PlanLowerer, PlanNode,
+    PlanSpec, ReferenceEvaluator, RowEntry, ScalarValue, SimdTable, StandardDialect, UnaryOp,
 };
 use sagax_pbt::{
     OwnedColumns, SampleHost, borrow_params, check_source, drive_column_batches, drive_row_pages,
@@ -291,6 +291,288 @@ fn prop_operand_expressions_match_reference_over_many_chunks() {
                         expected.as_ref().err(),
                         sink.rows.len()
                     ));
+                }
+            }
+        }
+        Ok(())
+    })
+    .assert_passed();
+}
+
+// Expected behaviour: master plan 2.12 (parameter tables built once per run): IN over String and
+// Int64 lists and LIKE over a pattern argument give the reference evaluator's rows, order and
+// errors over many chunks, and single-document evaluation follows the arguments as they change.
+
+/// Projected columns: `0` id (String), `1` age (Int64). Arguments: `0` String list, `1` pattern,
+/// `2` Int64 list.
+fn gen_in_like_param_types() -> Vec<DataType> {
+    vec![
+        DataType::List(Box::new(DataType::String)),
+        DataType::String,
+        DataType::List(Box::new(DataType::Int64)),
+    ]
+}
+
+fn gen_in_like_params(g: &mut Source, rows: &[Vec<ScalarValue>]) -> Vec<ScalarValue> {
+    let strings = if g.bool_with(0.08) {
+        ScalarValue::Null
+    } else {
+        let n = g.int(0usize..=40);
+        ScalarValue::List(
+            (0..n)
+                .map(|_| match g.int(0u8..=9) {
+                    0 => ScalarValue::Null,
+                    1..=5 if !rows.is_empty() => rows[g.index(rows.len())][0].clone(),
+                    6 => ScalarValue::String(String::new()),
+                    7 => ScalarValue::String(format!(
+                        "long_doc_identifier_prefix_{}",
+                        g.int(0u8..=9)
+                    )),
+                    _ => ScalarValue::String(format!("d{}", g.int(0u16..=60))),
+                })
+                .collect(),
+        )
+    };
+    let patterns = [
+        "d1%",
+        "%1",
+        "%1%",
+        "d_",
+        "%",
+        "",
+        "long%",
+        "%_prefix_%",
+        "D1%",
+        "d\\%",
+        "_1_",
+        "%d%1%",
+        "d12",
+        "LONG_DOC%",
+    ];
+    let pattern = if g.bool_with(0.08) {
+        ScalarValue::Null
+    } else {
+        ScalarValue::String((*g.pick(&patterns)).to_owned())
+    };
+    let ints = if g.bool_with(0.08) {
+        ScalarValue::Null
+    } else {
+        let n = g.int(0usize..=30);
+        ScalarValue::List(
+            (0..n)
+                .map(|_| {
+                    if g.bool_with(0.1) {
+                        ScalarValue::Null
+                    } else {
+                        ScalarValue::Int64(g.int(-20i64..=20))
+                    }
+                })
+                .collect(),
+        )
+    };
+    vec![strings, pattern, ints]
+}
+
+fn gen_in_like_pred(g: &mut Source, depth: u32) -> Expr {
+    let in_ids = || Expr::InList {
+        expr: Box::new(Expr::Column(0)),
+        list_param: 0,
+    };
+    match g.int(0u8..=7) {
+        0 => in_ids(),
+        1 => Expr::Like {
+            expr: Box::new(Expr::Column(0)),
+            pattern_param: 1,
+            case_insensitive: g.bool(),
+        },
+        2 => Expr::InList {
+            expr: Box::new(Expr::Column(1)),
+            list_param: 2,
+        },
+        3 if depth > 0 => Expr::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(gen_in_like_pred(g, depth - 1)),
+        },
+        4 if depth > 0 => Expr::Binary {
+            op: *g.pick(&[BinaryOp::And, BinaryOp::Or]),
+            left: Box::new(gen_in_like_pred(g, depth - 1)),
+            right: Box::new(gen_in_like_pred(g, depth - 1)),
+        },
+        _ => in_ids(),
+    }
+}
+
+#[test]
+fn prop_in_and_like_match_reference_over_many_chunks() {
+    let cat = sample_catalog(1);
+    let dialect = Arc::new(StandardDialect::new());
+    check_source(&Config::default().tests(150), |g: &mut Source| {
+        let rows = gen_rows(g, 2500);
+        let cols = OwnedColumns::from_rows(&rows);
+        let param_vals = gen_in_like_params(g, &rows);
+        let host = SampleHost::new(rows);
+        let mut node = PlanNode::Scan {
+            collection: CollectionId(1),
+            projection: vec![FieldId(0), FieldId(1)],
+            reverse: false,
+            include_meta: false,
+        };
+        if g.bool_with(0.7) {
+            node = PlanNode::Filter {
+                input: Box::new(node),
+                predicates: (0..g.int(1usize..=2))
+                    .flat_map(|_| conjuncts(gen_in_like_pred(g, 2)))
+                    .collect(),
+            };
+        }
+        let spec = PlanSpec {
+            param_types: gen_in_like_param_types(),
+            root: PlanNode::Project {
+                input: Box::new(node),
+                exprs: (0..g.int(1usize..=3))
+                    .map(|_| {
+                        if g.bool_with(0.3) {
+                            Expr::Column(g.int(0u16..=1))
+                        } else {
+                            gen_in_like_pred(g, 2)
+                        }
+                    })
+                    .collect(),
+            },
+        };
+        let params = borrow_params(&param_vals);
+        let expected = ReferenceEvaluator::new(&*dialect, &host).eval(&spec, &params, None);
+        let prog = Arc::new(PlanLowerer::lower(&spec, &cat, &*dialect).map_err(|e| e.to_string())?);
+        for columnar in [false, true] {
+            let mut driver = PipelineDriver::new(
+                Arc::clone(&prog),
+                &params,
+                Arc::clone(&dialect) as Arc<dyn sagax::Dialect>,
+                host.registry(),
+                None,
+                Arc::new(CappedLedger::new(4 * 1024 * 1024)),
+                Arc::new(MemorySpillStore::new()),
+                SimdTable::detect(sagax::SimdTier::Avx512),
+                ExecutionKnobs::default(),
+                NativeHooks::default(),
+                64 * 1024,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut sink = MemoryRowSink::new();
+            let got = if columnar {
+                drive_column_batches(&mut driver, &cols, 8, cols.len.max(512), &mut sink)
+            } else {
+                drive_row_pages(&mut driver, &host, 700, 512, &mut sink)
+            };
+            let path = if columnar { "ColumnBatch" } else { "row pages" };
+            match (&expected, &got) {
+                (Ok(want), Ok(())) if same(want, &sink.rows) => {}
+                (Err(a), Err(b)) if core::mem::discriminant(a) == core::mem::discriminant(b) => {}
+                _ => {
+                    return Err(format!(
+                        "{path} diverged\n  plan: {spec:?}\n  params: {param_vals:?}\n  expected: {:?} / {} rows\n  got: {got:?} / {} rows",
+                        expected.as_ref().err(),
+                        expected.as_ref().map_or(0, Vec::len),
+                        sink.rows.len()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })
+    .assert_passed();
+}
+
+/// Rewrite every string of `vals` in place with another string of the same length, so the
+/// argument storage keeps its address and length while its content changes.
+fn rewrite_in_place(vals: &mut [ScalarValue], g: &mut Source) {
+    fn swap_text(s: &mut String, g: &mut Source) {
+        let flip = g.bool();
+        // Map each ASCII letter or digit to another of the same width.
+        *s = s
+            .chars()
+            .map(|c| match c {
+                'd' if flip => 'e',
+                'e' if flip => 'd',
+                '1'..='8' if flip => char::from(c as u8 + 1),
+                _ => c,
+            })
+            .collect();
+    }
+    for v in vals {
+        match v {
+            ScalarValue::String(s) => swap_text(s, g),
+            ScalarValue::List(items) => rewrite_in_place(items, g),
+            ScalarValue::Int64(i) => *i = i.wrapping_add(g.int(0i64..=1)),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn prop_single_row_filter_follows_changing_arguments() {
+    let cat = Arc::new(sample_catalog(1));
+    let dialect = Arc::new(StandardDialect::new());
+    check_source(&Config::default().tests(60), |g: &mut Source| {
+        let rows = gen_rows(g, 24);
+        let mut param_vals = gen_in_like_params(g, &rows);
+        let host = SampleHost::new(rows);
+        let spec = PlanSpec {
+            param_types: gen_in_like_param_types(),
+            root: PlanNode::Filter {
+                input: Box::new(PlanNode::Scan {
+                    collection: CollectionId(1),
+                    projection: vec![FieldId(0), FieldId(1)],
+                    reverse: false,
+                    include_meta: false,
+                }),
+                predicates: (0..g.int(1usize..=2))
+                    .flat_map(|_| conjuncts(gen_in_like_pred(g, 1)))
+                    .collect(),
+            },
+        };
+        let mut bytes = Vec::new();
+        sagax::encode_plan(&spec, &mut bytes).map_err(|e| e.to_string())?;
+        let engine = Engine::builder()
+            .catalog(cat.clone())
+            .dialect(Arc::clone(&dialect) as Arc<dyn sagax::Dialect>)
+            .layouts(host.registry())
+            .cache(
+                CacheConfig::memory()
+                    .max_memory(1024 * 1024)
+                    .build()
+                    .map_err(|e| e.to_string())?,
+            )
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut ws = engine.workspace();
+        let mut prep = engine.prepare(&mut ws, &bytes).map_err(|e| e.to_string())?;
+
+        // Arguments unchanged over the sequence, then rewritten in place, twice.
+        for phase in 0..3 {
+            if phase > 0 {
+                rewrite_in_place(&mut param_vals, g);
+            }
+            let params = borrow_params(&param_vals);
+            for (i, row) in host.rows.iter().enumerate() {
+                let one = SampleHost::new(vec![row.clone()]);
+                let want = ReferenceEvaluator::new(&*dialect, &one).eval(&spec, &params, None);
+                let entry = RowEntry {
+                    key: &[],
+                    value: &host.encoded[i],
+                    doc_id: None,
+                    deleted: false,
+                    version: i as u64 + 1,
+                };
+                let got = prep.eval_single_doc(&mut ws, &params, &entry);
+                match (&want, &got) {
+                    (Ok(w), Ok(m)) if w.is_empty() != *m => {}
+                    (Err(a), Err(b)) if core::mem::discriminant(a) == core::mem::discriminant(b) => {}
+                    _ => {
+                        return Err(format!(
+                            "phase {phase} row {i} diverged\n  plan: {spec:?}\n  params: {param_vals:?}\n  expected {want:?}, got {got:?}"
+                        ));
+                    }
                 }
             }
         }

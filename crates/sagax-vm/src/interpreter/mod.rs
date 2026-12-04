@@ -11,8 +11,11 @@ use crate::state::PipelineState;
 mod eval;
 mod eval_ext;
 mod helpers;
+mod like;
 mod pool;
 mod prepared;
+#[cfg(test)]
+mod prepared_tests;
 mod scalar_ops;
 
 pub use eval::{eval_expr_chunk, eval_expr_chunk_in_arena, eval_expr_into};

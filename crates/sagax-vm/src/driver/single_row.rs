@@ -91,6 +91,11 @@ pub fn eval_single_row_filter(
         }
         scratch.params.push(p.to_owned());
     }
+    // vertexia: the tables index `scratch.params`, which is rebuilt from the borrowed arguments on
+    // every call, and a host may pass different contents at the same address and length, so the
+    // tables are rebuilt per call. Reuse them across calls with the same slice once the
+    // arguments are borrowed for the whole run and cannot change underneath the tables.
+    scratch.param_tables.clear();
 
     let pipe = &program.pipelines[0];
     let PipelineSource::Scan {
@@ -159,7 +164,6 @@ pub fn eval_single_row_filter(
     } else {
         scratch.state.knobs = knobs;
         scratch.state.native = NativeHooks::default();
-        scratch.param_tables.clear();
         scratch.filter_scratch.clear();
         scratch.chunk.arena.reset();
         scratch.chunk.row_count = 0;

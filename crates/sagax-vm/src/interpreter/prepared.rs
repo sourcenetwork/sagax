@@ -1,12 +1,14 @@
 //! Pre-built lookup tables and reusable per-stage scratch buffers for the interpreter.
 
 use rapidhash::RapidHashSet;
+use rapidhash::v3::rapidhash_v3;
 use sagax_core::types::{canon_f64_cmp, cmp_i64_f64};
 use sagax_core::{Dialect, Result, SagaxError, ScalarValue, StandardDialect};
 use sagax_data::ChunkArena;
-use sagax_plan::reference::like_match;
+use sagax_data::vector::{ColumnData, ColumnVector};
 use std::sync::OnceLock;
 
+use super::like::PreparedLike;
 use super::pool::ExprPool;
 
 /// Reusable scratch buffers avoiding per-chunk heap allocations during filter/expression passes.
@@ -36,129 +38,6 @@ impl FilterScratch {
     }
 }
 
-/// Pre-parsed pattern matcher for SQL `LIKE` / `ILIKE` predicates.
-#[derive(Clone, Debug)]
-pub enum PreparedLike {
-    /// Exact equality (no wildcards).
-    Exact(String),
-    /// Trailing `%` only (`prefix%`).
-    Prefix(String),
-    /// Leading `%` only (`%suffix`).
-    Suffix(String),
-    /// Surrounding `%` only (`%needle%`).
-    Contains(String),
-    /// General wildcard pattern.
-    Wildcard {
-        /// Pattern characters (lowercased if `case_insensitive`).
-        pat: Vec<char>,
-        /// Case-insensitive matching flag.
-        case_insensitive: bool,
-    },
-}
-
-impl PreparedLike {
-    /// Compile a pattern string into a specialized matcher.
-    pub fn compile(pattern: &str, case_insensitive: bool) -> Self {
-        if !case_insensitive && !pattern.contains('_') {
-            let pct_count = pattern.bytes().filter(|&b| b == b'%').count();
-            if pct_count == 0 {
-                return Self::Exact(pattern.to_owned());
-            }
-            if pct_count == 1 {
-                if let Some(prefix) = pattern.strip_suffix('%') {
-                    return Self::Prefix(prefix.to_owned());
-                }
-                if let Some(suffix) = pattern.strip_prefix('%') {
-                    return Self::Suffix(suffix.to_owned());
-                }
-            }
-            if pct_count == 2
-                && pattern.starts_with('%')
-                && pattern.ends_with('%')
-                && pattern.len() >= 2
-            {
-                return Self::Contains(pattern[1..pattern.len() - 1].to_owned());
-            }
-        }
-        if pattern.bytes().all(|b| b == b'%') && !pattern.is_empty() {
-            return Self::Prefix(String::new());
-        }
-        let pat: Vec<char> = if case_insensitive {
-            pattern.chars().flat_map(|c| c.to_lowercase()).collect()
-        } else {
-            pattern.chars().collect()
-        };
-        Self::Wildcard {
-            pat,
-            case_insensitive,
-        }
-    }
-
-    /// Test whether `haystack` matches the compiled pattern.
-    #[inline]
-    pub fn matches(&self, haystack: &str) -> bool {
-        match self {
-            Self::Exact(s) => haystack == s,
-            Self::Prefix(p) => haystack.starts_with(p.as_str()),
-            Self::Suffix(s) => haystack.ends_with(s.as_str()),
-            Self::Contains(c) => haystack.contains(c.as_str()),
-            Self::Wildcard {
-                pat,
-                case_insensitive,
-            } => {
-                if *case_insensitive {
-                    let s: Vec<char> = haystack.chars().flat_map(|c| c.to_lowercase()).collect();
-                    match_chars(&s, pat)
-                } else {
-                    let s: Vec<char> = haystack.chars().collect();
-                    match_chars(&s, pat)
-                }
-            }
-        }
-    }
-}
-
-fn match_chars(s: &[char], p: &[char]) -> bool {
-    let (mut si, mut pi) = (0usize, 0usize);
-    let (mut star_pi, mut match_si) = (None, 0usize);
-    while si < s.len() {
-        if pi < p.len() && (p[pi] == '_' || p[pi] == s[si]) {
-            si += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '%' {
-            star_pi = Some(pi);
-            match_si = si;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            match_si += 1;
-            si = match_si;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '%' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-/// Pre-built hash set for O(1) `InList` membership testing under SQL 3-valued null rules.
-#[derive(Clone, Debug)]
-pub struct PreparedInList {
-    is_null_param: bool,
-    has_null: bool,
-    use_fast_hash: bool,
-    bool_mask: u8,
-    ints: RapidHashSet<i64>,
-    timestamps: RapidHashSet<i64>,
-    floats: RapidHashSet<u64>,
-    strings: RapidHashSet<String>,
-    bytes: RapidHashSet<Vec<u8>>,
-    other: Vec<ScalarValue>,
-    raw_items: Vec<ScalarValue>,
-}
-
 fn canon_f64_bits(f: f64) -> u64 {
     if f.is_nan() {
         f64::NAN.to_bits()
@@ -174,77 +53,194 @@ fn standard_dialect_digest() -> sagax_core::Digest32 {
     *DIGEST.get_or_init(|| StandardDialect::new().digest())
 }
 
-impl PreparedInList {
-    /// Build a lookup table from `list_val` (`ScalarValue::List` or `ScalarValue::Null`).
-    pub fn build(list_val: &ScalarValue, dialect: &dyn Dialect) -> Result<Self> {
-        let mut tbl = Self {
-            is_null_param: false,
-            has_null: false,
-            use_fast_hash: dialect.digest() == standard_dialect_digest(),
-            bool_mask: 0,
-            ints: RapidHashSet::default(),
-            timestamps: RapidHashSet::default(),
-            floats: RapidHashSet::default(),
-            strings: RapidHashSet::default(),
-            bytes: RapidHashSet::default(),
-            other: Vec::new(),
-            raw_items: Vec::new(),
-        };
-        match list_val {
-            ScalarValue::Null => {
-                tbl.is_null_param = true;
-                Ok(tbl)
-            }
-            ScalarValue::List(items) => {
-                for item in items {
-                    if item.is_null() {
-                        tbl.has_null = true;
-                        continue;
-                    }
-                    if !tbl.use_fast_hash {
-                        tbl.raw_items.push(item.clone());
-                        continue;
-                    }
-                    match item {
-                        ScalarValue::Bool(b) => tbl.bool_mask |= 1 << u8::from(*b),
-                        ScalarValue::Int64(i) => {
-                            tbl.ints.insert(*i);
-                        }
-                        ScalarValue::Timestamp(t) => {
-                            tbl.timestamps.insert(*t);
-                        }
-                        ScalarValue::Float64(f) => {
-                            tbl.floats.insert(canon_f64_bits(*f));
-                        }
-                        ScalarValue::String(s) => {
-                            tbl.strings.insert(s.clone());
-                        }
-                        ScalarValue::Bytes(b) => {
-                            tbl.bytes.insert(b.clone());
-                        }
-                        other => tbl.other.push(other.clone()),
-                    }
-                }
-                Ok(tbl)
-            }
-            other => Err(SagaxError::Execution(format!(
-                "InList param not list: {other:?}"
-            ))),
+/// Open-addressing table of indices into a borrowed list, keyed by the bytes of each item.
+///
+/// The table stores no item data: a slot holds the index of a `String` or `Bytes` item, and a
+/// lookup compares the probe with that item in the list the caller passes back in.
+#[derive(Clone, Debug, Default)]
+struct IndexTable {
+    slots: Vec<u32>,
+}
+
+const EMPTY_SLOT: u32 = u32::MAX;
+
+fn item_bytes(items: &[ScalarValue], idx: u32) -> Option<&[u8]> {
+    match items.get(idx as usize)? {
+        ScalarValue::String(s) => Some(s.as_bytes()),
+        ScalarValue::Bytes(b) => Some(b.as_slice()),
+        _ => None,
+    }
+}
+
+impl IndexTable {
+    /// Empty the table and size it for `count` items, keeping its allocation when it fits.
+    fn reset(&mut self, count: usize) {
+        self.slots.clear();
+        if count > 0 {
+            self.slots
+                .resize((count * 2).next_power_of_two().max(4), EMPTY_SLOT);
         }
     }
 
-    /// Evaluate membership of `probe`, returning `None` for SQL `NULL` (3-valued).
-    pub fn contains(&self, probe: &ScalarValue, dialect: &dyn Dialect) -> Option<bool> {
+    fn insert(&mut self, items: &[ScalarValue], idx: u32, key: &[u8]) {
+        let mask = self.slots.len() - 1;
+        let mut i = rapidhash_v3(key) as usize & mask;
+        loop {
+            match self.slots[i] {
+                EMPTY_SLOT => {
+                    self.slots[i] = idx;
+                    return;
+                }
+                other if item_bytes(items, other) == Some(key) => return,
+                _ => i = (i + 1) & mask,
+            }
+        }
+    }
+
+    fn find(&self, items: &[ScalarValue], key: &[u8]) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let mask = self.slots.len() - 1;
+        let mut i = rapidhash_v3(key) as usize & mask;
+        loop {
+            match self.slots[i] {
+                EMPTY_SLOT => return false,
+                idx if item_bytes(items, idx) == Some(key) => return true,
+                _ => i = (i + 1) & mask,
+            }
+        }
+    }
+}
+
+/// The items of an `InList` parameter (empty for a `NULL` parameter).
+pub(super) fn list_items(list_val: &ScalarValue) -> &[ScalarValue] {
+    match list_val {
+        ScalarValue::List(items) => items,
+        _ => &[],
+    }
+}
+
+/// Pre-built lookup table for O(1) `InList` membership under SQL 3-valued null rules.
+///
+/// String and byte items are held as indices into the borrowed list, never copied, so every
+/// probe passes the same `items` slice the table was built from.
+#[derive(Clone, Debug, Default)]
+pub struct PreparedInList {
+    is_null_param: bool,
+    has_null: bool,
+    use_fast_hash: bool,
+    bool_mask: u8,
+    ints: RapidHashSet<i64>,
+    timestamps: RapidHashSet<i64>,
+    floats: RapidHashSet<u64>,
+    strings: IndexTable,
+    bytes: IndexTable,
+    other: Vec<u32>,
+    raw: Vec<u32>,
+}
+
+impl PreparedInList {
+    /// Rebuild in place from `list_val`, keeping the allocations of the previous build.
+    pub fn rebuild(&mut self, list_val: &ScalarValue, dialect: &dyn Dialect) -> Result<()> {
+        self.is_null_param = false;
+        self.has_null = false;
+        self.use_fast_hash = dialect.digest() == standard_dialect_digest();
+        self.bool_mask = 0;
+        self.ints.clear();
+        self.timestamps.clear();
+        self.floats.clear();
+        self.other.clear();
+        self.raw.clear();
+        self.strings.reset(0);
+        self.bytes.reset(0);
+        let items = match list_val {
+            ScalarValue::Null => {
+                self.is_null_param = true;
+                return Ok(());
+            }
+            ScalarValue::List(items) => items,
+            other => {
+                return Err(SagaxError::Execution(format!(
+                    "InList param not list: {other:?}"
+                )));
+            }
+        };
+        if items.len() >= EMPTY_SLOT as usize {
+            return Err(SagaxError::Execution(
+                "InList parameter has too many items".to_owned(),
+            ));
+        }
+        if self.use_fast_hash {
+            let n_str = items
+                .iter()
+                .filter(|i| matches!(i, ScalarValue::String(_)))
+                .count();
+            let n_bytes = items
+                .iter()
+                .filter(|i| matches!(i, ScalarValue::Bytes(_)))
+                .count();
+            self.strings.reset(n_str);
+            self.bytes.reset(n_bytes);
+        }
+        for (idx, item) in items.iter().enumerate() {
+            let idx = idx as u32;
+            if item.is_null() {
+                self.has_null = true;
+                continue;
+            }
+            if !self.use_fast_hash {
+                self.raw.push(idx);
+                continue;
+            }
+            match item {
+                ScalarValue::Bool(b) => self.bool_mask |= 1 << u8::from(*b),
+                ScalarValue::Int64(i) => {
+                    self.ints.insert(*i);
+                }
+                ScalarValue::Timestamp(t) => {
+                    self.timestamps.insert(*t);
+                }
+                ScalarValue::Float64(f) => {
+                    self.floats.insert(canon_f64_bits(*f));
+                }
+                ScalarValue::String(s) => self.strings.insert(items, idx, s.as_bytes()),
+                ScalarValue::Bytes(b) => self.bytes.insert(items, idx, b),
+                _ => self.other.push(idx),
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn finish(&self, hit: bool) -> Option<bool> {
+        if hit {
+            Some(true)
+        } else if self.has_null {
+            None
+        } else {
+            Some(false)
+        }
+    }
+
+    /// Evaluate membership of `probe` in `items`, the list this table was built from,
+    /// returning `None` for SQL `NULL` (3-valued).
+    pub fn contains(
+        &self,
+        items: &[ScalarValue],
+        probe: &ScalarValue,
+        dialect: &dyn Dialect,
+    ) -> Option<bool> {
         if self.is_null_param || probe.is_null() {
             return None;
         }
         if !self.use_fast_hash {
-            for item in &self.raw_items {
-                if dialect.equals(probe, item, true) == Some(true) {
-                    return Some(true);
-                }
-            }
-            return if self.has_null { None } else { Some(false) };
+            let hit = self
+                .raw
+                .iter()
+                .filter_map(|&i| items.get(i as usize))
+                .any(|item| dialect.equals(probe, item, true) == Some(true));
+            return self.finish(hit);
         }
         let hit = match probe {
             ScalarValue::Bool(b) => (self.bool_mask & (1 << u8::from(*b))) != 0,
@@ -283,38 +279,147 @@ impl PreparedInList {
                     false
                 }
             }
-            ScalarValue::String(s) => self.strings.contains(s.as_str()),
-            ScalarValue::Bytes(b) => self.bytes.contains(b.as_slice()),
+            ScalarValue::String(s) => self.strings.find(items, s.as_bytes()),
+            ScalarValue::Bytes(b) => self.bytes.find(items, b),
             other => self
                 .other
                 .iter()
+                .filter_map(|&i| items.get(i as usize))
                 .any(|item| dialect.equals(other, item, true) == Some(true)),
         };
-        if hit {
-            Some(true)
-        } else if self.has_null {
-            None
-        } else {
-            Some(false)
-        }
+        self.finish(hit)
     }
+
+    /// Evaluate membership of row `row` of `col` in `items` without building an owned
+    /// scalar for string and bytes columns.
+    ///
+    /// # Safety
+    /// Any non-inline view of `col` must still have live backing memory.
+    pub unsafe fn contains_row(
+        &self,
+        items: &[ScalarValue],
+        col: &ColumnVector,
+        row: usize,
+        dialect: &dyn Dialect,
+    ) -> Option<bool> {
+        if self.is_null_param || !col.validity.is_valid(row) {
+            return None;
+        }
+        if self.use_fast_hash {
+            match &col.data {
+                ColumnData::String(v) => {
+                    if let Some(view) = v.get(row) {
+                        // SAFETY: the caller keeps the view's backing memory alive.
+                        let bytes = unsafe { view.as_bytes() };
+                        // A valid string borrows; invalid bytes take the lossy form the owned
+                        // scalar path used.
+                        let text = String::from_utf8_lossy(bytes);
+                        return self.finish(self.strings.find(items, text.as_bytes()));
+                    }
+                }
+                ColumnData::Bytes(v) => {
+                    if let Some(view) = v.get(row) {
+                        // SAFETY: the caller keeps the view's backing memory alive.
+                        let bytes = unsafe { view.as_bytes() };
+                        return self.finish(self.bytes.find(items, bytes));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // vertexia: a non-standard dialect, or a column that is not a string, builds an owned
+        // probe per row; add typed probes if such a dialect ever sits on a hot path.
+        // SAFETY: forwarded from the caller.
+        let probe = unsafe { col.get_scalar(row) };
+        self.contains(items, &probe, dialect)
+    }
+}
+
+#[derive(Debug, Default)]
+struct InEntry {
+    slot: u16,
+    /// Address and length of the list the table indexes.
+    ident: (usize, usize),
+    table: PreparedInList,
+}
+
+#[derive(Debug)]
+struct LikeEntry {
+    slot: u16,
+    case_insensitive: bool,
+    /// Address and length of the pattern the ranges index.
+    ident: (usize, usize),
+    like: PreparedLike,
 }
 
 /// Per-run parameter-derived lookup cache for `InList` and `Like` expressions.
+///
+/// A table indexes the parameter storage it was built from. It is rebuilt when the slot's
+/// storage address or length differs, and the owner clears the cache whenever the parameter
+/// storage is rebuilt, so a table never reads a list or pattern that is gone or rewritten.
 #[derive(Debug, Default)]
 pub struct PreparedParamTables {
-    in_lists: Vec<(u16, PreparedInList)>,
-    likes: Vec<(u16, bool, Option<PreparedLike>)>,
+    in_lists: Vec<InEntry>,
+    /// Entries of `in_lists` in use; the rest keep their allocations for the next run.
+    in_live: usize,
+    likes: Vec<LikeEntry>,
+    pat_chars: Vec<char>,
+    hay_chars: Vec<char>,
+    builds: u64,
 }
 
 impl PreparedParamTables {
-    /// Clear cached parameter tables while preserving vector capacity.
+    /// Forget every table (keeping allocations) and reset the build counter.
     pub fn clear(&mut self) {
-        self.in_lists.clear();
+        self.in_live = 0;
         self.likes.clear();
+        self.pat_chars.clear();
+        self.builds = 0;
     }
 
-    /// Evaluate `probe IN params[param_slot]`, building and caching the hash table once per slot.
+    /// Number of `InList` and `Like` tables built since the last [`Self::clear`].
+    pub fn builds(&self) -> u64 {
+        self.builds
+    }
+
+    /// The table for `probe IN params[param_slot]`, built once per slot.
+    ///
+    /// Probe it with [`list_items`] of the same `list_val`.
+    pub(super) fn in_list(
+        &mut self,
+        param_slot: u16,
+        list_val: &ScalarValue,
+        dialect: &dyn Dialect,
+    ) -> Result<&PreparedInList> {
+        let items = list_items(list_val);
+        let ident = (items.as_ptr() as usize, items.len());
+        let found = self.in_lists[..self.in_live]
+            .iter()
+            .position(|e| e.slot == param_slot);
+        let idx = match found {
+            Some(p) if self.in_lists[p].ident == ident => p,
+            other => {
+                let p = other.unwrap_or_else(|| {
+                    if self.in_live == self.in_lists.len() {
+                        self.in_lists.push(InEntry::default());
+                    }
+                    self.in_live += 1;
+                    self.in_live - 1
+                });
+                let entry = &mut self.in_lists[p];
+                entry.slot = param_slot;
+                // A failed build must never look valid to the next lookup.
+                entry.ident = (0, usize::MAX);
+                entry.table.rebuild(list_val, dialect)?;
+                entry.ident = ident;
+                self.builds += 1;
+                p
+            }
+        };
+        Ok(&self.in_lists[idx].table)
+    }
+
+    /// Evaluate `probe IN params[param_slot]`, building the table once per slot.
     pub fn in_list_contains(
         &mut self,
         param_slot: u16,
@@ -322,37 +427,48 @@ impl PreparedParamTables {
         probe: &ScalarValue,
         dialect: &dyn Dialect,
     ) -> Result<Option<bool>> {
-        if let Some(pos) = self.in_lists.iter().position(|(s, _)| *s == param_slot) {
-            return Ok(self.in_lists[pos].1.contains(probe, dialect));
-        }
-        let tbl = PreparedInList::build(list_val, dialect)?;
-        let res = tbl.contains(probe, dialect);
-        self.in_lists.push((param_slot, tbl));
-        Ok(res)
+        let tbl = self.in_list(param_slot, list_val, dialect)?;
+        Ok(tbl.contains(list_items(list_val), probe, dialect))
     }
 
-    /// Evaluate `haystack LIKE params[param_slot]`, pre-parsing the pattern once per `(slot, ci)`.
+    /// Evaluate `haystack LIKE pattern`, compiling the pattern once per `(slot, ci)`.
     pub fn like_matches(
         &mut self,
         param_slot: u16,
-        pat_val: &ScalarValue,
+        pattern: &str,
         case_insensitive: bool,
         haystack: &str,
-    ) -> Option<bool> {
-        if let Some(pos) = self
+    ) -> bool {
+        let ident = (pattern.as_ptr() as usize, pattern.len());
+        let found = self
             .likes
             .iter()
-            .position(|(s, ci, _)| *s == param_slot && *ci == case_insensitive)
-        {
-            return self.likes[pos].2.as_ref().map(|m| m.matches(haystack));
-        }
-        let compiled = match pat_val {
-            ScalarValue::Null => None,
-            ScalarValue::String(p) => Some(PreparedLike::compile(p, case_insensitive)),
-            _ => return Some(like_match(haystack, "", case_insensitive)),
+            .position(|e| e.slot == param_slot && e.case_insensitive == case_insensitive);
+        let idx = match found {
+            Some(p) if self.likes[p].ident == ident => p,
+            other => {
+                let like = PreparedLike::compile(pattern, case_insensitive, &mut self.pat_chars);
+                self.builds += 1;
+                match other {
+                    Some(p) => {
+                        self.likes[p].ident = ident;
+                        self.likes[p].like = like;
+                        p
+                    }
+                    None => {
+                        self.likes.push(LikeEntry {
+                            slot: param_slot,
+                            case_insensitive,
+                            ident,
+                            like,
+                        });
+                        self.likes.len() - 1
+                    }
+                }
+            }
         };
-        let res = compiled.as_ref().map(|m| m.matches(haystack));
-        self.likes.push((param_slot, case_insensitive, compiled));
-        res
+        self.likes[idx]
+            .like
+            .matches(pattern, &self.pat_chars, &mut self.hay_chars, haystack)
     }
 }

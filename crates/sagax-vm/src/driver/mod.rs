@@ -235,6 +235,11 @@ impl PipelineDriver {
         &self.core.scratch.state.stats
     }
 
+    /// Number of `IN` and `LIKE` parameter tables built in this run (one per slot expected).
+    pub fn param_table_builds(&self) -> u64 {
+        self.core.scratch.param_tables.builds()
+    }
+
     /// Borrow accumulated filter stage selectivity observations.
     pub fn last_filter_selectivity(&self) -> &[f64] {
         &self.core.scratch.state.filter_last_selectivity

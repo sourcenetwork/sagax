@@ -12,7 +12,7 @@ use crate::types::{CollectionId, DataType, FieldId, IndexId, JsonValue, NullOrde
 
 pub use dialect::{
     CustomScalarFn, Dialect, FuncMeta, StandardDialect, VectorAdapter, check_engine_order,
-    engine_equals, std_func,
+    engine_equals, eval_columns_via_vector, std_func,
 };
 pub use runtime::{
     CappedLedger, JobNotifier, KeyBounds, Ledger, MemoryGrant, MemorySpillStore, NoopNotifier,

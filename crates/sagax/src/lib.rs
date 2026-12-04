@@ -70,7 +70,7 @@ pub use sagax_core::{
     OpCounters, ParamValue, RankKind, Result, RunStats, SGAX_FORMAT_VERSION, SagaxError,
     ScalarValue, ScanBound, ScanRange, SimdTier, SortDir, SourceId, SpillHandle, SpillStore,
     StandardDialect, UnlimitedLedger, default_encode_sort_key, f64_order_word, i64_order_word,
-    check_engine_order, engine_equals, sort_cmp_column, sort_cmp_column_scalar, std_func,
+    check_engine_order, engine_equals, eval_columns_via_vector, sort_cmp_column, sort_cmp_column_scalar, std_func,
 };
 pub use sagax_data::{
     CellRef, CheckedBatch, ChunkArena, ColumnBatch, ColumnBufferRef, ColumnData, ColumnVector,

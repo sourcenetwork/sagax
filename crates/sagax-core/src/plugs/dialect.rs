@@ -12,7 +12,7 @@ use crate::types::{
     CostClass, DataType, Digest32, FuncId, NullOrder, ParamValue, ScalarValue, SortDir,
     canon_f64_cmp, cmp_i64_f64,
 };
-use crate::vector::{ArgVec, Sel, ScalarScratch};
+use crate::vector::{ArgVec, OutVec, ScalarScratch, Sel};
 
 /// Metadata describing a host dialect scalar/vector function.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,6 +192,25 @@ pub trait Dialect: Send + Sync {
         Ok(())
     }
 
+    /// Evaluate dialect function `id` over vector arguments, once per chunk: row `r` of `out` is
+    /// the result for the selected row `r`, and stays NULL for a row that is not selected. Every
+    /// column argument must cover the chunk's rows (`out.rows()`).
+    ///
+    /// The default gathers the selected rows into pooled buffers, makes one
+    /// [`Dialect::eval_vector`] call and writes its results to `out`, so a host that has only
+    /// `eval_scalar` or `eval_vector` serves it unchanged (it copies each selected value). A host
+    /// overrides it to read the columns in place and write without building a value per row.
+    fn eval_columns(
+        &self,
+        id: FuncId,
+        args: &[ArgVec<'_>],
+        sel: Sel<'_>,
+        out: &mut OutVec<'_>,
+        scratch: &mut ScalarScratch,
+    ) -> Result<()> {
+        eval_columns_via_vector(self, id, args, sel, out, scratch)
+    }
+
     /// Encode a single value into order-preserving key bytes under `(dir, nulls)`.
     ///
     /// Writes the marker, then the body complemented for `Desc`, into `out`, and stops as
@@ -309,6 +328,52 @@ pub fn check_engine_order(dialect: &dyn Dialect) -> Result<()> {
     Ok(())
 }
 
+/// The provided [`Dialect::eval_columns`]: gather the selected rows of `args` into the pooled
+/// buffers of `scratch`, call `eval_vector` once, write the selected results to `out`.
+pub fn eval_columns_via_vector<D: Dialect + ?Sized>(
+    dialect: &D,
+    id: FuncId,
+    args: &[ArgVec<'_>],
+    sel: Sel<'_>,
+    out: &mut OutVec<'_>,
+    scratch: &mut ScalarScratch,
+) -> Result<()> {
+    let rows = out.rows();
+    if args.iter().any(|a| !a.covers(rows)) {
+        return Err(vector_shape_error());
+    }
+    // Taken out so the index list (borrowed from `scratch` by `rows_of`) and the buffers can be
+    // used together; the capacity goes back below.
+    let mut arg_rows = core::mem::take(&mut scratch.arg_rows);
+    let mut results = core::mem::take(&mut scratch.results);
+    arg_rows.resize_with(args.len(), Vec::new);
+    let done = (|| {
+        let idx = scratch.rows_of(sel, rows);
+        for (col, arg) in arg_rows.iter_mut().zip(args) {
+            col.clear();
+            col.resize(rows, ScalarValue::Null);
+            for &r in idx {
+                let r = r as usize;
+                if r < rows {
+                    col[r] = arg.value_at(r)?;
+                }
+            }
+        }
+        let cols: Vec<&[ScalarValue]> = arg_rows.iter().map(Vec::as_slice).collect();
+        dialect.eval_vector(id, &cols, rows, Some(idx), &mut results)?;
+        for &r in idx {
+            let r = r as usize;
+            if r < rows {
+                out.set_scalar(r, results.get(r).unwrap_or(&ScalarValue::Null))?;
+            }
+        }
+        Ok(())
+    })();
+    scratch.arg_rows = arg_rows;
+    scratch.results = results;
+    done
+}
+
 /// Adapter turning any single-row scalar function into a chunk-level vector evaluator.
 pub struct VectorAdapter<F> {
     func: F,
@@ -357,6 +422,39 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Evaluate over vector arguments for the selected rows of `sel`, writing row `r` of `out`
+    /// (NULL for a row not selected). Each selected row's arguments are copied into one pooled
+    /// buffer, so a function of numbers allocates nothing and one of text copies its text.
+    pub fn eval_columns(
+        &self,
+        args: &[ArgVec<'_>],
+        sel: Sel<'_>,
+        out: &mut OutVec<'_>,
+        scratch: &mut ScalarScratch,
+    ) -> Result<()> {
+        let rows = out.rows();
+        if args.iter().any(|a| !a.covers(rows)) {
+            return Err(vector_shape_error());
+        }
+        let mut row_args = core::mem::take(&mut scratch.row_args);
+        row_args.resize(args.len(), ScalarValue::Null);
+        let done = (|| {
+            for &r in scratch.rows_of(sel, rows) {
+                let r = r as usize;
+                if r >= rows {
+                    continue;
+                }
+                for (slot, arg) in row_args.iter_mut().zip(args) {
+                    *slot = arg.value_at(r)?;
+                }
+                out.set_scalar(r, &(self.func)(&row_args)?)?;
+            }
+            Ok(())
+        })();
+        scratch.row_args = row_args;
+        done
     }
 }
 
@@ -510,6 +608,147 @@ impl Dialect for StandardDialect {
             return custom(args);
         }
         eval_builtin_func(self, id, &meta.name, args)
+    }
+
+    fn eval_columns(
+        &self,
+        id: FuncId,
+        args: &[ArgVec<'_>],
+        sel: Sel<'_>,
+        out: &mut OutVec<'_>,
+        scratch: &mut ScalarScratch,
+    ) -> Result<()> {
+        let in_place = matches!(
+            id,
+            std_func::STR_LEN
+                | std_func::STR_LOWER
+                | std_func::STR_UPPER
+                | std_func::STR_CONCAT
+                | std_func::ABS_I64
+                | std_func::ABS_F64
+                | std_func::COALESCE_I64
+                | std_func::CHECKED_DIV_I64
+                | std_func::TIME_BUCKET
+                | std_func::STRICT_EQ_JSON
+        );
+        let arity_ok = self
+            .funcs
+            .get(&id)
+            .is_some_and(|m| m.arg_types.len() == args.len());
+        if !in_place || !arity_ok || self.custom_fns.contains_key(&id) {
+            return eval_columns_via_vector(self, id, args, sel, out, scratch);
+        }
+        let rows = out.rows();
+        if args.iter().any(|a| !a.covers(rows)) {
+            return Err(vector_shape_error());
+        }
+        let strict = self.funcs.get(&id).is_some_and(|m| m.strict_null);
+        let mut text = core::mem::take(&mut scratch.text);
+        let done = (|| {
+            for &r in scratch.rows_of(sel, rows) {
+                let r = r as usize;
+                if r >= rows {
+                    continue;
+                }
+                if strict && args.iter().any(|a| matches!(a.param_at(r), Ok(ParamValue::Null))) {
+                    out.set_null(r)?;
+                    continue;
+                }
+                if !self.row_in_place(id, args, r, out, &mut text)? {
+                    // An argument of another type, or text that is not UTF-8: the scalar function
+                    // answers (and reports its own error) for the row.
+                    let vals = args.iter().map(|a| a.value_at(r)).collect::<Result<Vec<_>>>()?;
+                    out.set_scalar(r, &self.eval_scalar(id, &vals)?)?;
+                }
+            }
+            Ok(())
+        })();
+        scratch.text = text;
+        done
+    }
+}
+
+impl StandardDialect {
+    /// One row of a built-in function over borrowed arguments; `false` when the arguments are not
+    /// the declared types (the caller then takes the scalar path).
+    fn row_in_place(
+        &self,
+        id: FuncId,
+        args: &[ArgVec<'_>],
+        r: usize,
+        out: &mut OutVec<'_>,
+        text: &mut Vec<u8>,
+    ) -> Result<bool> {
+        let Ok(a) = args[0].param_at(r) else {
+            return Ok(false);
+        };
+        let b = match args.get(1) {
+            Some(arg) => match arg.param_at(r) {
+                Ok(p) => p,
+                Err(_) => return Ok(false),
+            },
+            None => ParamValue::Null,
+        };
+        match (id, a, b) {
+            (std_func::STR_LEN, ParamValue::String(s), _) => out.set_i64(r, s.len() as i64)?,
+            (std_func::STR_LOWER, ParamValue::String(s), _) => {
+                text.clear();
+                if s.is_ascii() {
+                    text.extend(s.bytes().map(|c| c.to_ascii_lowercase()));
+                } else {
+                    text.extend_from_slice(s.to_lowercase().as_bytes());
+                }
+                out.set_bytes(r, text)?;
+            }
+            (std_func::STR_UPPER, ParamValue::String(s), _) => {
+                text.clear();
+                if s.is_ascii() {
+                    text.extend(s.bytes().map(|c| c.to_ascii_uppercase()));
+                } else {
+                    text.extend_from_slice(s.to_uppercase().as_bytes());
+                }
+                out.set_bytes(r, text)?;
+            }
+            (std_func::STR_CONCAT, ParamValue::String(x), ParamValue::String(y)) => {
+                text.clear();
+                text.extend_from_slice(x.as_bytes());
+                text.extend_from_slice(y.as_bytes());
+                out.set_bytes(r, text)?;
+            }
+            (std_func::ABS_I64, ParamValue::Int64(v), _) => out.set_i64(
+                r,
+                v.checked_abs()
+                    .ok_or_else(|| SagaxError::Execution("abs_i64 overflow".to_owned()))?,
+            )?,
+            (std_func::ABS_F64, ParamValue::Float64(v), _) => out.set_f64(r, v.abs())?,
+            (std_func::COALESCE_I64, ParamValue::Int64(v), _) => out.set_i64(r, v)?,
+            (std_func::COALESCE_I64, ParamValue::Null, ParamValue::Int64(v)) => out.set_i64(r, v)?,
+            (std_func::COALESCE_I64, ParamValue::Null, ParamValue::Null) => out.set_null(r)?,
+            (std_func::CHECKED_DIV_I64, ParamValue::Int64(x), ParamValue::Int64(y)) => {
+                if y == 0 {
+                    return Err(SagaxError::Execution("division by zero".to_owned()));
+                }
+                out.set_i64(
+                    r,
+                    x.checked_div(y).ok_or_else(|| {
+                        SagaxError::Execution("signed integer division overflow".to_owned())
+                    })?,
+                )?;
+            }
+            (std_func::TIME_BUCKET, ParamValue::Timestamp(ns), ParamValue::Int64(w)) => {
+                if w <= 0 {
+                    return Err(SagaxError::Execution(
+                        "time_bucket width must be positive".to_owned(),
+                    ));
+                }
+                out.set_i64(r, ns.div_euclid(w).saturating_mul(w))?;
+            }
+            (std_func::STRICT_EQ_JSON, ParamValue::Json(x), ParamValue::Json(y)) => {
+                out.set_bool(r, x == y)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 }
 

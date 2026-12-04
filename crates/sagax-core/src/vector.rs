@@ -815,6 +815,8 @@ pub struct ScalarScratch {
     pub(crate) idx: Vec<u16>,
     /// One argument's values for one row (a function of one value is called with it).
     pub(crate) row_args: Vec<ScalarValue>,
+    /// Bytes of one text result under construction (the output copies them into its block).
+    pub(crate) text: Vec<u8>,
 }
 
 impl ScalarScratch {

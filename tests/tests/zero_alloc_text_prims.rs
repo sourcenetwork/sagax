@@ -7,9 +7,12 @@ use core::cmp::Ordering;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::alloc::System;
 
-use sagax_core::vector::{ArgVec, BitsRef, CmpOut, ColRef, NumIn, ScalarScratch, Sel, SelOut, StringView};
+use sagax_core::types::JsonValue;
+use sagax_core::vector::{
+    ArgVec, BitsRef, ByteArena, CmpOut, ColRef, NumIn, OutSlots, OutVec, ScalarScratch, Sel, SelOut, StringView,
+};
 use sagax_simd::text::InTable;
-use sagax_core::{Dialect, ParamValue, StandardDialect};
+use sagax_core::{Dialect, ParamValue, StandardDialect, std_func};
 
 struct CountingAlloc;
 
@@ -131,5 +134,46 @@ fn text_primitives_allocate_nothing_per_chunk() {
             .unwrap();
         });
         assert_eq!(n, 0, "mixed compare and sum, {label} selection");
+    }
+
+    // The standard dialect's vector functions over String and Json columns, once warm.
+    let d = StandardDialect::new();
+    let col = ArgVec::Col(ColRef::Str(&views, valid));
+    let mut arena = Blocks::default();
+    let mut scratch = ScalarScratch::default();
+    let (mut lens, mut lens_valid) = (vec![0i64; ROWS], vec![0u64; ROWS / 64]);
+    let (mut texts, mut texts_valid) = (vec![StringView::default(); ROWS], vec![0u64; ROWS / 64]);
+    let docs: Vec<JsonValue> = (0..ROWS).map(|i| JsonValue::Int((i % 5) as i64)).collect();
+    let json = ArgVec::Col(ColRef::Json(&docs, valid));
+    let (mut eq, mut eq_valid) = (vec![0u64; ROWS / 64], vec![0u64; ROWS / 64]);
+    for (label, sel) in [("flat", Sel::All(ROWS as u32)), ("bits", Sel::Bits(&bits, ROWS as u32))] {
+        let n = allocs(|| {
+            let mut out = OutVec::new(OutSlots::Int64(&mut lens), &mut lens_valid, &mut arena);
+            d.eval_columns(std_func::STR_LEN, &[col], sel, &mut out, &mut scratch).unwrap();
+            let mut out = OutVec::new(OutSlots::Bool(&mut eq), &mut eq_valid, &mut arena);
+            d.eval_columns(std_func::STRICT_EQ_JSON, &[json, json], sel, &mut out, &mut scratch).unwrap();
+        });
+        assert_eq!(n, 0, "standard dialect vector functions, {label} selection");
+    }
+    // Text results that stay inline write no byte block either.
+    let short: Vec<StringView> = (0..ROWS).map(|i| unsafe { StringView::from_borrowed(&b"AbC"[..(i % 3) + 1]) }).collect();
+    let short_col = ArgVec::Col(ColRef::Str(&short, valid));
+    let n = allocs(|| {
+        let mut out = OutVec::new(OutSlots::Str(&mut texts), &mut texts_valid, &mut arena);
+        d.eval_columns(std_func::STR_LOWER, &[short_col], Sel::All(ROWS as u32), &mut out, &mut scratch).unwrap();
+    });
+    assert_eq!(n, 0, "str_lower of inline text");
+}
+
+/// Byte blocks for the outputs of the vector functions.
+#[derive(Default)]
+struct Blocks(Vec<Box<[u8]>>);
+
+impl ByteArena for Blocks {
+    fn next_block(&mut self, at_least: usize) -> sagax_core::Result<(*mut u8, usize)> {
+        let mut b = vec![0u8; at_least.max(4096)].into_boxed_slice();
+        let (ptr, len) = (b.as_mut_ptr(), b.len());
+        self.0.push(b);
+        Ok((ptr, len))
     }
 }

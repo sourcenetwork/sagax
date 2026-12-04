@@ -207,3 +207,18 @@ mod span_tests {
         }
     }
 }
+
+impl sagax_core::vector::ByteArena for ChunkArena {
+    /// A zeroed block of `max(block_size, at_least)` bytes, charged to the ledger. Its length is
+    /// its capacity, so no later `alloc_bytes` places a value inside the region a vector function
+    /// is filling.
+    fn next_block(&mut self, at_least: usize) -> Result<(*mut u8, usize)> {
+        let cap = self.block_size.max(at_least);
+        if let Some(ledger) = &self.ledger {
+            self.grants.push(MemoryGrant::try_new(Arc::clone(ledger), cap)?);
+        }
+        self.blocks.push(vec![0u8; cap]);
+        let block = self.blocks.last_mut().unwrap_or_else(|| unreachable!());
+        Ok((block.as_mut_ptr(), cap))
+    }
+}

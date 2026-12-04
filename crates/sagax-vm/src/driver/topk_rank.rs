@@ -59,6 +59,9 @@ impl Ranked<'_> {
             .chunk
             .columns
             .iter()
+            // SAFETY: string views in the chunk's columns point into the chunk arena or the host's
+            // lent buffers, which live for this feed call; the row copies them out before it
+            // returns, and the caller of `feed_ranked` holds the chunk for that long.
             .map(|c| unsafe { c.get_scalar(phys) })
             .collect();
         self.topk

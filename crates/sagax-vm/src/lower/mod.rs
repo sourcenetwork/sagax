@@ -12,17 +12,35 @@ use sagax_plan::{
     BinaryOp, Expr, JoinKind, PlanNode, PlanSpec, SinkMode, SortKeySpec, TypeChecker, UnnestMode,
 };
 
-fn flatten_and_conjuncts<'b>(expr: &'b Expr, out: &mut Vec<&'b Expr>) {
+/// Splits a top-level AND into filter parts and reports whether `expr` can return an error.
+///
+/// An AND evaluates its right side for a NULL left side, while a filter part only sees rows the
+/// parts before it kept. A split is therefore kept only where the right side cannot return an
+/// error, so the same rows fail as in the written predicate.
+fn flatten_and_conjuncts<'b>(
+    expr: &'b Expr,
+    fallible: &mut dyn FnMut(&Expr) -> Result<bool>,
+    out: &mut Vec<&'b Expr>,
+) -> Result<bool> {
     match expr {
         Expr::Binary {
             op: BinaryOp::And,
             left,
             right,
         } => {
-            flatten_and_conjuncts(left, out);
-            flatten_and_conjuncts(right, out);
+            let mark = out.len();
+            let left_fallible = flatten_and_conjuncts(left, fallible, out)?;
+            let right_fallible = flatten_and_conjuncts(right, fallible, out)?;
+            if right_fallible {
+                out.truncate(mark);
+                out.push(expr);
+            }
+            Ok(left_fallible || right_fallible)
         }
-        other => out.push(other),
+        other => {
+            out.push(other);
+            fallible(other)
+        }
     }
 }
 
@@ -279,8 +297,11 @@ impl<'a> LowerCtx<'a> {
             PlanNode::Filter { input, predicates } => {
                 let mut open = self.lower_open(input)?;
                 let mut flat = Vec::with_capacity(predicates.len());
+                let mut fallible = |e: &Expr| {
+                    lower_expr(e, &open.schema, self.params, self.dialect).map(|c| c.fallible)
+                };
                 for p in predicates {
-                    flatten_and_conjuncts(p, &mut flat);
+                    flatten_and_conjuncts(p, &mut fallible, &mut flat)?;
                 }
                 let mut lowered = Vec::with_capacity(flat.len());
                 for p in flat {

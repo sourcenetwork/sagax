@@ -377,6 +377,160 @@ fn prop_row_pages_continue_inside_a_page() {
     .assert_passed();
 }
 
+/// Host loop that records the rows of work (the most rows any operator took in) of every call.
+/// `input_at(i)` is the page or batch the cursor `i` of a `NeedPage` names.
+fn drive_counting<'a>(
+    driver: &mut PipelineDriver<'_>,
+    input_at: &dyn Fn(usize) -> Option<ResumeInput<'a>>,
+    budget: usize,
+    sink: &mut dyn RowSink,
+) -> Result<Vec<u64>> {
+    let work = |d: &PipelineDriver<'_>| {
+        d.stats()
+            .operators
+            .iter()
+            .map(|o| o.rows_in)
+            .max()
+            .unwrap_or(0)
+    };
+    let mut current: Option<usize> = None;
+    let mut calls = Vec::new();
+    let mut before = 0;
+    for _ in 0..100_000 {
+        let input = current.and_then(input_at);
+        let step = driver.resume(input, budget, sink)?;
+        let now = work(driver);
+        calls.push(now - before);
+        before = now;
+        match step {
+            Step::NeedPage(req) => {
+                let at = req.cursor as usize;
+                if input_at(at).is_some() {
+                    current = Some(at);
+                } else {
+                    // No page is left: the empty final input ends the scan.
+                    current = None;
+                    let step = driver.resume(
+                        Some(ResumeInput::DecodedRows {
+                            rows: Vec::new(),
+                            eof: true,
+                        }),
+                        budget,
+                        sink,
+                    )?;
+                    if matches!(step, Step::Done) {
+                        return Ok(calls);
+                    }
+                }
+            }
+            Step::Yield => {}
+            Step::Done => return Ok(calls),
+            other => return Err(SagaxError::Execution(format!("unexpected step {other:?}"))),
+        }
+    }
+    Err(SagaxError::Execution("run did not finish".to_owned()))
+}
+
+/// A filter whose selectivity the generator picks (down to dropping every row), so the rows
+/// emitted say little about the rows read.
+fn gen_counted_plan(g: &mut Source) -> (PlanSpec, Vec<ScalarValue>) {
+    let plan = PlanSpec {
+        param_types: vec![sagax::DataType::Int64],
+        root: PlanNode::Project {
+            input: Box::new(PlanNode::Filter {
+                input: Box::new(PlanNode::Scan {
+                    collection: CollectionId(1),
+                    projection: vec![FieldId(0), FieldId(1), FieldId(2), FieldId(3)],
+                    reverse: false,
+                    include_meta: false,
+                }),
+                predicates: vec![Expr::Binary {
+                    op: sagax::BinaryOp::Lt,
+                    left: Box::new(Expr::Column(1)),
+                    right: Box::new(Expr::Param(0)),
+                }],
+            }),
+            exprs: vec![Expr::Column(0), Expr::Column(1)],
+        },
+    };
+    let bound = *g.pick(&[-1_000_000i64, -100, 0, 100, 1_000_000]);
+    (plan, vec![ScalarValue::Int64(bound)])
+}
+
+#[test]
+fn prop_rows_of_work_in_one_call_stay_within_budget_and_one_chunk() {
+    let cat = sample_catalog(1);
+    let dialect = StandardDialect::new();
+    check_source(&Config::default().tests(150), |g: &mut Source| {
+        let host = LookupHost(SampleHost::new(gen_rows(g, 160)));
+        let (plan, params) = gen_counted_plan(g);
+        let p_refs = borrow_params(&params);
+        let expected = ReferenceEvaluator::new(&dialect, &host)
+            .eval(&plan, &p_refs, None)
+            .map_err(|e| e.to_string())?;
+        let prog = Arc::new(PlanLowerer::lower(&plan, &cat, &dialect).map_err(|e| e.to_string())?);
+        let cap = g.int(1usize..=16);
+        let budget = g.int(1usize..=40);
+
+        let all = entries(&host.0);
+        let pages: Vec<RowPage<'_>> = cut_ranges(g, all.len())
+            .into_iter()
+            .enumerate()
+            .map(|(i, (s, e))| RowPage {
+                page_id: i as u64 + 1,
+                entries: &all[s..e],
+            })
+            .collect();
+        let mut d = driver(&prog, &p_refs, &host.0, cap).map_err(|e| e.to_string())?;
+        let mut sink = cut_sink(g);
+        let calls = drive_counting(
+            &mut d,
+            &|i| pages.get(i).copied().map(ResumeInput::Page),
+            budget,
+            &mut sink,
+        )
+        .map_err(|e| e.to_string())?;
+        if sink.rows != expected {
+            return Err("row pages under a budget changed the output".to_owned());
+        }
+        let limit = (budget + cap - 1) as u64;
+        if let Some(w) = calls.iter().find(|&&w| w > limit) {
+            return Err(format!("a page call read {w} rows, limit {limit}"));
+        }
+
+        let cols: Vec<OwnedColumns> = cut_ranges(g, host.0.rows.len())
+            .into_iter()
+            .map(|(s, e)| OwnedColumns::from_rows(&host.0.rows[s..e]))
+            .collect();
+        let refs: Vec<_> = cols.iter().map(OwnedColumns::as_refs).collect();
+        let batches: Vec<ColumnBatch<'_>> = cols
+            .iter()
+            .zip(&refs)
+            .map(|(c, r)| ColumnBatch {
+                columns: r,
+                len: c.len,
+            })
+            .collect();
+        let mut d = driver(&prog, &p_refs, &host.0, cap).map_err(|e| e.to_string())?;
+        let mut sink = cut_sink(g);
+        let calls = drive_counting(
+            &mut d,
+            &|i| batches.get(i).copied().map(ResumeInput::Batch),
+            budget,
+            &mut sink,
+        )
+        .map_err(|e| e.to_string())?;
+        if sink.rows != expected {
+            return Err("batches under a budget changed the output".to_owned());
+        }
+        if let Some(w) = calls.iter().find(|&&w| w > limit) {
+            return Err(format!("a batch call read {w} rows, limit {limit}"));
+        }
+        Ok(())
+    })
+    .assert_passed();
+}
+
 #[test]
 fn prop_column_batches_continue_inside_a_batch() {
     let cat = sample_catalog(1);

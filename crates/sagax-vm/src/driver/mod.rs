@@ -68,6 +68,8 @@ pub(super) enum PipeStageWait {
     DrainingBufferEmit {
         buf_id: u16,
         offset: usize,
+        /// Rows before this offset were charged to a budget already.
+        admitted: usize,
         mode: SinkMode,
         is_nested: bool,
     },
@@ -321,9 +323,11 @@ impl DriverCore<'_> {
             // 1. Resume any pending drain, blocking finalization, or async continuation first.
             match core::mem::replace(&mut self.scratch.wait, PipeStageWait::Idle) {
                 PipeStageWait::FinalizingSort { buf_id, mut cursor } => {
-                    let take = budget_left.max(64);
-                    let done =
-                        cursor.next_batch(take, &mut self.scratch.buffers[buf_id as usize])?;
+                    let take = budget_left.max(1);
+                    let buf = &mut self.scratch.buffers[buf_id as usize];
+                    let before = buf.len();
+                    let done = cursor.next_batch(take, buf)?;
+                    budget_left = budget_left.saturating_sub(buf.len() - before);
                     self.scratch
                         .state
                         .record_peak_memory(cursor.peak_held_bytes() as u64);
@@ -336,12 +340,11 @@ impl DriverCore<'_> {
                     continue;
                 }
                 PipeStageWait::FinalizingAggregate { buf_id, mut cursor } => {
-                    let take = budget_left.max(64);
-                    let done = cursor.next_batch(
-                        take,
-                        &*self.dialect,
-                        &mut self.scratch.buffers[buf_id as usize],
-                    )?;
+                    let take = budget_left.max(1);
+                    let buf = &mut self.scratch.buffers[buf_id as usize];
+                    let before = buf.len();
+                    let done = cursor.next_batch(take, &*self.dialect, buf)?;
+                    budget_left = budget_left.saturating_sub(buf.len() - before);
                     self.scratch
                         .state
                         .record_peak_memory(cursor.peak_held_bytes() as u64);
@@ -361,18 +364,8 @@ impl DriverCore<'_> {
                 } => {
                     let stats = &mut self.scratch.state.stats;
                     while offset < pending_rows.len() {
-                        if budget_left == 0 {
-                            self.scratch.wait = PipeStageWait::DrainingEmit {
-                                pending_rows,
-                                offset,
-                                mode,
-                                is_nested,
-                            };
-                            return Ok(Step::Yield);
-                        }
                         let status = emit_one_slice(sink, &pending_rows[offset], mode, is_nested)?;
                         offset += 1;
-                        budget_left -= 1;
                         stats.total_rows_out += 1;
                         if status == SinkStatus::Full {
                             self.scratch.wait = PipeStageWait::DrainingEmit {
@@ -385,9 +378,7 @@ impl DriverCore<'_> {
                         }
                     }
                     if self.can_finish() {
-                        if let Some(step) =
-                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
-                        {
+                        if let Some(step) = self.finish_current_pipeline(prog, sink)? {
                             return Ok(step);
                         }
                         continue;
@@ -396,39 +387,47 @@ impl DriverCore<'_> {
                 PipeStageWait::DrainingBufferEmit {
                     buf_id,
                     mut offset,
+                    mut admitted,
                     mode,
                     is_nested,
                 } => {
+                    let cap = self.scratch.state.knobs.chunk_cap.max(1);
                     let buf = &self.scratch.buffers[buf_id as usize];
                     let stats = &mut self.scratch.state.stats;
                     let buf_len = buf.len();
                     while offset < buf_len {
-                        if budget_left == 0 {
-                            self.scratch.wait = PipeStageWait::DrainingBufferEmit {
-                                buf_id,
-                                offset,
-                                mode,
-                                is_nested,
-                            };
-                            return Ok(Step::Yield);
+                        if offset >= admitted {
+                            if budget_left == 0 {
+                                self.scratch.wait = PipeStageWait::DrainingBufferEmit {
+                                    buf_id,
+                                    offset,
+                                    admitted,
+                                    mode,
+                                    is_nested,
+                                };
+                                return Ok(Step::Yield);
+                            }
+                            let n = cap.min(buf_len - offset);
+                            admitted = offset + n;
+                            budget_left = budget_left.saturating_sub(n);
                         }
-                        let status = emit_one_slice(sink, &buf[offset], mode, is_nested)?;
-                        offset += 1;
-                        budget_left -= 1;
-                        stats.total_rows_out += 1;
-                        if status == SinkStatus::Full {
-                            self.scratch.wait = PipeStageWait::DrainingBufferEmit {
-                                buf_id,
-                                offset,
-                                mode,
-                                is_nested,
-                            };
-                            return Ok(Step::Yield);
+                        while offset < admitted {
+                            let status = emit_one_slice(sink, &buf[offset], mode, is_nested)?;
+                            offset += 1;
+                            stats.total_rows_out += 1;
+                            if status == SinkStatus::Full {
+                                self.scratch.wait = PipeStageWait::DrainingBufferEmit {
+                                    buf_id,
+                                    offset,
+                                    admitted,
+                                    mode,
+                                    is_nested,
+                                };
+                                return Ok(Step::Yield);
+                            }
                         }
                     }
-                    if let Some(step) =
-                        self.finish_current_pipeline(prog, &mut budget_left, sink)?
-                    {
+                    if let Some(step) = self.finish_current_pipeline(prog, sink)? {
                         return Ok(step);
                     }
                     continue;
@@ -459,22 +458,16 @@ impl DriverCore<'_> {
                         &rows,
                         &schema,
                     )?;
-                    if let Some(step) = self.run_chunk_through_stages(
-                        prog,
-                        Slot::Source,
-                        0,
-                        false,
-                        &mut budget_left,
-                        sink,
-                    )? {
+                    if let Some(step) =
+                        self.run_chunk_through_stages(prog, Slot::Source, 0, false, sink)?
+                    {
                         return Ok(step);
                     }
                     if self.input_open() {
                         return Ok(Step::Yield);
                     }
                     if self.can_finish()
-                        && let Some(step) =
-                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                        && let Some(step) = self.finish_current_pipeline(prog, sink)?
                     {
                         return Ok(step);
                     }
@@ -549,22 +542,16 @@ impl DriverCore<'_> {
                     self.scratch
                         .state
                         .record_op(op_idx, left_in, out_rows.len());
-                    if let Some(step) = self.continue_stages_from(
-                        prog,
-                        stage_idx + 1,
-                        out_rows,
-                        &mut budget_left,
-                        sink,
-                    )? {
+                    if let Some(step) =
+                        self.continue_stages_from(prog, stage_idx + 1, out_rows, sink)?
+                    {
                         return Ok(step);
                     }
                     if self.input_open() {
                         return Ok(Step::Yield);
                     }
                     if self.can_finish() {
-                        if let Some(step) =
-                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
-                        {
+                        if let Some(step) = self.finish_current_pipeline(prog, sink)? {
                             return Ok(step);
                         }
                         continue;
@@ -597,22 +584,16 @@ impl DriverCore<'_> {
                     self.scratch
                         .state
                         .record_op(op_index, rows_in, combined.len());
-                    if let Some(step) = self.continue_stages_from(
-                        prog,
-                        stage_idx + 1,
-                        combined,
-                        &mut budget_left,
-                        sink,
-                    )? {
+                    if let Some(step) =
+                        self.continue_stages_from(prog, stage_idx + 1, combined, sink)?
+                    {
                         return Ok(step);
                     }
                     if self.input_open() {
                         return Ok(Step::Yield);
                     }
                     if self.can_finish() {
-                        if let Some(step) =
-                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
-                        {
+                        if let Some(step) = self.finish_current_pipeline(prog, sink)? {
                             return Ok(step);
                         }
                         continue;
@@ -628,8 +609,7 @@ impl DriverCore<'_> {
                         Some(step) => return Ok(step),
                         None => {
                             if self.can_finish()
-                                && let Some(step) =
-                                    self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                                && let Some(step) = self.finish_current_pipeline(prog, sink)?
                             {
                                 return Ok(step);
                             }
@@ -642,17 +622,19 @@ impl DriverCore<'_> {
 
             // 1b. Drain any remaining buffered slices from an earlier oversized page/batch.
             if !self.pending_chunks.is_empty() {
-                while let Some((rows, start_stage)) = self.pending_chunks.pop_front() {
-                    if let Some(step) =
-                        self.continue_stages_from(prog, start_stage, rows, &mut budget_left, sink)?
-                    {
+                while budget_left > 0
+                    && let Some((rows, start_stage)) = self.pending_chunks.pop_front()
+                {
+                    budget_left = budget_left.saturating_sub(rows.len());
+                    if let Some(step) = self.continue_stages_from(prog, start_stage, rows, sink)? {
                         return Ok(step);
                     }
                 }
+                if !self.pending_chunks.is_empty() {
+                    return Ok(Step::Yield);
+                }
                 if self.can_finish() {
-                    if let Some(step) =
-                        self.finish_current_pipeline(prog, &mut budget_left, sink)?
-                    {
+                    if let Some(step) = self.finish_current_pipeline(prog, sink)? {
                         return Ok(step);
                     }
                     continue;
@@ -677,21 +659,19 @@ impl DriverCore<'_> {
                         self.scratch.wait = PipeStageWait::DrainingBufferEmit {
                             buf_id: *buf_id,
                             offset: 0,
+                            admitted: 0,
                             mode,
                             is_nested,
                         };
                         continue;
                     }
                     let rows = core::mem::take(&mut self.scratch.buffers[*buf_id as usize]);
+                    budget_left = budget_left.saturating_sub(rows.len());
                     self.source_eof = true;
-                    if let Some(step) =
-                        self.continue_stages_from(prog, 0, rows, &mut budget_left, sink)?
-                    {
+                    if let Some(step) = self.continue_stages_from(prog, 0, rows, sink)? {
                         return Ok(step);
                     }
-                    if let Some(step) =
-                        self.finish_current_pipeline(prog, &mut budget_left, sink)?
-                    {
+                    if let Some(step) = self.finish_current_pipeline(prog, sink)? {
                         return Ok(step);
                     }
                 }
@@ -705,9 +685,7 @@ impl DriverCore<'_> {
                         match self.process_source_input(prog, inp, fresh, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
-                                if let Some(step) =
-                                    self.finish_current_pipeline(prog, &mut budget_left, sink)?
-                                {
+                                if let Some(step) = self.finish_current_pipeline(prog, sink)? {
                                     return Ok(step);
                                 }
                                 continue;
@@ -736,8 +714,7 @@ impl DriverCore<'_> {
                             Some(step) => return Ok(step),
                             None => {
                                 if self.can_finish()
-                                    && let Some(step) =
-                                        self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                                    && let Some(step) = self.finish_current_pipeline(prog, sink)?
                                 {
                                     return Ok(step);
                                 }
@@ -746,9 +723,7 @@ impl DriverCore<'_> {
                         }
                     }
                     if self.can_finish() {
-                        if let Some(step) =
-                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
-                        {
+                        if let Some(step) = self.finish_current_pipeline(prog, sink)? {
                             return Ok(step);
                         }
                         continue;
@@ -781,8 +756,7 @@ impl DriverCore<'_> {
                             Some(step) => return Ok(step),
                             None => {
                                 if self.can_finish()
-                                    && let Some(step) =
-                                        self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                                    && let Some(step) = self.finish_current_pipeline(prog, sink)?
                                 {
                                     return Ok(step);
                                 }
@@ -791,9 +765,7 @@ impl DriverCore<'_> {
                         }
                     }
                     if self.can_finish() {
-                        if let Some(step) =
-                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
-                        {
+                        if let Some(step) = self.finish_current_pipeline(prog, sink)? {
                             return Ok(step);
                         }
                         continue;
@@ -820,8 +792,7 @@ impl DriverCore<'_> {
                             Some(step) => return Ok(step),
                             None => {
                                 if self.can_finish()
-                                    && let Some(step) =
-                                        self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                                    && let Some(step) = self.finish_current_pipeline(prog, sink)?
                                 {
                                     return Ok(step);
                                 }
@@ -830,9 +801,7 @@ impl DriverCore<'_> {
                         }
                     }
                     if self.can_finish() {
-                        if let Some(step) =
-                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
-                        {
+                        if let Some(step) = self.finish_current_pipeline(prog, sink)? {
                             return Ok(step);
                         }
                         continue;
@@ -859,8 +828,7 @@ impl DriverCore<'_> {
                             Some(step) => return Ok(step),
                             None => {
                                 if self.can_finish()
-                                    && let Some(step) =
-                                        self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                                    && let Some(step) = self.finish_current_pipeline(prog, sink)?
                                 {
                                     return Ok(step);
                                 }
@@ -869,9 +837,7 @@ impl DriverCore<'_> {
                         }
                     }
                     if self.can_finish() {
-                        if let Some(step) =
-                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
-                        {
+                        if let Some(step) = self.finish_current_pipeline(prog, sink)? {
                             return Ok(step);
                         }
                         continue;

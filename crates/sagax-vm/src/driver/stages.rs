@@ -48,7 +48,6 @@ impl DriverCore<'_> {
         mut cur: Slot,
         start_stage: usize,
         hold: bool,
-        budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
         let pipe_idx = self.scratch.state.pipeline_idx;
@@ -414,7 +413,7 @@ impl DriverCore<'_> {
             idx += 1;
         }
 
-        self.feed_chunk_to_sink(prog, cur, hold, budget_left, sink)
+        self.feed_chunk_to_sink(prog, cur, hold, sink)
     }
 
     pub(super) fn continue_stages_from(
@@ -422,7 +421,6 @@ impl DriverCore<'_> {
         prog: &BytecodeProgram,
         start_stage: usize,
         rows: Vec<Vec<ScalarValue>>,
-        budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
         let pipe_idx = self.scratch.state.pipeline_idx;
@@ -431,7 +429,7 @@ impl DriverCore<'_> {
             &rows,
             &self.scratch.stage_schema[pipe_idx][start_stage],
         )?;
-        self.run_chunk_through_stages(prog, Slot::Source, start_stage, false, budget_left, sink)
+        self.run_chunk_through_stages(prog, Slot::Source, start_stage, false, sink)
     }
 
     /// Feed the pooled chunk in `slot` to the blocking sink of pipeline `pipe_idx`. The sink
@@ -468,7 +466,6 @@ impl DriverCore<'_> {
         prog: &BytecodeProgram,
         cur: Slot,
         hold: bool,
-        budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
         let pipe_idx = self.scratch.state.pipeline_idx;
@@ -478,7 +475,6 @@ impl DriverCore<'_> {
             let active_len = chunk.selection.len();
             if !shape.is_nested
                 && shape.mode == SinkMode::Rows
-                && active_len <= *budget_left
                 && let Some(emitted) = sink.emit_chunk(chunk)?
             {
                 if emitted > active_len {
@@ -486,14 +482,13 @@ impl DriverCore<'_> {
                         "sink accepted more rows than the chunk holds".to_owned(),
                     ));
                 }
-                *budget_left -= emitted;
                 self.scratch.state.stats.total_rows_out += emitted as u64;
                 if emitted < active_len {
                     return Ok(Some(self.stop_emit(cur, emitted, shape, hold)));
                 }
                 return Ok(None);
             }
-            return self.emit_rows_from(cur, 0, shape, hold, budget_left, sink);
+            return self.emit_rows_from(cur, 0, shape, hold, sink);
         }
 
         // Cross-chunk sparse packing before blocking operators.
@@ -527,14 +522,13 @@ impl DriverCore<'_> {
     }
 
     /// Emit the rows of the chunk in `cur` from selection position `from` one by one, stopping at
-    /// a full sink or an exhausted budget.
+    /// a full sink: the chunk's rows were charged to the budget when it was admitted.
     pub(super) fn emit_rows_from(
         &mut self,
         cur: Slot,
         from: usize,
         shape: EmitShape,
         hold: bool,
-        budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
         let pipe_idx = self.scratch.state.pipeline_idx;
@@ -542,20 +536,14 @@ impl DriverCore<'_> {
         let chunk = scratch.pools.chunk(pipe_idx, cur);
         let row_buf = &mut scratch.emit_row_buf;
         let stats = &mut scratch.state.stats;
-        let active_len = chunk.selection.len();
         let mut stopped_at = None;
-        for pos in from..active_len {
-            if *budget_left == 0 {
-                stopped_at = Some(pos);
-                break;
-            }
+        for pos in from..chunk.selection.len() {
             let phys = chunk.selection.get(pos) as usize;
             row_buf.clear();
             for col in &chunk.columns {
                 row_buf.push(unsafe { col.get_scalar(phys) });
             }
             let status = emit_one_slice(sink, row_buf, shape.mode, shape.is_nested)?;
-            *budget_left -= 1;
             stats.total_rows_out += 1;
             if status == SinkStatus::Full {
                 stopped_at = Some(pos + 1);

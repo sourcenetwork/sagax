@@ -163,14 +163,13 @@ impl DriverCore<'_> {
     pub(super) fn finish_current_pipeline(
         &mut self,
         prog: &BytecodeProgram,
-        budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
         // 1. Flush any sparse packed batch buffered before a blocking sink.
         self.flush_packed_blocking_chunk(prog)?;
 
         // 2. Drain any spilled Grace-hash join partitions or Right/Full unmatched right rows.
-        if let Some(step) = self.drain_pending_hash_join_eof(prog, budget_left, sink)? {
+        if let Some(step) = self.drain_pending_hash_join_eof(prog, sink)? {
             return Ok(Some(step));
         }
 
@@ -276,7 +275,6 @@ impl DriverCore<'_> {
     fn drain_pending_hash_join_eof(
         &mut self,
         prog: &BytecodeProgram,
-        budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
         if self.join_tables.is_empty() {
@@ -359,13 +357,8 @@ impl DriverCore<'_> {
                         .state
                         .record_op(op_index, probe_rows.len(), out_rows.len());
                     if !out_rows.is_empty()
-                        && let Some(step) = self.continue_stages_from(
-                            prog,
-                            stage_idx + 1,
-                            out_rows,
-                            budget_left,
-                            sink,
-                        )?
+                        && let Some(step) =
+                            self.continue_stages_from(prog, stage_idx + 1, out_rows, sink)?
                     {
                         return Ok(Some(step));
                     }
@@ -403,7 +396,7 @@ impl DriverCore<'_> {
                 }
                 if !extra.is_empty()
                     && let Some(step) =
-                        self.continue_stages_from(prog, stage_idx + 1, extra, budget_left, sink)?
+                        self.continue_stages_from(prog, stage_idx + 1, extra, sink)?
                 {
                     return Ok(Some(step));
                 }
@@ -418,13 +411,7 @@ impl DriverCore<'_> {
                 .map_or_else(Vec::new, |t| t.unmatched_right_rows(left_width));
             self.scratch.state.record_op(op_index, 0, unmatched.len());
             if !unmatched.is_empty() {
-                return self.continue_stages_from(
-                    prog,
-                    stage_idx + 1,
-                    unmatched,
-                    budget_left,
-                    sink,
-                );
+                return self.continue_stages_from(prog, stage_idx + 1, unmatched, sink);
             }
         }
         Ok(None)

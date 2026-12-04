@@ -88,7 +88,8 @@ pub struct QueryRun<'p> {
 }
 
 impl QueryRun<'_> {
-    /// Run one bounded step (`<= budget_rows`) over `input`, writing output to `sink`.
+    /// Run one bounded step over `input`, writing output to `sink`. `budget_rows` counts rows
+    /// admitted from the input or read back from a buffer, charged per chunk.
     ///
     /// The host passes the page or batch it was given again on every call until the run asks for
     /// the next one (see [`ResumeInput`]); a call that answers a keyed lookup or a host step

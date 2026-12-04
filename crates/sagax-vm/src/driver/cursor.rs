@@ -13,7 +13,7 @@ use sagax_core::{Result, SagaxError};
 use sagax_data::{ColumnBatch, ColumnBufferRef, RowEntry, RowPage};
 
 use super::pools::Slot;
-use super::{DriverCore, PipeStageWait, ResumeInput};
+use super::{DriverCore, PipeStageWait, ResumeInput, Step};
 
 /// Identity of a delivered page or batch: where it lives and how long it is, never what it holds.
 /// Addresses are kept as integers: they are compared and never dereferenced.
@@ -293,6 +293,28 @@ impl DriverCore<'_> {
         cursor.next_row = end;
         self.note_admitted(end - start, stop_after);
         Some((start, end))
+    }
+
+    /// Admit the next chunk like [`Self::admit_next`], only while the call has budget, and charge
+    /// the chunk's rows to it: one subtraction per chunk, so a call admits at most
+    /// `budget + cap - 1` rows.
+    pub(super) fn admit_chunk(
+        &mut self,
+        cap: usize,
+        stop_after: Option<usize>,
+        budget_left: &mut usize,
+    ) -> Option<(usize, usize)> {
+        if *budget_left == 0 {
+            return None;
+        }
+        let (start, end) = self.admit_next(cap, stop_after)?;
+        *budget_left = budget_left.saturating_sub(end - start);
+        Some((start, end))
+    }
+
+    /// The step that ends a call whose budget ran out before the current input did.
+    pub(super) fn yield_if_open(&self) -> Option<Step> {
+        self.input_open().then_some(Step::Yield)
     }
 
     /// Count `rows` admitted rows against the scan stop bound.

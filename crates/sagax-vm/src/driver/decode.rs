@@ -78,44 +78,50 @@ impl DriverCore<'_> {
                 }
                 let schema = source.schema().to_vec();
                 let mut start = 0usize;
+                let mut stopped = None;
                 while start < rows.len() {
+                    if *budget_left == 0 {
+                        stopped = Some(Step::Yield);
+                        break;
+                    }
                     let end = (start + cap).min(rows.len());
+                    *budget_left = budget_left.saturating_sub(end - start);
                     fill_chunk_from_rows(
                         self.scratch.pools.chunk(pipe_idx, Slot::Source),
                         &rows[start..end],
                         &schema,
                     )?;
                     start = end;
-                    if let Some(step) = self.run_chunk_through_stages(
-                        prog,
-                        Slot::Source,
-                        0,
-                        false,
-                        budget_left,
-                        sink,
-                    )? {
-                        while start < rows.len() {
-                            let rem_end = (start + cap).min(rows.len());
-                            let rem_rows = rows[start..rem_end].to_vec();
-                            start = rem_end;
-                            self.pending_chunks.push_back((rem_rows, 0));
-                        }
-                        return Ok(Some(step));
+                    if let Some(step) =
+                        self.run_chunk_through_stages(prog, Slot::Source, 0, false, sink)?
+                    {
+                        stopped = Some(step);
+                        break;
                     }
                 }
-                Ok(None)
+                let Some(step) = stopped else {
+                    return Ok(None);
+                };
+                while start < rows.len() {
+                    let rem_end = (start + cap).min(rows.len());
+                    let rem_rows = rows[start..rem_end].to_vec();
+                    start = rem_end;
+                    self.pending_chunks.push_back((rem_rows, 0));
+                }
+                Ok(Some(step))
             }
             ResumeInput::Keys(pairs) => {
                 self.source_eof = true;
                 let rows: Vec<Vec<ScalarValue>> = pairs.into_iter().map(|(_, r)| r).collect();
                 self.scratch.state.stats.total_rows_in += rows.len() as u64;
+                *budget_left = budget_left.saturating_sub(rows.len());
                 let schema = source.schema().to_vec();
                 fill_chunk_from_rows(
                     self.scratch.pools.chunk(pipe_idx, Slot::Source),
                     &rows,
                     &schema,
                 )?;
-                self.run_chunk_through_stages(prog, Slot::Source, 0, false, budget_left, sink)
+                self.run_chunk_through_stages(prog, Slot::Source, 0, false, sink)
             }
             ResumeInput::HostColumns(_) => Err(SagaxError::Protocol(
                 "unexpected HostColumns for source input".to_owned(),
@@ -146,7 +152,6 @@ impl DriverCore<'_> {
     fn emit_held(
         &mut self,
         prog: &BytecodeProgram,
-        budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
         let Some(held) = self.cursor.as_mut().and_then(|c| c.held.take()) else {
@@ -161,7 +166,7 @@ impl DriverCore<'_> {
                 "a held chunk does not belong to the current pipeline".to_owned(),
             ));
         };
-        let step = self.emit_rows_from(held.slot, held.emit_pos, shape, true, budget_left, sink)?;
+        let step = self.emit_rows_from(held.slot, held.emit_pos, shape, true, sink)?;
         if step.is_some()
             && let Some(p) = self.pending_hold.take()
             && let Some(c) = self.cursor.as_mut()
@@ -191,7 +196,7 @@ impl DriverCore<'_> {
             self.open_cursor(InputId::page(&page), page.entries.len(), stop_after);
         }
         self.pending_hold = None;
-        if let Some(step) = self.emit_held(prog, budget_left, sink)? {
+        if let Some(step) = self.emit_held(prog, sink)? {
             return Ok(Some(step));
         }
         let mismatch = || {
@@ -208,8 +213,8 @@ impl DriverCore<'_> {
         } = source
         {
             // The documents are fetched for the whole page at once: it is one chunk.
-            let Some((start, end)) = self.admit_next(usize::MAX, stop_after) else {
-                return Ok(None);
+            let Some((start, end)) = self.admit_chunk(usize::MAX, stop_after, budget_left) else {
+                return Ok(self.yield_if_open());
             };
             let entries = page.entries.get(start..end).ok_or_else(mismatch)?;
             let rows = self.decode_page_as_rows(prog, source, entries)?;
@@ -229,22 +234,17 @@ impl DriverCore<'_> {
             })));
         }
 
-        while let Some((start, end)) = self.admit_next(cap, stop_after) {
+        while let Some((start, end)) = self.admit_chunk(cap, stop_after, budget_left) {
             let slice = page.entries.get(start..end).ok_or_else(mismatch)?;
             let next_stage_idx = self.decode_row_chunk_into_scratch(prog, source, slice)?;
-            if let Some(step) = self.run_chunk_through_stages(
-                prog,
-                Slot::Source,
-                next_stage_idx,
-                true,
-                budget_left,
-                sink,
-            )? {
+            if let Some(step) =
+                self.run_chunk_through_stages(prog, Slot::Source, next_stage_idx, true, sink)?
+            {
                 self.hold_stopped_chunk(start, end, stages, HeldSource::Page(slice));
                 return Ok(Some(step));
             }
         }
-        Ok(None)
+        Ok(self.yield_if_open())
     }
 
     fn process_batch(
@@ -264,7 +264,7 @@ impl DriverCore<'_> {
             self.open_cursor(InputId::batch(&batch), batch.len, stop_after);
         }
         self.pending_hold = None;
-        if let Some(step) = self.emit_held(prog, budget_left, sink)? {
+        if let Some(step) = self.emit_held(prog, sink)? {
             return Ok(Some(step));
         }
 
@@ -304,18 +304,16 @@ impl DriverCore<'_> {
                 ));
             }
         };
-        while let Some((start, end)) = self.admit_next(cap, stop_after) {
+        while let Some((start, end)) = self.admit_chunk(cap, stop_after, budget_left) {
             let source_chunk = self.scratch.pools.chunk(pipe_idx, Slot::Source);
             source_chunk.reset_for_schema(schema, end - start);
             unsafe { batch.load_chunk_range(projection, start, end, false, source_chunk)? };
-            if let Some(step) =
-                self.run_chunk_through_stages(prog, Slot::Source, 0, true, budget_left, sink)?
-            {
+            if let Some(step) = self.run_chunk_through_stages(prog, Slot::Source, 0, true, sink)? {
                 self.hold_stopped_chunk(start, end, stages, HeldSource::Batch(&batch));
                 return Ok(Some(step));
             }
         }
-        Ok(None)
+        Ok(self.yield_if_open())
     }
 
     fn process_staged_batch(
@@ -375,7 +373,7 @@ impl DriverCore<'_> {
             }
         };
 
-        while let Some((start, end)) = self.admit_next(cap, stop_after) {
+        while let Some((start, end)) = self.admit_chunk(cap, stop_after, budget_left) {
             let chunk = self.scratch.pools.chunk(pipe_idx, Slot::Source);
             chunk.reset_for_schema(schema, end - start);
             chunk.row_count = end - start;
@@ -439,14 +437,12 @@ impl DriverCore<'_> {
                     )?;
                 }
             }
-            if let Some(step) =
-                self.run_chunk_through_stages(prog, Slot::Source, 1, true, budget_left, sink)?
-            {
+            if let Some(step) = self.run_chunk_through_stages(prog, Slot::Source, 1, true, sink)? {
                 self.hold_stopped_chunk(start, end, stages, HeldSource::Batch(&batch));
                 return Ok(Some(step));
             }
         }
-        Ok(None)
+        Ok(self.yield_if_open())
     }
 
     fn decode_page_as_rows(

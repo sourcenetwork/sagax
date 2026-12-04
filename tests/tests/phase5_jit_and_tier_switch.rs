@@ -8,8 +8,10 @@ use sagax::{
     ScalarValue, ShadowConfig, Step,
 };
 
-#[test]
-fn mid_query_bidirectional_tier_switch_and_shadow_mismatch_disable() {
+/// The multi-filter plan over 20 users with shadow checks on and the native tier compiled eagerly.
+fn tier_switch_setup(
+    params: &[ParamValue<'_>],
+) -> (common::TestFixture, Engine, Vec<u8>, Vec<Vec<ScalarValue>>) {
     let fx = common::TestFixture::build(20);
     let eng = Engine::builder()
         .catalog(Arc::clone(&fx.catalog) as Arc<dyn sagax::Catalog>)
@@ -70,17 +72,23 @@ fn mid_query_bidirectional_tier_switch_and_shadow_mismatch_disable() {
         },
     };
     let bytes = common::encode_spec(&spec);
+    let ref_host = fx.host();
+    let expected = ReferenceEvaluator::new(&*fx.dialect, &ref_host)
+        .eval(&spec, params, None)
+        .unwrap();
+
+    (fx, eng, bytes, expected)
+}
+
+#[test]
+fn mid_query_bidirectional_tier_switch_and_shadow_mismatch_disable() {
     let params = [
         ParamValue::Int64(20),
         ParamValue::Float64(18.0),
         ParamValue::Bool(true),
         ParamValue::String("US"),
     ];
-    let ref_host = fx.host();
-    let expected = ReferenceEvaluator::new(&*fx.dialect, &ref_host)
-        .eval(&spec, &params, None)
-        .unwrap();
-
+    let (fx, eng, bytes, expected) = tier_switch_setup(&params);
     let mut ws = eng.workspace();
     let _ = eng.prepare(&mut ws, &bytes).unwrap();
     while eng.run_job() {}
@@ -101,11 +109,20 @@ fn mid_query_bidirectional_tier_switch_and_shadow_mismatch_disable() {
             version: 1,
         })
         .collect();
-    let mut inp = Some(ResumeInput::Page(RowPage {
-        page_id: 1,
-        entries: &e1,
-    }));
-    let step = run1.resume(inp.take(), 64, &mut sink1).unwrap();
+    assert!(matches!(
+        run1.resume(None, 64, &mut sink1).unwrap(),
+        Step::NeedPage(_)
+    ));
+    let step = run1
+        .resume(
+            Some(ResumeInput::Page(RowPage {
+                page_id: 1,
+                entries: &e1,
+            })),
+            64,
+            &mut sink1,
+        )
+        .unwrap();
     assert!(matches!(step, Step::NeedPage(_)));
     let e2: Vec<RowEntry<'_>> = fx.dfv_user_blobs[10..]
         .iter()
@@ -149,6 +166,10 @@ fn mid_query_bidirectional_tier_switch_and_shadow_mismatch_disable() {
     let mut prep2 = eng.prepare(&mut ws, &bytes).unwrap();
     let mut run2 = prep2.start_in_workspace(&mut ws, &params).unwrap();
     let mut sink2 = MemoryRowSink::default();
+    assert!(matches!(
+        run2.resume(None, 64, &mut sink2).unwrap(),
+        Step::NeedPage(_)
+    ));
     let _ = run2
         .resume(
             Some(ResumeInput::Page(RowPage {
@@ -186,6 +207,130 @@ fn mid_query_bidirectional_tier_switch_and_shadow_mismatch_disable() {
         .unwrap();
     assert_eq!(sink2.rows, expected);
     run2.recycle_into(&mut ws);
+}
+
+/// A sink that accepts every row and answers `Full` after each, so a run stops inside a chunk.
+#[derive(Default)]
+struct FullEveryRow {
+    rows: Vec<Vec<ScalarValue>>,
+}
+
+impl sagax::RowSink for FullEveryRow {
+    fn emit_chunk(&mut self, _chunk: &sagax::DataChunk) -> sagax::Result<Option<usize>> {
+        Ok(None)
+    }
+
+    fn emit_row(&mut self, row: &[ScalarValue]) -> sagax::Result<sagax::SinkStatus> {
+        self.rows.push(row.to_vec());
+        Ok(sagax::SinkStatus::Full)
+    }
+}
+
+#[test]
+fn tier_switch_between_calls_with_a_chunk_held() {
+    // Loose bounds so most of the 20 users are kept.
+    let params = [
+        ParamValue::Int64(0),
+        ParamValue::Float64(1e9),
+        ParamValue::Bool(true),
+        ParamValue::String("US"),
+    ];
+    let (fx, eng, bytes, expected) = tier_switch_setup(&params);
+    assert!(
+        expected.len() >= 3,
+        "the plan must keep enough rows to stop inside a chunk"
+    );
+    let mut ws = eng.workspace();
+    let _ = eng.prepare(&mut ws, &bytes).unwrap();
+    while eng.run_job() {}
+    let entries: Vec<RowEntry<'_>> = fx
+        .dfv_user_blobs
+        .iter()
+        .map(|b| RowEntry {
+            key: b"k",
+            value: b,
+            doc_id: Some(b"d"),
+            deleted: false,
+            version: 1,
+        })
+        .collect();
+    // A first run warms the interpreter stats so the native tier compiles in the background.
+    let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
+    let mut warm = prep.start_in_workspace(&mut ws, &params).unwrap();
+    let mut warm_sink = MemoryRowSink::default();
+    assert!(matches!(
+        warm.resume(None, 64, &mut warm_sink).unwrap(),
+        Step::NeedPage(_)
+    ));
+    let page = RowPage {
+        page_id: 1,
+        entries: &entries,
+    };
+    assert!(matches!(
+        warm.resume(Some(ResumeInput::Page(page)), 64, &mut warm_sink)
+            .unwrap(),
+        Step::NeedPage(_)
+    ));
+    assert!(matches!(
+        warm.resume(
+            Some(ResumeInput::DecodedRows {
+                rows: Vec::new(),
+                eof: true
+            }),
+            64,
+            &mut warm_sink
+        )
+        .unwrap(),
+        Step::Done
+    ));
+    warm.recycle_into(&mut ws);
+    while eng.run_job() {}
+    assert!(prep.has_native_code());
+    let mut run = prep.start_in_workspace(&mut ws, &params).unwrap();
+    let mut sink = FullEveryRow::default();
+    assert!(matches!(
+        run.resume(None, 64, &mut sink).unwrap(),
+        Step::NeedPage(_)
+    ));
+    // The sink is full after every row, so each call leaves the chunk held with rows to go.
+    assert!(matches!(
+        run.resume(Some(ResumeInput::Page(page)), 64, &mut sink)
+            .unwrap(),
+        Step::Yield
+    ));
+    assert_eq!(sink.rows.len(), 1);
+    // The native tier is disabled between calls, with the chunk still held.
+    run.report_shadow_mismatch();
+    assert!(!prep.has_native_code());
+    let mut yields = 1;
+    loop {
+        match run
+            .resume(Some(ResumeInput::Page(page)), 64, &mut sink)
+            .unwrap()
+        {
+            Step::Yield => yields += 1,
+            Step::NeedPage(_) => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(
+        yields >= expected.len() - 1,
+        "every kept row but the last stops the call"
+    );
+    assert!(matches!(
+        run.resume(
+            Some(ResumeInput::DecodedRows {
+                rows: Vec::new(),
+                eof: true
+            }),
+            64,
+            &mut sink
+        )
+        .unwrap(),
+        Step::Done
+    ));
+    assert_eq!(sink.rows, expected);
+    run.recycle_into(&mut ws);
 }
 
 struct NullFallback;
@@ -255,6 +400,10 @@ fn native_layout_decode_fallback_increments_fallback_decodes() {
             version: 2,
         },
     ];
+    assert!(matches!(
+        run.resume(None, 64, &mut sink).unwrap(),
+        Step::NeedPage(_)
+    ));
     let _ = run
         .resume(
             Some(ResumeInput::Page(RowPage {

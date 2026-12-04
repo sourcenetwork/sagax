@@ -132,17 +132,19 @@ fn warm_1row_hot_hit_allocates_zero_heap_bytes() {
         let _ = pb.finish_node(&plan_root).unwrap();
         let mut prepared = engine.prepare_workspace(&mut ws).unwrap();
         let mut run = prepared.start_in_workspace(&mut ws, &params).unwrap();
-        let mut inp = Some(ResumeInput::Batch(ColumnBatch {
-            columns: &cols,
-            len: 1,
-        }));
+        let mut fed = false;
+        let mut current: Option<ColumnBatch<'_>> = None;
         loop {
-            match run.resume(inp.take(), 64, &mut sink).unwrap() {
+            match run
+                .resume(current.map(ResumeInput::Batch), 64, &mut sink)
+                .unwrap()
+            {
                 Step::NeedPage(_) => {
-                    inp = Some(ResumeInput::DecodedRows {
-                        rows: Vec::new(),
-                        eof: true,
-                    })
+                    current = Some(ColumnBatch {
+                        columns: &cols,
+                        len: usize::from(!fed),
+                    });
+                    fed = true;
                 }
                 Step::Yield => {}
                 Step::Done => break,
@@ -160,17 +162,19 @@ fn warm_1row_hot_hit_allocates_zero_heap_bytes() {
         let _ = pb.finish_node(&plan_root).unwrap();
         let mut prepared = engine.prepare_workspace(&mut ws).unwrap();
         let mut run = prepared.start_in_workspace(&mut ws, &params).unwrap();
-        let mut inp = Some(ResumeInput::Batch(ColumnBatch {
-            columns: &cols,
-            len: 1,
-        }));
+        let mut fed = false;
+        let mut current: Option<ColumnBatch<'_>> = None;
         loop {
-            match run.resume(inp.take(), 64, &mut sink).unwrap() {
+            match run
+                .resume(current.map(ResumeInput::Batch), 64, &mut sink)
+                .unwrap()
+            {
                 Step::NeedPage(_) => {
-                    inp = Some(ResumeInput::DecodedRows {
-                        rows: Vec::new(),
-                        eof: true,
-                    })
+                    current = Some(ColumnBatch {
+                        columns: &cols,
+                        len: usize::from(!fed),
+                    });
+                    fed = true;
                 }
                 Step::Yield => {}
                 Step::Done => break,

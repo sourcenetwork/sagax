@@ -27,9 +27,12 @@ pub struct RowEntry<'a> {
 /// Borrowed page of row entries handed by the host for one `resume` step.
 #[derive(Clone, Copy, Debug)]
 pub struct RowPage<'a> {
-    /// Host-assigned page identifier for diagnostics and pinning.
+    /// Host-assigned page identifier for diagnostics and pinning. Unique per page within a run:
+    /// the driver tells the current page from another one by it, together with where the
+    /// entries live.
     pub page_id: u64,
-    /// Entries valid for the duration of the `resume` call.
+    /// Entries valid until the host releases the page: it passes the same page again on every
+    /// `resume` call until the driver asks for the next one.
     pub entries: &'a [RowEntry<'a>],
 }
 

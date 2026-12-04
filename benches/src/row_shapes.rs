@@ -2,9 +2,9 @@
 //! (`DFV\x01`, tagged and fixed), legacy blobs and a placeholder host fallback.
 
 use sagax::{
-    CollectionId, CollectionSchema, DataType, FallbackDecoder, FieldEncoding, FieldId,
-    FieldSchema, LayoutEncoder, LayoutEncoding, LayoutField, LayoutId, LayoutSpec, MemoryCatalog,
-    RowEntry, ScalarValue, TaggedPartHeader,
+    CollectionId, CollectionSchema, DataType, FallbackDecoder, FieldEncoding, FieldId, FieldSchema,
+    LayoutEncoder, LayoutEncoding, LayoutField, LayoutId, LayoutSpec, MemoryCatalog, RowEntry,
+    ScalarValue, TaggedPartHeader,
 };
 
 use crate::FastRng;
@@ -85,11 +85,19 @@ pub fn make_spec(kind: Kind, n: usize) -> LayoutSpec {
 pub fn row_values(n: usize, rng: &mut FastRng) -> Vec<ScalarValue> {
     (0..n)
         .map(|i| match i % 4 {
-            0 => ScalarValue::Int64(if i == 0 { rng.bound(100) as i64 } else { rng.bound(1_000_000) as i64 }),
+            0 => ScalarValue::Int64(if i == 0 {
+                rng.bound(100) as i64
+            } else {
+                rng.bound(1_000_000) as i64
+            }),
             1 => {
                 // Strings of 5 bytes (inline view) and 40 bytes (arena copy), alternating.
                 let len = if i % 8 == 1 { 5 } else { 40 };
-                ScalarValue::String((0..len).map(|_| (b'a' + rng.bound(26) as u8) as char).collect())
+                ScalarValue::String(
+                    (0..len)
+                        .map(|_| (b'a' + rng.bound(26) as u8) as char)
+                        .collect(),
+                )
             }
             2 => ScalarValue::Float64(rng.bound(10_000) as f64 * 0.25),
             _ => ScalarValue::Bool(rng.bound(2) == 0),
@@ -118,7 +126,8 @@ pub fn make_rows(kind: Kind, n: usize, shuffled: bool, legacy_pct: usize) -> Vec
                 let mut s = spec.clone();
                 s.fields = perm.iter().map(|&p| spec.fields[p].clone()).collect();
                 let nm = names(n);
-                s.encoding = LayoutEncoding::DefraDfv1(perm.iter().map(|&p| nm[p].clone()).collect());
+                s.encoding =
+                    LayoutEncoding::DefraDfv1(perm.iter().map(|&p| nm[p].clone()).collect());
                 let v: Vec<ScalarValue> = perm.iter().map(|&p| vals[p].clone()).collect();
                 LayoutEncoder::encode_row(&s, &v, &mut buf).expect("encode shuffled row");
             } else {
@@ -153,7 +162,9 @@ impl FallbackDecoder for PlaceholderFallback {
 
 /// Bytes of a legacy blob: no `DFV` magic, so the layout misses and the host fallback runs.
 pub fn legacy_blob() -> Vec<u8> {
-    vec![0xA6, 0x61, 0x61, 0x01, 0x61, 0x62, 0x02, 0x61, 0x63, 0x03, 0x61, 0x64]
+    vec![
+        0xA6, 0x61, 0x61, 0x01, 0x61, 0x62, 0x02, 0x61, 0x63, 0x03, 0x61, 0x64,
+    ]
 }
 
 /// Catalog with one collection (id 1) of `n` fields typed by [`field_type`].

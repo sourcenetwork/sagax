@@ -177,16 +177,20 @@ fn run(spec: &PlanSpec, params: &[ParamValue<'_>], feeds: &[(CollectionId, Feed<
     let mut run = prep.start_in_workspace(&mut ws, params).unwrap();
     let mut sink = MemoryRowSink::default();
     let mut step = run.resume(None, 256, &mut sink).unwrap();
+    // The page the host holds: passed again on every call until the next request.
+    let mut entries: Vec<RowEntry<'_>> = Vec::new();
+    let mut page_id: Option<u64> = None;
     loop {
         step = match step {
             Step::NeedPage(req) => {
                 let cid = req.collection.expect("collection scan");
                 let feed = &feeds.iter().find(|(c, _)| *c == cid).expect("feed").1;
                 let at = req.cursor as usize * PAGE;
+                page_id = None;
                 match feed {
                     Feed::Pages(docs) => {
                         let end = (at + PAGE).min(docs.len());
-                        let entries: Vec<RowEntry<'_>> = docs[at.min(end)..end]
+                        entries = docs[at.min(end)..end]
                             .iter()
                             .enumerate()
                             .map(|(i, raw)| RowEntry {
@@ -197,6 +201,7 @@ fn run(spec: &PlanSpec, params: &[ParamValue<'_>], feeds: &[(CollectionId, Feed<
                                 version: (at + i) as u64 + 1,
                             })
                             .collect();
+                        page_id = Some(req.cursor + 1);
                         let page = RowPage {
                             page_id: req.cursor + 1,
                             entries: &entries,
@@ -214,7 +219,18 @@ fn run(spec: &PlanSpec, params: &[ParamValue<'_>], feeds: &[(CollectionId, Feed<
                 }
                 .unwrap()
             }
-            Step::Yield => run.resume(None, 256, &mut sink).unwrap(),
+            Step::Yield => run
+                .resume(
+                    page_id.map(|page_id| {
+                        ResumeInput::Page(RowPage {
+                            page_id,
+                            entries: &entries,
+                        })
+                    }),
+                    256,
+                    &mut sink,
+                )
+                .unwrap(),
             Step::Done => return sink.rows,
             other => panic!("unexpected step: {other:?}"),
         };

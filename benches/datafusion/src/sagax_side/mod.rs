@@ -10,8 +10,8 @@ use std::ops::Range;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use sagax::{
-    CacheConfig, CollectionId, ColumnBufferRef, Engine, LoadMode, ParamValue, PreparedPlan,
-    QueryRun, ResumeInput, RowSink, SagaxEngine, StandardDialect, Step, Workspace,
+    CacheConfig, CollectionId, ColumnBatch, ColumnBufferRef, Engine, LoadMode, ParamValue,
+    PreparedPlan, QueryRun, ResumeInput, RowSink, SagaxEngine, StandardDialect, Step, Workspace,
 };
 
 use self::plans::Role;
@@ -404,22 +404,28 @@ fn drive(
     feed: &[(CollectionId, &[PageView<'_>])],
     sink: &mut dyn RowSink,
 ) -> Result<(), Error> {
-    let mut input: Option<ResumeInput<'_>> = None;
+    // The batch stays with the host and is passed on every call until the next request.
+    let mut current: Option<ColumnBatch<'_>> = None;
+    let mut answer: Option<ResumeInput<'_>> = None;
     loop {
-        match run.resume(input.take(), BUDGET, sink)? {
+        let input = answer.take().or_else(|| current.map(ResumeInput::Batch));
+        match run.resume(input, BUDGET, sink)? {
             Step::NeedPage(req) => {
                 let pages = feed
                     .iter()
                     .find(|(c, _)| Some(*c) == req.collection)
                     .map(|(_, pages)| *pages)
                     .ok_or("run requested a collection the host does not serve")?;
-                input = Some(match pages.get(req.cursor as usize) {
-                    Some(page) => ResumeInput::Batch(page.batch()),
-                    None => ResumeInput::DecodedRows {
-                        rows: Vec::new(),
-                        eof: true,
-                    },
-                });
+                match pages.get(req.cursor as usize) {
+                    Some(page) => current = Some(page.batch()),
+                    None => {
+                        current = None;
+                        answer = Some(ResumeInput::DecodedRows {
+                            rows: Vec::new(),
+                            eof: true,
+                        });
+                    }
+                }
             }
             Step::Yield => {}
             Step::Done => return Ok(()),

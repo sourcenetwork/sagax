@@ -195,18 +195,25 @@ fn run_batch_cols(
     let mut run = prep.start_in_workspace(&mut ws, params)?;
     let mut sink = MemoryRowSink::default();
     let mut sent = false;
+    // The batch stays with the host and is passed on every call until the next request.
+    let mut current: Option<ColumnBatch<'_>> = None;
+    let mut answer = None;
     loop {
-        let input = if sent {
-            ResumeInput::DecodedRows {
-                rows: Vec::new(),
-                eof: true,
+        let input = answer.take().or_else(|| current.map(ResumeInput::Batch));
+        match run.resume(input, 256, &mut sink)? {
+            Step::NeedPage(_) => {
+                if sent {
+                    current = None;
+                    answer = Some(ResumeInput::DecodedRows {
+                        rows: Vec::new(),
+                        eof: true,
+                    });
+                } else {
+                    sent = true;
+                    current = Some(ColumnBatch { columns: cols, len });
+                }
             }
-        } else {
-            sent = true;
-            ResumeInput::Batch(ColumnBatch { columns: cols, len })
-        };
-        match run.resume(Some(input), 256, &mut sink)? {
-            Step::NeedPage(_) | Step::Yield => {}
+            Step::Yield => {}
             Step::Done => return Ok(sink.rows),
             other => panic!("unexpected step: {other:?}"),
         }

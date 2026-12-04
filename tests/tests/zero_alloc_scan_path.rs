@@ -2,7 +2,9 @@
 //! a Filter and a column-dropping Project allocate the same number of times for 4 pages as for 32
 //! pages, so the scan path allocates nothing per chunk or per row. Every measured run is also
 //! checked against the reference evaluator for its row count and column sum. The lent batch with
-//! validity buffers has its counts printed, not asserted.
+//! validity buffers has its counts printed, not asserted. A sink that answers `Full` every 7 rows
+//! under a small budget stops runs inside a page over and over; its warm runs allocate the same
+//! for 4 pages as for 32 and nothing at all.
 
 mod common;
 
@@ -71,6 +73,29 @@ impl RowSink for ChunkSink {
         self.rows += 1;
         if let Some(ScalarValue::Int64(v)) = row.first() {
             self.sum = self.sum.wrapping_add(*v);
+        }
+        Ok(SinkStatus::Ok)
+    }
+}
+
+/// Takes rows one at a time and answers `Full` on every seventh, so a run stops inside a page.
+#[derive(Default)]
+struct FullEverySeventh {
+    rows: u64,
+    since_full: u32,
+}
+
+impl RowSink for FullEverySeventh {
+    fn emit_chunk(&mut self, _chunk: &DataChunk) -> sagax::Result<Option<usize>> {
+        Ok(None)
+    }
+
+    fn emit_row(&mut self, _row: &[ScalarValue]) -> sagax::Result<SinkStatus> {
+        self.rows += 1;
+        self.since_full += 1;
+        if self.since_full == 7 {
+            self.since_full = 0;
+            return Ok(SinkStatus::Full);
         }
         Ok(SinkStatus::Ok)
     }
@@ -200,7 +225,16 @@ fn warm_scan_allocation_counts_do_not_grow_with_pages() {
                sink: &mut dyn RowSink,
                count: bool| {
         run_pages(
-            &engine, ws, &plan_root, &params, &entries, pages, cols, sink, count,
+            &engine,
+            ws,
+            &plan_root,
+            &params,
+            &entries,
+            pages,
+            cols,
+            sink,
+            count,
+            1 << 20,
         )
     };
     let reference = |rows: Vec<Vec<ScalarValue>>| {
@@ -370,6 +404,34 @@ fn warm_scan_allocation_counts_do_not_grow_with_pages() {
     if null_few == null_many {
         assert_eq!(null_few, lent_few, "validity must not add allocations");
     }
+
+    // A sink that is full every 7 rows and a budget of 5: every page is left and re-entered many
+    // times. Row pages keep their cursor in the driver, so a warm run allocates nothing.
+    let mut cut = FullEverySeventh::default();
+    let cut_run = |ws: &mut Workspace, sink: &mut FullEverySeventh, pages: usize| {
+        let before = sink.rows;
+        let ops = run_pages(
+            &engine, ws, &plan_root, &params, &entries, pages, None, sink, true, 5,
+        );
+        (ops, sink.rows - before)
+    };
+    for _ in 0..3 {
+        cut_run(&mut ws, &mut cut, 32);
+    }
+    let (cut_few, rows_few) = cut_run(&mut ws, &mut cut, 4);
+    let (cut_many, rows_many) = cut_run(&mut ws, &mut cut, 32);
+    let kept = fold(&reference(row_docs(4))).0;
+    assert_eq!(rows_few, kept, "stopped runs keep every row, 4 pages");
+    assert_eq!(rows_many, kept * 8, "stopped runs keep every row, 32 pages");
+    eprintln!("stopped scan allocation ops: 4 pages = {cut_few}, 32 pages = {cut_many}");
+    assert_eq!(
+        cut_few, cut_many,
+        "stopping inside a page must not allocate per stop"
+    );
+    assert_eq!(
+        cut_many, 0,
+        "a warm run stopped inside pages allocates nothing"
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -383,32 +445,37 @@ fn run_pages(
     cols: Option<&Cols<'_>>,
     sink: &mut dyn RowSink,
     count: bool,
+    budget: usize,
 ) -> u64 {
     let pb = ws.plan_builder(&[DataType::Int64]).unwrap();
     let _ = pb.finish_node(plan_root).unwrap();
     let mut prepared = engine.prepare_workspace(ws).unwrap();
     let mut run = prepared.start_in_workspace(ws, params).unwrap();
     let mut fed = 0usize;
-    let mut inp = None;
+    let mut batch: Option<ColumnBatch<'_>> = None;
+    let mut page: Option<RowPage<'_>> = None;
     ALLOC_OPS.store(0, Ordering::SeqCst);
     COUNTING.store(count, Ordering::SeqCst);
     loop {
-        match run.resume(inp.take(), 1 << 20, sink).unwrap() {
+        let input = batch
+            .map(ResumeInput::Batch)
+            .or_else(|| page.map(ResumeInput::Page));
+        match run.resume(input, budget, sink).unwrap() {
             Step::NeedPage(_) if cols.is_some() => {
                 let len = if fed == 0 { pages * PAGE_DOCS } else { 0 };
                 fed += 1;
-                inp = Some(ResumeInput::Batch(ColumnBatch {
+                batch = Some(ColumnBatch {
                     columns: cols.unwrap_or(&[]),
                     len,
-                }));
+                });
             }
             Step::NeedPage(_) => {
-                let page: &[RowEntry<'_>] = if fed < pages { entries } else { &[] };
+                let entries: &[RowEntry<'_>] = if fed < pages { entries } else { &[] };
                 fed += 1;
-                inp = Some(ResumeInput::Page(RowPage {
+                page = Some(RowPage {
                     page_id: fed as u64,
-                    entries: page,
-                }));
+                    entries,
+                });
             }
             Step::Yield => {}
             Step::Done => break,

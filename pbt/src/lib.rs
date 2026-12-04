@@ -475,31 +475,38 @@ pub fn drive_row_pages(
             version: i as u64,
         })
         .collect();
-    let mut input: Option<sagax::ResumeInput<'_>> = None;
+    // The host keeps the page it delivered and passes it again on every call until the next
+    // request, except on a call that answers a lookup or a host step.
+    let mut current: Option<RowPage<'_>> = None;
+    let mut answer: Option<sagax::ResumeInput<'_>> = None;
     loop {
-        match driver.resume(input.take(), budget, sink)? {
+        let input = answer
+            .take()
+            .or_else(|| current.map(sagax::ResumeInput::Page));
+        match driver.resume(input, budget, sink)? {
             sagax::Step::NeedPage(req) => {
                 let start = (req.cursor as usize) * ps;
                 if start >= all_entries.len() {
-                    input = Some(sagax::ResumeInput::DecodedRows {
+                    current = None;
+                    answer = Some(sagax::ResumeInput::DecodedRows {
                         rows: Vec::new(),
                         eof: true,
                     });
                 } else {
                     let end = (start + ps).min(all_entries.len());
-                    input = Some(sagax::ResumeInput::Page(RowPage {
+                    current = Some(RowPage {
                         page_id: req.cursor + 1,
                         entries: &all_entries[start..end],
-                    }));
+                    });
                 }
             }
             sagax::Step::NeedKeys(kreq) => {
                 let pairs = host.lookup_keys(kreq.collection, &kreq.keys, &kreq.projection)?;
-                input = Some(sagax::ResumeInput::Keys(pairs));
+                answer = Some(sagax::ResumeInput::Keys(pairs));
             }
             sagax::Step::Host(hreq) => {
                 let extra = host.host_step(hreq.step_id, &hreq.rows)?;
-                input = Some(sagax::ResumeInput::HostColumns(extra));
+                answer = Some(sagax::ResumeInput::HostColumns(extra));
             }
             sagax::Step::Yield => {}
             sagax::Step::Done => return Ok(()),
@@ -517,17 +524,22 @@ pub fn drive_column_batches(
 ) -> Result<()> {
     let _ = batch_size;
     let refs = cols.as_refs();
-    let mut input: Option<sagax::ResumeInput<'_>> = None;
+    let mut current: Option<ColumnBatch<'_>> = None;
+    let mut answer: Option<sagax::ResumeInput<'_>> = None;
     loop {
-        match driver.resume(input.take(), budget, sink)? {
+        let input = answer
+            .take()
+            .or_else(|| current.map(sagax::ResumeInput::Batch));
+        match driver.resume(input, budget, sink)? {
             sagax::Step::NeedPage(req) => {
                 if req.cursor == 0 && cols.len > 0 {
-                    input = Some(sagax::ResumeInput::Batch(ColumnBatch {
+                    current = Some(ColumnBatch {
                         columns: &refs,
                         len: cols.len,
-                    }));
+                    });
                 } else {
-                    input = Some(sagax::ResumeInput::DecodedRows {
+                    current = None;
+                    answer = Some(sagax::ResumeInput::DecodedRows {
                         rows: Vec::new(),
                         eof: true,
                     });

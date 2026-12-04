@@ -38,19 +38,11 @@ fn drive_engine_sample(
         })
         .collect();
     let ps = 8usize;
-    let mut pending: Option<(usize, usize, u64)> = None;
+    // The page the host holds: passed again on every call until the next request.
+    let mut current: Option<(usize, usize, u64)> = None;
     let mut eof = false;
     loop {
-        let step = if let Some((s, e, pid)) = pending.take() {
-            run.resume(
-                Some(ResumeInput::Page(RowPage {
-                    page_id: pid,
-                    entries: &entries[s..e],
-                })),
-                128,
-                &mut sink,
-            )?
-        } else if eof {
+        let step = if eof {
             eof = false;
             run.resume(
                 Some(ResumeInput::DecodedRows {
@@ -61,15 +53,25 @@ fn drive_engine_sample(
                 &mut sink,
             )?
         } else {
-            run.resume(None, 128, &mut sink)?
+            run.resume(
+                current.map(|(s, e, pid)| {
+                    ResumeInput::Page(RowPage {
+                        page_id: pid,
+                        entries: &entries[s..e],
+                    })
+                }),
+                128,
+                &mut sink,
+            )?
         };
         match step {
             Step::NeedPage(req) => {
                 let s = (req.cursor as usize) * ps;
                 if s >= entries.len() {
+                    current = None;
                     eof = true;
                 } else {
-                    pending = Some((s, (s + ps).min(entries.len()), req.cursor + 1));
+                    current = Some((s, (s + ps).min(entries.len()), req.cursor + 1));
                 }
             }
             Step::Yield => {}

@@ -466,25 +466,31 @@ pub fn drive_dfv_pages(
     page_size: usize,
 ) -> (u64, u64) {
     let mut sink = CountingSink::default();
-    let mut input: Option<sagax::ResumeInput<'_>> = None;
+    // The page stays with the host and is passed on every call until the next request.
+    let mut current: Option<RowPage<'_>> = None;
+    let mut answer: Option<sagax::ResumeInput<'_>> = None;
     loop {
+        let input = answer
+            .take()
+            .or_else(|| current.map(sagax::ResumeInput::Page));
         match run
-            .resume(input.take(), 1_000_000, &mut sink)
+            .resume(input, 1_000_000, &mut sink)
             .expect("resume row run")
         {
             Step::NeedPage(req) => {
                 let start = (req.cursor as usize) * page_size;
                 if start >= entries.len() {
-                    input = Some(sagax::ResumeInput::DecodedRows {
+                    current = None;
+                    answer = Some(sagax::ResumeInput::DecodedRows {
                         rows: Vec::new(),
                         eof: true,
                     });
                 } else {
                     let end = (start + page_size).min(entries.len());
-                    input = Some(sagax::ResumeInput::Page(RowPage {
+                    current = Some(RowPage {
                         page_id: req.cursor + 1,
                         entries: &entries[start..end],
-                    }));
+                    });
                 }
             }
             Step::Yield => {}
@@ -501,20 +507,22 @@ pub fn drive_column_batch(
     len: usize,
 ) -> (u64, u64) {
     let mut sink = CountingSink::default();
-    let mut input: Option<sagax::ResumeInput<'_>> = None;
+    let mut current: Option<sagax::ColumnBatch<'_>> = None;
+    let mut answer: Option<sagax::ResumeInput<'_>> = None;
     loop {
+        let input = answer
+            .take()
+            .or_else(|| current.map(sagax::ResumeInput::Batch));
         match run
-            .resume(input.take(), 1_000_000, &mut sink)
+            .resume(input, 1_000_000, &mut sink)
             .expect("resume column run")
         {
             Step::NeedPage(req) => {
                 if req.cursor == 0 && len > 0 {
-                    input = Some(sagax::ResumeInput::Batch(sagax::ColumnBatch {
-                        columns: cols,
-                        len,
-                    }));
+                    current = Some(sagax::ColumnBatch { columns: cols, len });
                 } else {
-                    input = Some(sagax::ResumeInput::DecodedRows {
+                    current = None;
+                    answer = Some(sagax::ResumeInput::DecodedRows {
                         rows: Vec::new(),
                         eof: true,
                     });

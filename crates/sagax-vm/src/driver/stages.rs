@@ -4,6 +4,7 @@ use sagax_core::{DataType, ParamValue, Result, SagaxError, ScalarValue};
 use sagax_data::ChunkArena;
 use sagax_plan::{JoinKind, SinkMode, UnnestMode, tokenize_text};
 
+use super::cursor::PendingHold;
 use super::pools::Slot;
 use super::sinks::{
     chunk_to_rows, chunk_to_rows_range, collect_leaves, eval_hash_join_over_table,
@@ -13,20 +14,40 @@ use super::{
     DriverCore, HostStepRequest, KeysRequest, PipeStageWait, RowSink, SinkStatus, Step,
     emit_one_slice,
 };
-use crate::bytecode::{BytecodeProgram, PipelineSink, RegInst, StageOp};
+use crate::bytecode::{BytecodeProgram, PipelineCode, PipelineSink, RegInst, StageOp};
 use crate::interpreter::{
     eval_expr_chunk_with_tables, eval_expr_into, eval_filter_stage_with_scratch,
 };
 
+/// How a pipeline's rows reach the host sink.
+#[derive(Clone, Copy)]
+pub(super) struct EmitShape {
+    pub(super) mode: SinkMode,
+    pub(super) is_nested: bool,
+}
+
+/// The emission shape of `pipe`, or `None` when its sink is a blocking operator.
+pub(super) fn emit_shape(pipe: &PipelineCode) -> Option<EmitShape> {
+    let &PipelineSink::Emit { mode } = &pipe.sink else {
+        return None;
+    };
+    let is_nested = pipe.output_schema.last().is_some_and(
+        |t| matches!(t, DataType::List(inner) if matches!(**inner, DataType::Tuple(_))),
+    );
+    Some(EmitShape { mode, is_nested })
+}
+
 impl DriverCore<'_> {
     /// Run the chunk held in pool slot `cur` through stages `start_stage..`, then into the sink.
     /// Stages that keep the chunk leave it in `cur`; stages that produce a new chunk write the
-    /// output slot of their own index and continue from there.
+    /// output slot of their own index and continue from there. With `hold`, a sink stop inside
+    /// the chunk leaves it in its slot (see [`PendingHold`]) instead of copying its rest out.
     pub(super) fn run_chunk_through_stages(
         &mut self,
         prog: &BytecodeProgram,
         mut cur: Slot,
         start_stage: usize,
+        hold: bool,
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
@@ -393,7 +414,7 @@ impl DriverCore<'_> {
             idx += 1;
         }
 
-        self.feed_chunk_to_sink(prog, cur, budget_left, sink)
+        self.feed_chunk_to_sink(prog, cur, hold, budget_left, sink)
     }
 
     pub(super) fn continue_stages_from(
@@ -410,7 +431,7 @@ impl DriverCore<'_> {
             &rows,
             &self.scratch.stage_schema[pipe_idx][start_stage],
         )?;
-        self.run_chunk_through_stages(prog, Slot::Source, start_stage, budget_left, sink)
+        self.run_chunk_through_stages(prog, Slot::Source, start_stage, false, budget_left, sink)
     }
 
     /// Feed the pooled chunk in `slot` to the blocking sink of pipeline `pipe_idx`. The sink
@@ -446,19 +467,17 @@ impl DriverCore<'_> {
         &mut self,
         prog: &BytecodeProgram,
         cur: Slot,
+        hold: bool,
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
         let pipe_idx = self.scratch.state.pipeline_idx;
         let pipe_sink = &prog.pipelines[pipe_idx].sink;
-        if let &PipelineSink::Emit { mode } = pipe_sink {
-            let is_nested = prog.pipelines[pipe_idx].output_schema.last().is_some_and(
-                |t| matches!(t, DataType::List(inner) if matches!(**inner, DataType::Tuple(_))),
-            );
+        if let Some(shape) = emit_shape(&prog.pipelines[pipe_idx]) {
             let chunk = self.scratch.pools.chunk(pipe_idx, cur);
             let active_len = chunk.selection.len();
-            if !is_nested
-                && mode == SinkMode::Rows
+            if !shape.is_nested
+                && shape.mode == SinkMode::Rows
                 && active_len <= *budget_left
                 && let Some(emitted) = sink.emit_chunk(chunk)?
             {
@@ -470,50 +489,11 @@ impl DriverCore<'_> {
                 *budget_left -= emitted;
                 self.scratch.state.stats.total_rows_out += emitted as u64;
                 if emitted < active_len {
-                    let pending_rows = chunk_to_rows_range(chunk, emitted);
-                    self.scratch.wait = PipeStageWait::DrainingEmit {
-                        pending_rows,
-                        offset: 0,
-                        mode,
-                        is_nested,
-                    };
-                    return Ok(Some(Step::Yield));
+                    return Ok(Some(self.stop_emit(cur, emitted, shape, hold)));
                 }
                 return Ok(None);
             }
-            for pos in 0..active_len {
-                if *budget_left == 0 {
-                    let pending_rows = chunk_to_rows_range(chunk, pos);
-                    self.scratch.wait = PipeStageWait::DrainingEmit {
-                        pending_rows,
-                        offset: 0,
-                        mode,
-                        is_nested,
-                    };
-                    return Ok(Some(Step::Yield));
-                }
-                let phys = chunk.selection.get(pos) as usize;
-                self.scratch.emit_row_buf.clear();
-                for col in &chunk.columns {
-                    self.scratch
-                        .emit_row_buf
-                        .push(unsafe { col.get_scalar(phys) });
-                }
-                let status = emit_one_slice(sink, &self.scratch.emit_row_buf, mode, is_nested)?;
-                *budget_left -= 1;
-                self.scratch.state.stats.total_rows_out += 1;
-                if status == SinkStatus::Full {
-                    let pending_rows = chunk_to_rows_range(chunk, pos + 1);
-                    self.scratch.wait = PipeStageWait::DrainingEmit {
-                        pending_rows,
-                        offset: 0,
-                        mode,
-                        is_nested,
-                    };
-                    return Ok(Some(Step::Yield));
-                }
-            }
-            return Ok(None);
+            return self.emit_rows_from(cur, 0, shape, hold, budget_left, sink);
         }
 
         // Cross-chunk sparse packing before blocking operators.
@@ -544,6 +524,69 @@ impl DriverCore<'_> {
         }
         self.feed_slot_to_blocking_sink(pipe_idx, cur, pipe_sink)
             .map(|()| None)
+    }
+
+    /// Emit the rows of the chunk in `cur` from selection position `from` one by one, stopping at
+    /// a full sink or an exhausted budget.
+    pub(super) fn emit_rows_from(
+        &mut self,
+        cur: Slot,
+        from: usize,
+        shape: EmitShape,
+        hold: bool,
+        budget_left: &mut usize,
+        sink: &mut dyn RowSink,
+    ) -> Result<Option<Step>> {
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        let scratch = &mut *self.scratch;
+        let chunk = scratch.pools.chunk(pipe_idx, cur);
+        let row_buf = &mut scratch.emit_row_buf;
+        let stats = &mut scratch.state.stats;
+        let active_len = chunk.selection.len();
+        let mut stopped_at = None;
+        for pos in from..active_len {
+            if *budget_left == 0 {
+                stopped_at = Some(pos);
+                break;
+            }
+            let phys = chunk.selection.get(pos) as usize;
+            row_buf.clear();
+            for col in &chunk.columns {
+                row_buf.push(unsafe { col.get_scalar(phys) });
+            }
+            let status = emit_one_slice(sink, row_buf, shape.mode, shape.is_nested)?;
+            *budget_left -= 1;
+            stats.total_rows_out += 1;
+            if status == SinkStatus::Full {
+                stopped_at = Some(pos + 1);
+                break;
+            }
+        }
+        Ok(stopped_at.map(|pos| self.stop_emit(cur, pos, shape, hold)))
+    }
+
+    /// Stop emitting the chunk in `cur` at selection position `pos`. With `hold` the chunk stays
+    /// in its slot and is emitted from `pos` on the next call; otherwise its rest becomes owned
+    /// rows that drain first on the next call.
+    fn stop_emit(&mut self, cur: Slot, pos: usize, shape: EmitShape, hold: bool) -> Step {
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        let chunk = self.scratch.pools.chunk(pipe_idx, cur);
+        if hold {
+            if pos < chunk.selection.len() {
+                self.pending_hold = Some(PendingHold {
+                    slot: cur,
+                    emit_pos: pos,
+                });
+            }
+        } else {
+            self.scratch.wait = PipeStageWait::DrainingEmit {
+                pending_rows: chunk_to_rows_range(chunk, pos),
+                offset: 0,
+                mode: shape.mode,
+                is_nested: shape.is_nested,
+            };
+        }
+        Step::Yield
     }
 
     pub(super) fn stage_lookup_right_width(

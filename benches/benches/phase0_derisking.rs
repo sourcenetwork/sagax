@@ -904,16 +904,19 @@ fn run_e5_and_e0_proxy() {
     run_bench("e0_proxy_dfv_row_pages_100k_10pct", n as u64, 1, 8, 1, || {
         let mut run = prepared.start(&ws, &e2e_params).expect("start");
         let mut sink = CountingSink::default();
-        let mut inp: Option<ResumeInput<'_>> = None;
+        let mut current: Option<RowPage<'_>> = None;
+        let mut answer: Option<ResumeInput<'_>> = None;
         loop {
-            match run.resume(inp.take(), 1_000_000, &mut sink).expect("res") {
+            let input = answer.take().or_else(|| current.map(ResumeInput::Page));
+            match run.resume(input, 1_000_000, &mut sink).expect("res") {
                 Step::NeedPage(req) => {
                     let s = (req.cursor as usize) * 1024;
                     if s >= entries.len() {
-                        inp = Some(ResumeInput::DecodedRows { rows: Vec::new(), eof: true });
+                        current = None;
+                        answer = Some(ResumeInput::DecodedRows { rows: Vec::new(), eof: true });
                     } else {
                         let e = (s + 1024).min(entries.len());
-                        inp = Some(ResumeInput::Page(RowPage { page_id: req.cursor + 1, entries: &entries[s..e] }));
+                        current = Some(RowPage { page_id: req.cursor + 1, entries: &entries[s..e] });
                     }
                 }
                 Step::Yield => {}
@@ -927,14 +930,17 @@ fn run_e5_and_e0_proxy() {
     run_bench("e0_proxy_lent_col_batch_100k_10pct", n as u64, 2, 10, 1, || {
         let mut run = prepared.start(&ws, &e2e_params).expect("start");
         let mut sink = CountingSink::default();
-        let mut inp: Option<ResumeInput<'_>> = None;
+        let mut current: Option<sagax::ColumnBatch<'_>> = None;
+        let mut answer: Option<ResumeInput<'_>> = None;
         loop {
-            match run.resume(inp.take(), 1_000_000, &mut sink).expect("res") {
+            let input = answer.take().or_else(|| current.map(ResumeInput::Batch));
+            match run.resume(input, 1_000_000, &mut sink).expect("res") {
                 Step::NeedPage(req) => {
                     if req.cursor == 0 {
-                        inp = Some(ResumeInput::Batch(sagax::ColumnBatch { columns: &col_refs, len: n }));
+                        current = Some(sagax::ColumnBatch { columns: &col_refs, len: n });
                     } else {
-                        inp = Some(ResumeInput::DecodedRows { rows: Vec::new(), eof: true });
+                        current = None;
+                        answer = Some(ResumeInput::DecodedRows { rows: Vec::new(), eof: true });
                     }
                 }
                 Step::Yield => {}

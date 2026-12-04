@@ -552,6 +552,7 @@ impl PreparedPlan {
                     params: owned_params,
                     inputs: Vec::new(),
                     native_rows: Vec::new(),
+                    expect_new: true,
                 });
             }
         }

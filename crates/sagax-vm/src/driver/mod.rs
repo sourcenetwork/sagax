@@ -1,9 +1,11 @@
 //! Resumable bounded-budget pipeline driver with zero-alloc [`DriverScratch`] reuse.
 
+mod cursor;
 mod decode;
 mod exec;
 mod place;
 mod pools;
+use cursor::{InputCursor, PendingHold};
 use pools::Slot;
 mod scratch;
 mod single_row;
@@ -41,9 +43,7 @@ use crate::state::{ExecutionKnobs, NativeHooks};
 
 pub(super) enum PipeStageWait {
     Idle,
-    WaitingPage {
-        cursor: u64,
-    },
+    WaitingPage,
     WaitingIndexDocs {
         schema: Vec<DataType>,
         requested_keys: Vec<ScalarValue>,
@@ -121,6 +121,8 @@ pub(super) struct DriverCore<'p> {
     pub(super) page_cursor: u64,
     pub(super) scan_rows_seen: usize,
     pub(super) pending_chunks: VecDeque<(Vec<Vec<ScalarValue>>, usize)>,
+    pub(in crate::driver) cursor: Option<InputCursor>,
+    pub(in crate::driver) pending_hold: Option<PendingHold>,
     pub(super) limit_seen: usize,
     pub(super) limit_emitted: usize,
     pub(super) soft_spill_budget: usize,
@@ -133,10 +135,7 @@ impl core::fmt::Debug for PipeStageWait {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Idle => f.write_str("Idle"),
-            Self::WaitingPage { cursor } => f
-                .debug_struct("WaitingPage")
-                .field("cursor", cursor)
-                .finish(),
+            Self::WaitingPage => f.write_str("WaitingPage"),
             Self::WaitingIndexDocs { .. } => f.write_str("WaitingIndexDocs"),
             Self::WaitingKeysLookup { .. } => f.write_str("WaitingKeysLookup"),
             Self::WaitingHostStep { op_index, .. } => f
@@ -241,6 +240,8 @@ impl<'p> PipelineDriver<'p> {
             page_cursor: 0,
             scan_rows_seen: 0,
             pending_chunks: VecDeque::new(),
+            cursor: None,
+            pending_hold: None,
             limit_seen: 0,
             limit_emitted: 0,
             soft_spill_budget,
@@ -287,6 +288,7 @@ impl<'p> PipelineDriver<'p> {
     }
 
     /// Run one bounded step of the query, returning the next [`Step`] for the host to fulfil.
+    /// The page or batch is passed again on every call until `NeedPage` (see [`ResumeInput`]).
     pub fn resume(
         &mut self,
         input: Option<ResumeInput<'_>>,
@@ -306,6 +308,7 @@ impl DriverCore<'_> {
         sink: &mut dyn RowSink,
     ) -> Result<Step> {
         let mut budget_left = budget_rows.max(1);
+        let fresh = self.enter_input(&mut input)?;
         loop {
             self.scratch
                 .state
@@ -381,7 +384,7 @@ impl DriverCore<'_> {
                             return Ok(Step::Yield);
                         }
                     }
-                    if self.pending_chunks.is_empty() && self.source_eof {
+                    if self.can_finish() {
                         if let Some(step) =
                             self.finish_current_pipeline(prog, &mut budget_left, sink)?
                         {
@@ -460,13 +463,16 @@ impl DriverCore<'_> {
                         prog,
                         Slot::Source,
                         0,
+                        false,
                         &mut budget_left,
                         sink,
                     )? {
                         return Ok(step);
                     }
-                    if self.source_eof
-                        && self.pending_chunks.is_empty()
+                    if self.input_open() {
+                        return Ok(Step::Yield);
+                    }
+                    if self.can_finish()
                         && let Some(step) =
                             self.finish_current_pipeline(prog, &mut budget_left, sink)?
                     {
@@ -552,7 +558,10 @@ impl DriverCore<'_> {
                     )? {
                         return Ok(step);
                     }
-                    if self.pending_chunks.is_empty() && self.source_eof {
+                    if self.input_open() {
+                        return Ok(Step::Yield);
+                    }
+                    if self.can_finish() {
                         if let Some(step) =
                             self.finish_current_pipeline(prog, &mut budget_left, sink)?
                         {
@@ -597,7 +606,10 @@ impl DriverCore<'_> {
                     )? {
                         return Ok(step);
                     }
-                    if self.pending_chunks.is_empty() && self.source_eof {
+                    if self.input_open() {
+                        return Ok(Step::Yield);
+                    }
+                    if self.can_finish() {
                         if let Some(step) =
                             self.finish_current_pipeline(prog, &mut budget_left, sink)?
                         {
@@ -606,17 +618,16 @@ impl DriverCore<'_> {
                         continue;
                     }
                 }
-                PipeStageWait::WaitingPage { cursor } => {
+                PipeStageWait::WaitingPage => {
                     let Some(inp) = input.take() else {
                         return Err(SagaxError::Protocol(
                             "expected ResumeInput page/batch/rows after NeedPage".to_owned(),
                         ));
                     };
-                    match self.process_source_input(prog, inp, cursor, &mut budget_left, sink)? {
+                    match self.process_source_input(prog, inp, fresh, &mut budget_left, sink)? {
                         Some(step) => return Ok(step),
                         None => {
-                            if self.source_eof
-                                && self.pending_chunks.is_empty()
+                            if self.can_finish()
                                 && let Some(step) =
                                     self.finish_current_pipeline(prog, &mut budget_left, sink)?
                             {
@@ -638,7 +649,7 @@ impl DriverCore<'_> {
                         return Ok(step);
                     }
                 }
-                if self.source_eof {
+                if self.can_finish() {
                     if let Some(step) =
                         self.finish_current_pipeline(prog, &mut budget_left, sink)?
                     {
@@ -691,7 +702,7 @@ impl DriverCore<'_> {
                     ..
                 } => {
                     if let Some(inp) = input.take() {
-                        match self.process_source_input(prog, inp, 0, &mut budget_left, sink)? {
+                        match self.process_source_input(prog, inp, false, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
                                 if let Some(step) =
@@ -707,7 +718,7 @@ impl DriverCore<'_> {
                         ParamValue::List(items) => items.to_vec(),
                         single => vec![single.to_owned()],
                     };
-                    self.scratch.wait = PipeStageWait::WaitingPage { cursor: 0 };
+                    self.scratch.wait = PipeStageWait::WaitingPage;
                     self.scratch.state.stats.steps_requested += 1;
                     return Ok(Step::NeedKeys(KeysRequest {
                         collection: *collection,
@@ -721,10 +732,10 @@ impl DriverCore<'_> {
                     ..
                 } => {
                     if let Some(inp) = input.take() {
-                        match self.process_source_input(prog, inp, 0, &mut budget_left, sink)? {
+                        match self.process_source_input(prog, inp, false, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
-                                if self.source_eof
+                                if self.can_finish()
                                     && let Some(step) =
                                         self.finish_current_pipeline(prog, &mut budget_left, sink)?
                                 {
@@ -746,7 +757,7 @@ impl DriverCore<'_> {
                         range,
                         cursor,
                     };
-                    self.scratch.wait = PipeStageWait::WaitingPage { cursor };
+                    self.scratch.wait = PipeStageWait::WaitingPage;
                     self.scratch.state.stats.steps_requested += 1;
                     return Ok(Step::NeedPage(req));
                 }
@@ -758,10 +769,10 @@ impl DriverCore<'_> {
                     ..
                 } => {
                     if let Some(inp) = input.take() {
-                        match self.process_source_input(prog, inp, 0, &mut budget_left, sink)? {
+                        match self.process_source_input(prog, inp, false, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
-                                if self.source_eof
+                                if self.can_finish()
                                     && let Some(step) =
                                         self.finish_current_pipeline(prog, &mut budget_left, sink)?
                                 {
@@ -783,16 +794,16 @@ impl DriverCore<'_> {
                         range,
                         cursor,
                     };
-                    self.scratch.wait = PipeStageWait::WaitingPage { cursor };
+                    self.scratch.wait = PipeStageWait::WaitingPage;
                     self.scratch.state.stats.steps_requested += 1;
                     return Ok(Step::NeedPage(req));
                 }
                 PipelineSource::HostSource { source_id, .. } => {
                     if let Some(inp) = input.take() {
-                        match self.process_source_input(prog, inp, 0, &mut budget_left, sink)? {
+                        match self.process_source_input(prog, inp, false, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
-                                if self.source_eof
+                                if self.can_finish()
                                     && let Some(step) =
                                         self.finish_current_pipeline(prog, &mut budget_left, sink)?
                                 {
@@ -814,16 +825,16 @@ impl DriverCore<'_> {
                         range,
                         cursor,
                     };
-                    self.scratch.wait = PipeStageWait::WaitingPage { cursor };
+                    self.scratch.wait = PipeStageWait::WaitingPage;
                     self.scratch.state.stats.steps_requested += 1;
                     return Ok(Step::NeedPage(req));
                 }
                 PipelineSource::KeptInput { .. } => {
                     if let Some(inp) = input.take() {
-                        match self.process_source_input(prog, inp, 0, &mut budget_left, sink)? {
+                        match self.process_source_input(prog, inp, false, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
-                                if self.source_eof
+                                if self.can_finish()
                                     && let Some(step) =
                                         self.finish_current_pipeline(prog, &mut budget_left, sink)?
                                 {
@@ -845,7 +856,7 @@ impl DriverCore<'_> {
                         range,
                         cursor,
                     };
-                    self.scratch.wait = PipeStageWait::WaitingPage { cursor };
+                    self.scratch.wait = PipeStageWait::WaitingPage;
                     self.scratch.state.stats.steps_requested += 1;
                     return Ok(Step::NeedPage(req));
                 }

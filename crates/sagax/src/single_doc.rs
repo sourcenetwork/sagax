@@ -73,22 +73,23 @@ impl PreparedPlan {
 
         let mut sink = AnyMatchSink { matched: false };
         let mut run = self.start_in_workspace(workspace, params)?;
-        let mut fed = false;
+        let mut pages = 0u64;
         let exec_res = (|| -> Result<()> {
-            let mut input: Option<ResumeInput<'_>> = None;
+            // The page stays with the host until the next request, and is passed on every call.
+            let mut current: Option<RowPage<'_>> = None;
             loop {
-                match run.resume(input.take(), 1_000_000, &mut sink)? {
+                match run.resume(current.map(ResumeInput::Page), 1_000_000, &mut sink)? {
                     Step::NeedPage(_) => {
-                        let entries: &[RowEntry<'_>] = if !fed {
-                            fed = true;
+                        let entries: &[RowEntry<'_>] = if pages == 0 {
                             core::slice::from_ref(entry)
                         } else {
                             &[]
                         };
-                        input = Some(ResumeInput::Page(RowPage {
-                            page_id: 1,
+                        pages += 1;
+                        current = Some(RowPage {
+                            page_id: pages,
                             entries,
-                        }));
+                        });
                     }
                     Step::Yield => {}
                     Step::Done => break,

@@ -213,19 +213,30 @@ pub struct HostStepRequest {
 /// Control returned from [`crate::driver::PipelineDriver::resume`].
 #[derive(Clone, Debug)]
 pub enum Step {
-    /// Pipeline needs the next page of rows or column batch.
+    /// Pipeline needs the next page of rows or column batch. The host releases the page or batch
+    /// it held and delivers the next one; until this step it passes the current one again on
+    /// every call.
     NeedPage(PageRequest),
     /// Pipeline needs batched key lookups fulfilled.
     NeedKeys(KeysRequest),
     /// Pipeline needs a host step executed over the attached chunk rows.
     Host(HostStepRequest),
-    /// Work budget or sink capacity reached; host should flush/yield and call `resume(None, ...)`.
+    /// Work budget or sink capacity reached; the host flushes its sink and calls `resume` again,
+    /// passing the page or batch it holds again (see [`ResumeInput`]).
     Yield,
     /// Query finished; all rows emitted to sink.
     Done,
 }
 
 /// Input returned by the host in response to the preceding [`Step`].
+///
+/// The host keeps the page or batch it delivered and passes it again on every call until the
+/// driver returns [`Step::NeedPage`] or [`Step::Done`], except on a call that answers
+/// [`Step::NeedKeys`] or [`Step::Host`], which passes the answer. A run that stops inside a page
+/// (a full sink, a spent budget, a lookup) continues in that same page on the next call: passing
+/// a different page, or `None`, while the current one has rows left is a protocol error, and a
+/// page that is already finished is ignored. This is the "valid until the host releases the page"
+/// of the lent-buffer rules, with the release made explicit.
 pub enum ResumeInput<'a> {
     /// Row-store page bytes decoded via declared [`sagax_data::LayoutRegistry`].
     Page(RowPage<'a>),

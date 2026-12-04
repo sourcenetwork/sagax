@@ -107,17 +107,20 @@ fn single_doc_after_a_run_reads_the_new_heap_argument() {
     let run_args = [ParamValue::String("doc-"), ParamValue::String("7")];
     let mut sink = CountSink::default();
     let mut run = prepared.start_in_workspace(&mut ws, &run_args).unwrap();
-    let mut fed = false;
-    let mut inp = None;
+    let mut pages = 0u64;
+    let mut cur: Option<RowPage<'_>> = None;
     loop {
-        match run.resume(inp.take(), 1 << 20, &mut sink).unwrap() {
+        match run
+            .resume(cur.map(ResumeInput::Page), 1 << 20, &mut sink)
+            .unwrap()
+        {
             Step::NeedPage(_) => {
-                let page: &[RowEntry<'_>] = if fed { &[] } else { &entries };
-                fed = true;
-                inp = Some(ResumeInput::Page(RowPage {
-                    page_id: 1,
+                let page: &[RowEntry<'_>] = if pages > 0 { &[] } else { &entries };
+                pages += 1;
+                cur = Some(RowPage {
+                    page_id: pages,
                     entries: page,
-                }));
+                });
             }
             Step::Yield => {}
             Step::Done => break,

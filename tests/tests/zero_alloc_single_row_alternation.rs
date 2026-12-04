@@ -229,16 +229,19 @@ fn alternating_scan_and_single_doc_allocates_nothing_after_first_pair() {
         COUNTING.store(count, Ordering::SeqCst);
         let mut run = prepared.start_in_workspace(ws, &params).unwrap();
         let mut fed = false;
-        let mut inp = None;
+        let mut current: Option<RowPage<'_>> = None;
         loop {
-            match run.resume(inp.take(), 1 << 20, &mut sink).unwrap() {
+            match run
+                .resume(current.map(ResumeInput::Page), 1 << 20, &mut sink)
+                .unwrap()
+            {
                 Step::NeedPage(_) => {
                     let page: &[RowEntry<'_>] = if fed { &[] } else { &entries };
                     fed = true;
-                    inp = Some(ResumeInput::Page(RowPage {
+                    current = Some(RowPage {
                         page_id: 1,
                         entries: page,
-                    }));
+                    });
                 }
                 Step::Yield => {}
                 Step::Done => break,

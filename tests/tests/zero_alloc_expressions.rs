@@ -282,24 +282,28 @@ fn warm_filter_and_computed_project_allocation_count_does_not_grow_with_pages() 
             ALLOC_OPS.store(0, Ordering::SeqCst);
             COUNTING.store(count, Ordering::SeqCst);
             let mut fed = 0usize;
-            let mut inp = None;
+            let mut batch: Option<ColumnBatch<'_>> = None;
+            let mut page: Option<RowPage<'_>> = None;
             loop {
-                match run.resume(inp.take(), 1 << 20, &mut *sink).unwrap() {
+                let input = batch
+                    .map(ResumeInput::Batch)
+                    .or_else(|| page.map(ResumeInput::Page));
+                match run.resume(input, 1 << 20, &mut *sink).unwrap() {
                     Step::NeedPage(_) if lent => {
                         let len = if fed == 0 { pages * PAGE_DOCS } else { 0 };
                         fed += 1;
-                        inp = Some(ResumeInput::Batch(ColumnBatch {
+                        batch = Some(ColumnBatch {
                             columns: &cols,
                             len,
-                        }));
+                        });
                     }
                     Step::NeedPage(_) => {
-                        let page: &[RowEntry<'_>] = if fed < pages { &entries } else { &[] };
+                        let entries: &[RowEntry<'_>] = if fed < pages { &entries } else { &[] };
                         fed += 1;
-                        inp = Some(ResumeInput::Page(RowPage {
+                        page = Some(RowPage {
                             page_id: fed as u64,
-                            entries: page,
-                        }));
+                            entries,
+                        });
                     }
                     Step::Yield => {}
                     Step::Done => break,
@@ -459,16 +463,19 @@ fn warm_in_and_like_allocation_count_does_not_grow_with_pages() {
             ALLOC_OPS.store(0, Ordering::SeqCst);
             COUNTING.store(count, Ordering::SeqCst);
             let mut fed = 0usize;
-            let mut inp = None;
+            let mut page: Option<RowPage<'_>> = None;
             loop {
-                match run.resume(inp.take(), 1 << 20, &mut *sink).unwrap() {
+                match run
+                    .resume(page.map(ResumeInput::Page), 1 << 20, &mut *sink)
+                    .unwrap()
+                {
                     Step::NeedPage(_) => {
-                        let page: &[RowEntry<'_>] = if fed < pages { &entries } else { &[] };
+                        let entries: &[RowEntry<'_>] = if fed < pages { &entries } else { &[] };
                         fed += 1;
-                        inp = Some(ResumeInput::Page(RowPage {
+                        page = Some(RowPage {
                             page_id: fed as u64,
-                            entries: page,
-                        }));
+                            entries,
+                        });
                     }
                     Step::Yield => {}
                     Step::Done => break,
@@ -763,24 +770,28 @@ fn check_nested(plan_root: PlanNode, types: Vec<DataType>, params: &[ParamValue<
             ALLOC_OPS.store(0, Ordering::SeqCst);
             COUNTING.store(count, Ordering::SeqCst);
             let mut fed = 0usize;
-            let mut inp = None;
+            let mut batch: Option<ColumnBatch<'_>> = None;
+            let mut page: Option<RowPage<'_>> = None;
             loop {
-                match run.resume(inp.take(), 1 << 20, &mut *sink).unwrap() {
+                let input = batch
+                    .map(ResumeInput::Batch)
+                    .or_else(|| page.map(ResumeInput::Page));
+                match run.resume(input, 1 << 20, &mut *sink).unwrap() {
                     Step::NeedPage(_) if lent => {
                         let len = if fed == 0 { pages * PAGE_DOCS } else { 0 };
                         fed += 1;
-                        inp = Some(ResumeInput::Batch(ColumnBatch {
+                        batch = Some(ColumnBatch {
                             columns: &cols,
                             len,
-                        }));
+                        });
                     }
                     Step::NeedPage(_) => {
-                        let page: &[RowEntry<'_>] = if fed < pages { &entries } else { &[] };
+                        let entries: &[RowEntry<'_>] = if fed < pages { &entries } else { &[] };
                         fed += 1;
-                        inp = Some(ResumeInput::Page(RowPage {
+                        page = Some(RowPage {
                             page_id: fed as u64,
-                            entries: page,
-                        }));
+                            entries,
+                        });
                     }
                     Step::Yield => {}
                     Step::Done => break,

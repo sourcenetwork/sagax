@@ -26,12 +26,16 @@ pub(crate) enum OwnedShadowInput {
     },
     Keys(Vec<(ScalarValue, Vec<ScalarValue>)>),
     HostColumns(Vec<Vec<ScalarValue>>),
+    /// The page or batch of the previous call, passed again: replay passes the same owned page.
+    Same,
 }
 
 pub(crate) struct ShadowRecorder {
     pub(crate) params: Vec<ScalarValue>,
     pub(crate) inputs: Vec<(Option<OwnedShadowInput>, usize)>,
     pub(crate) native_rows: Vec<Vec<ScalarValue>>,
+    /// Whether the last step asked for new input, so a page or batch now is a new one.
+    pub(crate) expect_new: bool,
 }
 
 struct ShadowSinkProxy<'a> {
@@ -66,6 +70,10 @@ pub struct QueryRun<'p> {
 
 impl QueryRun<'_> {
     /// Run one bounded step (`<= budget_rows`) over `input`, writing output to `sink`.
+    ///
+    /// The host passes the page or batch it was given again on every call until the run asks for
+    /// the next one (see [`ResumeInput`]); a call that answers a keyed lookup or a host step
+    /// passes the answer instead.
     ///
     /// Checks `record.native_slot` at every step boundary so running queries both upgrade
     /// to newly compiled native code and downgrade safely to Interpreter if disabled or evicted.
@@ -102,7 +110,14 @@ impl QueryRun<'_> {
         }
 
         if let Some(rec) = &mut self.shadow {
-            let owned_inp = input.as_ref().map(snapshot_resume_input);
+            let owned_inp = input.as_ref().map(|inp| {
+                let is_input = matches!(inp, ResumeInput::Page(_) | ResumeInput::Batch(_));
+                if is_input && !rec.expect_new {
+                    OwnedShadowInput::Same
+                } else {
+                    snapshot_resume_input(inp)
+                }
+            });
             rec.inputs.push((owned_inp, budget_rows));
         }
 
@@ -115,6 +130,13 @@ impl QueryRun<'_> {
         } else {
             self.driver.resume(input, budget_rows, sink)
         };
+
+        if let Some(rec) = &mut self.shadow {
+            rec.expect_new = matches!(
+                res,
+                Ok(Step::NeedPage(_) | Step::NeedKeys(_) | Step::Host(_))
+            );
+        }
 
         let step = match res {
             Ok(s) => s,
@@ -192,44 +214,49 @@ impl QueryRun<'_> {
         let mut shadow_errored = false;
         let mut idx = 0usize;
         let mut guard_steps = 0usize;
+        // The page the replay holds: passed again on every call until the next one arrives.
+        let mut held: Option<(u64, Vec<RowEntry<'_>>)> = None;
         while guard_steps < rec.inputs.len().saturating_add(16) {
             guard_steps += 1;
-            let (next_inp_owned, b) = if idx < rec.inputs.len() {
-                idx += 1;
-                (rec.inputs[idx - 1].0.clone(), rec.inputs[idx - 1].1)
-            } else {
-                (None, usize::MAX)
+            let (next_inp, b) = match rec.inputs.get(idx) {
+                Some((inp, b)) => (inp.as_ref(), *b),
+                None => (None, usize::MAX),
             };
-            let res = match &next_inp_owned {
-                None => shadow_drv.resume(None, b, &mut shadow_sink),
+            idx += 1;
+            let tail = idx > rec.inputs.len();
+            let res = match next_inp {
                 Some(OwnedShadowInput::Page { page_id, entries }) => {
-                    let borrowed_entries: Vec<RowEntry<'_>> = entries
-                        .iter()
-                        .map(|(k, v)| RowEntry {
-                            key: k.as_slice(),
-                            value: v.as_slice(),
-                            doc_id: Some(k.as_slice()),
-                            deleted: false,
-                            version: 1,
-                        })
-                        .collect();
+                    held = Some((
+                        *page_id,
+                        entries
+                            .iter()
+                            .map(|(k, v)| RowEntry {
+                                key: k.as_slice(),
+                                value: v.as_slice(),
+                                doc_id: Some(k.as_slice()),
+                                deleted: false,
+                                version: 1,
+                            })
+                            .collect(),
+                    ));
+                    replay_held(&mut shadow_drv, &held, b, &mut shadow_sink)
+                }
+                Some(OwnedShadowInput::Same) => {
+                    replay_held(&mut shadow_drv, &held, b, &mut shadow_sink)
+                }
+                None if tail => replay_held(&mut shadow_drv, &held, b, &mut shadow_sink),
+                None => shadow_drv.resume(None, b, &mut shadow_sink),
+                Some(OwnedShadowInput::DecodedRows { rows, eof }) => {
+                    held = None;
                     shadow_drv.resume(
-                        Some(ResumeInput::Page(RowPage {
-                            page_id: *page_id,
-                            entries: &borrowed_entries,
-                        })),
+                        Some(ResumeInput::DecodedRows {
+                            rows: rows.clone(),
+                            eof: *eof,
+                        }),
                         b,
                         &mut shadow_sink,
                     )
                 }
-                Some(OwnedShadowInput::DecodedRows { rows, eof }) => shadow_drv.resume(
-                    Some(ResumeInput::DecodedRows {
-                        rows: rows.clone(),
-                        eof: *eof,
-                    }),
-                    b,
-                    &mut shadow_sink,
-                ),
                 Some(OwnedShadowInput::Keys(k)) => {
                     shadow_drv.resume(Some(ResumeInput::Keys(k.clone())), b, &mut shadow_sink)
                 }
@@ -284,6 +311,22 @@ impl QueryRun<'_> {
     pub fn param_cache_fills(&self) -> u64 {
         self.driver.param_cache_fills()
     }
+}
+
+/// One replay call passing the held page again, or nothing when the replay holds none.
+fn replay_held(
+    drv: &mut PipelineDriver<'_>,
+    held: &Option<(u64, Vec<RowEntry<'_>>)>,
+    budget: usize,
+    sink: &mut MemoryRowSink,
+) -> Result<Step> {
+    let input = held.as_ref().map(|(page_id, entries)| {
+        ResumeInput::Page(RowPage {
+            page_id: *page_id,
+            entries,
+        })
+    });
+    drv.resume(input, budget, sink)
 }
 
 fn snapshot_resume_input(inp: &ResumeInput<'_>) -> OwnedShadowInput {

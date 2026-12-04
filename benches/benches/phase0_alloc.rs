@@ -9,7 +9,8 @@ use std::time::Instant;
 
 use sagax::{
     BinaryOp, CacheConfig, CollectionId, ColumnBufferRef, DataType, Engine, Expr, FieldId,
-    LayoutRegistry, ParamValue, PlanNode, ResumeInput, RowEntry, RowSink, SinkStatus, StandardDialect, Step,
+    LayoutRegistry, ParamValue, PlanNode, ResumeInput, RowEntry, RowSink, SinkStatus,
+    StandardDialect, Step,
 };
 use sagax_benches::row_shapes::{self, Kind, PAGE, PlaceholderFallback};
 use sagax_benches::{DfvUserDataset, drive_dfv_pages};
@@ -86,7 +87,10 @@ fn main() {
     let mut ws = engine.workspace();
     let init_bytes = {
         let pb = ws.plan_builder(&[DataType::Int64]).expect("pb");
-        pb.finish_node(&plan_root).expect("finish").as_bytes().to_vec()
+        pb.finish_node(&plan_root)
+            .expect("finish")
+            .as_bytes()
+            .to_vec()
     };
     let _ = engine.prepare(&mut ws, &init_bytes).expect("warm prep");
     while engine.run_job() {}
@@ -117,18 +121,22 @@ fn main() {
         let pb = ws.plan_builder(&[DataType::Int64]).expect("pb");
         let _ = pb.finish_node(&plan_root).expect("finish");
         let mut prepared = engine.prepare_workspace(&mut ws).expect("prep");
-        let mut run = prepared.start_in_workspace(&mut ws, &p_refs).expect("start");
-        let mut inp = Some(ResumeInput::Batch(sagax::ColumnBatch {
-            columns: &cols,
-            len: 1,
-        }));
+        let mut run = prepared
+            .start_in_workspace(&mut ws, &p_refs)
+            .expect("start");
+        let mut fed = false;
+        let mut current: Option<sagax::ColumnBatch<'_>> = None;
         loop {
-            match run.resume(inp.take(), 64, &mut sink).expect("resume") {
+            match run
+                .resume(current.map(ResumeInput::Batch), 64, &mut sink)
+                .expect("resume")
+            {
                 Step::NeedPage(_) => {
-                    inp = Some(ResumeInput::DecodedRows {
-                        rows: Vec::new(),
-                        eof: true,
+                    current = Some(sagax::ColumnBatch {
+                        columns: &cols,
+                        len: usize::from(!fed),
                     });
+                    fed = true;
                 }
                 Step::Done => break,
                 _ => {}
@@ -142,7 +150,10 @@ fn main() {
     // 1. Legacy API measurement (pre-optimization baseline path for comparison).
     let plan_bytes_copy = {
         let pb = ws.plan_builder(&[DataType::Int64]).expect("pb");
-        pb.finish_node(&plan_root).expect("finish").as_bytes().to_vec()
+        pb.finish_node(&plan_root)
+            .expect("finish")
+            .as_bytes()
+            .to_vec()
     };
     ALLOC_OPS.store(0, Ordering::SeqCst);
     ALLOC_BYTES.store(0, Ordering::SeqCst);
@@ -151,17 +162,19 @@ fn main() {
     for _ in 0..iters {
         let mut prepared = engine.prepare(&mut ws, &plan_bytes_copy).expect("prep");
         let mut run = prepared.start(&ws, &p_refs).expect("start");
-        let mut inp = Some(ResumeInput::Batch(sagax::ColumnBatch {
-            columns: &cols,
-            len: 1,
-        }));
+        let mut fed = false;
+        let mut current: Option<sagax::ColumnBatch<'_>> = None;
         loop {
-            match run.resume(inp.take(), 64, &mut sink).expect("resume") {
+            match run
+                .resume(current.map(ResumeInput::Batch), 64, &mut sink)
+                .expect("resume")
+            {
                 Step::NeedPage(_) => {
-                    inp = Some(ResumeInput::DecodedRows {
-                        rows: Vec::new(),
-                        eof: true,
+                    current = Some(sagax::ColumnBatch {
+                        columns: &cols,
+                        len: usize::from(!fed),
                     });
+                    fed = true;
                 }
                 Step::Yield => {}
                 Step::Done => break,
@@ -202,17 +215,19 @@ fn main() {
         let mut run = prepared
             .start_in_workspace(&mut ws, &p_refs)
             .expect("start_ws");
-        let mut inp = Some(ResumeInput::Batch(sagax::ColumnBatch {
-            columns: &cols,
-            len: 1,
-        }));
+        let mut fed = false;
+        let mut current: Option<sagax::ColumnBatch<'_>> = None;
         loop {
-            match run.resume(inp.take(), 64, &mut sink).expect("resume") {
+            match run
+                .resume(current.map(ResumeInput::Batch), 64, &mut sink)
+                .expect("resume")
+            {
                 Step::NeedPage(_) => {
-                    inp = Some(ResumeInput::DecodedRows {
-                        rows: Vec::new(),
-                        eof: true,
+                    current = Some(sagax::ColumnBatch {
+                        columns: &cols,
+                        len: usize::from(!fed),
                     });
+                    fed = true;
                 }
                 Step::Yield => {}
                 Step::Done => break,
@@ -272,12 +287,20 @@ fn dfv_row_page_shape(n: usize, legacy: bool) {
         .dialect(Arc::new(StandardDialect::new()) as Arc<dyn sagax::Dialect>)
         .layouts(Arc::new(reg))
         .fallback_decoder(Arc::new(PlaceholderFallback(n)))
-        .cache(CacheConfig::memory().max_memory(8 * 1024 * 1024).build().expect("mem cache"))
+        .cache(
+            CacheConfig::memory()
+                .max_memory(8 * 1024 * 1024)
+                .build()
+                .expect("mem cache"),
+        )
         .compile_threshold_ns(u64::MAX)
         .build()
         .expect("build engine");
-    let projection: Vec<FieldId> =
-        if n >= 10 { vec![FieldId(0), FieldId(1), FieldId(5)] } else { vec![FieldId(0), FieldId(1)] };
+    let projection: Vec<FieldId> = if n >= 10 {
+        vec![FieldId(0), FieldId(1), FieldId(5)]
+    } else {
+        vec![FieldId(0), FieldId(1)]
+    };
     let exprs = (0..projection.len() as u16).map(Expr::Column).collect();
     let plan_root = PlanNode::Project {
         input: Box::new(PlanNode::Filter {
@@ -306,7 +329,13 @@ fn dfv_row_page_shape(n: usize, legacy: bool) {
     let entries: Vec<RowEntry<'_>> = rows
         .iter()
         .enumerate()
-        .map(|(i, b)| RowEntry { key: &[], value: b, doc_id: None, deleted: false, version: i as u64 })
+        .map(|(i, b)| RowEntry {
+            key: &[],
+            value: b,
+            doc_id: None,
+            deleted: false,
+            version: i as u64,
+        })
         .collect();
     let params = [ParamValue::Int64(1)];
     let mut ws = engine.workspace();
@@ -314,7 +343,9 @@ fn dfv_row_page_shape(n: usize, legacy: bool) {
         let pb = ws.plan_builder(&[DataType::Int64]).expect("pb");
         let _ = pb.finish_node(&plan_root).expect("finish");
         let mut prepared = engine.prepare_workspace(&mut ws).expect("prep");
-        let mut run = prepared.start_in_workspace(&mut ws, &params).expect("start");
+        let mut run = prepared
+            .start_in_workspace(&mut ws, &params)
+            .expect("start");
         let counts = black_box(drive_dfv_pages(&mut run, &entries, PAGE));
         run.recycle_into(&mut ws);
         counts

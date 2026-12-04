@@ -115,18 +115,22 @@ fn run_batch(spec: &PlanSpec, params: &[ParamValue<'_>], budget: usize, sink: &m
     let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
     let mut run = prep.start_in_workspace(&mut ws, params).unwrap();
     let mut sent = false;
-    let mut input = None;
+    // The batch stays with the host and is passed on every call until the next request.
+    let mut current: Option<ColumnBatch<'_>> = None;
+    let mut answer = None;
     for _ in 0..1_000_000 {
-        match run.resume(input.take(), budget, sink).unwrap() {
+        let input = answer.take().or_else(|| current.map(ResumeInput::Batch));
+        match run.resume(input, budget, sink).unwrap() {
             Step::NeedPage(_) if !sent => {
                 sent = true;
-                input = Some(ResumeInput::Batch(ColumnBatch {
+                current = Some(ColumnBatch {
                     columns: &cols,
                     len: N,
-                }));
+                });
             }
             Step::NeedPage(_) => {
-                input = Some(ResumeInput::DecodedRows {
+                current = None;
+                answer = Some(ResumeInput::DecodedRows {
                     rows: Vec::new(),
                     eof: true,
                 });

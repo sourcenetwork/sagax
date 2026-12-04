@@ -274,16 +274,19 @@ fn starting_and_running_with_borrowed_arguments_does_not_allocate_per_argument_s
             COUNTING.store(count, Ordering::SeqCst);
             let mut run = prepared.start_in_workspace(&mut ws, params).unwrap();
             let mut fed = false;
-            let mut inp = None;
+            let mut current: Option<ColumnBatch<'_>> = None;
             loop {
-                match run.resume(inp.take(), 1 << 20, &mut *sink).unwrap() {
+                match run
+                    .resume(current.map(ResumeInput::Batch), 1 << 20, &mut *sink)
+                    .unwrap()
+                {
                     Step::NeedPage(_) => {
                         let len = if fed { 0 } else { ROWS };
                         fed = true;
-                        inp = Some(ResumeInput::Batch(ColumnBatch {
+                        current = Some(ColumnBatch {
                             columns: &cols,
                             len,
-                        }));
+                        });
                     }
                     Step::Yield => {}
                     Step::Done => break,
@@ -409,17 +412,19 @@ fn dialect_paths_equal_the_reference_and_copy_an_argument_once_per_run() {
             let mut run = prepared.start_in_workspace(&mut ws, params).unwrap();
             let mut sink = MemoryRowSink::default();
             let mut fed = 0usize;
-            let mut inp = None;
+            let mut current: Option<ColumnBatch<'_>> = None;
             loop {
-                match run.resume(inp.take(), 1 << 20, &mut sink).unwrap() {
+                match run
+                    .resume(current.map(ResumeInput::Batch), 1 << 20, &mut sink)
+                    .unwrap()
+                {
                     Step::NeedPage(_) => {
                         let len = if fed < chunks { rows } else { 0 };
                         fed += 1;
-                        let batch_cols = &cols;
-                        inp = Some(ResumeInput::Batch(ColumnBatch {
-                            columns: batch_cols,
+                        current = Some(ColumnBatch {
+                            columns: &cols,
                             len,
-                        }));
+                        });
                     }
                     Step::Yield => {}
                     Step::Done => break,
@@ -479,16 +484,19 @@ fn an_argument_only_comparison_matches_the_reference_and_copies_each_argument_on
         let mut run = prepared.start_in_workspace(&mut ws, &params).unwrap();
         let mut sink = MemoryRowSink::default();
         let mut fed = false;
-        let mut inp = None;
+        let mut current: Option<ColumnBatch<'_>> = None;
         loop {
-            match run.resume(inp.take(), 1 << 20, &mut sink).unwrap() {
+            match run
+                .resume(current.map(ResumeInput::Batch), 1 << 20, &mut sink)
+                .unwrap()
+            {
                 Step::NeedPage(_) => {
                     let len = if fed { 0 } else { ROWS };
                     fed = true;
-                    inp = Some(ResumeInput::Batch(ColumnBatch {
+                    current = Some(ColumnBatch {
                         columns: &cols,
                         len,
-                    }));
+                    });
                 }
                 Step::Yield => {}
                 Step::Done => break,

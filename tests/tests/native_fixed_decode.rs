@@ -84,18 +84,26 @@ fn run(
         let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
         let mut run = prep.start_in_workspace(&mut ws, &[]).unwrap();
         let mut sink = MemoryRowSink::default();
-        let mut input = Some(ResumeInput::Page(RowPage {
+        // The page stays with the host and is passed on every call until the next request.
+        let mut page = Some(RowPage {
             page_id: 1,
             entries: &entries,
-        }));
+        });
+        let mut current: Option<RowPage<'_>> = None;
+        let mut answer = None;
         loop {
-            match run.resume(input.take(), 256, &mut sink).unwrap() {
-                Step::NeedPage(_) => {
-                    input = Some(ResumeInput::DecodedRows {
-                        rows: Vec::new(),
-                        eof: true,
-                    });
-                }
+            let input = answer.take().or_else(|| current.map(ResumeInput::Page));
+            match run.resume(input, 256, &mut sink).unwrap() {
+                Step::NeedPage(_) => match page.take() {
+                    Some(p) => current = Some(p),
+                    None => {
+                        current = None;
+                        answer = Some(ResumeInput::DecodedRows {
+                            rows: Vec::new(),
+                            eof: true,
+                        });
+                    }
+                },
                 Step::Yield => {}
                 Step::Done => break,
                 other => panic!("unexpected step {other:?}"),

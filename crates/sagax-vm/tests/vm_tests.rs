@@ -195,17 +195,22 @@ fn drive_row_host(
             version: i as u64,
         })
         .collect();
-    let mut input: Option<ResumeInput<'_>> = None;
+    // The page stays with the host and is passed on every call until the next request, except on a
+    // call that answers a lookup or a host step.
+    let mut current: Option<RowPage<'_>> = None;
+    let mut answer: Option<ResumeInput<'_>> = None;
     loop {
-        match driver.resume(input.take(), budget, sink)? {
+        let input = answer.take().or_else(|| current.map(ResumeInput::Page));
+        match driver.resume(input, budget, sink)? {
             Step::NeedPage(req) => {
                 if req.cursor == 0 {
-                    input = Some(ResumeInput::Page(RowPage {
+                    current = Some(RowPage {
                         page_id: 1,
                         entries: &entries,
-                    }));
+                    });
                 } else {
-                    input = Some(ResumeInput::DecodedRows {
+                    current = None;
+                    answer = Some(ResumeInput::DecodedRows {
                         rows: Vec::new(),
                         eof: true,
                     });
@@ -213,11 +218,11 @@ fn drive_row_host(
             }
             Step::NeedKeys(kreq) => {
                 let pairs = host.lookup_keys(kreq.collection, &kreq.keys, &kreq.projection)?;
-                input = Some(ResumeInput::Keys(pairs));
+                answer = Some(ResumeInput::Keys(pairs));
             }
             Step::Host(hreq) => {
                 let extra = host.host_step(hreq.step_id, &hreq.rows)?;
-                input = Some(ResumeInput::HostColumns(extra));
+                answer = Some(ResumeInput::HostColumns(extra));
             }
             Step::Yield => {}
             Step::Done => return Ok(()),

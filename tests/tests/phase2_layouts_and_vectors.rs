@@ -32,8 +32,9 @@ fn string_view_inline_and_arena_semantics() {
     assert!(short.is_inline());
     assert_eq!(unsafe { short.as_bytes() }, b"hello_12b");
 
-    let long =
-        arena.view(b"this_is_longer_than_twelve_bytes_string").unwrap();
+    let long = arena
+        .view(b"this_is_longer_than_twelve_bytes_string")
+        .unwrap();
     assert!(!long.is_inline());
     assert_eq!(
         unsafe { long.as_bytes() },

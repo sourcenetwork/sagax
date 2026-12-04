@@ -150,12 +150,7 @@ impl<'a, 'p> FallbackRow<'a, 'p> {
                 return Err(mismatch());
             };
             check_len(v.len())?;
-            put_at(
-                dst,
-                &mut col.validity,
-                at,
-                arena.view(v.as_bytes())?,
-            )
+            put_at(dst, &mut col.validity, at, arena.view(v.as_bytes())?)
         })
     }
 
@@ -166,12 +161,7 @@ impl<'a, 'p> FallbackRow<'a, 'p> {
                 return Err(mismatch());
             };
             check_len(v.len())?;
-            put_at(
-                dst,
-                &mut col.validity,
-                at,
-                arena.view(v)?,
-            )
+            put_at(dst, &mut col.validity, at, arena.view(v)?)
         })
     }
 

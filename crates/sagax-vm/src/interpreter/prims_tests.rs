@@ -77,7 +77,17 @@ fn check(ty: &DataType, simd: &SimdTable, op: BinaryOp, x: f64, param_left: bool
     let c = Side::of_col(&col, ROWS).unwrap();
     let p = Side::of_param(ParamValue::Float64(x)).unwrap();
     let (l, r) = if param_left { (p, c) } else { (c, p) };
-    let covered = binary(l, op, r, ROWS, &sel, simd, &mut PrimBufs::default(), &mut dst).unwrap();
+    let covered = binary(
+        l,
+        op,
+        r,
+        ROWS,
+        &sel,
+        simd,
+        &mut PrimBufs::default(),
+        &mut dst,
+    )
+    .unwrap();
     if !covered {
         return false;
     }
@@ -89,7 +99,11 @@ fn check(ty: &DataType, simd: &SimdTable, op: BinaryOp, x: f64, param_left: bool
             ScalarValue::Null
         } else {
             let arg = ScalarValue::Float64(x);
-            let (lv, rv) = if param_left { (&arg, &cell) } else { (&cell, &arg) };
+            let (lv, rv) = if param_left {
+                (&arg, &cell)
+            } else {
+                (&cell, &arg)
+            };
             eval_binary_non_null(&d, op, lv, rv).unwrap()
         };
         // SAFETY: `dst` holds `ROWS` rows after a covered compare.
@@ -98,16 +112,25 @@ fn check(ty: &DataType, simd: &SimdTable, op: BinaryOp, x: f64, param_left: bool
         } else {
             ScalarValue::Null
         };
-        assert_eq!(got, want, "{ty:?} {op:?} {x:?} param_left {param_left} row {row}");
+        assert_eq!(
+            got, want,
+            "{ty:?} {op:?} {x:?} param_left {param_left} row {row}"
+        );
     }
     true
 }
 
 fn tables() -> Vec<SimdTable> {
-    [SimdTier::Scalar, SimdTier::Sse2, SimdTier::Avx2, SimdTier::Avx512, SimdTier::Neon]
-        .into_iter()
-        .filter_map(SimdTable::for_tier)
-        .collect()
+    [
+        SimdTier::Scalar,
+        SimdTier::Sse2,
+        SimdTier::Avx2,
+        SimdTier::Avx512,
+        SimdTier::Neon,
+    ]
+    .into_iter()
+    .filter_map(SimdTable::for_tier)
+    .collect()
 }
 
 #[test]

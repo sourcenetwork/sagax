@@ -161,12 +161,7 @@ pub(super) fn decode_cbor_scalar_into(
                     col.data_type
                 )));
             };
-            put_at(
-                dst,
-                &mut col.validity,
-                at,
-                arena.view(slice)?,
-            )?;
+            put_at(dst, &mut col.validity, at, arena.view(slice)?)?;
         }
         3 => {
             let len = usize::try_from(read_cbor_uint(info, payload, &mut pos)?)
@@ -188,12 +183,7 @@ pub(super) fn decode_cbor_scalar_into(
             };
             let _ = core::str::from_utf8(slice)
                 .map_err(|_| SagaxError::Layout("invalid UTF-8 in CBOR text".to_owned()))?;
-            put_at(
-                dst,
-                &mut col.validity,
-                at,
-                arena.view(slice)?,
-            )?;
+            put_at(dst, &mut col.validity, at, arena.view(slice)?)?;
         }
         7 => match info {
             20 | 21 => {

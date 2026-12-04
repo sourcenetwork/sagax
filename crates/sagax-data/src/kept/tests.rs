@@ -991,3 +991,20 @@ fn a_refused_page_is_retried_after_idle_pool_buffers_are_released() {
     assert!(rounds < 20, "the store stalled for good");
     assert_eq!(addrs.len(), 4);
 }
+
+#[test]
+fn the_offsets_scratch_is_sized_once_not_rewritten_per_chunk() {
+    let schema = [DataType::Int64];
+    let rows: Vec<_> = (0..4).map(|i| vec![ScalarValue::Int64(i)]).collect();
+    let c = build(&schema, &rows);
+    let (_l, mut mem) = ledger();
+    let sp = Spy::default();
+    let mut s = KeptStore::new(&schema, cfg(8, 1 << 30)).unwrap();
+    append_all(&mut s, &c, &mut mem, &sp);
+    assert_eq!(s.offs.len(), 8);
+    // No column writes it, so a rewrite per chunk would show as a lost marker.
+    s.offs.as_mut_slice()[3] = 7;
+    append_all(&mut s, &c, &mut mem, &sp);
+    assert_eq!(s.offs.as_slice()[3], 7);
+    assert_eq!(s.offs.len(), 8);
+}

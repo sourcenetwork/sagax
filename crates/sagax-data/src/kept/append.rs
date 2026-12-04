@@ -168,10 +168,13 @@ impl KeptStore {
         self.need.clear();
         let rpp = self.rows_per_page();
         mem.reserve_vec(&mut self.need, rpp)?;
-        self.offs.clear();
-        mem.reserve_vec(&mut self.offs, rpp)?;
-        if !self.offs.resize_within(rpp, 0) {
-            return Err(mismatch());
+        // write_rows sets each slot before it reads it, so the vector is sized once per store.
+        let have = self.offs.len();
+        if have < rpp {
+            mem.reserve_vec(&mut self.offs, rpp - have)?;
+            if !self.offs.resize_within(rpp, 0) {
+                return Err(mismatch());
+            }
         }
         let mut pos = src.from;
         // The window is measured once and consumed page by page; it is measured again only when

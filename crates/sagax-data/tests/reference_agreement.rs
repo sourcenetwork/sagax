@@ -1203,4 +1203,54 @@ mod staged_random {
         go(&a, &mut out_a, Stage::First, &entries, &mut table).unwrap();
         go(&a, &mut out_a, Stage::Second, &entries, &mut table).unwrap();
     }
+
+    #[test]
+    fn the_second_stage_reads_the_ranges_against_the_page_it_is_given() {
+        let spec = layouts().remove(1);
+        let row = |text: &[u8]| {
+            let mut b = b"TPL\x01".to_vec();
+            varint(2, &mut b);
+            for (tag, val) in [(1u64, vec![10u8]), (2, text.to_vec())] {
+                varint(tag, &mut b);
+                b.push(0);
+                varint(1, &mut b);
+                varint(0, &mut b);
+                varint(val.len() as u64, &mut b);
+                b.extend_from_slice(&val);
+            }
+            b
+        };
+        let (first, other) = (row(b"ab"), row(b"cd"));
+        let wanted = [FieldId(0), FieldId(1)];
+        let program = DecodeProgram::build(&spec, &wanted, 1).unwrap();
+        let mut sel = SelectionVector::default();
+        sel.reset_flat(1);
+        let mut out = chunk(&spec, &wanted, 1);
+        let (mut table, mut scratch) = (SlotTable::default(), DecodeScratch::default());
+        let mut go = |stage, page: &[RowEntry<'_>], target| {
+            LayoutDecoder::decode_staged(
+                &program,
+                page,
+                stage,
+                target,
+                &mut out.columns,
+                &mut out.arena,
+                None,
+                &mut table,
+                &mut scratch,
+            )
+        };
+        let (a, b) = (entries_of(&spec, &[&first]), entries_of(&spec, &[&other]));
+        go(Stage::First, &a, DecodeTarget::All).unwrap();
+        // The table does not identify the page: the caller passes the page of the first stage. A
+        // different page of the same length is read through the first page's ranges.
+        let target = DecodeTarget::AtSelectedRows {
+            selection: &sel,
+            row_count: 1,
+        };
+        go(Stage::Second, &b, target).unwrap();
+        // SAFETY: the chunk owns the arena its views point into and the pages outlive the reads.
+        let text = unsafe { out.columns[1].get_scalar(0) };
+        assert_eq!(text, ScalarValue::String("cd".to_owned()));
+    }
 }

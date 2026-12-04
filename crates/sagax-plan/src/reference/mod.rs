@@ -13,8 +13,8 @@ use core::cmp::Ordering;
 
 use rapidhash::RapidHashMap;
 use sagax_core::{
-    CollectionId, Dialect, FieldId, HostStepId, IndexId, NullOrder, ParamValue, Result, SagaxError,
-    ScalarValue, SortDir, SourceId,
+    CollectionId, Dialect, FieldId, HostStepId, IndexId, ParamValue, Result, SagaxError,
+    ScalarValue, SourceId, sort_cmp_column,
 };
 
 use crate::ir::{Expr, JoinKind, PlanNode, PlanSpec, SetOpKind, SinkMode, SortKeySpec, UnnestMode};
@@ -703,24 +703,13 @@ impl<'a> ReferenceEvaluator<'a> {
             for (i, spec) in keys.iter().enumerate() {
                 let a = &ka[i];
                 let b = &kb[i];
-                let ord = match (a.is_null(), b.is_null()) {
-                    (true, true) => Ordering::Equal,
-                    (true, false) => match spec.nulls {
-                        NullOrder::NullsFirst => Ordering::Less,
-                        NullOrder::NullsLast => Ordering::Greater,
-                    },
-                    (false, true) => match spec.nulls {
-                        NullOrder::NullsFirst => Ordering::Greater,
-                        NullOrder::NullsLast => Ordering::Less,
-                    },
-                    (false, false) => {
-                        let c = self.dialect.compare(a, b);
-                        match spec.dir {
-                            SortDir::Asc => c,
-                            SortDir::Desc => c.reverse(),
-                        }
-                    }
-                };
+                let ord = sort_cmp_column(
+                    self.dialect,
+                    spec.dir,
+                    spec.nulls,
+                    a.as_param(),
+                    b.as_param(),
+                );
                 if ord != Ordering::Equal {
                     return ord;
                 }

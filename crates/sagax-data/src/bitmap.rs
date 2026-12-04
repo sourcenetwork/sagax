@@ -434,7 +434,7 @@ impl ValidityBitmap {
         self.rescan_lent();
         // Native code reads `bit_offset + len` bits with no bound: a buffer short of that window
         // is copied (its missing rows read null), so `abi` always covers the window.
-        if rest.len() * 8 < first_bit % 8 + len {
+        if !window_covered(rest.len(), first_bit % 8, len) {
             self.own_n(len);
         }
     }
@@ -473,6 +473,8 @@ impl ValidityBitmap {
     /// `(byte pointer, bit offset)` for native code: bit `offset + i` of the bytes is row `i`.
     /// Null when every row is valid. An owned bitmap reports its words as bytes with offset 0.
     /// The bytes always cover `offset + len` bits, so native code may read that window unchecked.
+    /// On x86_64 native code folds the byte pointer into a bit address (`pointer * 8`), so the
+    /// pointer must be untagged: the top 3 bits clear, no linear address masking.
     pub fn abi(&self) -> (*const u8, u32) {
         if self.all_valid {
             return (core::ptr::null(), 0);
@@ -772,6 +774,11 @@ impl SelectionVector {
             }
         }
     }
+}
+
+/// `true` when `nbytes` host bytes hold the `bit_offset + len` bits a lent window reads.
+fn window_covered(nbytes: usize, bit_offset: usize, len: usize) -> bool {
+    nbytes >= len / 8 + (len % 8 + bit_offset).div_ceil(8)
 }
 
 #[cfg(test)]

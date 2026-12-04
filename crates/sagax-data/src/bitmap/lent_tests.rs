@@ -369,3 +369,17 @@ fn a_short_lent_window_is_owned_so_abi_covers_it() {
     assert!(b.is_lent());
     assert_eq!(b.abi().0, bytes.as_ptr());
 }
+
+#[test]
+fn window_cover_check_does_not_overflow_near_the_address_limit() {
+    use super::window_covered;
+    // A 32-bit target holds buffers whose bit count wraps usize; the check compares in bytes.
+    let nbytes = usize::MAX / 8 + 1;
+    assert!(window_covered(nbytes, 7, usize::MAX - 7));
+    assert!(!window_covered(usize::MAX / 8, 7, usize::MAX - 7));
+    assert!(window_covered(nbytes, 1, usize::MAX));
+    assert!(!window_covered(nbytes - 1, 1, usize::MAX));
+    assert!(window_covered(2, 3, 13));
+    assert!(!window_covered(2, 3, 14));
+    assert!(window_covered(0, 0, 0));
+}

@@ -66,11 +66,9 @@ impl DriverCore<'_> {
         chunk: &mut DataChunk,
         pipe_sink: &PipelineSink,
     ) -> Result<()> {
-        // An aggregate that keeps no members runs on the group table, which lends the arena itself.
-        if let PipelineSink::Aggregate {
-            keep_group_members: false,
-            ..
-        } = pipe_sink
+        // An aggregate on the group table lends the arena itself.
+        if matches!(pipe_sink, PipelineSink::Aggregate { .. })
+            && matches!(self.scratch.active_sink, Some(BlockingSinkState::Group(_)))
         {
             return self.feed_group_sink(chunk, pipe_sink);
         }

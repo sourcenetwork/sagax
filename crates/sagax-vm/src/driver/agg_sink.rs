@@ -39,6 +39,17 @@ const MAX_AGGS: usize = 63;
 // raised to this and the table may hold up to this much; pages sized from the data would lower it.
 const GROUP_FLOOR: usize = 4 << 20;
 
+/// The smallest ledger limit the group table is built for.
+// vertexia: a table of pages and chunk-sized scratch needs a few MiB; under a smaller ledger the
+// aggregate runs on the row-wise sink, which works in a few KiB. Pages and scratch sized from the
+// ledger would let the table take that case too.
+const MIN_LEDGER: usize = 8 << 20;
+
+/// Whether `ledger` is large enough (or unbounded) for the group table.
+pub(super) fn roomy_ledger(ledger: &dyn sagax_core::Ledger) -> bool {
+    ledger.limit_bytes().is_none_or(|l| l >= MIN_LEDGER)
+}
+
 fn bad(what: &str) -> SagaxError {
     SagaxError::Execution(format!("the aggregate was given {what}"))
 }

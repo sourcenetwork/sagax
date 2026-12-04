@@ -5,7 +5,7 @@ use std::sync::Arc;
 use sagax_core::{NullOrder, ParamValue, Result, SagaxError, ScalarValue, SortDir};
 use sagax_plan::JoinKind;
 
-use super::agg_sink::GroupSink;
+use super::agg_sink::{GroupSink, roomy_ledger};
 use super::pools::Slot;
 use super::sinks::eval_hash_join_over_table;
 use super::{BlockingSinkState, DriverCore, PipeStageWait, RowSink, SpilledPartition, Step};
@@ -100,7 +100,7 @@ impl DriverCore<'_> {
                 aggs,
                 keep_group_members,
                 ..
-            } if !keep_group_members => {
+            } if !keep_group_members && roomy_ledger(&*self.ledger) => {
                 let pipe_idx = self.scratch.state.pipeline_idx;
                 let input = self
                     .scratch

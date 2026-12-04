@@ -10,6 +10,7 @@
 
 use sagax_core::{CostClass, SimdTier};
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::prim::PrimTable;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::prim::scalar_prim_table;

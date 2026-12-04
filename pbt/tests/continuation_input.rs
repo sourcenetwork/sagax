@@ -6,7 +6,7 @@ use std::sync::Arc;
 use sagax::{
     CappedLedger, CollectionId, ColumnBatch, ExecutionKnobs, Expr, FieldId, MemoryRowSink,
     MemorySpillStore, NativeHooks, PipelineDriver, PlanLowerer, PlanNode, PlanSpec, Result,
-    ResumeInput, RowEntry, RowPage, ScalarValue, SimdTable, StandardDialect, Step,
+    ReferenceEvaluator, ResumeInput, RowEntry, RowPage, ScalarValue, SimdTable, StandardDialect, Step,
 };
 use sagax_pbt::{OwnedColumns, SampleHost, borrow_params, sample_catalog};
 
@@ -87,7 +87,15 @@ fn firsts(sink: &MemoryRowSink) -> Vec<String> {
 }
 
 fn lower(plan: &PlanSpec) -> Arc<sagax::BytecodeProgram> {
-    Arc::new(PlanLowerer::lower(plan, &sample_catalog(1), &StandardDialect::new()).expect("lower"))
+    let mut catalog = sample_catalog(1);
+    catalog.insert_index(sagax::IndexSchema {
+        id: sagax::IndexId(1),
+        collection: CollectionId(1),
+        name: "by_id".to_owned(),
+        key_fields: vec![FieldId(0), FieldId(1)],
+        unique: false,
+    });
+    Arc::new(PlanLowerer::lower(plan, &catalog, &StandardDialect::new()).expect("lower"))
 }
 
 fn rows_of(n: usize, tag: char) -> Vec<String> {
@@ -328,4 +336,65 @@ fn first_call_batch_on_a_key_lookup_runs() {
         })
     });
     assert_eq!(firsts(&sink), rows_of(3, 'A'));
+}
+
+/// A Limit over a source that is fed rows directly: whatever the source, the run finishes on the
+/// limit and the rows equal the reference evaluator's.
+fn limit_source_case(source: PlanNode, width: usize, kept: bool) {
+    let host = SampleHost::new(long_rows('A', 12));
+    let plan = PlanSpec {
+        param_types: vec![sagax::DataType::Int64, sagax::DataType::Int64],
+        root: PlanNode::Limit {
+            input: Box::new(source),
+            limit_param: 0,
+            offset_param: 1,
+        },
+    };
+    let params = vec![ScalarValue::Int64(5), ScalarValue::Int64(0)];
+    let p_refs = borrow_params(&params);
+    let dialect = StandardDialect::new();
+    let expected = ReferenceEvaluator::new(&dialect, &host)
+        .eval(&plan, &p_refs, kept.then_some(host.rows.as_slice()))
+        .expect("reference");
+    let prog = lower(&plan);
+    let mut d = driver(&prog, &p_refs, &host, 64).expect("driver");
+    let mut sink = MemoryRowSink::default();
+    let rows: Vec<Vec<ScalarValue>> = host.rows.iter().map(|r| r[..width].to_vec()).collect();
+    let step = d.resume(Some(ResumeInput::DecodedRows { rows, eof: false }), 100, &mut sink);
+    assert!(matches!(step, Ok(Step::Done)), "{step:?}");
+    assert_eq!(sink.rows, expected);
+}
+
+#[test]
+fn limit_over_index_host_and_kept_sources_finishes() {
+    let schema = || {
+        vec![
+            sagax::DataType::String,
+            sagax::DataType::Int64,
+            sagax::DataType::Float64,
+            sagax::DataType::Bool,
+        ]
+    };
+    limit_source_case(
+        PlanNode::IndexScan {
+            collection: CollectionId(1),
+            index: sagax::IndexId(1),
+            key_fields: vec![FieldId(0), FieldId(1)],
+            reverse: false,
+            bound_params: None,
+            fetch_docs: false,
+        },
+        2,
+        false,
+    );
+    limit_source_case(
+        PlanNode::HostSource {
+            source_id: sagax::SourceId(1),
+            schema: schema(),
+            has_score: false,
+        },
+        4,
+        false,
+    );
+    limit_source_case(PlanNode::KeptInput { schema: schema() }, 4, true);
 }

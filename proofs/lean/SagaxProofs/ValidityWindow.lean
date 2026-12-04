@@ -4,8 +4,10 @@
 Formalizes `ValidityBitmap::lend`, `is_valid` and `word` in `crates/sagax-data/src/bitmap.rs`:
 
 1. `bitAt bytes i`: bit `i` of the host bytes, least significant bit first; false past the end.
-2. `sliceValidity bytes start len`: the copied form, one bit per row of the window.
-3. `lent_window_eq_slice`: reading the lent window in place (bit `start + i` of the host bytes)
+2. `sliceValidity bytes start len`: the copied form, one bit per row of the window; an empty
+   buffer is all valid, as `slice_validity` returns it. A lent window reads an empty buffer as
+   all null (`lent_empty_reads_null`), so an empty validity buffer is never lent.
+3. `lent_window_eq_slice` (for a non-empty buffer): reading the lent window in place (bit `start + i` of the host bytes)
    is the copied form's bit `i`, for every `start`, `len` and `i < len`. The pointer advance
    by `start / 8` with the bit offset `start % 8` reads the same bit (`lent_advance_eq`).
 4. `wordAt bytes off w`: the word read at row word `w`, two little-endian 8-byte loads shifted
@@ -24,12 +26,25 @@ def bitAt (bytes : List UInt8) (i : Nat) : Bool :=
 
 /-- The copied window: `len` bits starting at bit `start`, as `slice_validity` builds them. -/
 def sliceValidity (bytes : List UInt8) (start len : Nat) : List Bool :=
-  (List.range len).map fun i => bitAt bytes (start + i)
+  if bytes.isEmpty then List.replicate len true
+  else (List.range len).map fun i => bitAt bytes (start + i)
 
 /-- The lent window reads bit `start + i` of the host bytes in place. -/
-theorem lent_window_eq_slice (bytes : List UInt8) (start len i : Nat) (h : i < len) :
+theorem lent_window_eq_slice (bytes : List UInt8) (start len i : Nat) (h : i < len)
+    (hb : bytes ≠ []) :
     bitAt bytes (start + i) = (sliceValidity bytes start len).getD i false := by
+  have he : bytes.isEmpty = false := by simpa [List.isEmpty_iff] using hb
+  simp [sliceValidity, he, List.getD_eq_getElem?_getD, h]
+
+/-- The copied form of an empty buffer is all valid. -/
+theorem slice_empty_all_valid (start len i : Nat) (h : i < len) :
+    (sliceValidity [] start len).getD i false = true := by
   simp [sliceValidity, List.getD_eq_getElem?_getD, h]
+
+/-- A lent window over no bytes reads every row null, so it differs from the copied form: an
+empty validity buffer is never lent. -/
+theorem lent_empty_reads_null (start i : Nat) : bitAt [] (start + i) = false := by
+  simp [bitAt]
 
 /-- Advancing the byte pointer by `start / 8` and keeping `start % 8` as the bit offset reads
 the same bit. -/

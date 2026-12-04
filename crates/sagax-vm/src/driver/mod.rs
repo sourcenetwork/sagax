@@ -325,9 +325,8 @@ impl DriverCore<'_> {
                 PipeStageWait::FinalizingSort { buf_id, mut cursor } => {
                     let take = budget_left.max(1);
                     let buf = &mut self.scratch.buffers[buf_id as usize];
-                    let before = buf.len();
-                    let done = cursor.next_batch(take, buf)?;
-                    budget_left = budget_left.saturating_sub(buf.len() - before);
+                    let (done, worked) = cursor.next_batch(take, buf)?;
+                    budget_left = budget_left.saturating_sub(worked);
                     self.scratch
                         .state
                         .record_peak_memory(cursor.peak_held_bytes() as u64);
@@ -342,9 +341,8 @@ impl DriverCore<'_> {
                 PipeStageWait::FinalizingAggregate { buf_id, mut cursor } => {
                     let take = budget_left.max(1);
                     let buf = &mut self.scratch.buffers[buf_id as usize];
-                    let before = buf.len();
-                    let done = cursor.next_batch(take, &*self.dialect, buf)?;
-                    budget_left = budget_left.saturating_sub(buf.len() - before);
+                    let (done, worked) = cursor.next_batch(take, &*self.dialect, buf)?;
+                    budget_left = budget_left.saturating_sub(worked);
                     self.scratch
                         .state
                         .record_peak_memory(cursor.peak_held_bytes() as u64);

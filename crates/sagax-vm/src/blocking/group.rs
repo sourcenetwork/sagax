@@ -401,7 +401,7 @@ impl ExternalHashGroupBy {
     pub fn finish(self, dialect: &dyn Dialect) -> Result<Vec<Vec<ScalarValue>>> {
         let mut cur = self.into_cursor()?;
         let mut all = Vec::new();
-        while !cur.next_batch(usize::MAX, dialect, &mut all)? {}
+        while !cur.next_batch(usize::MAX, dialect, &mut all)?.0 {}
         Ok(all)
     }
 }
@@ -446,13 +446,14 @@ impl GroupFinalizeCursor {
         self.peak_held_bytes
     }
 
-    /// Emit up to `budget_rows` finalized group rows into `out`, returning `true` when finished.
+    /// Emit up to `budget_rows` finalized group rows into `out`. Returns whether the cursor is
+    /// finished and the groups read back.
     pub fn next_batch(
         &mut self,
         budget_rows: usize,
         dialect: &dyn Dialect,
         out: &mut Vec<Vec<ScalarValue>>,
-    ) -> Result<bool> {
+    ) -> Result<(bool, usize)> {
         let mut emitted = 0usize;
         while emitted < budget_rows {
             if !self.partition_mode {
@@ -467,7 +468,7 @@ impl GroupFinalizeCursor {
                     self.emitted_any = true;
                 }
                 self.release_held();
-                return Ok(true);
+                return Ok((true, emitted));
             }
 
             if let Some(grp) = self.cur_partition_groups.next() {
@@ -487,10 +488,10 @@ impl GroupFinalizeCursor {
                     self.emitted_any = true;
                 }
                 self.release_held();
-                return Ok(true);
+                return Ok((true, emitted));
             }
         }
-        Ok(false)
+        Ok((false, emitted))
     }
 
     fn load_next_partition(&mut self, dialect: &dyn Dialect) -> Result<bool> {

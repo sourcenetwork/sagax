@@ -5,10 +5,10 @@
 use std::sync::Arc;
 
 use sagax::{
-    AggSpec, AggregateKind, CappedLedger, CollectionId, ExecutionKnobs, Expr, FieldId,
-    MemorySpillStore, NativeHooks, NullOrder, PipelineDriver, PlanLowerer, PlanNode, PlanSpec,
-    ReferenceEvaluator, Result, ResumeInput, RowEntry, RowPage, RowSink, ScalarValue, SimdTable,
-    SinkStatus, SortDir, SortKeySpec, StandardDialect, Step,
+    AggSpec, AggregateKind, CappedLedger, CollectionId, DataType, ExecutionKnobs, Expr, FieldId,
+    MemorySpillStore, NativeHooks, NullOrder, ParamValue, PipelineDriver, PlanLowerer, PlanNode,
+    PlanSpec, ReferenceEvaluator, Result, ResumeInput, RowEntry, RowPage, RowSink, ScalarValue,
+    SimdTable, SinkStatus, SortDir, SortKeySpec, StandardDialect, Step,
 };
 use sagax_pbt::{SampleHost, sample_catalog};
 
@@ -68,6 +68,23 @@ fn sort_plan() -> PlanSpec {
     }
 }
 
+/// Sorted by age with no limit and an `offset` parameter: the merge drops the offset rows.
+fn topk_offset_plan() -> PlanSpec {
+    PlanSpec {
+        param_types: vec![DataType::Int64, DataType::Int64],
+        root: PlanNode::TopK {
+            input: Box::new(scan()),
+            keys: vec![SortKeySpec {
+                expr: Expr::Column(1),
+                dir: SortDir::Asc,
+                nulls: NullOrder::NullsFirst,
+            }],
+            limit_param: 0,
+            offset_param: 1,
+        },
+    }
+}
+
 fn group_plan() -> PlanSpec {
     PlanSpec {
         param_types: Vec::new(),
@@ -93,12 +110,22 @@ fn run(
     budget: usize,
     full_at: Option<usize>,
 ) -> (Vec<usize>, Vec<Vec<ScalarValue>>) {
+    run_with(plan, &[], host, budget, full_at)
+}
+
+fn run_with(
+    plan: &PlanSpec,
+    params: &[ParamValue<'_>],
+    host: &SampleHost,
+    budget: usize,
+    full_at: Option<usize>,
+) -> (Vec<usize>, Vec<Vec<ScalarValue>>) {
     let dialect = StandardDialect::new();
     let prog =
         Arc::new(PlanLowerer::lower(plan, &sample_catalog(1), &dialect).expect("the plan lowers"));
     let mut d = PipelineDriver::new(
         prog,
-        &[],
+        params,
         Arc::new(StandardDialect::new()),
         host.registry(),
         None,
@@ -161,8 +188,16 @@ fn run(
 }
 
 fn reference(plan: &PlanSpec, host: &SampleHost) -> Vec<Vec<ScalarValue>> {
+    reference_with(plan, &[], host)
+}
+
+fn reference_with(
+    plan: &PlanSpec,
+    params: &[ParamValue<'_>],
+    host: &SampleHost,
+) -> Vec<Vec<ScalarValue>> {
     ReferenceEvaluator::new(&StandardDialect::new(), host)
-        .eval(plan, &[], None)
+        .eval(plan, params, None)
         .expect("the reference evaluates")
 }
 
@@ -210,4 +245,28 @@ fn the_buffer_drain_charges_a_chunk_once_and_resumes_after_a_full_sink() {
     // the chunk it already paid for, then pays for two more.
     let emitting: Vec<usize> = per_call.into_iter().filter(|&n| n > 0).collect();
     assert_eq!(emitting, [2, 10, 8, 8, 4]);
+}
+
+/// Rows the first call that emits anything emitted: the call that finished the merge.
+fn first_emitting(per_call: &[usize]) -> usize {
+    per_call.iter().copied().find(|&n| n > 0).unwrap_or(0)
+}
+
+#[test]
+fn the_call_that_finishes_a_merge_pays_for_the_rows_it_read() {
+    let host = host(95);
+    let (per_call, rows) = run(&sort_plan(), &host, 10, None);
+    assert_eq!(rows, reference(&sort_plan(), &host));
+    // The last merge call reads 5 rows and leaves 5 of budget: two chunks of 4.
+    assert_eq!(first_emitting(&per_call), 8, "{per_call:?}");
+}
+
+#[test]
+fn rows_skipped_by_an_offset_are_charged_as_read() {
+    let host = host(99);
+    let params = [ParamValue::Int64(-1), ParamValue::Int64(94)];
+    let (per_call, rows) = run_with(&topk_offset_plan(), &params, &host, 10, None);
+    assert_eq!(rows, reference_with(&topk_offset_plan(), &params, &host));
+    // The finishing call reads 9 rows (4 skipped, 5 kept) and leaves 1 of budget: one chunk.
+    assert_eq!(first_emitting(&per_call), 4, "{per_call:?}");
 }

@@ -244,7 +244,7 @@ impl ExternalSort {
     pub fn finish(self) -> Result<Vec<Vec<ScalarValue>>> {
         let mut cursor = self.into_cursor()?;
         let mut all = Vec::new();
-        while !cursor.next_batch(usize::MAX, &mut all)? {}
+        while !cursor.next_batch(usize::MAX, &mut all)?.0 {}
         Ok(all)
     }
 }
@@ -405,13 +405,13 @@ impl SortMergeCursor {
         self.peak_held_bytes
     }
 
-    /// Pop up to `budget_rows` sorted rows, kept or skipped by the offset, into `out`.
-    /// Returns `true` when exhausted.
+    /// Pop up to `budget_rows` sorted rows, kept or skipped by the offset, into `out`. Returns
+    /// whether the cursor is exhausted and the rows read back, kept or skipped.
     pub fn next_batch(
         &mut self,
         budget_rows: usize,
         out: &mut Vec<Vec<ScalarValue>>,
-    ) -> Result<bool> {
+    ) -> Result<(bool, usize)> {
         let mut worked = 0usize;
         while worked < budget_rows {
             if let Some(row) = self.prefix_ready.pop_front() {
@@ -425,11 +425,11 @@ impl SortMergeCursor {
                 }
                 self.in_mem_only = None;
                 self.release_held();
-                return Ok(true);
+                return Ok((true, worked));
             }
             let Some(top) = self.heap.pop() else {
                 self.release_held();
-                return Ok(true);
+                return Ok((true, worked));
             };
             let s_idx = top.stream_idx;
             self.emit(top.kr.row, out, &mut worked);
@@ -440,7 +440,7 @@ impl SortMergeCursor {
                 });
             }
         }
-        Ok(false)
+        Ok((false, worked))
     }
 
     fn release_held(&mut self) {

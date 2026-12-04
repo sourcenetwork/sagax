@@ -1,6 +1,6 @@
 //! Streaming stage execution, vectorized hash join probe, sparse packing, and zero-alloc sink feeding.
 
-use sagax_core::{DataType, ParamValue, Result, SagaxError, ScalarValue};
+use sagax_core::{DataType, Dialect, ParamValue, Result, SagaxError, ScalarValue};
 use sagax_data::ChunkArena;
 use sagax_plan::{JoinKind, SinkMode, UnnestMode, tokenize_text};
 
@@ -50,6 +50,8 @@ impl DriverCore<'_> {
         hold: bool,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
+        // Resolved once per chunk: a `Shared` deref branches on its variant.
+        let dialect: &dyn Dialect = &*self.dialect;
         let pipe_idx = self.scratch.state.pipeline_idx;
         let stages = &prog.pipelines[pipe_idx].stages;
         let stage_len = stages.len();
@@ -66,7 +68,7 @@ impl DriverCore<'_> {
                         predicates,
                         chunk,
                         self.scratch.param_cache.args(self.params),
-                        &*self.dialect,
+                        dialect,
                         &self.scratch.simd,
                         &mut self.scratch.state,
                         &mut self.scratch.filter_scratch,
@@ -144,7 +146,7 @@ impl DriverCore<'_> {
                             expr,
                             chunk,
                             self.scratch.param_cache.args(self.params),
-                            &*self.dialect,
+                            dialect,
                             &self.scratch.simd,
                             &mut slots[ci],
                             &mut self.scratch.param_tables,
@@ -251,7 +253,7 @@ impl DriverCore<'_> {
                             lk,
                             chunk,
                             self.scratch.param_cache.args(self.params),
-                            &*self.dialect,
+                            dialect,
                             &self.scratch.simd,
                             &mut eval_arena,
                             false,
@@ -300,7 +302,7 @@ impl DriverCore<'_> {
                         &left_schema,
                         right_schema,
                         self.scratch.param_cache.args(self.params),
-                        &*self.dialect,
+                        dialect,
                         &self.scratch.simd,
                         &mut self.scratch.param_tables,
                         &mut self.scratch.join,

@@ -57,6 +57,8 @@ impl DriverCore<'_> {
         chunk: &DataChunk,
         pipe_sink: &PipelineSink,
     ) -> Result<()> {
+        // Resolved once: a `Shared` deref branches on its variant, which the row loops must not pay.
+        let dialect: &dyn Dialect = &*self.dialect;
         match pipe_sink {
             PipelineSink::Emit { .. } => Ok(()),
             PipelineSink::Sort { buf_id, keys, .. } => {
@@ -67,7 +69,7 @@ impl DriverCore<'_> {
                         &k.expr,
                         chunk,
                         self.scratch.param_cache.args(self.params),
-                        &*self.dialect,
+                        dialect,
                         &self.scratch.simd,
                         &mut eval_arena,
                         &mut self.scratch.param_tables,
@@ -112,7 +114,7 @@ impl DriverCore<'_> {
                         &k.expr,
                         chunk,
                         self.scratch.param_cache.args(self.params),
-                        &*self.dialect,
+                        dialect,
                         &self.scratch.simd,
                         &mut eval_arena,
                         &mut self.scratch.param_tables,
@@ -237,7 +239,7 @@ impl DriverCore<'_> {
                         g,
                         chunk,
                         self.scratch.param_cache.args(self.params),
-                        &*self.dialect,
+                        dialect,
                         &self.scratch.simd,
                         &mut eval_arena,
                         &mut self.scratch.param_tables,
@@ -253,7 +255,7 @@ impl DriverCore<'_> {
                                 e,
                                 chunk,
                                 self.scratch.param_cache.args(self.params),
-                                &*self.dialect,
+                                dialect,
                                 &self.scratch.simd,
                                 &mut eval_arena,
                                 &mut self.scratch.param_tables,
@@ -268,7 +270,7 @@ impl DriverCore<'_> {
                                 f,
                                 chunk,
                                 self.scratch.param_cache.args(self.params),
-                                &*self.dialect,
+                                dialect,
                                 &self.scratch.simd,
                                 &mut eval_arena,
                                 &mut self.scratch.param_tables,
@@ -287,7 +289,7 @@ impl DriverCore<'_> {
                         .iter()
                         .map(|(e, f)| (e.as_deref(), f.as_deref()))
                         .collect();
-                    return agg_state.push_ungrouped_chunk(chunk, &borrowed, &*self.dialect);
+                    return agg_state.push_ungrouped_chunk(chunk, &borrowed, dialect);
                 }
 
                 let agg_inputs = &mut self.scratch.agg_inputs;
@@ -305,7 +307,7 @@ impl DriverCore<'_> {
                             } else {
                                 None
                             };
-                            agg_state.push_str_key_fast(key, agg_inputs, &*self.dialect)?;
+                            agg_state.push_str_key_fast(key, agg_inputs, dialect)?;
                         }
                         return Ok(());
                     }
@@ -315,7 +317,7 @@ impl DriverCore<'_> {
                             let phys = chunk.selection.get(pos) as usize;
                             fill_agg_inputs(&acols, phys, agg_inputs);
                             let key = gcol.validity.is_valid(phys).then(|| vals[phys]);
-                            agg_state.push_i64_key_fast(key, is_ts, agg_inputs, &*self.dialect)?;
+                            agg_state.push_i64_key_fast(key, is_ts, agg_inputs, dialect)?;
                         }
                         return Ok(());
                     }
@@ -335,7 +337,7 @@ impl DriverCore<'_> {
                         .collect();
                     fill_agg_inputs(&acols, phys, agg_inputs);
                     let fr = full_rows.as_ref().map(|r| r[pos].clone());
-                    agg_state.push(key, agg_inputs, fr, &*self.dialect)?;
+                    agg_state.push(key, agg_inputs, fr, dialect)?;
                 }
                 Ok(())
             }
@@ -347,7 +349,7 @@ impl DriverCore<'_> {
                         rk,
                         chunk,
                         self.scratch.param_cache.args(self.params),
-                        &*self.dialect,
+                        dialect,
                         &self.scratch.simd,
                         &mut eval_arena,
                         false,
@@ -378,7 +380,7 @@ impl DriverCore<'_> {
                     child_key,
                     chunk,
                     self.scratch.param_cache.args(self.params),
-                    &*self.dialect,
+                    dialect,
                     &self.scratch.simd,
                     &mut eval_arena,
                     false,
@@ -391,7 +393,7 @@ impl DriverCore<'_> {
                             &sk.expr,
                             chunk,
                             self.scratch.param_cache.args(self.params),
-                            &*self.dialect,
+                            dialect,
                             &self.scratch.simd,
                             &mut eval_arena,
                             false,
@@ -432,7 +434,7 @@ impl DriverCore<'_> {
                     parent_key,
                     chunk,
                     self.scratch.param_cache.args(self.params),
-                    &*self.dialect,
+                    dialect,
                     &self.scratch.simd,
                     &mut eval_arena,
                     false,

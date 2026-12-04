@@ -607,7 +607,8 @@ impl Default for Workspace {
 pub struct PreparedPlan<'e> {
     pub(super) engine: &'e Engine,
     pub(super) record: Arc<PlanRecord>,
-    /// The indexed record of an equal key that replaced `record`, set by the first start that finds one.
+    /// The indexed record of an equal key that replaced `record`, set by the first start that
+    /// finds one.
     pub(super) settled: SetOnce<PlanRecord>,
 }
 
@@ -653,7 +654,7 @@ pub(crate) fn run_record<'p>(
     engine: &EngineInner,
     record: &'p Arc<PlanRecord>,
     settled: &'p SetOnce<PlanRecord>,
-) -> &'p Arc<PlanRecord> {
+) -> &'p PlanRecord {
     if record.in_index.load(Ordering::Acquire) {
         return record;
     }
@@ -698,7 +699,7 @@ pub(crate) fn take_shadow_sample(seq: &Cell<u64>, every: u64) -> bool {
 /// A run's start on a settled record.
 pub(crate) fn begin_run<'p>(
     engine: &'p EngineInner,
-    record: &'p Arc<PlanRecord>,
+    record: &'p PlanRecord,
     params: &'p [ParamValue<'p>],
     scratch: Box<DriverScratch<'static>>,
     shadow_seq: &Cell<u64>,

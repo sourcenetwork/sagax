@@ -1,7 +1,8 @@
 //! A lock-free, set-once cell for the indexed record a plan handle settles on.
 //!
-//! Invariant: the cell holds either null or one heap `Arc<T>` that no one frees before the cell
-//! drops, so a reference lent from `&self` stays valid for the cell's whole life.
+//! Invariant: the cell holds either null or the pointer of one `Arc<T>` (from `Arc::into_raw`)
+//! whose strong count the cell owns until it drops, so a reference lent from `&self` stays valid
+//! for the cell's whole life. Setting and copying allocate nothing.
 
 use std::marker::PhantomData;
 use std::ptr;
@@ -9,11 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// A set-once slot for an `Arc<T>`. A store never waits: a racing store loses and drops its own
-/// value. A read borrows the stored `Arc` for as long as the cell is borrowed, with no guard.
+/// value. A read borrows the stored value for as long as the cell is borrowed, with no guard.
 pub(crate) struct SetOnce<T> {
-    // vertexia: the `Arc` sits in a `Box` so the cell can lend `&Arc<T>`; one allocation, made
-    // once per handle on the first settle. Upgrade path: none needed unless that is measured.
-    slot: AtomicPtr<Arc<T>>,
+    slot: AtomicPtr<T>,
     owns: PhantomData<Arc<T>>,
 }
 
@@ -27,17 +26,18 @@ impl<T> SetOnce<T> {
     }
 
     /// The stored value, once one was set.
-    pub(crate) fn get(&self) -> Option<&Arc<T>> {
+    pub(crate) fn get(&self) -> Option<&T> {
         let p = self.slot.load(Ordering::Acquire);
-        // SAFETY: a non-null `p` came from `Box::into_raw` in `set`, was published with release
-        // ordering, and is freed only in `drop`, which needs `&mut self`: it outlives this borrow.
+        // SAFETY: a non-null `p` came from `Arc::into_raw` in `set`, was published with release
+        // ordering, and its strong count is released only in `drop`, which needs `&mut self`: the
+        // value outlives this borrow.
         unsafe { p.as_ref() }
     }
 
     /// Store `value` unless a value is already stored, and return the stored one: `value` when it
     /// won, else the earlier value (and `value` is dropped).
-    pub(crate) fn set(&self, value: Arc<T>) -> &Arc<T> {
-        let new = Box::into_raw(Box::new(value));
+    pub(crate) fn set(&self, value: Arc<T>) -> &T {
+        let new = Arc::into_raw(value).cast_mut();
         match self
             .slot
             .compare_exchange(ptr::null_mut(), new, Ordering::AcqRel, Ordering::Acquire)
@@ -45,8 +45,8 @@ impl<T> SetOnce<T> {
             // SAFETY: `new` is now the published pointer; see `get`.
             Ok(_) => unsafe { &*new },
             Err(winner) => {
-                // SAFETY: `new` was never published, so this thread still owns it exclusively.
-                drop(unsafe { Box::from_raw(new) });
+                // SAFETY: `new` was never published, so this thread still owns its count.
+                drop(unsafe { Arc::from_raw(new) });
                 // SAFETY: the failed exchange returned the published, non-null pointer; see `get`.
                 unsafe { &*winner }
             }
@@ -65,9 +65,9 @@ impl<T> Drop for SetOnce<T> {
     fn drop(&mut self) {
         let p = *self.slot.get_mut();
         if !p.is_null() {
-            // SAFETY: `p` came from `Box::into_raw` in `set` and `&mut self` proves no borrow of
-            // it is alive, so this is the single free.
-            drop(unsafe { Box::from_raw(p) });
+            // SAFETY: `p` came from `Arc::into_raw` in `set` and `&mut self` proves no borrow of
+            // it is alive, so this releases the cell's single count.
+            drop(unsafe { Arc::from_raw(p) });
         }
     }
 }
@@ -82,8 +82,8 @@ mod tests {
         assert!(cell.get().is_none());
         let v = Arc::new(7u32);
         let stored = cell.set(Arc::clone(&v));
-        assert!(Arc::ptr_eq(stored, &v));
-        assert!(Arc::ptr_eq(cell.get().unwrap(), &v));
+        assert!(std::ptr::eq(stored, Arc::as_ptr(&v)));
+        assert!(std::ptr::eq(cell.get().unwrap(), Arc::as_ptr(&v)));
         assert_eq!(Arc::strong_count(&v), 2);
     }
 
@@ -94,7 +94,7 @@ mod tests {
         let second = Arc::new(2u32);
         cell.set(Arc::clone(&first));
         let stored = cell.set(Arc::clone(&second));
-        assert!(Arc::ptr_eq(stored, &first));
+        assert!(std::ptr::eq(stored, Arc::as_ptr(&first)));
         assert_eq!(
             Arc::strong_count(&second),
             1,
@@ -119,13 +119,13 @@ mod tests {
         let winner = std::thread::scope(|s| {
             let hs: Vec<_> = vals
                 .iter()
-                .map(|v| s.spawn(|| Arc::clone(cell.set(Arc::clone(v)))))
+                .map(|v| s.spawn(|| cell.set(Arc::clone(v)) as *const usize as usize))
                 .collect();
             hs.into_iter()
                 .map(|h| h.join().unwrap())
                 .collect::<Vec<_>>()
         });
-        assert!(winner.iter().all(|w| Arc::ptr_eq(w, &winner[0])));
+        assert!(winner.iter().all(|w| *w == winner[0]));
         let held = vals.iter().filter(|v| Arc::strong_count(v) > 1).count();
         assert_eq!(held, 1, "exactly one value is kept by the cell");
     }

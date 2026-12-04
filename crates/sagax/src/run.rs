@@ -57,6 +57,19 @@ fn input_ident(inp: &ResumeInput<'_>) -> Option<InputIdent> {
     }
 }
 
+/// An owned reference to a record a run borrows, for the queue pushes that need one (once per
+/// record, never per row).
+fn owned_record(record: &PlanRecord) -> Arc<PlanRecord> {
+    // SAFETY: every `PlanRecord` a run sees is reached through an `Arc<PlanRecord>` (the plan's
+    // own, or one the cache or the settled cell holds), so `record` points into an `Arc`
+    // allocation whose count is at least one for the borrow's life.
+    unsafe {
+        let p: *const PlanRecord = record;
+        Arc::increment_strong_count(p);
+        Arc::from_raw(p)
+    }
+}
+
 struct ShadowSinkProxy<'a> {
     inner: &'a mut dyn RowSink,
     captured: &'a mut Vec<Vec<ScalarValue>>,
@@ -80,10 +93,10 @@ impl RowSink for ShadowSinkProxy<'_> {
 /// Active query execution state machine driven by `resume`. It borrows the engine and the plan it
 /// runs, and `'p` also bounds the arguments, so starting a run clones no engine, program, dialect,
 /// layout, fallback or key-bound handle. A plan whose own record is not the indexed one stores the
-/// indexed record on its first start, and runs borrow that record from then on.
+/// indexed record on the first start that finds it, and runs borrow that record from then on.
 pub struct QueryRun<'p> {
     pub(crate) engine: &'p EngineInner,
-    pub(crate) record: &'p Arc<PlanRecord>,
+    pub(crate) record: &'p PlanRecord,
     pub(crate) driver: PipelineDriver<'p>,
     pub(crate) _held_kernel: Option<LoadedKernel>,
     pub(crate) shadow: Option<ShadowRecorder>,
@@ -195,7 +208,10 @@ impl QueryRun<'_> {
                 && self.record.native_slot.load().is_none()
             {
                 if self.record.disk_loc.load().is_some() {
-                    let _ = self.engine.cache.request_verify_disk(self.record);
+                    let _ = self
+                        .engine
+                        .cache
+                        .request_verify_disk(&owned_record(self.record));
                 } else if self.engine.cache.load_mode() != LoadMode::InterpreterOnly
                     && !self.record.compile_requested.load(Ordering::Acquire)
                     && let Some(spec) = infer_engine_compile_spec(
@@ -206,7 +222,7 @@ impl QueryRun<'_> {
                 {
                     self.engine
                         .cache
-                        .request_compile(Arc::clone(self.record), spec);
+                        .request_compile(owned_record(self.record), spec);
                 }
             }
         }

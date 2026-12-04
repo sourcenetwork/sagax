@@ -14,9 +14,10 @@
 //!   not yet in the index, once per record the native flag and the compile or verify push, the
 //!   mapping count of a native kernel a run executes, and, once per plan handle whose record is
 //!   not the indexed one, a cache lookup that stores the indexed record in the handle (one
-//!   allocation and one reference-count write, after which runs borrow it). [`PreparedPlan::keep`] makes an owned
-//!   [`KeptPlan`] for a plan a host holds beyond that borrow (a subscription), which may move
-//!   between threads.
+//!   reference-count write, once per plan handle, once per thread when several make that first
+//!   start at the same time, and again for each clone; runs borrow the stored record after
+//!   that). [`PreparedPlan::keep`] makes an owned [`KeptPlan`] for a plan a host holds beyond that
+//!   borrow (a subscription), which may move between threads.
 //! - Each [`Workspace`] counts its own plan lookups ([`Workspace::metrics`]); [`Engine::metrics`]
 //!   reports what background jobs see.
 //! - Background threads call [`Engine::run_job`] to insert records, compile native

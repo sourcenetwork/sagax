@@ -146,7 +146,7 @@ fn pass(
         let mut k = 0;
         if !latched {
             k = total;
-            while k > 0 && !fits(env, table, ss, k, cx) {
+            while k > 0 && !fits(env, table, ss, k, false, cx) {
                 k /= 2;
             }
             latched = k < total;
@@ -163,14 +163,30 @@ fn pass(
             let rest = ss.cand.as_slice().get(k..).ok_or_else(over)?.to_vec();
             table.probe(&ss.chunk, ss.hashes.as_slice(), &rest, &mut ss.hits)?;
             if !ss.hits.is_empty() {
-                if table.hits_grow() && !fits(env, table, ss, ss.hits.len(), cx) {
-                    return Err(out_of_budget());
-                }
                 let hits = ss.hits.as_slice().to_vec();
-                // SAFETY: as above.
-                unsafe { ss.apply(table, &hits, cx)? };
-                for r in hits {
-                    put(&mut ss.done, r)?;
+                // Every hit lands in this pass (its group lives here), in batches that fit.
+                let mut at = 0;
+                while at < hits.len() {
+                    let mut k = hits.len() - at;
+                    if table.hits_grow() {
+                        ss.cand.clear();
+                        for &r in hits.get(at..).ok_or_else(over)? {
+                            put(&mut ss.cand, r)?;
+                        }
+                        while k > 0 && !fits(env, table, ss, k, true, cx) {
+                            k /= 2;
+                        }
+                        if k == 0 {
+                            return Err(out_of_budget());
+                        }
+                    }
+                    let batch = hits.get(at..at + k).ok_or_else(over)?;
+                    // SAFETY: as above.
+                    unsafe { ss.apply(table, batch, cx)? };
+                    for &r in batch {
+                        put(&mut ss.done, r)?;
+                    }
+                    at += k;
                 }
             }
         }
@@ -182,20 +198,22 @@ fn pass(
     Ok(applied > 0)
 }
 
-/// Whether `k` more rows (the first `k` candidates) fit in memory beside `table`.
-fn fits(env: &Env, table: &GroupTable, ss: &mut Settle, k: usize, cx: &mut GroupCx<'_>) -> bool {
+/// Whether `k` more rows (the first `k` candidates, `hits` when all join existing groups) fit in memory beside `table`.
+fn fits(env: &Env, table: &GroupTable, ss: &mut Settle, k: usize, hits: bool, cx: &mut GroupCx<'_>) -> bool {
     let Some(head) = ss.cand.as_slice().get(..k) else {
         return false;
     };
     ss.sel.set_indices(head);
     std::mem::swap(&mut ss.chunk.selection, &mut ss.sel);
-    let bound = env.bound(&ss.chunk, k, 1, table.dir.growth_bytes(k));
+    let growth = table.dir.growth_bytes(k);
+    let bound = if hits {
+        env.bound_hits(&ss.chunk, k, growth)
+    } else {
+        env.bound(&ss.chunk, k, 1, growth)
+    };
     std::mem::swap(&mut ss.chunk.selection, &mut ss.sel);
-    table.held().saturating_add(bound) <= env.limit
-        && match cx.mem.take_exact(bound) {
-            Ok(p) => cx.mem.give_page(p).is_ok(),
-            Err(_) => false,
-        }
+    table.held().saturating_add(bound) <= env.settle_limit
+        && cx.mem.would_fit(bound)
 }
 
 /// Settle `stream` into `base` and, for what does not fit, into tables of `extra`.

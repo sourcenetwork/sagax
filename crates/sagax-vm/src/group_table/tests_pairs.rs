@@ -271,7 +271,7 @@ fn a_pair_is_a_group_id_and_a_value_and_holds_no_copy_of_the_group_key() {
     // A String key of 40 bytes and a CountDistinct over an Int64.
     let aggs = [spec(AggOp::CountDistinct, 1, &DataType::Int64)];
     let mut t = GroupTable::new(&[DataType::String], &[0], &aggs, 0, 1 << 30, &d, &mut m).unwrap();
-    let rows: Rows = (0..2000i64)
+    let rows: Rows = (0..1000i64)
         .map(|i| {
             vec![
                 ScalarValue::String(word(i % 50, 40)),

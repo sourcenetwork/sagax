@@ -237,6 +237,21 @@ impl Directory {
         Ok(())
     }
 
+    /// Run any growth to its end now, giving the old directory back. For a directory built in one
+    /// go (a rebuild after a spill), where the work is already linear in the groups.
+    pub(super) fn finish(&mut self, mem: &mut RunMemory) -> Result<()> {
+        while self.clearing() {
+            if self.next.push(Slot::default()).is_err() {
+                break;
+            }
+            self.touched += 1;
+        }
+        if self.moving() {
+            self.move_slots(self.cur.len(), mem)?;
+        }
+        Ok(())
+    }
+
     /// Change the address `from` of the slot with `hash` to `to`, in both directories while one
     /// grows, so no copy keeps the old address.
     pub(super) fn patch(&mut self, hash: u64, from: u64, to: u64) -> Result<()> {

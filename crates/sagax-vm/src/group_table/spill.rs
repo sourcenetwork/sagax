@@ -59,6 +59,9 @@ pub(super) struct Env {
     pub(super) budget: usize,
     /// Memory a bound may use: the budget less the reserve.
     pub(super) limit: usize,
+    /// Memory a settle's bound may use: the other tables and streams are on disk by then, so
+    /// only the settle's own pages and the output reserve are held back.
+    pub(super) settle_limit: usize,
     /// Bytes of a page of a table or a stream with no heap, the larger of the two.
     pub(super) page: usize,
     /// Rows a page holds.
@@ -106,7 +109,7 @@ impl Env {
     }
 
     /// The most `n` selected rows of `chunk`, spread over `dests` destinations, can newly hold:
-    /// pages rounded up to their class (twice, for a table's page and a stream's), the long
+    /// pages rounded up to their class (a destination is a table or a stream, never both), the long
     /// values, a directory growth of `dir_growth` bytes and the page copies of a bytes extreme.
     pub(super) fn bound(&self, chunk: &DataChunk, n: usize, dests: usize, dir_growth: usize) -> usize {
         let pages = dests.min(n) + n.div_ceil(self.rpp.max(1)) + 1;
@@ -114,7 +117,6 @@ impl Env {
         pages
             .saturating_mul(1 + self.distinct)
             .saturating_mul(self.page)
-            .saturating_mul(4)
             .saturating_add(heap.saturating_mul(2))
             .saturating_add(dir_growth.saturating_mul(2))
             .saturating_add(
@@ -122,6 +124,21 @@ impl Env {
                     .saturating_mul(dests.min(n))
                     .saturating_mul(overwrite_bound(heap)),
             )
+    }
+}
+
+impl Env {
+    /// As [`Env::bound`] for `n` rows that all hit existing groups: no group page is made, only
+    /// pair pages, long values, a directory growth and extreme copies.
+    pub(super) fn bound_hits(&self, chunk: &DataChunk, n: usize, dir_growth: usize) -> usize {
+        let pages = n.div_ceil(self.rpp.max(1)) + 1;
+        let heap = self.heap_bytes(chunk, n);
+        pages
+            .saturating_mul(self.distinct)
+            .saturating_mul(self.page)
+            .saturating_add(heap.saturating_mul(2))
+            .saturating_add(dir_growth.saturating_mul(2))
+            .saturating_add(self.extremes.saturating_mul(overwrite_bound(heap)))
     }
 }
 
@@ -222,8 +239,9 @@ impl SpillTable {
         let parts = 1usize << fit.ilog2();
         let reserve = parts
             .saturating_mul(base)
-            .saturating_add((parts + 2).saturating_mul(page).saturating_mul(2))
             .saturating_add(OUT_RESERVE);
+        let settle_limit = budget.saturating_sub(OUT_RESERVE.saturating_add(page.saturating_mul(2)));
+        let limit = budget.saturating_sub(reserve);
         let env = Env {
             key_types: key_types.into(),
             key_cols: key_cols.into(),
@@ -232,7 +250,8 @@ impl SpillTable {
             used: used.into(),
             ordinal,
             budget,
-            limit: budget.saturating_sub(reserve),
+            limit,
+            settle_limit,
             page,
             rpp: g0.store.rows_per_page(),
             parts,
@@ -299,11 +318,8 @@ impl SpillTable {
     }
 
     /// Whether the ledger grants `bytes` more right now.
-    fn ledger_grants(mem: &mut RunMemory, bytes: usize) -> bool {
-        match mem.take_exact(bytes) {
-            Ok(p) => mem.give_page(p).is_ok(),
-            Err(_) => false,
-        }
+    fn ledger_grants(mem: &RunMemory, bytes: usize) -> bool {
+        mem.would_fit(bytes)
     }
 
     /// Fold the selected rows of `chunk` in. As [`GroupTable::update`].
@@ -693,6 +709,7 @@ impl GroupTable {
                 dir.insert(hash, addr_bits(RowAddr::new(page, slot as u16)) + 1, mem)?;
             }
         }
+        dir.finish(mem)?;
         std::mem::replace(&mut self.dir, dir).release(mem)
     }
 

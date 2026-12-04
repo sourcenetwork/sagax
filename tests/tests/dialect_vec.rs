@@ -138,10 +138,10 @@ fn engine_run(spec: &PlanSpec, d: Arc<dyn Dialect>, p: &str) -> Vec<Vec<ScalarVa
         .cache(
             CacheConfig::memory()
                 .max_memory(4 * 1024 * 1024)
+                .load_mode(sagax::LoadMode::InterpreterOnly)
                 .build()
                 .unwrap(),
         )
-        .compile_threshold_ns(u64::MAX)
         .build()
         .unwrap();
     let mut ws = eng.workspace();

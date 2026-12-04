@@ -345,7 +345,7 @@ fn filter_engine(dir: &std::path::Path) -> Engine {
                 .build()
                 .unwrap(),
         )
-        .compile_threshold_ns(1)
+        .compile_policy(sagax::CompilePolicy::FirstRun)
         .force_jit_multi_filter(true)
         .build()
         .unwrap()

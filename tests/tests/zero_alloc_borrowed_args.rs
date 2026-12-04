@@ -7,7 +7,7 @@
 mod common;
 
 use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::alloc::System;
 use std::sync::{Arc, Mutex};
 
@@ -21,12 +21,16 @@ use sagax::{
 
 struct CountingAlloc;
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Set on the thread that measures. The test harness allocates on its own thread while a
+    /// test runs, so a process-wide switch would count that as the measured code's.
+    static COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 static ALLOC_OPS: AtomicU64 = AtomicU64::new(0);
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
+        if COUNTING.try_with(std::cell::Cell::get).unwrap_or(false) {
             ALLOC_OPS.fetch_add(1, Ordering::Relaxed);
         }
         unsafe { System.alloc(layout) }
@@ -271,7 +275,7 @@ fn starting_and_running_with_borrowed_arguments_does_not_allocate_per_argument_s
                 &mut chunk_sink
             };
             ALLOC_OPS.store(0, Ordering::SeqCst);
-            COUNTING.store(count, Ordering::SeqCst);
+            COUNTING.with(|c| c.set(count));
             let mut run = prepared.start_in_workspace(&mut ws, params).unwrap();
             let mut fed = false;
             let mut current: Option<ColumnBatch<'_>> = None;
@@ -293,7 +297,7 @@ fn starting_and_running_with_borrowed_arguments_does_not_allocate_per_argument_s
                     other => panic!("unexpected {other:?}"),
                 }
             }
-            COUNTING.store(false, Ordering::SeqCst);
+            COUNTING.with(|c| c.set(false));
             let ops = ALLOC_OPS.load(Ordering::SeqCst);
             run.recycle_into(&mut ws);
             (ops, core::mem::take(&mut mem_sink.rows))

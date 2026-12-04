@@ -4,7 +4,7 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cmp::Ordering;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::alloc::System;
 
 use sagax_core::types::JsonValue;
@@ -17,12 +17,16 @@ use sagax_simd::text::InTable;
 
 struct CountingAlloc;
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Set on the thread that measures. The test harness allocates on its own thread while a
+    /// test runs, so a process-wide switch would count that as the measured code's.
+    static COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 static ALLOC_OPS: AtomicU64 = AtomicU64::new(0);
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(AtomicOrdering::Relaxed) {
+        if COUNTING.try_with(std::cell::Cell::get).unwrap_or(false) {
             ALLOC_OPS.fetch_add(1, AtomicOrdering::Relaxed);
         }
         unsafe { System.alloc(layout) }
@@ -43,11 +47,11 @@ const CHUNKS: usize = 64;
 fn allocs(mut f: impl FnMut()) -> u64 {
     f();
     ALLOC_OPS.store(0, AtomicOrdering::Relaxed);
-    COUNTING.store(true, AtomicOrdering::Relaxed);
+    COUNTING.with(|c| c.set(true));
     for _ in 0..CHUNKS {
         f();
     }
-    COUNTING.store(false, AtomicOrdering::Relaxed);
+    COUNTING.with(|c| c.set(false));
     ALLOC_OPS.load(AtomicOrdering::Relaxed)
 }
 

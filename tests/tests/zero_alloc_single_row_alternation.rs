@@ -2,7 +2,7 @@
 //! nothing per pair: the single-row path must not throw away the scan's pooled chunks.
 
 use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::alloc::System;
 use std::sync::Arc;
 
@@ -16,12 +16,16 @@ use sagax::{
 
 struct CountingAlloc;
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Set on the thread that measures. The test harness allocates on its own thread while a
+    /// test runs, so a process-wide switch would count that as the measured code's.
+    static COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 static ALLOC_OPS: AtomicU64 = AtomicU64::new(0);
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
+        if COUNTING.try_with(std::cell::Cell::get).unwrap_or(false) {
             ALLOC_OPS.fetch_add(1, Ordering::Relaxed);
         }
         unsafe { System.alloc(layout) }
@@ -226,7 +230,7 @@ fn alternating_scan_and_single_doc_allocates_nothing_after_first_pair() {
     let mut pair = |ws: &mut sagax::Workspace, count: bool| -> u64 {
         sink.rows.clear();
         ALLOC_OPS.store(0, Ordering::SeqCst);
-        COUNTING.store(count, Ordering::SeqCst);
+        COUNTING.with(|c| c.set(count));
         let mut run = prepared.start_in_workspace(ws, &params).unwrap();
         let mut fed = false;
         let mut current: Option<RowPage<'_>> = None;
@@ -249,15 +253,15 @@ fn alternating_scan_and_single_doc_allocates_nothing_after_first_pair() {
             }
         }
         run.recycle_into(ws);
-        COUNTING.store(false, Ordering::SeqCst);
+        COUNTING.with(|c| c.set(false));
         assert_eq!(sink.rows, expected_rows, "scan rows equal the reference");
 
         let mut got = Vec::with_capacity(entries.len());
-        COUNTING.store(count, Ordering::SeqCst);
+        COUNTING.with(|c| c.set(count));
         for e in &entries {
             got.push(prepared.eval_single_doc(ws, &params, e).unwrap());
         }
-        COUNTING.store(false, Ordering::SeqCst);
+        COUNTING.with(|c| c.set(false));
         for (e, r) in got.iter().zip(&rows) {
             let one = Rows(vec![r.clone()]);
             let want = !ReferenceEvaluator::new(&dialect, &one)

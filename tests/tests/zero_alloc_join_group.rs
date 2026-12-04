@@ -6,7 +6,7 @@
 //! The group-by half of this file is added by the group table switch-over, in the same shape.
 
 use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::alloc::System;
 use std::sync::Arc;
 
@@ -19,7 +19,11 @@ use sagax::{
 
 struct CountingAlloc;
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Set on the thread that measures. The test harness allocates on its own thread while a
+    /// test runs, so a process-wide switch would count that as the measured code's.
+    static COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 static ALLOC_OPS: AtomicU64 = AtomicU64::new(0);
 static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The counter is global, so the tests of this binary run one at a time.
@@ -27,7 +31,7 @@ static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
+        if COUNTING.try_with(std::cell::Cell::get).unwrap_or(false) {
             ALLOC_OPS.fetch_add(1, Ordering::Relaxed);
             ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
         }
@@ -170,7 +174,7 @@ fn run_pages(
     let mut page: Option<RowPage<'_>> = None;
     ALLOC_OPS.store(0, Ordering::SeqCst);
     ALLOC_BYTES.store(0, Ordering::SeqCst);
-    COUNTING.store(count, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(count));
     loop {
         match run
             .resume(page.map(ResumeInput::Page), 1 << 20, sink)
@@ -201,7 +205,7 @@ fn run_pages(
             other => panic!("unexpected {other:?}"),
         }
     }
-    COUNTING.store(false, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(false));
     run.recycle_into(ws);
     (
         ALLOC_OPS.load(Ordering::SeqCst),
@@ -383,7 +387,7 @@ fn run_batches(
     let mut answer: Option<ResumeInput<'_>> = None;
     ALLOC_OPS.store(0, Ordering::SeqCst);
     ALLOC_BYTES.store(0, Ordering::SeqCst);
-    COUNTING.store(count, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(count));
     loop {
         let input = answer.take().or_else(|| current.map(ResumeInput::Batch));
         match run.resume(input, 1 << 20, sink).unwrap() {
@@ -416,7 +420,7 @@ fn run_batches(
             other => panic!("unexpected {other:?}"),
         }
     }
-    COUNTING.store(false, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(false));
     run.recycle_into(ws);
     (
         ALLOC_OPS.load(Ordering::SeqCst),

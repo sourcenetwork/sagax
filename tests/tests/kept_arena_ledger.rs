@@ -3,7 +3,7 @@
 //! column costs, at any row count.
 
 use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::alloc::System;
 use std::sync::{Arc, Mutex};
 
@@ -17,12 +17,16 @@ use sagax_plan::SortKeySpec;
 
 struct CountingAlloc;
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Set on the thread that measures. The test harness allocates on its own thread while a
+    /// test runs, so a process-wide switch would count that as the measured code's.
+    static COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 static ALLOC_OPS: AtomicU64 = AtomicU64::new(0);
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
+        if COUNTING.try_with(std::cell::Cell::get).unwrap_or(false) {
             ALLOC_OPS.fetch_add(1, Ordering::Relaxed);
         }
         unsafe { System.alloc(layout) }
@@ -185,9 +189,9 @@ fn warm_run_cost(rows: usize, computed: bool, retained: Option<usize>) -> (usize
     one_run(&mut ws);
     let calls = ledger.calls.load(Ordering::Relaxed);
     ALLOC_OPS.store(0, Ordering::SeqCst);
-    COUNTING.store(true, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(true));
     one_run(&mut ws);
-    COUNTING.store(false, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(false));
     (
         ledger.calls.load(Ordering::Relaxed) - calls,
         ALLOC_OPS.load(Ordering::SeqCst),

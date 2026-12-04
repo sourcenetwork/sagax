@@ -5,7 +5,7 @@
 mod common;
 
 use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::alloc::System;
 use std::sync::Arc;
 
@@ -19,12 +19,16 @@ use sagax::{
 
 struct CountingAlloc;
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Set on the thread that measures. The test harness allocates on its own thread while a
+    /// test runs, so a process-wide switch would count that as the measured code's.
+    static COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 static ALLOC_OPS: AtomicU64 = AtomicU64::new(0);
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
+        if COUNTING.try_with(std::cell::Cell::get).unwrap_or(false) {
             ALLOC_OPS.fetch_add(1, Ordering::Relaxed);
         }
         unsafe { System.alloc(layout) }
@@ -123,7 +127,7 @@ fn run_once(
     let mut fed = 0usize;
     let mut inp = None;
     ALLOC_OPS.store(0, Ordering::SeqCst);
-    COUNTING.store(count, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(count));
     loop {
         match run.resume(inp.take(), 1 << 20, sink).unwrap() {
             Step::NeedPage(_) if fed < batches => {
@@ -144,7 +148,7 @@ fn run_once(
             other => panic!("unexpected {other:?}"),
         }
     }
-    COUNTING.store(false, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(false));
     run.recycle_into(ws);
     ALLOC_OPS.load(Ordering::SeqCst)
 }

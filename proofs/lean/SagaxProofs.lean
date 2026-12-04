@@ -2,6 +2,7 @@ import SagaxProofs.CanonicalPlan
 import SagaxProofs.LayoutRoundtrip
 import SagaxProofs.AccumulatorLaws
 import SagaxProofs.SortKeyOrder
+import SagaxProofs.TopKRankGate
 import SagaxProofs.SortKeyTotal
 import SagaxProofs.Dfv1Codec
 import SagaxProofs.TopKFastGroup

@@ -29,6 +29,18 @@ fn make_test_record(
     layouts: &Arc<LayoutRegistry>,
     col: u16,
 ) -> Arc<PlanRecord> {
+    make_test_record_with(cat_ver, dialect, layouts, col, BinaryOp::Gt, 1)
+}
+
+/// A record of `terms` equal predicates `col <op> $0`: a distinct plan for each (col, op, terms).
+fn make_test_record_with(
+    cat_ver: u64,
+    dialect: &Arc<dyn Dialect>,
+    layouts: &Arc<LayoutRegistry>,
+    col: u16,
+    op: BinaryOp,
+    terms: usize,
+) -> Arc<PlanRecord> {
     let mut cat = MemoryCatalog::new(cat_ver);
     cat.insert_collection(CollectionSchema {
         id: CollectionId(1),
@@ -57,11 +69,13 @@ fn make_test_record(
                 reverse: false,
                 include_meta: false,
             }),
-            predicates: vec![Expr::Binary {
-                op: BinaryOp::Gt,
-                left: Box::new(Expr::Column(col)),
-                right: Box::new(Expr::Param(0)),
-            }],
+            predicates: (0..terms)
+                .map(|_| Expr::Binary {
+                    op,
+                    left: Box::new(Expr::Column(col)),
+                    right: Box::new(Expr::Param(0)),
+                })
+                .collect(),
         },
     };
     let mut plan_bytes = Vec::new();
@@ -475,4 +489,156 @@ fn a_record_queues_one_disk_verification() {
         "the request is claimed once"
     );
     assert_eq!(Arc::strong_count(&rec), if can_load { 2 } else { 1 });
+}
+
+/// The `i`th of 24 distinct plans of at most two Int64 terms, none of which ships native.
+fn stale_variant(i: usize, dialect: &Arc<dyn Dialect>, layouts: &Arc<LayoutRegistry>) -> Arc<PlanRecord> {
+    const OPS: [BinaryOp; 6] = [
+        BinaryOp::Gt,
+        BinaryOp::Ge,
+        BinaryOp::Lt,
+        BinaryOp::Le,
+        BinaryOp::Eq,
+        BinaryOp::Ne,
+    ];
+    make_test_record_with(1, dialect, layouts, ((i / 6) % 2) as u16, OPS[i % 6], 1 + i / 12)
+}
+
+/// Write the segment `seg_id` of `dir`: every record of `recs`, newest last, each with stored
+/// code that carries `tag`, packed backward from the end as the store writes them.
+fn write_segment(dir: &Path, seg_id: u64, recs: &[Arc<PlanRecord>], tag: &sagax_jit::CodeTag) {
+    let seg_path = dir.join(sagax_cache::segment_filename(seg_id));
+    let seg_size = 32 * 1024u64;
+    let fops = OsFileOps;
+    fops.create_preallocated(&seg_path, seg_size).unwrap();
+    let hdr = SegmentHeader {
+        format_version: SGAX_FORMAT_VERSION,
+        endianness: 0,
+        segment_id: seg_id,
+        page_size: 4096,
+        segment_size: seg_size,
+    }
+    .encode(None);
+    fops.write_at(&seg_path, 0, &hdr).unwrap();
+    let code = [0xC3u8; 16];
+    fops.write_at(&seg_path, 4096, &code).unwrap();
+    let mut cursor = seg_size;
+    for rec in recs {
+        let mut bc = Vec::new();
+        rec.program.encode(&mut bc).unwrap();
+        let mut seg_rec = SegmentRecord {
+            segment_id: seg_id,
+            record_offset: 0,
+            plan_key: rec.key.clone(),
+            plan_bytes: rec.plan_bytes.to_vec(),
+            bytecode_bytes: bc,
+            native: Some(sagax_cache::sgax_file::SegmentNativeRef {
+                tag: tag.clone(),
+                class: sagax_jit::KernelClass::MultiFilter,
+                code_offset: 4096,
+                code_len: code.len() as u32,
+                code_digest: sagax_cache::sgax_file::compute_digest(None, &code),
+            }),
+        };
+        let probe_len = seg_rec.encode(None, None).unwrap().len() as u64;
+        seg_rec.record_offset = cursor - probe_len;
+        let encoded = seg_rec.encode(None, None).unwrap();
+        fops.write_at(&seg_path, seg_rec.record_offset, &encoded)
+            .unwrap();
+        cursor = seg_rec.record_offset;
+    }
+    fops.sync_file(&seg_path).unwrap();
+}
+
+fn dir_config(dir: &Path) -> CacheConfig {
+    CacheConfig::dir(dir)
+        .segment_size(32 * 1024)
+        .max_bytes(4 * 32 * 1024)
+        .max_memory(1024 * 1024)
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn a_segment_with_more_stale_records_than_the_queue_holds_leaves_every_one_earned() {
+    let Ok(comp) = JitCompiler::new() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("sagax_earned_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (dialect, layouts) = plugs();
+    let mut old = comp.tag().clone();
+    old.codegen_epoch = sagax_core::CODEGEN_EPOCH - 1;
+    let recs: Vec<_> = (0..20).map(|i| stale_variant(i, &dialect, &layouts)).collect();
+    write_segment(&dir, 1, &recs, &old);
+
+    let cache = QueryCache::open(
+        dir_config(&dir),
+        Arc::new(CappedLedger::new(8 * 1024 * 1024)),
+        Arc::new(NoopNotifier),
+        None,
+    )
+    .unwrap();
+
+    // Recovery hands over every record before the queued requests run, so only the queue's
+    // capacity of them is queued and the rest are dropped and counted.
+    let metrics = cache.metrics();
+    assert_eq!(metrics.stale_tag_recompiles, 20);
+    assert_eq!(metrics.dropped_jobs, 20 - 16);
+    let mut released = 0;
+    for rec in &recs {
+        let live = cache.lookup(rec.key.as_bytes()).unwrap();
+        assert!(
+            live.earned.load(Ordering::Acquire),
+            "a record whose code recovery dropped stays earned until code is published"
+        );
+        if !live.compile_requested.load(Ordering::Acquire) {
+            // Its request was dropped, so the claim is free and its next run end asks again.
+            released += 1;
+        }
+    }
+    assert_eq!(released, 4);
+    drop(cache);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recovery_holds_at_most_one_segment_of_records() {
+    let dir = std::env::temp_dir().join(format!("sagax_recover_one_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (dialect, layouts) = plugs();
+    let tag = sagax_jit::CodeTag::current("", "", "");
+    for seg in 1..=3u64 {
+        let recs: Vec<_> = (0..4)
+            .map(|i| stale_variant(i + 4 * (seg as usize - 1), &dialect, &layouts))
+            .collect();
+        write_segment(&dir, seg, &recs, &tag);
+    }
+    let mut store = sagax_cache::SegmentStore::open(
+        dir_config(&dir),
+        Arc::new(OsFileOps),
+        sagax_jit::LoadMode::Copied,
+        Arc::new(kovan_queue::array_queue::ArrayQueue::new(16)),
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    )
+    .unwrap();
+    assert_eq!(store.recovering_len(), 0, "open reads no record");
+
+    let first = store.next_recovered().unwrap();
+    assert_eq!(first.record.segment_id, 3, "the newest segment is read first");
+    assert_eq!(
+        store.recovering_len(),
+        3,
+        "only the records of the segment being read are held"
+    );
+    let mut segments = vec![first.record.segment_id];
+    while let Some(rec) = store.next_recovered() {
+        assert!(store.recovering_len() <= 3);
+        segments.push(rec.record.segment_id);
+    }
+    assert_eq!(segments, [3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1]);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }

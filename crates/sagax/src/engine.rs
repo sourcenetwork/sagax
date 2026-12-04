@@ -376,13 +376,21 @@ impl Engine {
     }
 
     /// Atomically replace the active [`LayoutRegistry`] snapshot.
+    ///
+    /// Plans prepared under the old snapshot are dropped from the cache by a background job, so
+    /// the old snapshot is released once no handle holds one.
     pub fn update_layouts(&self, layouts: Arc<LayoutRegistry>) {
         self.inner.layouts.store(layouts);
+        self.inner.cache.submit_evict_stale();
     }
 
     /// Atomically replace the active [`Dialect`] snapshot.
+    ///
+    /// Plans prepared under the old snapshot are dropped from the cache by a background job, so
+    /// the old snapshot is released once no handle holds one.
     pub fn update_dialect(&self, dialect: Arc<dyn Dialect>) {
         self.inner.dialect.store(dialect);
+        self.inner.cache.submit_evict_stale();
     }
 
     /// Prepare the canonical plan currently stored inside `workspace.plan_bytes()` with zero

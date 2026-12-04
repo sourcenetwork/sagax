@@ -4,7 +4,10 @@
 use std::sync::Arc;
 
 use sagax_cache::CacheConfig;
-use sagax_core::{CollectionId, CollectionSchema, DataType, FieldId, FieldSchema, MemoryCatalog};
+use sagax_core::{
+    CollectionId, CollectionSchema, CostClass, DataType, FieldId, FieldSchema, FuncId, FuncMeta,
+    MemoryCatalog,
+};
 
 use crate::{Engine, MemoryRowSink, PlanNode, ResumeInput, StandardDialect, Step, Workspace};
 
@@ -163,4 +166,52 @@ fn a_miss_that_coalesces_onto_a_recovered_record_runs_on_it() {
     assert!(Arc::ptr_eq(&prep.record, &recovered));
     let run = prep.start_in_workspace(&mut ws, &[]).unwrap();
     run.recycle_into(&mut ws);
+}
+
+/// A dialect whose digest differs from the standard one.
+fn other_dialect() -> Arc<StandardDialect> {
+    let mut d = StandardDialect::new();
+    d.register(FuncMeta {
+        id: FuncId(900_000),
+        name: "other".to_owned(),
+        arg_types: Vec::new(),
+        return_type: DataType::Int64,
+        cost: CostClass::Cheap,
+        fallible: false,
+        strict_null: false,
+    });
+    Arc::new(d)
+}
+
+#[test]
+fn replacing_the_dialect_drops_the_plans_pinned_to_the_old_one() {
+    let engine = engine(1 << 20);
+    let mut ws = engine.workspace();
+    let bytes = plan(&mut ws, 0);
+    let _ = engine.prepare(&mut ws, &bytes).unwrap();
+    while engine.run_job() {}
+    assert_eq!(engine.metrics().cache.index_len, 1);
+
+    engine.update_dialect(other_dialect());
+    while engine.run_job() {}
+    assert_eq!(
+        engine.metrics().cache.index_len,
+        0,
+        "the plan under the old dialect left the cache"
+    );
+    assert_eq!(engine.metrics().cache.memory_bytes, 0);
+}
+
+#[test]
+fn a_plan_a_handle_holds_stays_when_the_dialect_changes() {
+    let engine = engine(1 << 20);
+    let mut ws = engine.workspace();
+    let bytes = plan(&mut ws, 0);
+    let held = engine.prepare(&mut ws, &bytes).unwrap().keep();
+    while engine.run_job() {}
+
+    engine.update_dialect(other_dialect());
+    while engine.run_job() {}
+    assert_eq!(engine.metrics().cache.index_len, 1, "a held plan is kept");
+    drop(held);
 }

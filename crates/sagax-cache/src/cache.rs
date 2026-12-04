@@ -47,6 +47,8 @@ pub enum CacheJob {
     VerifyDiskCode(Arc<PlanRecord>),
     /// Recompile a recovered record whose persisted `CodeTag` no longer matches this binary/CPU.
     RecompileStaleTag(Arc<PlanRecord>),
+    /// Drop the records whose pinned dialect or layout snapshot is no longer the current one.
+    EvictStalePins,
     /// Persist a compiled kernel into `.sgax` segments and publish `native_slot`.
     PersistAndLoad {
         /// Target plan record.
@@ -370,6 +372,18 @@ impl QueryCache {
         }
     }
 
+    /// Queue a pass that drops the indexed records pinned to a dialect or layout snapshot other
+    /// than the current one, so a replaced snapshot is not kept alive by plans no key can reach.
+    pub fn submit_evict_stale(&self) -> bool {
+        if self.jobs.push(CacheJob::EvictStalePins).is_ok() {
+            self.notifier.nudge();
+            true
+        } else {
+            self.dropped_jobs.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
     /// Request asynchronous verification/mapping of an unverified on-disk kernel. At most one
     /// request is queued per record: later calls return `false` without cloning the handle.
     pub fn request_verify_disk(&self, record: &Arc<PlanRecord>) -> bool {
@@ -458,6 +472,7 @@ impl QueryCache {
                         self.emit_dissemination(&rec, PlanEventKind::Lowered, 0);
                     }
                 }
+                CacheJob::EvictStalePins => self.evict_stale_pins(dialect, layouts),
                 CacheJob::VerifyDiskCode(record) => {
                     self.handle_verify_disk(Arc::clone(&record), compiler);
                 }
@@ -541,6 +556,41 @@ impl QueryCache {
         }
     }
 
+    /// Take the record under `key` out of the index and release what it was charged.
+    fn remove_indexed(&self, key: &PlanKey) -> bool {
+        let Some(removed) = self.index.remove(key.as_bytes()) else {
+            return false;
+        };
+        removed.in_index.store(false, Ordering::Release);
+        removed.native_slot.store_none();
+        self.memory_used
+            .fetch_sub(removed.memory_bytes as u64, Ordering::AcqRel);
+        self.ledger.release(removed.memory_bytes);
+        true
+    }
+
+    /// Drop the unheld records pinned to snapshots other than `dialect` and `layouts`. A record a
+    /// plan handle holds stays: its handle keeps running on the snapshot it pinned.
+    // vertexia: one pass over the index per update, bounded by the memory cap; a record held
+    // by a handle during the pass stays until trimmed. Upgrade path: evict it when its handle drops.
+    fn evict_stale_pins(&self, dialect: &Arc<dyn Dialect>, layouts: &Arc<LayoutRegistry>) {
+        let (dialect, layouts) = (dialect.digest(), layouts.digest());
+        let stale: Vec<PlanKey> = self
+            .index
+            .iter()
+            .filter(|(_, rec)| {
+                // The index's reference and the iterator's own copy are the two an unheld record has.
+                Arc::strong_count(rec) == 2
+                    && (rec.pins().dialect.digest() != dialect
+                        || rec.pins().layouts.digest() != layouts)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &stale {
+            self.remove_indexed(key);
+        }
+    }
+
     fn insert_with_memory_bound(&self, rec: Arc<PlanRecord>) {
         let already_in_index = rec.in_index.load(Ordering::Acquire);
         let need = if already_in_index {
@@ -568,13 +618,7 @@ impl QueryCache {
             if !self.index.contains_key(old_key.as_bytes()) {
                 continue;
             }
-            if let Some(removed) = self.index.remove(old_key.as_bytes()) {
-                removed.in_index.store(false, Ordering::Release);
-                removed.native_slot.store_none();
-                self.memory_used
-                    .fetch_sub(removed.memory_bytes as u64, Ordering::AcqRel);
-                self.ledger.release(removed.memory_bytes);
-            } else {
+            if !self.remove_indexed(&old_key) {
                 break;
             }
         }

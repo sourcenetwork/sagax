@@ -9,6 +9,9 @@ mod acc;
 mod group;
 mod join;
 mod join_spill;
+// vertexia: not wired until the join switch-over; the table is exercised by its tests only.
+#[cfg_attr(not(test), allow(dead_code))]
+mod join_table;
 mod sort;
 
 pub use group::{ExternalHashGroupBy, GroupFinalizeCursor};

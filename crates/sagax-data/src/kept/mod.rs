@@ -30,5 +30,5 @@ mod tests_region;
 pub use append::{AppendSrc, KeyCol, KeySpec};
 pub use extreme::EXTREME_WIDTH;
 pub use layout::{NO_CUT, RowAddr};
-pub use pool::{ChargedVec, PAGE_MAX, PAGE_MIN, PageBuf, PagePool, RunMemory};
+pub use pool::{ChargedVec, PAGE_MAX, PAGE_MIN, PageBuf, PagePool, RunMemory, page_size_for};
 pub use store::{KeptConfig, KeptStore};

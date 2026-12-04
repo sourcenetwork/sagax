@@ -159,7 +159,7 @@ fn class_of(min_bytes: usize) -> usize {
 
 /// The size of the buffer [`PagePool::take_page`] returns for `min_bytes`: a power of two class,
 /// or `min_bytes` rounded up to 8 above [`PAGE_MAX`].
-pub(crate) fn page_size_for(min_bytes: usize) -> usize {
+pub fn page_size_for(min_bytes: usize) -> usize {
     if min_bytes > PAGE_MAX {
         min_bytes.saturating_add(7) & !7
     } else {

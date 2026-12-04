@@ -9,11 +9,6 @@ use super::{CompiledKernel, JitCompiler, NativeFilterTerm};
 #[cfg(feature = "jit")]
 use super::{KernelClass, NativeTermKind};
 
-/// Most terms whose parameter words stay in registers across the loop; with more, the words are
-/// loaded per row instead of spilled.
-#[cfg(feature = "jit")]
-const PARAMS_IN_REGS_MAX: usize = 2;
-
 pub(super) fn compile_multi_filter_impl(
     compiler: &JitCompiler,
     terms: &[NativeFilterTerm],
@@ -33,6 +28,19 @@ pub(super) fn compile_multi_filter_impl(
 
         let ptr_ty = compiler.isa.pointer_type();
         let ptr_bytes = ptr_ty.bytes() as i32;
+        // Integer registers left for per-column values across the loop once the loop state (row,
+        // length, mask pointer, a scratch) and the shift register are taken (x86 shifts by `cl`).
+        // vertexia: a count per ISA family read off the emitted code at 3 terms, not asked of the allocator; a per-kind count if call-bearing kinds need it.
+        let loop_regs: usize = if compiler.isa.triple().to_string().starts_with("aarch64") {
+            24
+        } else {
+            6
+        };
+        // vertexia: `bytes * 8` needs the top 3 pointer bits clear; aarch64 may tag them, so it
+        // takes the two-register form (byte pointer plus bit shift) at one more register per column.
+        let fused_bit_address =
+            ptr_ty == I64 && !compiler.isa.triple().to_string().starts_with("aarch64");
+        let valid_regs = if fused_bit_address { 1 } else { 2 };
         let notrap = MemFlagsData::new().with_notrap();
         let cast_flags = MemFlagsData::new();
         let sv_eq_off = core::mem::offset_of!(crate::HelperTable, string_view_eq) as i32;
@@ -95,19 +103,41 @@ pub(super) fn compile_multi_filter_impl(
 
             let mut col_bases = Vec::with_capacity(terms.len());
             let mut valid_bases = Vec::with_capacity(terms.len());
+            let mut valid_shifts = Vec::with_capacity(terms.len());
             let mut param_words = Vec::with_capacity(terms.len());
             for t in terms {
                 let c_off = i32::from(t.col_idx) * ptr_bytes;
                 col_bases.push(b.ins().load(ptr_ty, notrap, cols_ptr, c_off));
-                valid_bases.push(b.ins().load(ptr_ty, notrap, valids_ptr, c_off * 2));
-                if terms.len() <= PARAMS_IN_REGS_MAX {
-                    param_words.push(b.ins().load(
-                        I64,
-                        notrap,
-                        params_ptr,
-                        i32::from(t.param_idx) * 8,
-                    ));
+                let bytes = b.ins().load(ptr_ty, notrap, valids_ptr, c_off * 2);
+                let off = b
+                    .ins()
+                    .load(ptr_ty, notrap, valids_ptr, c_off * 2 + ptr_bytes);
+                let zero = b.ins().iconst(ptr_ty, 0);
+                let is_null = b.ins().icmp(IntCC::Equal, bytes, zero);
+                if fused_bit_address {
+                    // One register per column: the bit address of row 0 (0 when all valid), so a
+                    // read is one add, shift, byte load, mask.
+                    let bits = b.ins().ishl_imm_u(bytes, 3);
+                    let bits = b.ins().iadd(bits, off);
+                    valid_bases.push(b.ins().select(is_null, zero, bits));
+                } else {
+                    // The bit address would overflow (32-bit or tagged pointers): the byte pointer
+                    // of the window start and the bit within its first byte, two registers.
+                    let byte_off = b.ins().ushr_imm_u(off, 3);
+                    let base = b.ins().iadd(bytes, byte_off);
+                    valid_bases.push(b.ins().select(is_null, zero, base));
+                    valid_shifts.push(b.ins().band_imm_u(off, 7));
                 }
+            }
+            // Each term holds a column base and its validity registers; parameter words fill what
+            // is left, so past that a term reads its word beside the compare, not a spill per row.
+            let held = terms.len() * (1 + valid_regs);
+            let hoisted_params = loop_regs.saturating_sub(held).min(terms.len());
+            for t in &terms[..hoisted_params] {
+                param_words.push(
+                    b.ins()
+                        .load(I64, notrap, params_ptr, i32::from(t.param_idx) * 8),
+                );
             }
 
             b.ins().jump(loop_hdr, &[]);
@@ -132,19 +162,22 @@ pub(super) fn compile_multi_filter_impl(
 
                 b.switch_to_block(chk_blk);
                 b.seal_block(chk_blk);
-                // Bit `bit_off + row` of the host bytes: against the word form one more load (the offset,
-                // read here so it holds no register across the loop), one add and one `and 7`.
-                let bit_off = b.ins().load(
-                    ptr_ty,
-                    notrap,
-                    valids_ptr,
-                    i32::from(t.col_idx) * ptr_bytes * 2 + ptr_bytes,
-                );
-                let bit_pos = b.ins().iadd(cur_i, bit_off);
-                let byte_off = b.ins().ushr_imm_u(bit_pos, 3);
-                let bit_shift = b.ins().band_imm_u(bit_pos, 7);
-                let v_addr = b.ins().iadd(valid_bases[i], byte_off);
-                let v_byte = b.ins().load(I8, notrap, v_addr, 0);
+                let (v_byte, bit_shift) = if fused_bit_address {
+                    let bit_pos = b.ins().iadd(cur_i, valid_bases[i]);
+                    let byte_addr = b.ins().ushr_imm_u(bit_pos, 3);
+                    (
+                        b.ins().load(I8, notrap, byte_addr, 0),
+                        b.ins().band_imm_u(bit_pos, 7),
+                    )
+                } else {
+                    let bit_pos = b.ins().iadd(cur_i, valid_shifts[i]);
+                    let byte_off = b.ins().ushr_imm_u(bit_pos, 3);
+                    let v_addr = b.ins().iadd(valid_bases[i], byte_off);
+                    (
+                        b.ins().load(I8, notrap, v_addr, 0),
+                        b.ins().band_imm_u(bit_pos, 7),
+                    )
+                };
                 let v_bit = b.ins().ushr(v_byte, bit_shift);
                 let v_masked = b.ins().band_imm_u(v_bit, 1);
                 let is_valid = b.ins().icmp_imm_s(IntCC::NotEqual, v_masked, 0);
@@ -153,8 +186,6 @@ pub(super) fn compile_multi_filter_impl(
                 b.switch_to_block(eval_blk);
                 b.seal_block(eval_blk);
 
-                // Past a few terms the words would not fit the registers beside the loop state, so
-                // they are read in the term's own block (one L1 load per row) instead of spilled.
                 let param_word = match param_words.get(i) {
                     Some(&w) => w,
                     None => b

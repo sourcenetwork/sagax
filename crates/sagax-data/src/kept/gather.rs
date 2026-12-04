@@ -25,7 +25,12 @@ impl KeptStore {
     /// A string longer than 12 bytes in `out` is a view into page memory, not a copy. The caller
     /// must not read `out` (nor any chunk derived from it that still holds those views) after a
     /// page it was gathered from is spilled, the store is dropped, or the run's memory ends.
-    pub unsafe fn gather(&self, addrs: &[RowAddr], cols: &[usize], out: &mut DataChunk) -> Result<()> {
+    pub unsafe fn gather(
+        &self,
+        addrs: &[RowAddr],
+        cols: &[usize],
+        out: &mut DataChunk,
+    ) -> Result<()> {
         if addrs.len() > DEFAULT_CHUNK_CAP {
             return Err(SagaxError::Execution(
                 "a chunk holds at most 1,024 rows".to_owned(),

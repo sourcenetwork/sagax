@@ -82,7 +82,9 @@ fn one_run(eng: &Engine, ws: &mut sagax::Workspace, left_attempts: &[Rows]) -> (
     let mut bytes = Vec::new();
     sagax::encode_plan(&spec(), &mut bytes).unwrap();
     let prep = eng.prepare(ws, &bytes).unwrap();
-    let mut run = prep.start_in_workspace(ws, &[] as &[ParamValue<'_>]).unwrap();
+    let mut run = prep
+        .start_in_workspace(ws, &[] as &[ParamValue<'_>])
+        .unwrap();
     let mut sink = MemoryRowSink::default();
     let mut outcomes = Vec::new();
     let mut step = run.resume(None, 1 << 20, &mut sink).unwrap();
@@ -93,7 +95,11 @@ fn one_run(eng: &Engine, ws: &mut sagax::Workspace, left_attempts: &[Rows]) -> (
                 let cid = req.collection.expect("collection scan");
                 let input = if cid == RIGHT {
                     ResumeInput::DecodedRows {
-                        rows: if req.cursor == 0 { right.clone() } else { Vec::new() },
+                        rows: if req.cursor == 0 {
+                            right.clone()
+                        } else {
+                            Vec::new()
+                        },
                         eof: true,
                     }
                 } else {

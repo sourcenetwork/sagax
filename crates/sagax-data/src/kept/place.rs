@@ -159,9 +159,9 @@ impl KeptStore {
                 };
                 let row_held = self.larges_held_since(mark);
                 // SAFETY: as above.
-                let Some(idx) =
-                    (unsafe { self.place_large(&value, kind == Kind::Str, pi, (floor, row_held), mem, spill)? })
-                else {
+                let Some(idx) = (unsafe {
+                    self.place_large(&value, kind == Kind::Str, pi, (floor, row_held), mem, spill)?
+                }) else {
                     self.rollback_larges(mark, pi, mem)?;
                     return Ok((i, true));
                 };

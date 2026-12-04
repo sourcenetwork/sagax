@@ -901,7 +901,11 @@ mod tests {
         arena.view(LONG).unwrap();
         assert!(c.used_bytes() > 0);
         drop(arena);
-        assert_eq!(c.used_bytes(), 2 << 20, "only the live buffer stays charged");
+        assert_eq!(
+            c.used_bytes(),
+            2 << 20,
+            "only the live buffer stays charged"
+        );
         assert!(mem.take_page(PAGE_MIN).is_err());
         drop(held);
         mem.end_run(usize::MAX);

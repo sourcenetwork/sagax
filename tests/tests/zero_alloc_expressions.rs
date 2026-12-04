@@ -120,6 +120,11 @@ fn plan() -> PlanNode {
             predicates: vec![
                 bin(BinaryOp::Ge, col(0), Expr::Param(0)),
                 bin(BinaryOp::Ge, col(2), Expr::Param(1)),
+                bin(
+                    BinaryOp::Ge,
+                    bin(BinaryOp::Add, col(1), col(0)),
+                    Expr::Param(0),
+                ),
             ],
         }),
         exprs: vec![
@@ -305,13 +310,15 @@ fn warm_filter_and_computed_project_allocation_count_does_not_grow_with_pages() 
 
     // Values first: both inputs equal the reference evaluator, in order.
     for lent in [false, true] {
-        let (_, got) = run_pages(3, false, lent, true);
-        assert!(!got.is_empty());
-        assert_eq!(
-            got,
-            reference(3, &params),
-            "lent = {lent}: rows differ from the reference evaluator"
-        );
+        for pages in [3, 32] {
+            let (_, got) = run_pages(pages, false, lent, true);
+            assert!(!got.is_empty());
+            assert_eq!(
+                got,
+                reference(pages, &params),
+                "lent = {lent}, pages = {pages}: rows differ from the reference evaluator"
+            );
+        }
     }
 
     for lent in [false, true] {

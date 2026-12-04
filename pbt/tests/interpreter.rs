@@ -174,6 +174,22 @@ fn gen_any(g: &mut Source) -> Expr {
     }
 }
 
+/// Split top-level ANDs into separate Filter conjuncts, as lowering does.
+fn conjuncts(e: Expr) -> Vec<Expr> {
+    match e {
+        Expr::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => {
+            let mut v = conjuncts(*left);
+            v.extend(conjuncts(*right));
+            v
+        }
+        other => vec![other],
+    }
+}
+
 /// Bit-exact row equality, so a NaN result compares equal to itself.
 fn same(a: &[Vec<ScalarValue>], b: &[Vec<ScalarValue>]) -> bool {
     let cell = |x: &ScalarValue, y: &ScalarValue| match (x, y) {
@@ -204,7 +220,9 @@ fn prop_operand_expressions_match_reference_over_many_chunks() {
         if g.bool_with(0.6) {
             node = PlanNode::Filter {
                 input: Box::new(node),
-                predicates: (0..g.int(1usize..=2)).map(|_| gen_bool(g, 3)).collect(),
+                predicates: (0..g.int(1usize..=2))
+                    .flat_map(|_| conjuncts(gen_bool(g, 3)))
+                    .collect(),
             };
         }
         let spec = PlanSpec {
@@ -235,13 +253,7 @@ fn prop_operand_expressions_match_reference_over_many_chunks() {
         let params = borrow_params(&param_vals);
         let expected = ReferenceEvaluator::new(&*dialect, &host).eval(&spec, &params, None);
         let prog = Arc::new(PlanLowerer::lower(&spec, &cat, &*dialect).map_err(|e| e.to_string())?);
-        // A lent batch is one chunk here: spanning chunks with a forwarded column is a separate,
-        // known defect of the batch path (reported with this change).
-        let lent_ok = cols.len <= 1000;
         for columnar in [false, true] {
-            if columnar && !lent_ok {
-                continue;
-            }
             let mut driver = PipelineDriver::new(
                 Arc::clone(&prog),
                 &params,
@@ -258,7 +270,7 @@ fn prop_operand_expressions_match_reference_over_many_chunks() {
             .map_err(|e| e.to_string())?;
             let mut sink = MemoryRowSink::new();
             let got = if columnar {
-                drive_column_batches(&mut driver, &cols, 8, 512, &mut sink)
+                drive_column_batches(&mut driver, &cols, 8, cols.len.max(512), &mut sink)
             } else {
                 drive_row_pages(&mut driver, &host, 700, 512, &mut sink)
             };
@@ -266,9 +278,6 @@ fn prop_operand_expressions_match_reference_over_many_chunks() {
             match (&expected, &got) {
                 (Ok(want), Ok(())) if same(want, &sink.rows) => {}
                 (Err(a), Err(b)) if core::mem::discriminant(a) == core::mem::discriminant(b) => {}
-                // Known base defect, reported with this change: a Filter conjunct that errors only
-                // behind a Null or false-free left side is skipped by the VM but not by the reference.
-                (Err(_), Ok(())) if sink.rows.is_empty() => {}
                 _ => {
                     let at = expected.as_ref().ok().and_then(|want| {
                         want.iter()

@@ -211,7 +211,6 @@ fn first_run_then_full_run(stop: Stop) {
     assert_eq!(sink.rows, expected);
 }
 
-
 #[test]
 fn workspace_reused_after_recycle_with_a_sort_active() {
     first_run_then_full_run(Stop::Recycled);

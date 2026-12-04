@@ -216,11 +216,17 @@ fn evaluating_long_string_sort_keys_in_the_arena_adds_no_ledger_calls() {
 
 #[test]
 fn the_builder_retention_bounds_the_pages_a_workspace_keeps_charged() {
+    let cap = 16 * 1024;
     let (.., kept) = warm_run_cost(20_000, true, None);
     let (.., none) = warm_run_cost(20_000, true, Some(0));
-    eprintln!("kept {kept} none {none}");
+    let (.., capped) = warm_run_cost(20_000, true, Some(cap));
+    eprintln!("kept {kept} none {none} capped {capped}");
+    assert!(kept > cap, "the run must pool more than the cap: {kept}");
+    assert!(none < kept, "retention 0 must keep fewer bytes charged");
+    // The run pools one 64 KiB block, more than the cap, so the cap must free it and keep only
+    // the non-pooled bytes the workspace holds.
     assert!(
-        none < kept,
-        "retention 0 must keep fewer bytes charged than the default"
+        capped > 0 && capped <= cap,
+        "a cap of {cap} must keep at most the cap and the workspace's own bytes: {capped}"
     );
 }

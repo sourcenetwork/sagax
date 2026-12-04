@@ -61,6 +61,8 @@ pub(crate) enum FlatMiss {
     Mismatch,
     /// The row is outside the chunk.
     OutsideChunk,
+    /// A string or bytes value is longer than a view can hold (`u32::MAX` bytes).
+    TooLong,
 }
 
 /// [`put_at`] without an error message: the one way it fails is a row outside its chunk.
@@ -323,18 +325,28 @@ impl ColumnVector {
             (ColumnData::Timestamp(v), ScalarValue::Timestamp(t)) => {
                 put(try_put_at(v, validity, at, *t))
             }
-            (ColumnData::String(v), ScalarValue::String(s)) => put(try_put_at(
-                v,
-                validity,
-                at,
-                StringView::from_arena(s.as_bytes(), arena),
-            )),
-            (ColumnData::Bytes(v), ScalarValue::Bytes(b)) => put(try_put_at(
-                v,
-                validity,
-                at,
-                StringView::from_arena(b, arena),
-            )),
+            (ColumnData::String(v), ScalarValue::String(s)) => {
+                if u32::try_from(s.len()).is_err() {
+                    return Err(FlatMiss::TooLong);
+                }
+                put(try_put_at(
+                    v,
+                    validity,
+                    at,
+                    StringView::from_arena(s.as_bytes(), arena),
+                ))
+            }
+            (ColumnData::Bytes(v), ScalarValue::Bytes(b)) => {
+                if u32::try_from(b.len()).is_err() {
+                    return Err(FlatMiss::TooLong);
+                }
+                put(try_put_at(
+                    v,
+                    validity,
+                    at,
+                    StringView::from_arena(b, arena),
+                ))
+            }
             _ => Err(FlatMiss::Mismatch),
         }
     }
@@ -351,6 +363,9 @@ impl ColumnVector {
         match self.try_put_flat_scalar(at, val, arena) {
             Ok(()) => Ok(()),
             Err(FlatMiss::OutsideChunk) => Err(SagaxError::Layout(OUTSIDE_CHUNK.to_owned())),
+            Err(FlatMiss::TooLong) => Err(SagaxError::Layout(
+                "value is longer than 4 GiB".to_owned(),
+            )),
             Err(FlatMiss::Mismatch) => self.append_nested_scalar(val, arena),
         }
     }

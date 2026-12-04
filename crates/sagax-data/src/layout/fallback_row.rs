@@ -7,6 +7,7 @@ use core::marker::PhantomData;
 
 use sagax_core::{Result, SagaxError, ScalarValue};
 
+use super::codec::truncate_vector;
 use crate::string_view::StringView;
 use crate::vector::{ColumnData, ColumnVector, put_at};
 
@@ -79,7 +80,15 @@ impl<'a, 'p> FallbackRow<'a, 'p> {
                 "fallback field index {i} was set twice"
             )));
         }
-        f(col, self.at, &mut *self.arena)?;
+        let start = col.len();
+        if let Err(e) = f(col, self.at, &mut *self.arena) {
+            // A setter may have pushed part of a nested value: undo it as a failed row does.
+            match self.at {
+                Some(at) if col.is_flat() => col.clear_at(at),
+                _ => truncate_vector(col, start),
+            }
+            return Err(e);
+        }
         *set = true;
         Ok(())
     }
@@ -163,14 +172,7 @@ impl<'a, 'p> FallbackRow<'a, 'p> {
 
     /// Set wanted field `i` from an owned scalar, with the column coercions of a pushed value.
     pub fn set_scalar(&mut self, i: usize, v: &ScalarValue) -> Result<()> {
-        self.write(i, |col, at, arena| {
-            match v {
-                ScalarValue::String(s) => check_len(s.len())?,
-                ScalarValue::Bytes(b) => check_len(b.len())?,
-                _ => {}
-            }
-            col.push_scalar_at(at, v, arena)
-        })
+        self.write(i, |col, at, arena| col.push_scalar_at(at, v, arena))
     }
 
     fn typed(&mut self, i: usize, v: &ScalarValue) -> Result<()> {

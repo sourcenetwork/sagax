@@ -26,14 +26,14 @@ pub enum DecodeMiss {
         /// Declared wire encoding.
         enc: FieldEncoding,
         /// Index of the destination column among the wanted fields.
-        col: u16,
+        col: u32,
     },
     /// A CBOR item (`uint`, `nint`, `bytes`, `text`, `bool`, `f32`, `f64`) cannot fill a column of this type.
     CborIncompatible {
         /// Kind of CBOR item.
         item: &'static str,
         /// Index of the destination column among the wanted fields.
-        col: u16,
+        col: u32,
     },
     /// A CBOR major type the fast path does not read.
     CborMajor(u8),
@@ -42,7 +42,7 @@ pub enum DecodeMiss {
     /// The decoded value does not fit the destination column type.
     Column {
         /// Index of the destination column among the wanted fields.
-        col: u16,
+        col: u32,
         /// Whether the value was bound for the element column of a `List`.
         child: bool,
     },
@@ -54,7 +54,8 @@ pub(super) type Miss<T> = Result<T, DecodeMiss>;
 impl DecodeMiss {
     /// Name the destination column, which the code that decodes one field does not know.
     pub(super) fn in_column(self, i: usize) -> Self {
-        let at = u16::try_from(i).unwrap_or(u16::MAX);
+        // vertexia: a wanted list past u32::MAX fields would name no column; the page cannot hold one.
+        let at = u32::try_from(i).unwrap_or(u32::MAX);
         match self {
             Self::Incompatible { enc, .. } => Self::Incompatible { enc, col: at },
             Self::CborIncompatible { item, .. } => Self::CborIncompatible { item, col: at },
@@ -73,7 +74,7 @@ impl DecodeMiss {
 
     /// Build the error for a miss that is final, naming column types from `dst`.
     pub(super) fn into_error(self, dst: &[ColumnVector]) -> SagaxError {
-        let ty = |col: u16, child: bool| match dst.get(usize::from(col)).map(|c| &c.data_type) {
+        let ty = |col: u32, child: bool| match dst.get(col as usize).map(|c| &c.data_type) {
             Some(DataType::List(inner)) if child => format!("{:?}", **inner),
             Some(t) => format!("{t:?}"),
             None => "unknown".to_owned(),
@@ -137,6 +138,7 @@ pub(super) fn push_value(
             .map_err(|m| match m {
                 FlatMiss::Mismatch => mismatch,
                 FlatMiss::OutsideChunk => DecodeMiss::Msg(OUTSIDE_CHUNK),
+                FlatMiss::TooLong => DecodeMiss::Msg("value is longer than 4 GiB"),
             });
     }
     match val {

@@ -71,13 +71,13 @@ another; specs are written ahead.
 | # | State | Commit | Numbers |
 |---|---|---|---|
 | 0 | done | 662b71d to 996e6c6 | Results fixed, not speed. In-repo benches on a loaded machine: all lines inside the run-to-run spread except `dfv_row_pages` at 1% and 10% selectivity, min 5 to 9% slower, cause not found; to be measured again on an idle machine before phase 1 numbers are read |
-| 1 | steps 1 to 5 done; 6 and 7 in work; 8 to 13 open | c3f32df to 351cbc7 | "Phase 1, steps 1 to 5" below: the `scan_filter` and `workload_e2e` lines are faster or level under both builds; DefraDB row pages 24 to 25% faster. Not level: the comparison crate's top-k is 9.5% slower on one thread and 25% slower on 36 at 733a4f8 (cause found, fix in work), see "Every bench target at 733a4f8" |
-| 2 | spec written; waits for phase 1 | | |
+| 1 | steps 1 to 7 done; 8 to 13 in work | c3f32df to 9bcafc8 | "Every bench target at f5b9cfb" below: no line slower than base under both builds. DefraDB row pages 12 to 26% faster, the 3 predicate lines 18 to 22%, the one-row request 9 to 11% |
+| 2 | steps 1 and 2 done (bounded sort key writer, borrowed compare, borrowed cell and row access); 3 and 4 in work; the rank gate of step 10 landed ahead of it | 3bfa19f to 443cde8 | Top-k of 50k rows 25 to 29% faster; top-k over lent batches of 1M rows 3.7 ms against 27.6 ms; comparison crate top-k at 100M rows 0.44 s against 2.6 s on one thread and 0.049 s against 0.18 s on 36 |
 | 3 | spec written (with 2): bounded keys, ties settled on full values read in place, merge of per-worker parts | | |
 | 4 | spec written and decided | | |
 | 5 | spec written (with 4) and decided | | |
-| 6 | spec written and decided | | |
-| 7 | step 1 done (bench, reference decoder behind a feature, record framing proof); 2 and 3 in work | 20c285b to 08902b0 | before-numbers at 386a29b in the spec, "Before"; no after-numbers yet |
+| 6 | spec written and decided; ahead of the phase, every filter kernel (scalar, SSE2, AVX2, AVX-512, NEON, simd128) picks the comparison kind once per call | 0342334 to ea9e3c6 | Scalar and SSE2 tier lines 29 to 32% faster than base, AVX2 23 to 34%, bitmap selection lines 11 to 34% |
+| 7 | steps 1 and 2 done (bench and reference decoder; misses reported without building a message); step 3 written and held until step 4 | 20c285b to 3840b62 | before-numbers at 386a29b in the spec, "Before"; the row page lines above carry the gain so far |
 | 8 | spec written | | |
 
 ### Phase 1, steps 1 to 5
@@ -272,6 +272,85 @@ tip. What is shown:
 So the extra time is not work the engine does in user mode: a worker waits, in the kernel or off
 its core. Which of the two, and why this binary shows it more often, is not shown yet; page fault
 and kernel cycle counters are read with the next tip. The row is recorded as open, not as noise.
+
+### Every bench target at f5b9cfb
+
+The merge check for f5b9cfb, 2026-12-04: the seven in-repo targets (114 lines, 5 interleaved
+rounds per side, both builds), three sides each: base 5af86cb, the published tip 51ab72d and this
+tip. A line counts only if it moves by more than 2% under both builds. Against base 45 lines are
+faster and none is slower. Against the published tip 40 are faster and 2 read slower; both are
+below with their evidence.
+
+Faster than base under both builds (time ratio, normal build then aligned build):
+
+| Line | Normal | Aligned |
+|---|---:|---:|
+| DefraDB row pages, 100k rows, 1%, 10%, 45% kept | 0.88 | 0.74 to 0.75 |
+| DefraDB row pages, every row kept, output decoded late | 0.87 | 0.80 |
+| e0_proxy_dfv_row_pages_100k_10pct, e5_dfv_generic_layout_decoder_3fids_100k | 0.70, 0.67 | 0.76, 0.72 |
+| 3 Int64 predicates over a lent batch, interpreter and native code | 0.79, 0.79 | 0.82, 0.81 |
+| e0_proxy_lent_col_batch_100k_10pct | 0.97 | 0.94 |
+| Top 50 of 50k rows; top 25 of 10k | 0.72, 0.76 | 0.75, 0.80 |
+| One-row request on a warm workspace | 0.89 | 0.91 |
+| e5_tier_Scalar and e5_tier_Sse2, all chunk sizes (10 lines) | 0.68 to 0.70 | 0.70 to 0.71 |
+| e5_tier_Avx2, all chunk sizes (5 lines); e5_tier_Avx512_chunk_256 | 0.66 to 0.69; 0.85 | 0.71 to 0.77; 0.97 |
+| e5_sel_bitmap, 1% to 90% kept (9 lines) | 0.66 to 0.67 | 0.88 to 0.89 |
+| e5_sel_indices at 20% and 75% kept | 0.92, 0.84 | 0.97, 0.88 |
+| e5_ship, 1, 2, 3 and 5 predicates at 1% kept, AVX-512 | 0.71 to 0.88 | 0.85 to 0.96 |
+| filter_i64_param_64k_scalar, filter_f64_param_64k_scalar | 0.15, 0.24 | 0.16, 0.27 |
+
+The top-k over lent batches of 1M rows has no base line in the swept targets (its bench line is
+newer than base); against base built with the line added it reads 3.73 ms against 27.61 ms normal
+and 4.06 ms against 27.57 ms aligned.
+
+Slower than the published tip under both builds, 2 lines:
+
+| Line | Against published tip | Against base | Evidence |
+|---|---:|---:|---|
+| cranelift_compile_key_hash | 1.09, 1.10 | 0.99, 1.10 | The line has two levels, about 140 us and about 153 us, on every side: base read 160, 140, 142, 154, 155 normal; the published tip 140 five times normal and 152 once aligned; this tip 140, 155, 154, 142, 153 normal. Of the 5,511 compiler functions in the binary (`sagax_jit`, Cranelift, the register allocator) 5,510 are instruction-identical in the two tips under both builds; the one that differs is the drop of an optional compiler, same length. No source on the path changed |
+| lower_verify_encode_simple | 1.08, 1.03 | 0.99, 0.97 | A line of 1.2 to 1.3 us. No source of plan decoding, lowering, the verifier or the encoder differs between the two tips. Of the 25 functions of that path that exist out of line, 5 differ in machine code under the normal build and 4 under the aligned one (four verifier functions and the encoder entry; `check_param_type` is 79 instructions against 136 and makes the same calls), so the compiler laid the same source out differently. The two larger plans through the same functions (`_medium_3pred`, `_complex_agg_topk`) are level with the published tip normal (2.65 against 2.66 us, 3.33 against 3.35 us) and 2 to 4% faster aligned |
+
+Not slower under both, read against the published tip: the DefraDB row page lines 1.01 to 1.02
+normal and 0.96 to 0.99 aligned; the one-row request 1.00 normal and 1.03 aligned. The one-row
+request was profiled at d6718a5 because it read 2.5% more cycles than the published tip there
+(5,524 against 5,387 per request, with fewer instructions: 11,613 against 11,674). No function
+gained more than 1% of the request. What the profile did show: 22% of the request's cycles (about
+1,250 of 5,640) are `memcpy` of the run's buffers, moved by value on start, on return to the host
+and on recycle (2.5 KB of scratch, a 4.2 KB driver, a 4.5 KB run). The plan has a run take "the
+pipeline state and buffers" from its worker's `Workspace`; passing them as one pointer is in work.
+
+Found on the way and fixed in this batch:
+
+- At d6718a5 the AVX2 and AVX-512 tier lines read 3 to 15% slower than the published tip under
+  both builds: the scalar kernel fix had left the vector kernels choosing the comparison kind per
+  row. They now take it as a const parameter, matched once per call (the AVX2 lines above).
+- The NEON kernels did not compile for aarch64 (a vector type conversion that does not exist), and
+  no gate built that target. The gate and CI now lint `sagax` and the `sagax-simd` tests for
+  aarch64; the NEON not-equal arm is fixed. The NEON bodies are still not run by any gate.
+
+Comparison crate, 100M rows, two interleaved runs per side, medians in seconds:
+
+| Query | Threads | DataFusion | Base | Published tip | This tip | Against DataFusion |
+|---|---:|---|---|---|---|---:|
+| filter, interpreter | 1 | 0.573 to 0.628 | 1.966, 1.954 | 1.913, 1.975 | 1.875, 1.903 | 0.31x, 0.33x |
+| filter, interpreter | 36 | 0.044 to 0.046 | 0.141, 0.141 | 0.141, 0.139 | 0.130, 0.132 | 0.34x, 0.34x |
+| filter, native code loaded | 1 | | 2.433, 2.413 | 2.405, 2.421 | 2.326, 2.353 | 0.25x, 0.27x |
+| filter, native code loaded | 36 | | 0.160, 0.161 | 0.159, 0.156 | 0.146, 0.151 | 0.30x, 0.30x |
+| groupby | 1 | 0.676 to 0.693 | 5.709, 5.726 | 5.737, 5.722 | 5.735, 5.724 | 0.12x, 0.12x |
+| groupby | 36 | 0.054 to 0.060 | 0.329, 0.336 | 0.334, 0.349 | 0.325, 0.326 | 0.18x, 0.18x |
+| topk | 1 | 0.103 to 0.115 | 2.667, 2.540 | 2.628, 2.658 | 0.437, 0.448 | 0.26x, 0.24x |
+| topk | 36 | 0.014 to 0.015 | 0.177, 0.193 | 0.205, 0.214 | 0.049, 0.049 | 0.30x, 0.30x |
+
+The DataFusion column is the range of its medians over the six runs; the last column is its
+median over this tip's in the same run. sagax is behind DataFusion on every row. Top-k is 5.7 to
+6.1 times faster than base on one thread and 3.6 to 3.9 times on 36: a row is rejected by a rank
+word before any key is encoded, which also removes the 36-thread loss of the last check. Filter
+is 3 to 5% faster than base on one thread and 6 to 9% on 36; group is level (its phase has not
+started). Join and sort were not run at this tip; their last numbers are the baseline table.
+
+The native filter row on 36 threads read 0.146 and 0.151 at this tip. The second level seen at
+351cbc7 (0.170 to 0.188 in five of nine runs) did not appear in these two runs; its cause is
+still not found and the item stays open.
 
 ## Needs the operator: the plan neither specifies nor rejects these
 

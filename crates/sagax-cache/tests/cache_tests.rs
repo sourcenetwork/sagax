@@ -4,20 +4,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use sagax_cache::cache::CompileSpec;
 use sagax_cache::{
-    CacheConfig, FileOps, OsFileOps, PlanRecord, QueryCache, SegmentHeader, SegmentRecord,
+    CacheConfig, FileOps, OsFileOps, PlanRecord, QueryCache, RecordPins, SegmentHeader,
+    SegmentRecord,
 };
 use sagax_core::{
-    CappedLedger, CollectionId, CollectionSchema, DataType, Digest32, FieldId, FieldSchema,
+    CappedLedger, CollectionId, CollectionSchema, DataType, Dialect, FieldId, FieldSchema,
     MemoryCatalog, NoopNotifier, Result, SGAX_FORMAT_VERSION, SagaxError, StandardDialect,
 };
+use sagax_data::LayoutRegistry;
 use sagax_jit::{JitCompiler, NativeKeyKind};
 use sagax_plan::{BinaryOp, Expr, PlanKey, PlanNode, PlanSpec, encode_plan};
 use sagax_vm::PlanLowerer;
 
+fn plugs() -> (Arc<dyn Dialect>, Arc<LayoutRegistry>) {
+    (
+        Arc::new(StandardDialect::new()),
+        Arc::new(LayoutRegistry::new()),
+    )
+}
+
 fn make_test_record(
     cat_ver: u64,
-    layout_d: Digest32,
-    dialect_d: Digest32,
+    dialect: &Arc<dyn Dialect>,
+    layouts: &Arc<LayoutRegistry>,
     col: u16,
 ) -> Arc<PlanRecord> {
     let mut cat = MemoryCatalog::new(cat_ver);
@@ -39,7 +48,6 @@ fn make_test_record(
             },
         ],
     });
-    let dialect = StandardDialect::new();
     let plan = PlanSpec {
         param_types: vec![DataType::Int64],
         root: PlanNode::Filter {
@@ -59,9 +67,15 @@ fn make_test_record(
     let mut plan_bytes = Vec::new();
     encode_plan(&plan, &mut plan_bytes).unwrap();
     let mut key_bytes = Vec::new();
-    PlanKey::write_into(&mut key_bytes, cat_ver, layout_d, dialect_d, &plan_bytes);
+    PlanKey::write_into(
+        &mut key_bytes,
+        cat_ver,
+        layouts.digest(),
+        dialect.digest(),
+        &plan_bytes,
+    );
     let key = PlanKey::from_bytes(&key_bytes);
-    let prog = Arc::new(PlanLowerer::lower(&plan, &cat, &dialect).unwrap());
+    let prog = Arc::new(PlanLowerer::lower(&plan, &cat, &**dialect).unwrap());
     let mut bc = Vec::new();
     prog.encode(&mut bc).unwrap();
     Arc::new(PlanRecord::new(
@@ -69,6 +83,10 @@ fn make_test_record(
         plan_bytes.into_boxed_slice(),
         prog,
         bc.len(),
+        RecordPins {
+            dialect: Arc::clone(dialect),
+            layouts: Arc::clone(layouts),
+        },
     ))
 }
 
@@ -100,8 +118,8 @@ fn sgax_persistence_restart_recovery_and_eviction() {
     let dir = std::env::temp_dir().join(format!("sagax_cache_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
 
-    let layout_d = Digest32::of(b"layout");
-    let dialect_d = Digest32::of(b"dialect");
+    let layouts = Arc::new(LayoutRegistry::new());
+    let dialect: Arc<dyn Dialect> = Arc::new(StandardDialect::new());
     let enc_key = [7u8; 32];
     let mac_key = [9u8; 32];
 
@@ -134,14 +152,14 @@ fn sgax_persistence_restart_recovery_and_eviction() {
     ));
 
     let compiler = JitCompiler::new().ok();
-    let rec0 = make_test_record(1, layout_d, dialect_d, 0);
-    let rec1 = make_test_record(1, layout_d, dialect_d, 1);
+    let rec0 = make_test_record(1, &dialect, &layouts, 0);
+    let rec1 = make_test_record(1, &dialect, &layouts, 1);
     let key0 = rec0.key.clone();
     let key1 = rec1.key.clone();
 
     assert!(cache.submit_add(Arc::clone(&rec0)));
     assert!(cache.submit_add(Arc::clone(&rec1)));
-    while cache.run_job(compiler.as_ref(), 1, layout_d, dialect_d) {}
+    while cache.run_job(compiler.as_ref(), 1, &dialect, &layouts) {}
 
     let hit0 = cache.lookup(key0.as_bytes()).unwrap();
     assert!(hit0.in_index.load(Ordering::Acquire));
@@ -151,7 +169,7 @@ fn sgax_persistence_restart_recovery_and_eviction() {
             Arc::clone(&hit0),
             CompileSpec::KeyHash(vec![NativeKeyKind::Int64])
         ));
-        while cache.run_job(compiler.as_ref(), 1, layout_d, dialect_d) {}
+        while cache.run_job(compiler.as_ref(), 1, &dialect, &layouts) {}
         assert!(hit0.native_slot.load().is_some());
     }
 
@@ -165,7 +183,7 @@ fn sgax_persistence_restart_recovery_and_eviction() {
         None,
     )
     .unwrap();
-    while reopened.run_job(compiler.as_ref(), 1, layout_d, dialect_d) {}
+    while reopened.run_job(compiler.as_ref(), 1, &dialect, &layouts) {}
 
     let recovered0 = reopened.lookup(key0.as_bytes()).unwrap();
     assert!(
@@ -198,7 +216,7 @@ fn torn_or_flipped_segment_record_is_never_loaded() {
     .encode(None);
     fops.write_at(&seg_path, 0, &hdr).unwrap();
 
-    let rec = make_test_record(1, Digest32::ZERO, Digest32::ZERO, 0);
+    let rec = make_test_record(1, &plugs().0, &plugs().1, 0);
     let mut bc = Vec::new();
     rec.program.encode(&mut bc).unwrap();
     let mut seg_rec = SegmentRecord {
@@ -231,7 +249,7 @@ fn torn_or_flipped_segment_record_is_never_loaded() {
         None,
     )
     .unwrap();
-    while cache.run_job(None, 1, Digest32::ZERO, Digest32::ZERO) {}
+    while cache.run_job(None, 1, &plugs().0, &plugs().1) {}
     assert!(cache.lookup(rec.key.as_bytes()).is_none());
     drop(cache);
     let _ = std::fs::remove_dir_all(&dir);
@@ -292,13 +310,13 @@ fn failed_write_stops_repeated_compiles() {
     )
     .unwrap();
 
-    let rec = make_test_record(1, Digest32::ZERO, Digest32::ZERO, 0);
+    let rec = make_test_record(1, &plugs().0, &plugs().1, 0);
     assert!(cache.submit_add(Arc::clone(&rec)));
     assert!(cache.request_compile(
         Arc::clone(&rec),
         CompileSpec::KeyHash(vec![NativeKeyKind::Int64])
     ));
-    while cache.run_job(Some(&comp), 1, Digest32::ZERO, Digest32::ZERO) {}
+    while cache.run_job(Some(&comp), 1, &plugs().0, &plugs().1) {}
 
     // A second request_compile must be a no-op because `compile_requested` remains set.
     assert!(!cache.request_compile(
@@ -334,9 +352,8 @@ fn reopen_with_stored_tag(
     .encode(None);
     fops.write_at(&seg_path, 0, &hdr).unwrap();
 
-    let layout_d = Digest32::ZERO;
-    let dialect_d = Digest32::ZERO;
-    let rec = make_test_record(1, layout_d, dialect_d, 0);
+    let (dialect, layouts) = plugs();
+    let rec = make_test_record(1, &dialect, &layouts, 0);
     let (_, terms) = sagax_cache::infer_multi_filter_terms(&rec.program).unwrap();
     let kernel = comp.compile_multi_filter(&terms).unwrap();
     let code_offset = 4096u64;
@@ -378,7 +395,7 @@ fn reopen_with_stored_tag(
         None,
     )
     .unwrap();
-    while cache.run_job(Some(comp), 1, layout_d, dialect_d) {}
+    while cache.run_job(Some(comp), 1, &dialect, &layouts) {}
     let recovered = cache.lookup(rec.key.as_bytes()).unwrap();
     let native = recovered
         .native_slot
@@ -423,16 +440,16 @@ fn epoch_advances_once_per_job_that_works() {
     )
     .unwrap();
     let start = cache.epoch();
-    assert!(!cache.run_job(None, 1, Digest32::ZERO, Digest32::ZERO));
+    assert!(!cache.run_job(None, 1, &plugs().0, &plugs().1));
     assert_eq!(cache.epoch(), start, "an idle call leaves the epoch alone");
 
     for (i, col) in [0u16, 1].into_iter().enumerate() {
-        assert!(cache.submit_add(make_test_record(1, Digest32::ZERO, Digest32::ZERO, col)));
-        assert!(cache.run_job(None, 1, Digest32::ZERO, Digest32::ZERO));
+        assert!(cache.submit_add(make_test_record(1, &plugs().0, &plugs().1, col)));
+        assert!(cache.run_job(None, 1, &plugs().0, &plugs().1));
         assert_eq!(cache.epoch(), start + 1 + i as u64);
     }
     // A lookup is a read: it never moves the epoch.
-    let key = make_test_record(1, Digest32::ZERO, Digest32::ZERO, 0);
+    let key = make_test_record(1, &plugs().0, &plugs().1, 0);
     assert!(cache.lookup(key.key.as_bytes()).is_some());
     assert_eq!(cache.epoch(), start + 2);
 }

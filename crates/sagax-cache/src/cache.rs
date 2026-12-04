@@ -11,7 +11,8 @@ use std::time::Instant;
 
 use kovan_map::HopscotchMap;
 use kovan_queue::array_queue::ArrayQueue;
-use sagax_core::{JobNotifier, Ledger, Result};
+use sagax_core::{Dialect, JobNotifier, Ledger, Result};
+use sagax_data::LayoutRegistry;
 use sagax_jit::{
     CompiledKernel, ExecutableMapping, JitCompiler, LoadMode, probe_load_mode_with_reason,
 };
@@ -24,7 +25,7 @@ use crate::dissemination::{
     emit_imported_event, emit_record_event,
 };
 pub use crate::heuristic::{CompileSpec, infer_compile_spec_for_program, infer_multi_filter_terms};
-use crate::record::{LoadedKernel, MappingRelease, PlanRecord, SegmentMapping};
+use crate::record::{LoadedKernel, MappingRelease, PlanRecord, RecordPins, SegmentMapping};
 use crate::sgax_file::{FileOps, OsFileOps};
 use crate::store::{RecoveredRecord, SegmentStore};
 
@@ -387,15 +388,10 @@ impl QueryCache {
         &self,
         compiler: Option<&JitCompiler>,
         expected_catalog_ver: u64,
-        expected_layout_digest: sagax_core::Digest32,
-        expected_dialect_digest: sagax_core::Digest32,
+        dialect: &Arc<dyn Dialect>,
+        layouts: &Arc<LayoutRegistry>,
     ) -> bool {
-        let ran = self.run_one_job(
-            compiler,
-            expected_catalog_ver,
-            expected_layout_digest,
-            expected_dialect_digest,
-        );
+        let ran = self.run_one_job(compiler, expected_catalog_ver, dialect, layouts);
         if ran {
             self.epoch.fetch_add(1, Ordering::Relaxed);
         }
@@ -406,8 +402,8 @@ impl QueryCache {
         &self,
         compiler: Option<&JitCompiler>,
         expected_catalog_ver: u64,
-        expected_layout_digest: sagax_core::Digest32,
-        expected_dialect_digest: sagax_core::Digest32,
+        dialect: &Arc<dyn Dialect>,
+        layouts: &Arc<LayoutRegistry>,
     ) -> bool {
         // 1. Drain any pending deferred unmap releases (no worker ever unmaps!).
         let mut drained_release = false;
@@ -442,13 +438,7 @@ impl QueryCache {
 
         // 2. Recover one startup `.sgax` record if any remain (newest-first).
         if let Some(recov) = self.pending_recovery.pop() {
-            self.handle_recovered_record(
-                recov,
-                compiler,
-                expected_catalog_ver,
-                expected_layout_digest,
-                expected_dialect_digest,
-            );
+            self.handle_recovered_record(recov, compiler, expected_catalog_ver, dialect, layouts);
             return true;
         }
 
@@ -605,13 +595,13 @@ impl QueryCache {
         recov: RecoveredRecord,
         compiler: Option<&JitCompiler>,
         expected_cat: u64,
-        expected_layout: sagax_core::Digest32,
-        expected_dialect: sagax_core::Digest32,
+        dialect: &Arc<dyn Dialect>,
+        layouts: &Arc<LayoutRegistry>,
     ) {
         let r = recov.record;
         if r.plan_key.catalog_version() != Some(expected_cat)
-            || r.plan_key.layout_digest() != Some(expected_layout)
-            || r.plan_key.dialect_digest() != Some(expected_dialect)
+            || r.plan_key.layout_digest() != Some(layouts.digest())
+            || r.plan_key.dialect_digest() != Some(dialect.digest())
             || r.plan_key.bytecode_version() != Some(sagax_core::BYTECODE_VERSION)
         {
             return;
@@ -628,6 +618,10 @@ impl QueryCache {
             r.plan_bytes.into_boxed_slice(),
             Arc::new(program),
             r.bytecode_bytes.len(),
+            RecordPins {
+                dialect: Arc::clone(dialect),
+                layouts: Arc::clone(layouts),
+            },
         ));
         if self
             .store_busy

@@ -12,7 +12,7 @@ use sagax_vm::state::NativeHooks;
 use sagax_vm::{MemoryRowSink, PipelineDriver, ResumeInput, RowSink, SinkStatus, Step};
 
 use crate::dissemination::infer_engine_compile_spec;
-use crate::engine::{EngineInner, Workspace, hooks_for_kernel, pins_of, run_env};
+use crate::engine::{EngineInner, Workspace, hooks_for_kernel, run_env};
 
 #[derive(Clone)]
 pub(crate) enum OwnedShadowInput {
@@ -196,7 +196,11 @@ impl QueryRun<'_> {
                         .request_verify_disk(Arc::clone(self.record));
                 } else if self.engine.cache.load_mode() != LoadMode::InterpreterOnly
                     && !self.record.compile_requested.load(Ordering::Acquire)
-                    && let Some(spec) = infer_engine_compile_spec(self.engine, &self.record.program)
+                    && let Some(spec) = infer_engine_compile_spec(
+                        self.engine,
+                        &self.record.program,
+                        &self.record.pins().layouts,
+                    )
                 {
                     self.engine
                         .cache
@@ -212,11 +216,8 @@ impl QueryRun<'_> {
             return;
         };
         let borrowed: Vec<ParamValue<'_>> = rec.params.iter().map(scalar_to_param).collect();
-        let Ok(pins) = pins_of(self.record) else {
-            return;
-        };
         let Ok(mut shadow_drv) = PipelineDriver::with_env(
-            run_env(self.engine, self.record, pins),
+            run_env(self.engine, self.record),
             &borrowed,
             self.engine.simd,
             self.engine.knobs,

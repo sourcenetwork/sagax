@@ -402,7 +402,6 @@ impl Engine {
 
         if let Some(rec) = self.inner.cache.lookup(&workspace.key_scratch) {
             workspace.hits += 1;
-            rec.pin(&dia, &lay);
             return Ok(PreparedPlan {
                 engine: self,
                 record: rec,
@@ -440,7 +439,6 @@ impl Engine {
 
         if let Some(rec) = self.inner.cache.lookup(&workspace.key_scratch) {
             workspace.hits += 1;
-            rec.pin(&dia, &lay);
             return Ok(PreparedPlan {
                 engine: self,
                 record: rec,
@@ -451,7 +449,7 @@ impl Engine {
         self.prepare_miss(plan_bytes, &workspace.key_scratch, &**cat, &dia, &lay)
     }
 
-    fn prepare_miss(
+    pub(crate) fn prepare_miss(
         &self,
         plan_bytes: &[u8],
         key_bytes: &[u8],
@@ -471,8 +469,11 @@ impl Engine {
             plan_bytes.to_vec().into_boxed_slice(),
             prog,
             bc_buf.len(),
+            RecordPins {
+                dialect: Arc::clone(dialect),
+                layouts: Arc::clone(layouts),
+            },
         ));
-        rec.pin(dialect, layouts);
         let rec = self.inner.cache.register_or_get(rec);
 
         Ok(PreparedPlan {
@@ -485,11 +486,11 @@ impl Engine {
     /// Returns `true` if a job ran.
     pub fn run_job(&self) -> bool {
         let cat_ver = self.inner.catalog.load().version();
-        let lay_dig = self.inner.layouts.load().digest();
-        let dia_dig = self.inner.dialect.load().digest();
+        let lay = self.inner.layouts.load();
+        let dia = self.inner.dialect.load();
         self.inner
             .cache
-            .run_job(self.inner.compiler.as_ref(), cat_ver, lay_dig, dia_dig)
+            .run_job(self.inner.compiler.as_ref(), cat_ver, &dia, &lay)
     }
 
     /// Return a live metrics snapshot.
@@ -620,21 +621,11 @@ impl KeptPlan {
 pub(crate) fn settle_record(engine: &EngineInner, record: &mut Arc<PlanRecord>) {
     if !record.in_index.load(Ordering::Acquire) {
         if let Some(shared) = engine.cache.lookup(record.key.as_bytes()) {
-            if let Some(pins) = record.pins() {
-                shared.pin(&pins.dialect, &pins.layouts);
-            }
             *record = shared;
         } else {
             engine.cache.submit_add(Arc::clone(record));
         }
     }
-}
-
-/// The snapshots a record pins; a record none was pinned for cannot run.
-pub(crate) fn pins_of(record: &PlanRecord) -> Result<&RecordPins> {
-    record.pins().ok_or_else(|| {
-        SagaxError::Execution("the plan has no catalog snapshot; prepare it again".to_owned())
-    })
 }
 
 /// A run's start: the plan's record, swapped for the indexed one when the plan was prepared
@@ -647,8 +638,6 @@ pub(crate) fn start_run<'p>(
 ) -> Result<QueryRun<'p>> {
     settle_record(engine, record);
     let record: &'p Arc<PlanRecord> = record;
-    let pins = pins_of(record)?;
-
     let (native_hooks, held_kernel) = load_native_hooks(engine, record);
 
     let mut shadow_rec = None;
@@ -670,7 +659,7 @@ pub(crate) fn start_run<'p>(
     }
 
     let driver = PipelineDriver::with_env(
-        run_env(engine, record, pins),
+        run_env(engine, record),
         params,
         engine.simd,
         engine.knobs,
@@ -690,11 +679,8 @@ pub(crate) fn start_run<'p>(
 }
 
 /// The program and plugs a run reads: the record's and the engine's own handles, not clones.
-pub(crate) fn run_env<'e>(
-    engine: &'e EngineInner,
-    record: &'e PlanRecord,
-    pins: &'e RecordPins,
-) -> DriverEnv<'e> {
+pub(crate) fn run_env<'e>(engine: &'e EngineInner, record: &'e PlanRecord) -> DriverEnv<'e> {
+    let pins = record.pins();
     DriverEnv::borrowed(
         &record.program,
         &pins.dialect,

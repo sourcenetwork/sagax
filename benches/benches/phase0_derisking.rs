@@ -479,7 +479,8 @@ fn run_e3() {
             None,
         )
         .expect("recover");
-        while qc.run_job(None, 0, Digest32::ZERO, Digest32::ZERO) {}
+        let dialect: Arc<dyn sagax::Dialect> = Arc::new(sagax::StandardDialect::new());
+        while qc.run_job(None, 0, &dialect, &Arc::new(sagax::LayoutRegistry::new())) {}
         faults_tested += 1;
         if qc.metrics().index_len != 0 {
             accepted_bad += 1;

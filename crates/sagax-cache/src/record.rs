@@ -6,7 +6,7 @@
 //! `ArrayQueue`, and a background job unmaps it and returns the disk cap bytes.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use kovan::AtomOption;
 use kovan_queue::array_queue::ArrayQueue;
@@ -199,8 +199,8 @@ pub struct PlanRecord {
     /// The cache epoch a worker read when a query of this record finished, for coldest-record
     /// eviction.
     pub last_used_tick: AtomicU64,
-    /// Snapshots the key names, set once by whoever makes the record (see [`PlanRecord::pin`]).
-    pins: OnceLock<RecordPins>,
+    /// Snapshots the key names, given when the record is made and never written afterwards.
+    pins: RecordPins,
     /// Optional disk location of persisted native code awaiting verification/loading.
     pub disk_loc: AtomOption<DiskCodeLoc>,
     /// Optional live executable native kernel slot.
@@ -208,12 +208,14 @@ pub struct PlanRecord {
 }
 
 impl PlanRecord {
-    /// Construct a new un-indexed [`PlanRecord`] for `key`, `plan_bytes`, and `program`.
+    /// Construct a new un-indexed [`PlanRecord`] for `key`, `plan_bytes`, and `program`; `pins` are
+    /// the dialect and layout snapshots whose digests `key` names.
     pub fn new(
         key: PlanKey,
         plan_bytes: Box<[u8]>,
         program: Arc<BytecodeProgram>,
         bytecode_len: usize,
+        pins: RecordPins,
     ) -> Self {
         let memory_bytes =
             key.as_bytes().len() + plan_bytes.len() + bytecode_len + core::mem::size_of::<Self>();
@@ -229,27 +231,16 @@ impl PlanRecord {
             rows_processed: AtomicU64::new(0),
             interp_cost_ns: AtomicU64::new(0),
             last_used_tick: AtomicU64::new(0),
-            pins: OnceLock::new(),
+            pins,
             disk_loc: AtomOption::none(),
             native_slot: AtomOption::none(),
         }
     }
 
-    /// Pin the snapshots this record's key names. The first call wins: a later one (another worker
-    /// preparing the same plan) is ignored, and both name the same digests.
-    pub fn pin(&self, dialect: &Arc<dyn Dialect>, layouts: &Arc<LayoutRegistry>) {
-        if self.pins.get().is_none() {
-            let _ = self.pins.set(RecordPins {
-                dialect: Arc::clone(dialect),
-                layouts: Arc::clone(layouts),
-            });
-        }
-    }
-
-    /// The pinned snapshots, or `None` for a record recovered from disk that no `prepare` has pinned.
+    /// The snapshots the record's key names.
     #[inline]
-    pub fn pins(&self) -> Option<&RecordPins> {
-        self.pins.get()
+    pub fn pins(&self) -> &RecordPins {
+        &self.pins
     }
 
     /// Record local run statistics once at query completion; `tick` is the cache epoch the worker

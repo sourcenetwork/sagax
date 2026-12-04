@@ -7,7 +7,7 @@ use sagax_core::{ParamValue, Result, ScalarValue};
 use sagax_data::{DataChunk, FallbackDecoder, RowEntry, RowPage};
 use sagax_vm::{ResumeInput, RowSink, SinkStatus, Step, eval_single_row_filter};
 
-use crate::engine::{EngineInner, Workspace, pins_of, settle_record, start_run};
+use crate::engine::{EngineInner, Workspace, settle_record, start_run};
 
 /// The body of `eval_single_doc` for the plan's engine and record.
 pub(crate) fn eval_single_doc<'a>(
@@ -21,7 +21,7 @@ pub(crate) fn eval_single_doc<'a>(
 
     let fast_res = {
         let scratch = workspace.scratch.get_or_insert_with(Box::default);
-        let pins = pins_of(record)?;
+        let pins = record.pins();
         let fallback: Option<&dyn FallbackDecoder> = engine.fallback.as_deref();
         eval_single_row_filter(
             &record.program,

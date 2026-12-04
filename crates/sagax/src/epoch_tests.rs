@@ -129,3 +129,38 @@ fn trimming_evicts_the_record_used_longest_ago() {
         );
     }
 }
+
+#[test]
+fn a_miss_that_coalesces_onto_a_recovered_record_runs_on_it() {
+    let engine = engine(1 << 20);
+    let mut ws = engine.workspace();
+    let bytes = plan(&mut ws, 0);
+    // The record a recovery job made for this plan while the miss was lowering it.
+    let donor = self::engine(1 << 20);
+    let made = donor.prepare(&mut ws, &bytes).unwrap();
+    let recovered = Arc::new(sagax_cache::PlanRecord::new(
+        made.record.key.clone(),
+        made.record.plan_bytes.clone(),
+        Arc::clone(&made.record.program),
+        0,
+        sagax_cache::RecordPins {
+            dialect: engine.inner.dialect.load().clone(),
+            layouts: engine.inner.layouts.load().clone(),
+        },
+    ));
+    let recovered = engine.inner.cache.register_or_get(recovered);
+
+    let cat = engine.inner.catalog.load();
+    let mut prep = engine
+        .prepare_miss(
+            &bytes,
+            made.record.key.as_bytes(),
+            &**cat,
+            &engine.inner.dialect.load(),
+            &engine.inner.layouts.load(),
+        )
+        .unwrap();
+    assert!(Arc::ptr_eq(&prep.record, &recovered));
+    let run = prep.start_in_workspace(&mut ws, &[]).unwrap();
+    run.recycle_into(&mut ws);
+}

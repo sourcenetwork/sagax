@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use sagax_cache::cache::{CompileSpec, infer_compile_spec_for_program};
-use sagax_cache::{ArtifactOrigin, PlanArtifact, PlanRecord};
+use sagax_cache::{ArtifactOrigin, PlanArtifact, PlanRecord, RecordPins};
 use sagax_core::{BYTECODE_VERSION, DataType, Result, SagaxError, SimdTier};
-use sagax_data::LayoutId;
 use sagax_data::layout::{FieldEncoding, LayoutEncoding};
+use sagax_data::{LayoutId, LayoutRegistry};
 use sagax_jit::compiler::TaggedDecodeSpec;
 use sagax_plan::{PlanKey, TypeChecker, decode_plan};
 use sagax_vm::bytecode::PipelineSource;
@@ -17,6 +17,7 @@ use crate::engine::{Engine, EngineInner};
 pub(super) fn infer_engine_compile_spec(
     engine: &EngineInner,
     program: &BytecodeProgram,
+    layouts: &LayoutRegistry,
 ) -> Option<CompileSpec> {
     let is_avx512 = engine.simd.tier == SimdTier::Avx512;
     let spec = infer_compile_spec_for_program(program, is_avx512, engine.force_jit_multi_filter);
@@ -26,7 +27,6 @@ pub(super) fn infer_engine_compile_spec(
     ) {
         return spec;
     }
-    let layouts = engine.layouts.load();
     for pipe in &program.pipelines {
         if let PipelineSource::Scan {
             collection,
@@ -148,11 +148,15 @@ impl Engine {
             artifact.plan_bytes.clone().into_boxed_slice(),
             Arc::clone(&program),
             enc_bc.len(),
+            RecordPins {
+                dialect: Arc::clone(&dialect),
+                layouts: Arc::clone(&layouts),
+            },
         ));
-
-        rec.pin(&dialect, &layouts);
         let rec = self.inner.cache.register_or_get(rec);
-        if enqueue_compile && let Some(cspec) = infer_engine_compile_spec(&self.inner, &program) {
+        if enqueue_compile
+            && let Some(cspec) = infer_engine_compile_spec(&self.inner, &program, &layouts)
+        {
             let _ = self.inner.cache.request_compile(rec, cspec);
         }
         self.inner

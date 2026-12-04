@@ -349,16 +349,18 @@ impl JoinTable {
         spill: &dyn SpillStore,
         budget_left: &mut usize,
     ) -> Result<Probed> {
-        if self.phase != Phase::Sealed {
-            return Err(SagaxError::Execution(
-                "a join is finished only after its build side ends".to_owned(),
-            ));
-        }
         let Some(mut sp) = self.sp.take() else {
             return Err(SagaxError::Execution(
                 "a join table that did not spill is probed with probe".to_owned(),
             ));
         };
+        // A pass that loads or seals a segment holds the table outside `Sealed` between calls.
+        if self.phase != Phase::Sealed && sp.fin.stage == Stage::Start {
+            self.sp = Some(sp);
+            return Err(SagaxError::Execution(
+                "a join is finished only after its build side ends".to_owned(),
+            ));
+        }
         let r = self.finish_in(&mut sp, simd, &mut on, out, mem, spill, budget_left);
         self.sp = Some(sp);
         r
@@ -765,6 +767,9 @@ impl JoinTable {
         if let Some(j) = fin.job.as_mut() {
             j.close_old(mem, spill)?;
         } else if self.marks_matched() && !fin.unmatched.is_empty() {
+            for u in &mut fin.unmatched {
+                u.close_all(mem, spill)?;
+            }
             let rds = std::mem::take(&mut fin.unmatched)
                 .into_iter()
                 .map(|u| Rd::new(u, self.width, Role::Run))

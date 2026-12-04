@@ -43,9 +43,10 @@ pub(super) struct Sizes {
     pub(super) fan: usize,
 }
 
-/// The cut of a spilled join for a budget in bytes.
-pub(super) fn sizes(budget: usize) -> Sizes {
-    let unit = (budget / 64).clamp(PAGE_MIN, PAGE_MAX);
+/// The cut of a spilled join for a budget in bytes and the size in bytes of a pooled page of its
+/// streams (a page of 1,024 rows is far above a sixty-fourth of a small budget).
+pub(super) fn sizes(budget: usize, page: usize) -> Sizes {
+    let unit = (budget / 64).clamp(PAGE_MIN, PAGE_MAX).max(page);
     let mut p = 2;
     while p < 256 && (8usize * p + 4).saturating_mul(unit).saturating_mul(4) <= budget {
         p *= 2;
@@ -452,7 +453,12 @@ impl JoinTable {
         mem: &mut RunMemory,
         spill: &dyn SpillStore,
     ) -> Result<()> {
-        let sz = sizes(self.budget);
+        // A stream page holds two more Int64 cells a row than a build page: the hash column's twin.
+        let page = match self.store.page_bytes(0) {
+            Ok(b) => page_size_for(b.len() + 8 * self.store.rows_per_page()),
+            Err(_) => 0,
+        };
+        let sz = sizes(self.budget, page);
         let mut schema: Vec<DataType> = Vec::with_capacity(self.width + 2);
         for i in 0..=self.width {
             schema.push(self.store.col_type(i).ok_or_else(corrupt)?.clone());

@@ -30,7 +30,10 @@ impl Ledger for Capped {
     fn try_reserve(&self, bytes: usize) -> Result<()> {
         let now = self.used.load(Atomic::Relaxed) + bytes;
         if now > self.grant {
-            return Err(SagaxError::Execution("over the grant".to_owned()));
+            return Err(SagaxError::MemoryBudgetExceeded {
+                requested: bytes,
+                available: self.grant.saturating_sub(now - bytes),
+            });
         }
         self.used.store(now, Atomic::Relaxed);
         self.peak.fetch_max(now, Atomic::Relaxed);

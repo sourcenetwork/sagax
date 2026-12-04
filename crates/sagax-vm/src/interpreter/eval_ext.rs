@@ -12,6 +12,13 @@ use super::pool::{ExprScratch, NestBufs, RegFile, begin};
 use super::prepared::PreparedParamTables;
 use crate::bytecode::{ExprCode, RegId, RegInst};
 
+/// The scratch of nested expression `i`; every slot is sized before the instruction runs.
+fn slot(children: &mut [ExprScratch], i: usize) -> Result<&mut ExprScratch> {
+    children
+        .get_mut(i)
+        .ok_or_else(|| SagaxError::Execution("a nested expression has no scratch".to_owned()))
+}
+
 /// `taken` value of a row no `Case` arm took.
 const NO_ARM: u32 = u32::MAX;
 
@@ -73,19 +80,38 @@ pub(super) fn eval_extended_inst(
                 if bufs.undecided.is_empty() {
                     break;
                 }
-                if arm_idx == 0 {
-                    eval_child(&mut children[0], w, view, env, scratch_arena, tables)?;
+                // An infallible condition cannot raise an error, so it keeps the flat parent
+                // view (and its SIMD kernels) and only the undecided rows are read.
+                if arm_idx == 0 || !w.fallible {
+                    eval_child(
+                        slot(children, arm_idx)?,
+                        w,
+                        view,
+                        env,
+                        scratch_arena,
+                        tables,
+                    )?;
                 } else {
                     bufs.sel.reset_flat(row_count);
                     bufs.sel.set_indices(&bufs.undecided);
                     let sub = view.with_selection(&bufs.sel);
-                    eval_child(&mut children[arm_idx], w, &sub, env, scratch_arena, tables)?;
+                    eval_child(
+                        slot(children, arm_idx)?,
+                        w,
+                        &sub,
+                        env,
+                        scratch_arena,
+                        tables,
+                    )?;
                 }
                 bufs.arm_rows.clear();
                 bufs.still.clear();
+                let cond = &slot(children, arm_idx)?.result;
                 for &r in &bufs.undecided {
+                    // SAFETY: the condition column covers every row of `view`, and its views point
+                    // into the child's arena, which outlives this read.
                     if matches!(
-                        unsafe { children[arm_idx].result.get_scalar(r as usize) },
+                        unsafe { cond.get_scalar(r as usize) },
                         ScalarValue::Bool(true)
                     ) {
                         bufs.taken[r as usize] = arm_idx as u32;
@@ -100,7 +126,7 @@ pub(super) fn eval_extended_inst(
                     bufs.sel.set_indices(&bufs.arm_rows);
                     let sub = view.with_selection(&bufs.sel);
                     eval_child(
-                        &mut children[n + arm_idx],
+                        slot(children, n + arm_idx)?,
                         t,
                         &sub,
                         env,
@@ -115,7 +141,7 @@ pub(super) fn eval_extended_inst(
                 bufs.sel.set_indices(&bufs.undecided);
                 let sub = view.with_selection(&bufs.sel);
                 eval_child(
-                    &mut children[2 * n],
+                    slot(children, 2 * n)?,
                     else_expr,
                     &sub,
                     env,
@@ -130,12 +156,24 @@ pub(super) fn eval_extended_inst(
                     out.push_null();
                     continue;
                 }
-                let val = match taken {
-                    NO_ARM if has_else => unsafe { children[2 * n].result.get_scalar(row) },
-                    NO_ARM => ScalarValue::Null,
-                    arm => unsafe { children[n + arm as usize].result.get_scalar(row) },
+                let src = match taken {
+                    NO_ARM if has_else => Some(&slot(children, 2 * n)?.result),
+                    NO_ARM => None,
+                    arm => Some(&slot(children, n + arm as usize)?.result),
                 };
-                out.push_scalar(&val, scratch_arena)?;
+                match src {
+                    None => out.push_null(),
+                    // Same type: copy the row without building an owned value.
+                    Some(c) if c.data_type == out.data_type => {
+                        out.append_range(c, row, row + 1, Some(scratch_arena))?;
+                    }
+                    Some(c) => {
+                        // SAFETY: `c` covers every row of `view`, and its views point into the
+                        // child's arena, which outlives this read.
+                        let val = unsafe { c.get_scalar(row) };
+                        out.push_scalar(&val, scratch_arena)?;
+                    }
+                }
             }
         }
         RegInst::LogicLazy {
@@ -163,8 +201,9 @@ pub(super) fn eval_extended_inst(
                 bufs.sel.reset_flat(row_count);
                 bufs.sel.set_indices(&bufs.undecided);
                 let sub = view.with_selection(&bufs.sel);
-                eval_child(&mut children[0], right, &sub, env, scratch_arena, tables)?;
-                Some(&children[0].result)
+                let child = slot(children, 0)?;
+                eval_child(child, right, &sub, env, scratch_arena, tables)?;
+                Some(&child.result)
             };
             begin(out_col, &DataType::Bool);
             let out = &mut *out_col;
@@ -274,40 +313,55 @@ pub(super) fn eval_extended_inst(
                     continue;
                 }
                 let ColumnData::List { offsets, child, .. } = &s.data else {
-                    return Err(SagaxError::Execution(format!("ListPred on {:?}", unsafe {
-                        s.get_scalar(row)
-                    })));
+                    return Err(SagaxError::Execution(
+                        "a list predicate needs a list value".to_owned(),
+                    ));
                 };
                 {
                     {
-                        let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
+                        let Some(&[start, end]) = offsets.get(row..row + 2) else {
+                            return Err(SagaxError::Execution(
+                                "a list value has no offsets for its row".to_owned(),
+                            ));
+                        };
+                        let (start, end) = (start as usize, end as usize);
                         let len = end - start;
-                        let sub_chunk = bufs.items.get_or_insert_with(DataChunk::empty);
+                        let slot = slot(children, 0)?;
+                        // The items chunk leaves the slot while the item expression runs and
+                        // keeps this list predicate's own element type across rows and chunks.
+                        let mut sub_chunk = core::mem::replace(&mut slot.items, DataChunk::empty());
                         sub_chunk.reset_for_schema(core::slice::from_ref(&child.data_type), 0);
-                        sub_chunk.columns[0].append_range(child, start, end, None)?;
+                        let appended = sub_chunk.columns[0].append_range(child, start, end, None);
                         sub_chunk.row_count = len;
                         sub_chunk.selection.reset_flat(len);
-                        eval_child(
-                            &mut children[0],
-                            item_expr,
-                            &EvalView::from_chunk(sub_chunk),
-                            env,
-                            scratch_arena,
-                            tables,
-                        )?;
-                        let pred_res = &children[0].result;
+                        let evaluated = appended.and_then(|()| {
+                            eval_child(
+                                slot,
+                                item_expr,
+                                &EvalView::from_chunk(&sub_chunk),
+                                env,
+                                scratch_arena,
+                                tables,
+                            )
+                        });
+                        slot.items = sub_chunk;
+                        evaluated?;
+                        let pred_res = &slot.result;
                         let mut any_true = false;
                         let mut any_false = false;
                         let mut saw_null = false;
                         for i in 0..len {
+                            // SAFETY: the item expression ran over `len` rows, so the result
+                            // covers `0..len`, and its views point into the slot's arena.
                             match unsafe { pred_res.get_scalar(i) } {
                                 ScalarValue::Bool(true) => any_true = true,
                                 ScalarValue::Bool(false) => any_false = true,
                                 ScalarValue::Null => saw_null = true,
-                                other => {
-                                    return Err(SagaxError::Execution(format!(
-                                        "ListPred arm returned {other:?}"
-                                    )));
+                                _ => {
+                                    return Err(SagaxError::Execution(
+                                        "a list predicate must produce true, false or null"
+                                            .to_owned(),
+                                    ));
                                 }
                             }
                         }

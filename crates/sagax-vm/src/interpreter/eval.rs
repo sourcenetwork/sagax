@@ -164,6 +164,9 @@ pub(super) struct Env<'a, 'v> {
     pub(super) intern_views: bool,
 }
 
+// vertexia: by-value evaluation (hash join keys, blocking sink columns) builds fresh scratch on
+// every call, so it allocates per chunk; pool one ExprScratch per expression in the sink or join
+// state, as FilterScratch.pool does for Filter and Project.
 /// Evaluate `expr` over `view` into a fresh column, with scratch that lives only for the call.
 ///
 /// Only the by-value wrappers use it; the instructions of a pooled evaluation reach the
@@ -346,7 +349,16 @@ pub(super) fn eval_core(
                 let d = dst_of(inst).0 as usize;
                 let mut dst_col = core::mem::replace(&mut regs[d], placeholder());
                 let n_children = nested_count(inst);
-                let own_children = &mut children[next_child..next_child + n_children];
+                // Pooled programs are sized up front; a single-row or by-value call grows here.
+                if children.len() < next_child + n_children {
+                    children.resize_with(next_child + n_children, ExprScratch::default);
+                }
+                let Some(own_children) = children.get_mut(next_child..next_child + n_children)
+                else {
+                    return Err(SagaxError::Execution(
+                        "a nested expression has no scratch".to_owned(),
+                    ));
+                };
                 next_child += n_children;
                 let res = {
                     let rf = RegFile {

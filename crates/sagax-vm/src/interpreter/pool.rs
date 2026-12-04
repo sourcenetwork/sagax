@@ -149,8 +149,6 @@ pub(super) struct NestBufs {
     /// Arm index taken by each row (`u32::MAX` when none).
     pub(super) taken: Vec<u32>,
     pub(super) sel: SelectionVector,
-    /// The items of one list value, laid out as a one-column chunk.
-    pub(super) items: Option<DataChunk>,
 }
 
 /// Pooled storage for evaluating one expression: its computed registers, the Bool register a
@@ -164,6 +162,9 @@ pub struct ExprScratch {
     pub(super) matched: Vec<u16>,
     pub(super) result: ColumnVector,
     pub(super) children: Vec<ExprScratch>,
+    /// The items of one list value as a one-column chunk, when this scratch serves a list
+    /// predicate's item expression (it keeps that predicate's element type).
+    pub(super) items: DataChunk,
     pub(super) bufs: NestBufs,
 }
 
@@ -176,6 +177,7 @@ impl Default for ExprScratch {
             matched: Vec::new(),
             result: placeholder(),
             children: Vec::new(),
+            items: DataChunk::empty(),
             bufs: NestBufs::default(),
         }
     }
@@ -197,20 +199,20 @@ impl ExprScratch {
         }
         self.kinds.clear();
         self.kinds.resize(expr.reg_types.len(), RegKind::Reg);
-        let nested: usize = expr.insts.iter().map(nested_count).sum();
-        if self.children.len() != nested {
-            self.children.resize_with(nested, ExprScratch::default);
-        }
     }
 
-    /// [`fit`](Self::fit) `expr` and, recursively, every sub-expression it evaluates itself.
+    /// [`fit`](Self::fit) `expr` and, recursively, every sub-expression it evaluates itself,
+    /// counting the sub-expressions once so no chunk has to.
     fn fit_tree(&mut self, expr: &ExprCode) {
         self.fit(expr, 0);
-        let mut slot = 0;
+        let nested: usize = expr.insts.iter().map(nested_count).sum();
+        self.children.resize_with(nested, ExprScratch::default);
+        let mut kids = self.children.iter_mut();
         for inst in &expr.insts {
             for_each_nested(inst, |sub| {
-                self.children[slot].fit_tree(sub);
-                slot += 1;
+                if let Some(kid) = kids.next() {
+                    kid.fit_tree(sub);
+                }
             });
         }
     }

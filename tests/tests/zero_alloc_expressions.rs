@@ -568,7 +568,12 @@ fn nested_plan() -> PlanNode {
     }
 }
 
-fn nested_reference(pages: usize, params: &[ParamValue<'_>]) -> Vec<Vec<ScalarValue>> {
+fn nested_reference(
+    pages: usize,
+    root: &PlanNode,
+    types: &[DataType],
+    params: &[ParamValue<'_>],
+) -> Vec<Vec<ScalarValue>> {
     let mut host = common::FixtureHost::default();
     host.col_schemas.insert(DOCS, FIELDS.to_vec());
     host.collections.insert(
@@ -576,8 +581,8 @@ fn nested_reference(pages: usize, params: &[ParamValue<'_>]) -> Vec<Vec<ScalarVa
         (0..pages * PAGE_DOCS).map(|i| doc(i % PAGE_DOCS)).collect(),
     );
     let spec = PlanSpec {
-        param_types: nested_param_types(),
-        root: nested_plan(),
+        param_types: types.to_vec(),
+        root: root.clone(),
     };
     ReferenceEvaluator::new(&StandardDialect::new(), &host)
         .eval(&spec, params, None)
@@ -588,6 +593,84 @@ fn nested_reference(pages: usize, params: &[ParamValue<'_>]) -> Vec<Vec<ScalarVa
 /// allocation per chunk or row, and the rows equal the reference evaluator's.
 #[test]
 fn warm_nested_expressions_allocation_count_does_not_grow_with_pages() {
+    let list = [
+        ScalarValue::Int64(1),
+        ScalarValue::Null,
+        ScalarValue::Int64(3),
+    ];
+    check_nested(
+        nested_plan(),
+        nested_param_types(),
+        &[ParamValue::Int64(2), ParamValue::List(&list)],
+    );
+}
+
+/// Two list predicates over different element types in one expression keep their own scratch.
+#[test]
+fn warm_list_predicates_of_two_element_types_do_not_allocate() {
+    let ints = [ScalarValue::Int64(1), ScalarValue::Int64(3)];
+    let strs = [
+        ScalarValue::String("a".to_owned()),
+        ScalarValue::String("bbbbbbbbbbbbbbbbbbbbbbbb".to_owned()),
+    ];
+    let any_int = Expr::ListPred {
+        kind: ListPredKind::Any,
+        list_expr: Box::new(Expr::Param(1)),
+        item_pred: Box::new(bin(BinaryOp::Ge, col(0), Expr::Param(0))),
+    };
+    let any_str = Expr::ListPred {
+        kind: ListPredKind::Any,
+        list_expr: Box::new(Expr::Param(2)),
+        item_pred: Box::new(bin(BinaryOp::Eq, col(0), Expr::Param(3))),
+    };
+    check_nested(
+        PlanNode::Project {
+            input: Box::new(PlanNode::Scan {
+                collection: DOCS,
+                projection: FIELDS.to_vec(),
+                reverse: false,
+                include_meta: false,
+            }),
+            exprs: vec![col(2), bin(BinaryOp::Or, any_int, any_str)],
+        },
+        vec![
+            DataType::Int64,
+            DataType::List(Box::new(DataType::Int64)),
+            DataType::List(Box::new(DataType::String)),
+            DataType::String,
+        ],
+        &[
+            ParamValue::Int64(9),
+            ParamValue::List(&ints),
+            ParamValue::List(&strs),
+            ParamValue::String("zz"),
+        ],
+    );
+}
+
+/// A `CASE` that returns strings copies each row without building an owned value.
+#[test]
+fn warm_case_returning_strings_does_not_allocate() {
+    let case_str = Expr::Case {
+        when_then: vec![(bin(BinaryOp::Eq, col(0), Expr::Param(0)), col(2))],
+        else_expr: Box::new(col(2)),
+    };
+    check_nested(
+        PlanNode::Project {
+            input: Box::new(PlanNode::Scan {
+                collection: DOCS,
+                projection: FIELDS.to_vec(),
+                reverse: false,
+                include_meta: false,
+            }),
+            exprs: vec![col(1), case_str],
+        },
+        vec![DataType::Int64],
+        &[ParamValue::Int64(2)],
+    );
+}
+
+fn check_nested(plan_root: PlanNode, types: Vec<DataType>, params: &[ParamValue<'_>]) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (age_schema, age_layout) = schema(1, 1, "age", DataType::Int64);
     let (score_schema, score_layout) = schema(2, 2, "score", DataType::Int64);
@@ -656,8 +739,6 @@ fn warm_nested_expressions_allocation_count_does_not_grow_with_pages() {
         ),
     ];
 
-    let plan_root = nested_plan();
-    let types = nested_param_types();
     let mut ws = engine.workspace();
     {
         let pb = ws.plan_builder(&types).unwrap();
@@ -666,12 +747,6 @@ fn warm_nested_expressions_allocation_count_does_not_grow_with_pages() {
     let _ = engine.prepare_workspace(&mut ws).unwrap();
     while engine.run_job() {}
 
-    let list = [
-        ScalarValue::Int64(1),
-        ScalarValue::Null,
-        ScalarValue::Int64(3),
-    ];
-    let params = [ParamValue::Int64(2), ParamValue::List(&list)];
     let mut chunk_sink = ChunkSink::default();
     let mut mem_sink = MemoryRowSink::default();
     let mut run_pages =
@@ -679,7 +754,7 @@ fn warm_nested_expressions_allocation_count_does_not_grow_with_pages() {
             let pb = ws.plan_builder(&types).unwrap();
             let _ = pb.finish_node(&plan_root).unwrap();
             let mut prepared = engine.prepare_workspace(&mut ws).unwrap();
-            let mut run = prepared.start_in_workspace(&mut ws, &params).unwrap();
+            let mut run = prepared.start_in_workspace(&mut ws, params).unwrap();
             let sink: &mut dyn RowSink = if collect {
                 &mut mem_sink
             } else {
@@ -724,7 +799,7 @@ fn warm_nested_expressions_allocation_count_does_not_grow_with_pages() {
             assert!(!got.is_empty());
             assert_eq!(
                 got,
-                nested_reference(pages, &params),
+                nested_reference(pages, &plan_root, &types, params),
                 "lent = {lent}, pages = {pages}: rows differ from the reference evaluator"
             );
         }

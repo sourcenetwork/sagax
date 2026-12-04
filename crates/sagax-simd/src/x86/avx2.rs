@@ -66,22 +66,22 @@ fn mul_f64_entry(a: &[f64], b: &[f64], out: &mut [f64]) {
     unsafe { mul_f64_avx2(a, b, out) }
 }
 fn filter_i64_param_entry(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Vec<u16>) {
-    unsafe { filter_i64_param_avx2(vals, op, param, out_idx) }
+    unsafe { dispatch_cmp!(op, filter_i64_param_avx2(vals, param, out_idx)) }
 }
 fn filter_f64_param_entry(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Vec<u16>) {
-    unsafe { filter_f64_param_avx2(vals, op, param, out_idx) }
+    unsafe { dispatch_cmp!(op, filter_f64_param_avx2(vals, param, out_idx)) }
 }
 fn filter_i64_param_bitmap_entry(vals: &[i64], op: CmpKind, param: i64, out_words: &mut [u64]) {
-    unsafe { filter_i64_param_bitmap_avx2(vals, op, param, out_words) }
+    unsafe { dispatch_cmp!(op, filter_i64_param_bitmap_avx2(vals, param, out_words)) }
 }
 fn filter_f64_param_bitmap_entry(vals: &[f64], op: CmpKind, param: f64, out_words: &mut [u64]) {
-    unsafe { filter_f64_param_bitmap_avx2(vals, op, param, out_words) }
+    unsafe { dispatch_cmp!(op, filter_f64_param_bitmap_avx2(vals, param, out_words)) }
 }
 fn filter_i64_col_entry(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>) {
-    unsafe { filter_i64_col_avx2(a, op, b, out_idx) }
+    unsafe { dispatch_cmp!(op, filter_i64_col_avx2(a, b, out_idx)) }
 }
 fn filter_f64_col_entry(a: &[f64], op: CmpKind, b: &[f64], out_idx: &mut Vec<u16>) {
-    unsafe { filter_f64_col_avx2(a, op, b, out_idx) }
+    unsafe { dispatch_cmp!(op, filter_f64_col_avx2(a, b, out_idx)) }
 }
 fn bitmap_and_entry(dst: &mut [u64], src: &[u64]) {
     unsafe { bitmap_and_avx2(dst, src) }
@@ -285,7 +285,8 @@ unsafe fn cmp_mask4_avx2(v: __m256i, p: __m256i, op: CmpKind) -> u32 {
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn filter_i64_param_avx2(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Vec<u16>) {
+unsafe fn filter_i64_param_avx2<const OP: u8>(vals: &[i64], param: i64, out_idx: &mut Vec<u16>) {
+    let op = CmpKind::from_u8(OP);
     out_idx.clear();
     let n = vals.len().min(u16::MAX as usize);
     let vp = _mm256_set1_epi64x(param);
@@ -308,12 +309,12 @@ unsafe fn filter_i64_param_avx2(vals: &[i64], op: CmpKind, param: i64, out_idx: 
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn filter_i64_param_bitmap_avx2(
+unsafe fn filter_i64_param_bitmap_avx2<const OP: u8>(
     vals: &[i64],
-    op: CmpKind,
     param: i64,
     out_words: &mut [u64],
 ) {
+    let op = CmpKind::from_u8(OP);
     for w in out_words.iter_mut() {
         *w = 0;
     }
@@ -334,7 +335,8 @@ unsafe fn filter_i64_param_bitmap_avx2(
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn filter_i64_col_avx2(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>) {
+unsafe fn filter_i64_col_avx2<const OP: u8>(a: &[i64], b: &[i64], out_idx: &mut Vec<u16>) {
+    let op = CmpKind::from_u8(OP);
     out_idx.clear();
     let n = a.len().min(b.len()).min(u16::MAX as usize);
     let mut i = 0usize;
@@ -372,7 +374,8 @@ unsafe fn cmp_mask4_f64_avx2(va: __m256d, vb: __m256d, op: CmpKind) -> (u32, u32
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn filter_f64_param_avx2(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Vec<u16>) {
+unsafe fn filter_f64_param_avx2<const OP: u8>(vals: &[f64], param: f64, out_idx: &mut Vec<u16>) {
+    let op = CmpKind::from_u8(OP);
     if param.is_nan() {
         scalar::filter_f64_param(vals, op, param, out_idx);
         return;
@@ -402,12 +405,12 @@ unsafe fn filter_f64_param_avx2(vals: &[f64], op: CmpKind, param: f64, out_idx: 
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn filter_f64_param_bitmap_avx2(
+unsafe fn filter_f64_param_bitmap_avx2<const OP: u8>(
     vals: &[f64],
-    op: CmpKind,
     param: f64,
     out_words: &mut [u64],
 ) {
+    let op = CmpKind::from_u8(OP);
     if param.is_nan() {
         scalar::filter_f64_param_bitmap(vals, op, param, out_words);
         return;
@@ -435,7 +438,8 @@ unsafe fn filter_f64_param_bitmap_avx2(
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn filter_f64_col_avx2(a: &[f64], op: CmpKind, b: &[f64], out_idx: &mut Vec<u16>) {
+unsafe fn filter_f64_col_avx2<const OP: u8>(a: &[f64], b: &[f64], out_idx: &mut Vec<u16>) {
+    let op = CmpKind::from_u8(OP);
     out_idx.clear();
     let n = a.len().min(b.len()).min(u16::MAX as usize);
     let mut i = 0usize;

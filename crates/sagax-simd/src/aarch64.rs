@@ -129,6 +129,11 @@ unsafe fn cmp2_i64_mask_neon(va: int64x2_t, vb: int64x2_t, op: CmpKind) -> u64 {
 }
 
 fn filter_i64_param_neon(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Vec<u16>) {
+    dispatch_cmp!(op, filter_i64_param_neon_k(vals, param, out_idx))
+}
+
+fn filter_i64_param_neon_k<const OP: u8>(vals: &[i64], param: i64, out_idx: &mut Vec<u16>) {
+    let op = CmpKind::from_u8(OP);
     out_idx.clear();
     let n = vals.len().min(u16::MAX as usize);
     let vp = unsafe { vdupq_n_s64(param) };
@@ -149,6 +154,11 @@ fn filter_i64_param_neon(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Ve
 }
 
 fn filter_i64_param_bitmap_neon(vals: &[i64], op: CmpKind, param: i64, out_words: &mut [u64]) {
+    dispatch_cmp!(op, filter_i64_param_bitmap_neon_k(vals, param, out_words))
+}
+
+fn filter_i64_param_bitmap_neon_k<const OP: u8>(vals: &[i64], param: i64, out_words: &mut [u64]) {
+    let op = CmpKind::from_u8(OP);
     for w in out_words.iter_mut() {
         *w = 0;
     }
@@ -166,6 +176,11 @@ fn filter_i64_param_bitmap_neon(vals: &[i64], op: CmpKind, param: i64, out_words
 }
 
 fn filter_i64_col_neon(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>) {
+    dispatch_cmp!(op, filter_i64_col_neon_k(a, b, out_idx))
+}
+
+fn filter_i64_col_neon_k<const OP: u8>(a: &[i64], b: &[i64], out_idx: &mut Vec<u16>) {
+    let op = CmpKind::from_u8(OP);
     out_idx.clear();
     let n = a.len().min(b.len()).min(u16::MAX as usize);
     let mut i = 0usize;
@@ -191,6 +206,11 @@ fn filter_i64_col_neon(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>
 }
 
 fn filter_f64_param_neon(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Vec<u16>) {
+    dispatch_cmp!(op, filter_f64_param_neon_k(vals, param, out_idx))
+}
+
+fn filter_f64_param_neon_k<const OP: u8>(vals: &[f64], param: f64, out_idx: &mut Vec<u16>) {
+    let op = CmpKind::from_u8(OP);
     if param.is_nan() {
         scalar::filter_f64_param(vals, op, param, out_idx);
         return;

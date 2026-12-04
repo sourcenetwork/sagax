@@ -5,6 +5,26 @@
 //! `Engine` is built (capped via [`SimdTier::cap_for_arch`]). No CPU feature check
 //! occurs per row or per chunk.
 
+/// Call `$f::<KIND>($args..)` with the const generic fixed per arm, so the comparison kind is
+/// decided once per call and every kernel body is straight-line for its kind.
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+macro_rules! dispatch_cmp {
+    ($op:expr, $f:ident($($arg:expr),* $(,)?)) => {
+        match $op {
+            CmpKind::Eq => $f::<{ CmpKind::Eq as u8 }>($($arg),*),
+            CmpKind::Ne => $f::<{ CmpKind::Ne as u8 }>($($arg),*),
+            CmpKind::Lt => $f::<{ CmpKind::Lt as u8 }>($($arg),*),
+            CmpKind::Le => $f::<{ CmpKind::Le as u8 }>($($arg),*),
+            CmpKind::Gt => $f::<{ CmpKind::Gt as u8 }>($($arg),*),
+            CmpKind::Ge => $f::<{ CmpKind::Ge as u8 }>($($arg),*),
+        }
+    };
+}
+
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
 pub mod scalar;
@@ -31,6 +51,26 @@ pub enum CmpKind {
     Gt = 4,
     /// `>=`
     Ge = 5,
+}
+
+impl CmpKind {
+    /// The kind whose discriminant is `k`, for kernels monomorphised per kind (see `dispatch_cmp`).
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    #[inline(always)]
+    pub(crate) const fn from_u8(k: u8) -> Self {
+        match k {
+            0 => Self::Eq,
+            1 => Self::Ne,
+            2 => Self::Lt,
+            3 => Self::Le,
+            4 => Self::Gt,
+            _ => Self::Ge,
+        }
+    }
 }
 
 /// Checked integer binary vector primitive function pointer type.

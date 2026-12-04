@@ -264,23 +264,26 @@ impl DriverCore<'_> {
         let source = &prog.pipelines[pipe_idx].source;
         let stages = prog.pipelines[pipe_idx].stages.len();
         let cap = self.scratch.state.knobs.chunk_cap.max(1);
-        if fresh {
-            self.open_cursor(InputId::batch(&batch), batch.len, stop_after);
-        }
-        self.scratch.pending_hold = None;
         let staged = Self::staged_batch(prog, pipe_idx);
         if staged {
             self.split_staged_columns(prog, pipe_idx);
         }
         if fresh {
-            // Once per batch: the buffers every chunk of it is bound from.
+            // Once per batch, before the cursor opens: a batch that fails it opens no cursor, so
+            // passing it again fails again. Later calls are tied to these buffers by the cursor's
+            // buffer identity, and the bind clamps whatever it reads.
             if staged {
                 batch.check_columns(&self.scratch.pred_fids)?;
                 batch.check_columns(&self.scratch.out_fids)?;
             } else if let Some(projection) = Self::batch_projection(source) {
                 batch.check_columns(projection)?;
             }
+            self.open_cursor(InputId::batch(&batch), batch.len, stop_after);
+            let words = &mut self.scratch.batch_ident;
+            words.clear();
+            HeldSource::Batch(&batch).words(&mut |w| words.push(w));
         }
+        self.scratch.pending_hold = None;
         self.rebind_held(prog, &batch, staged)?;
         if let Some(step) = self.emit_held(prog, sink)? {
             return Ok(Some(step));

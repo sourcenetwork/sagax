@@ -142,7 +142,7 @@ fn buffer_words(col: &ColumnBufferRef<'_>, f: &mut impl FnMut(usize)) {
 
 impl HeldSource<'_, '_> {
     /// Feed `f` the address and length words that identify the bytes the held chunk points into.
-    fn words(self, f: &mut impl FnMut(usize)) {
+    pub(super) fn words(self, f: &mut impl FnMut(usize)) {
         match self {
             Self::Page(entries) => {
                 for e in entries {
@@ -223,15 +223,17 @@ impl DriverCore<'_> {
                 Some(c) if c.id == id => {
                     if !c.rows_left() {
                         *input = None;
-                    } else if let (Some(h), Some(inp)) = (&c.held, input.as_ref()) {
-                        let same = match inp {
-                            ResumeInput::Page(p) => {
+                    } else if let Some(inp) = input.as_ref() {
+                        let same = match (inp, &c.held) {
+                            (ResumeInput::Page(p), Some(h)) => {
                                 p.entries.get(h.start..h.end).is_some_and(|e| {
                                     HeldSource::Page(e).equals(&self.scratch.held_ident)
                                 })
                             }
-                            ResumeInput::Batch(b) => {
-                                HeldSource::Batch(b).equals(&self.scratch.held_ident)
+                            // Every call that continues a batch verifies its buffers, held chunk
+                            // or not: the bind reads them again.
+                            (ResumeInput::Batch(b), _) => {
+                                HeldSource::Batch(b).equals(&self.scratch.batch_ident)
                             }
                             _ => true,
                         };
@@ -346,9 +348,12 @@ impl DriverCore<'_> {
         {
             // vertexia: the pooled words are not charged to the ledger (4 words per held page row,
             // a few per batch column); charge them with the other pooled scratch if that matters.
-            let words = &mut self.scratch.held_ident;
-            words.clear();
-            source.words(&mut |w| words.push(w));
+            // A batch is verified on every call against `batch_ident`, recorded at open.
+            if let HeldSource::Page(_) = source {
+                let words = &mut self.scratch.held_ident;
+                words.clear();
+                source.words(&mut |w| words.push(w));
+            }
             c.held = Some(HeldChunk {
                 start,
                 end,

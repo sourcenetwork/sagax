@@ -50,6 +50,8 @@ pub struct DriverScratch<'p> {
     pub(super) emit_row_buf: Vec<ScalarValue>,
     /// Address and length words of the bytes a held chunk points into, refilled at each stop.
     pub(super) held_ident: Vec<usize>,
+    /// Address and length words of every buffer of the open batch, filled when it was opened.
+    pub(super) batch_ident: Vec<usize>,
     pub(super) pred_fids: Vec<FieldId>,
     pub(super) out_fids: Vec<FieldId>,
     pub(super) pred_fid_schema: Vec<DataType>,
@@ -106,6 +108,7 @@ impl Default for DriverScratch<'_> {
             buffers: Vec::new(),
             emit_row_buf: Vec::new(),
             held_ident: Vec::new(),
+            batch_ident: Vec::new(),
             pred_fids: Vec::new(),
             out_fids: Vec::new(),
             pred_fid_schema: Vec::new(),
@@ -177,6 +180,7 @@ impl<'p> DriverScratch<'p> {
             buffers: _,
             emit_row_buf: _,
             held_ident: _,
+            batch_ident: _,
             row_programs: _,
             single_program: _,
             row_table: _,

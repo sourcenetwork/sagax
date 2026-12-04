@@ -7,8 +7,8 @@ use ephyra::{Config, Source};
 use sagax::{
     BinaryOp, CacheConfig, CappedLedger, CollectionId, DataType, Engine, ExecutionKnobs, Expr,
     FieldId, ListPredKind, MemoryRowSink, MemorySpillStore, NativeHooks, PipelineDriver,
-    PlanLowerer, PlanNode, PlanSpec, ReferenceEvaluator, RowEntry, ScalarValue, SimdTable,
-    StandardDialect, UnaryOp, std_func,
+    PlanLowerer, PlanNode, PlanSpec, ReferenceEvaluator, RowEntry, ScalarValue, SelectionMode,
+    SimdTable, SimdTier, StandardDialect, UnaryOp, std_func,
 };
 use sagax_pbt::{
     OwnedColumns, SampleHost, borrow_params, check_source, drive_column_batches, drive_row_pages,
@@ -255,6 +255,70 @@ fn same(a: &[Vec<ScalarValue>], b: &[Vec<ScalarValue>]) -> bool {
             .all(|(r, s)| r.len() == s.len() && r.iter().zip(s).all(|(x, y)| cell(x, y)))
 }
 
+/// A random Project over an optional Filter of the operand columns and arguments.
+fn gen_operand_plan(g: &mut Source) -> PlanSpec {
+    let mut node = PlanNode::Scan {
+        collection: CollectionId(1),
+        projection: vec![FieldId(1), FieldId(2), FieldId(3)],
+        reverse: false,
+        include_meta: false,
+    };
+    if g.bool_with(0.6) {
+        node = PlanNode::Filter {
+            input: Box::new(node),
+            predicates: (0..g.int(1usize..=2))
+                .map(|_| gen_bool(g, 3))
+                .collect(),
+        };
+    }
+    PlanSpec {
+        param_types: vec![
+            DataType::Int64,
+            DataType::Float64,
+            DataType::Bool,
+            DataType::List(Box::new(DataType::Int64)),
+        ],
+        root: PlanNode::Project {
+            input: Box::new(node),
+            exprs: (0..g.int(1usize..=4)).map(|_| gen_any(g)).collect(),
+        },
+    }
+}
+
+/// Random arguments for the operand plans: extremes, NULLs and small values.
+fn gen_operand_params(g: &mut Source) -> Vec<ScalarValue> {
+    let extremes = [i64::MIN, i64::MAX, 0, 1, -1, i64::MAX / 2];
+    vec![
+        match g.int(0u8..=9) {
+            0 => ScalarValue::Null,
+            1..=3 => ScalarValue::Int64(*g.pick(&extremes)),
+            _ => ScalarValue::Int64(g.int(-50i64..=50)),
+        },
+        if g.bool_with(0.1) {
+            ScalarValue::Null
+        } else {
+            ScalarValue::Float64(f64::from(g.int(-40i32..=40)) * 0.5)
+        },
+        if g.bool_with(0.1) {
+            ScalarValue::Null
+        } else {
+            ScalarValue::Bool(g.bool())
+        },
+        if g.bool_with(0.1) {
+            ScalarValue::Null
+        } else {
+            ScalarValue::List(
+                (0..g.int(0usize..=6))
+                    .map(|_| match g.int(0u8..=5) {
+                        0 => ScalarValue::Null,
+                        _ => ScalarValue::Int64(g.int(-3i64..=3)),
+                    })
+                    .collect(),
+            )
+        },
+    ]
+}
+
 #[test]
 fn prop_operand_expressions_match_reference_over_many_chunks() {
     let cat = sample_catalog(1);
@@ -264,62 +328,8 @@ fn prop_operand_expressions_match_reference_over_many_chunks() {
         let rows = gen_rows(g, 2500);
         let cols = OwnedColumns::from_rows(&rows);
         let host = SampleHost::new(rows);
-        let mut node = PlanNode::Scan {
-            collection: CollectionId(1),
-            projection: vec![FieldId(1), FieldId(2), FieldId(3)],
-            reverse: false,
-            include_meta: false,
-        };
-        if g.bool_with(0.6) {
-            node = PlanNode::Filter {
-                input: Box::new(node),
-                predicates: (0..g.int(1usize..=2))
-                    .map(|_| gen_bool(g, 3))
-                    .collect(),
-            };
-        }
-        let spec = PlanSpec {
-            param_types: vec![
-                DataType::Int64,
-                DataType::Float64,
-                DataType::Bool,
-                DataType::List(Box::new(DataType::Int64)),
-            ],
-            root: PlanNode::Project {
-                input: Box::new(node),
-                exprs: (0..g.int(1usize..=4)).map(|_| gen_any(g)).collect(),
-            },
-        };
-        let extremes = [i64::MIN, i64::MAX, 0, 1, -1, i64::MAX / 2];
-        let param_vals = vec![
-            match g.int(0u8..=9) {
-                0 => ScalarValue::Null,
-                1..=3 => ScalarValue::Int64(*g.pick(&extremes)),
-                _ => ScalarValue::Int64(g.int(-50i64..=50)),
-            },
-            if g.bool_with(0.1) {
-                ScalarValue::Null
-            } else {
-                ScalarValue::Float64(f64::from(g.int(-40i32..=40)) * 0.5)
-            },
-            if g.bool_with(0.1) {
-                ScalarValue::Null
-            } else {
-                ScalarValue::Bool(g.bool())
-            },
-            if g.bool_with(0.1) {
-                ScalarValue::Null
-            } else {
-                ScalarValue::List(
-                    (0..g.int(0usize..=6))
-                        .map(|_| match g.int(0u8..=5) {
-                            0 => ScalarValue::Null,
-                            _ => ScalarValue::Int64(g.int(-3i64..=3)),
-                        })
-                        .collect(),
-                )
-            },
-        ];
+        let spec = gen_operand_plan(g);
+        let param_vals = gen_operand_params(g);
         let params = borrow_params(&param_vals);
         let expected = ReferenceEvaluator::new(&*dialect, &host).eval(&spec, &params, None);
         let prog = Arc::new(PlanLowerer::lower(&spec, &cat, &*dialect).map_err(|e| e.to_string())?);
@@ -365,6 +375,71 @@ fn prop_operand_expressions_match_reference_over_many_chunks() {
             }
         }
         Ok(())
+    })
+    .assert_passed();
+}
+
+// Expected behaviour: master plan 2.12 (a primitive works on the selected rows whose operands are
+// valid and nothing else): Div, Rem, Neg and overflowing arithmetic whose failing rows are
+// unselected or NULL raise no error, and a failing selected row raises the reference's error,
+// whatever the chunk size, the selection form the knobs force and the CPU tier of the table.
+
+#[test]
+fn prop_numeric_primitives_match_reference_under_every_chunk_form_and_tier() {
+    let cat = sample_catalog(1);
+    let dialect = Arc::new(StandardDialect::new());
+    let tiers: Vec<SimdTable> = [
+        SimdTier::Scalar,
+        SimdTier::Sse2,
+        SimdTier::Avx2,
+        SimdTier::Avx512,
+        SimdTier::Neon,
+        SimdTier::Simd128,
+    ]
+    .into_iter()
+    .filter_map(SimdTable::for_tier)
+    .collect();
+    check_source(&Config::default().tests(200), |g: &mut Source| {
+        let rows = gen_rows(g, 700);
+        let host = SampleHost::new(rows);
+        let spec = gen_operand_plan(g);
+        let param_vals = gen_operand_params(g);
+        let params = borrow_params(&param_vals);
+        let expected = ReferenceEvaluator::new(&*dialect, &host).eval(&spec, &params, None);
+        let prog = Arc::new(PlanLowerer::lower(&spec, &cat, &*dialect).map_err(|e| e.to_string())?);
+        let knobs = ExecutionKnobs {
+            chunk_cap: *g.pick(&[1usize, 7, 63, 64, 65, 1024]),
+            compact_threshold: *g.pick(&[0.0f64, 0.25, 0.9]),
+            bitmap_threshold: *g.pick(&[0.1f64, 0.32, 1.0]),
+            selection_mode: *g.pick(&[SelectionMode::Indices, SelectionMode::Bitmap]),
+        };
+        let simd = *g.pick(&tiers);
+        let mut driver = PipelineDriver::new(
+            prog,
+            &params,
+            Arc::clone(&dialect) as Arc<dyn sagax::Dialect>,
+            host.registry(),
+            None,
+            Arc::new(CappedLedger::new(4 * 1024 * 1024)),
+            Arc::new(MemorySpillStore::new()),
+            simd,
+            knobs,
+            NativeHooks::default(),
+            64 * 1024,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut sink = MemoryRowSink::new();
+        let got = drive_row_pages(&mut driver, &host, 700, 512, &mut sink);
+        match (&expected, &got) {
+            (Ok(want), Ok(())) if same(want, &sink.rows) => Ok(()),
+            (Err(a), Err(b)) if core::mem::discriminant(a) == core::mem::discriminant(b) => Ok(()),
+            _ => Err(format!(
+                "tier {:?}, knobs {knobs:?} diverged\n  plan: {spec:?}\n  params: {param_vals:?}\n  expected {:?}\n  got {got:?} / {} rows",
+                simd.tier,
+                expected.as_ref().map(Vec::len),
+                sink.rows.len()
+            )),
+        }
     })
     .assert_passed();
 }

@@ -1,0 +1,375 @@
+//! The interpreter's entry to the selection-aware primitives of `sagax-simd`.
+//!
+//! Operands, selection and output are built from the pooled columns once per call and every row
+//! is read and written inside the primitive, so a numeric compare, arithmetic step or null test
+//! costs a few word operations per 64 rows and nothing per row here. A row that is not selected,
+//! or whose operand is NULL, is never read for an answer and never reported as an error (the
+//! reference's rule, held by the primitives). A shape no primitive covers answers `false` and
+//! the caller runs its general path.
+
+use sagax_core::vector::{BitsRef, CmpOut, NumIn, Sel, SelOut};
+use sagax_core::{DataType, ParamValue, Result, SagaxError};
+use sagax_data::vector::ColumnData;
+use sagax_data::{ColumnVector, SelectionVector, ValidityBitmap};
+use sagax_plan::{BinaryOp, UnaryOp};
+use sagax_simd::{ArithKind, ArithOut, CmpKind, SimdTable, into_error};
+
+use super::helpers::op_to_cmp_kind;
+use super::pool::{Operand, begin};
+use super::prepared::FilterScratch;
+
+/// The form a filter part writes its surviving rows in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Form {
+    /// Ascending row indices.
+    Idx,
+    /// One bit per row of the chunk.
+    Bits,
+}
+
+/// The two word buffers a primitive writes a Bool result into (value bits and validity bits),
+/// kept per expression for the whole run.
+#[derive(Debug, Default)]
+pub(super) struct PrimBufs {
+    vals: Vec<u64>,
+    valid: Vec<u64>,
+}
+
+impl PrimBufs {
+    /// Both buffers zeroed and sized for `rows` rows; capacity is kept across chunks.
+    fn sized(&mut self, rows: usize) -> (&mut [u64], &mut [u64]) {
+        let words = rows.div_ceil(64);
+        self.vals.clear();
+        self.vals.resize(words, 0);
+        self.valid.clear();
+        self.valid.resize(words, 0);
+        (&mut self.vals, &mut self.valid)
+    }
+}
+
+fn not_covered(what: &str) -> SagaxError {
+    SagaxError::Execution(format!("the {what} column has an unexpected type"))
+}
+
+/// The selection of `selection` as the form a primitive reads, without copying it.
+pub(super) fn sel_of(selection: &SelectionVector, rows: usize) -> Sel<'_> {
+    if selection.is_flat() {
+        Sel::All(selection.len().min(rows) as u32)
+    } else if let Some(words) = selection.bitmap_words() {
+        Sel::Bits(words, rows as u32)
+    } else {
+        Sel::Idx(selection.indices().unwrap_or(&[]))
+    }
+}
+
+/// The validity of `v` over `rows` rows as a window, in place. `None` when the bitmap is shorter
+/// than `rows` and not all valid, so no primitive may read it.
+pub(super) fn bits_of(v: &ValidityBitmap, rows: usize) -> Option<BitsRef> {
+    if v.is_all_valid() {
+        return Some(BitsRef::all_ones(rows as u32));
+    }
+    if v.len() < rows {
+        return None;
+    }
+    let (ptr, bit_offset) = v.abi();
+    Some(BitsRef {
+        ptr,
+        bit_offset,
+        len: rows as u32,
+    })
+}
+
+/// One side of a numeric primitive: Int64 and Timestamp values read as `i64`, or Float64.
+#[derive(Clone, Copy)]
+pub(super) enum Side<'a> {
+    /// Int64 or Timestamp.
+    Int(NumIn<'a, i64>),
+    /// Float64.
+    Flt(NumIn<'a, f64>),
+}
+
+impl<'a> Side<'a> {
+    /// A column of the chunk over its first `rows` rows; `None` for any other type or a column
+    /// shorter than `rows`.
+    pub(super) fn of_col(c: &'a ColumnVector, rows: usize) -> Option<Self> {
+        let valid = bits_of(&c.validity, rows)?;
+        match &c.data {
+            ColumnData::Int64(v) | ColumnData::Timestamp(v) => {
+                Some(Self::Int(NumIn::Col(v.get(..rows)?, valid)))
+            }
+            ColumnData::Float64(v) => Some(Self::Flt(NumIn::Col(v.get(..rows)?, valid))),
+            _ => None,
+        }
+    }
+
+    /// An argument value; `None` for NULL and for every non-numeric type.
+    pub(super) fn of_param(p: ParamValue<'_>) -> Option<Self> {
+        match p {
+            ParamValue::Int64(v) | ParamValue::Timestamp(v) => Some(Self::Int(NumIn::Scalar(v))),
+            ParamValue::Float64(v) => Some(Self::Flt(NumIn::Scalar(v))),
+            _ => None,
+        }
+    }
+
+    /// An operand of a binary instruction.
+    pub(super) fn of_operand(o: &Operand<'a>, rows: usize) -> Option<Self> {
+        match o {
+            Operand::Col(c) | Operand::Reg(c) => Self::of_col(*c, rows),
+            Operand::Param(arg, _) => Self::of_param(arg.value),
+        }
+    }
+
+    fn is_scalar(&self) -> bool {
+        matches!(
+            self,
+            Self::Int(NumIn::Scalar(_)) | Self::Flt(NumIn::Scalar(_))
+        )
+    }
+}
+
+/// Words of the value bits of a Bool result into a Bool column of `rows` rows, one byte per row,
+/// and its validity words.
+fn store_bool(dst: &mut ColumnVector, vals: &[u64], valid: &[u64], rows: usize) -> Result<()> {
+    let ColumnData::Bool(d) = &mut dst.data else {
+        return Err(not_covered("Bool result"));
+    };
+    d.clear();
+    d.resize(rows, 0);
+    for (bytes, &w) in d.chunks_mut(64).zip(vals) {
+        for (k, b) in bytes.iter_mut().enumerate() {
+            *b = (w >> k) as u8 & 1;
+        }
+    }
+    dst.validity.set_from_words(valid, rows);
+    Ok(())
+}
+
+fn arith_kind(op: BinaryOp) -> Option<ArithKind> {
+    match op {
+        BinaryOp::Add => Some(ArithKind::Add),
+        BinaryOp::Sub => Some(ArithKind::Sub),
+        BinaryOp::Mul => Some(ArithKind::Mul),
+        BinaryOp::Div => Some(ArithKind::Div),
+        BinaryOp::Rem => Some(ArithKind::Rem),
+        _ => None,
+    }
+}
+
+/// Checked or IEEE arithmetic of two numeric sides into `dst`; `Ok(false)` for mixed sides.
+#[allow(clippy::too_many_arguments)]
+fn arith(
+    kind: ArithKind,
+    a: Side<'_>,
+    b: Side<'_>,
+    rows: usize,
+    selection: &SelectionVector,
+    simd: &SimdTable,
+    bufs: &mut PrimBufs,
+    dst: &mut ColumnVector,
+) -> Result<bool> {
+    let sel = sel_of(selection, rows);
+    match (a, b) {
+        (Side::Int(a), Side::Int(b)) => {
+            begin(dst, &DataType::Int64);
+            let ColumnData::Int64(out) = &mut dst.data else {
+                return Err(not_covered("Int64 result"));
+            };
+            let out = out.owned_mut();
+            out.clear();
+            out.resize(rows, 0);
+            let (_, valid) = bufs.sized(rows);
+            if let Some(e) = simd.arith_i64(kind, a, b, sel, ArithOut { vals: out, valid })? {
+                return Err(into_error(e));
+            }
+        }
+        (Side::Flt(a), Side::Flt(b)) => {
+            begin(dst, &DataType::Float64);
+            let ColumnData::Float64(out) = &mut dst.data else {
+                return Err(not_covered("Float64 result"));
+            };
+            let out = out.owned_mut();
+            out.clear();
+            out.resize(rows, 0.0);
+            let (_, valid) = bufs.sized(rows);
+            if let Some(e) = simd.arith_f64(kind, a, b, sel, ArithOut { vals: out, valid })? {
+                return Err(into_error(e));
+            }
+        }
+        _ => return Ok(false),
+    }
+    dst.validity.set_from_words(&bufs.valid, rows);
+    Ok(true)
+}
+
+/// The compare of two numeric sides under `sel`, written as `out`; `Ok(None)` for mixed sides,
+/// else the rows kept.
+fn run_cmp(
+    simd: &SimdTable,
+    ck: CmpKind,
+    a: Side<'_>,
+    b: Side<'_>,
+    sel: Sel<'_>,
+    out: CmpOut<'_>,
+) -> Result<Option<usize>> {
+    match (a, b) {
+        (Side::Int(a), Side::Int(b)) => simd.cmp_i64(ck, a, b, sel, out).map(Some),
+        (Side::Flt(a), Side::Flt(b)) => simd.cmp_f64(ck, a, b, sel, out).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// Evaluate `l op r` over `rows` rows into `dst` for the compares and the arithmetic operators
+/// the primitives cover. `Ok(false)` when the operands are not two numeric sides of one kind, or
+/// both are arguments: `dst` is then untouched and the caller runs its general path.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn binary(
+    l: Side<'_>,
+    op: BinaryOp,
+    r: Side<'_>,
+    rows: usize,
+    selection: &SelectionVector,
+    simd: &SimdTable,
+    bufs: &mut PrimBufs,
+    dst: &mut ColumnVector,
+) -> Result<bool> {
+    if l.is_scalar() && r.is_scalar() {
+        return Ok(false);
+    }
+    if let Some(ck) = op_to_cmp_kind(op) {
+        let sel = sel_of(selection, rows);
+        let (vals, valid) = bufs.sized(rows);
+        let out = CmpOut::Bool { vals, valid };
+        if run_cmp(simd, ck, l, r, sel, out)?.is_none() {
+            return Ok(false);
+        }
+        begin(dst, &DataType::Bool);
+        store_bool(dst, &bufs.vals, &bufs.valid, rows)?;
+        return Ok(true);
+    }
+    match arith_kind(op) {
+        Some(kind) => arith(kind, l, r, rows, selection, simd, bufs, dst),
+        None => Ok(false),
+    }
+}
+
+/// Evaluate the unary operator `op` over the column `src` into `dst`: negation through the
+/// arithmetic primitives, `IS NULL` and `IS NOT NULL` as word operations over the validity and
+/// the active rows. `Ok(false)` for every other operator and type.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn unary(
+    op: UnaryOp,
+    src: &ColumnVector,
+    rows: usize,
+    selection: &SelectionVector,
+    active: Option<&[u64]>,
+    simd: &SimdTable,
+    bufs: &mut PrimBufs,
+    dst: &mut ColumnVector,
+) -> Result<bool> {
+    match op {
+        UnaryOp::Neg => match Side::of_col(src, rows) {
+            Some(side @ Side::Int(_)) => arith(
+                ArithKind::Neg,
+                side,
+                Side::Int(NumIn::Scalar(0)),
+                rows,
+                selection,
+                simd,
+                bufs,
+                dst,
+            ),
+            Some(side @ Side::Flt(_)) => arith(
+                ArithKind::Neg,
+                side,
+                Side::Flt(NumIn::Scalar(0.0)),
+                rows,
+                selection,
+                simd,
+                bufs,
+                dst,
+            ),
+            None => Ok(false),
+        },
+        UnaryOp::IsNull | UnaryOp::IsNotNull => {
+            // A JSON cell can hold a JSON null while valid, so only validity answers elsewhere.
+            if matches!(src.data, ColumnData::Json(_))
+                || (src.validity.len() < rows && !src.validity.is_all_valid())
+            {
+                return Ok(false);
+            }
+            let want_null = matches!(op, UnaryOp::IsNull);
+            let (vals, valid) = bufs.sized(rows);
+            for (w, (v, n)) in vals.iter_mut().zip(valid.iter_mut()).enumerate() {
+                let act = match active {
+                    Some(a) => a.get(w).copied().unwrap_or(0),
+                    None => tail_mask(rows, w),
+                };
+                let ok = src.validity.word(w);
+                *v = if want_null { !ok & act } else { ok & act };
+                *n = act;
+            }
+            begin(dst, &DataType::Bool);
+            store_bool(dst, &bufs.vals, &bufs.valid, rows)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// The rows of word `w` that lie below `rows`.
+#[inline]
+fn tail_mask(rows: usize, w: usize) -> u64 {
+    let rem = rows - w * 64;
+    if rem >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << rem) - 1
+    }
+}
+
+/// Keep the rows of `selection` where `a ck b` holds, writing the survivors back into
+/// `selection` in `form`. `Ok(false)` when the sides are not of one numeric kind: the selection
+/// is then untouched.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn filter(
+    a: Side<'_>,
+    ck: CmpKind,
+    b: Side<'_>,
+    rows: usize,
+    selection: &mut SelectionVector,
+    form: Form,
+    simd: &SimdTable,
+    scratch: &mut FilterScratch,
+) -> Result<bool> {
+    let kept = {
+        let sel = sel_of(selection, rows);
+        match form {
+            Form::Idx => {
+                scratch.indices.clear();
+                scratch.indices.resize(rows, 0);
+                let out = CmpOut::Filter(SelOut::Idx(&mut scratch.indices));
+                run_cmp(simd, ck, a, b, sel, out)?
+            }
+            Form::Bits => {
+                scratch.bitmap_words.clear();
+                scratch.bitmap_words.resize(rows.div_ceil(64), 0);
+                let out = CmpOut::Filter(SelOut::Bits(&mut scratch.bitmap_words));
+                run_cmp(simd, ck, a, b, sel, out)?
+            }
+        }
+    };
+    let Some(kept) = kept else {
+        return Ok(false);
+    };
+    match form {
+        Form::Idx => {
+            let idx = scratch
+                .indices
+                .get(..kept)
+                .ok_or_else(|| not_covered("filter"))?;
+            selection.set_indices(idx);
+        }
+        Form::Bits => selection.set_from_bitmap(&scratch.bitmap_words, rows),
+    }
+    Ok(true)
+}

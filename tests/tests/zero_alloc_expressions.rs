@@ -677,6 +677,46 @@ fn warm_case_returning_strings_does_not_allocate() {
     );
 }
 
+/// Int64 Div and Rem filters among plain numeric parts, and a Div in the Project, run through
+/// the primitives: the divisor `age + 1` is never zero, and a warm run allocates nothing.
+#[test]
+fn warm_div_rem_filter_and_three_numeric_parts_do_not_allocate() {
+    let divisor = || bin(BinaryOp::Add, col(0), Expr::Param(3));
+    check_nested(
+        PlanNode::Project {
+            input: Box::new(PlanNode::Filter {
+                input: Box::new(PlanNode::Scan {
+                    collection: DOCS,
+                    projection: FIELDS.to_vec(),
+                    reverse: false,
+                    include_meta: false,
+                }),
+                predicates: vec![
+                    bin(BinaryOp::Ge, col(0), Expr::Param(0)),
+                    bin(
+                        BinaryOp::Ge,
+                        bin(BinaryOp::Div, col(1), divisor()),
+                        Expr::Param(1),
+                    ),
+                    bin(
+                        BinaryOp::Lt,
+                        bin(BinaryOp::Rem, col(1), divisor()),
+                        Expr::Param(2),
+                    ),
+                ],
+            }),
+            exprs: vec![col(1), bin(BinaryOp::Div, col(1), divisor())],
+        },
+        vec![DataType::Int64; 4],
+        &[
+            ParamValue::Int64(1),
+            ParamValue::Int64(2),
+            ParamValue::Int64(3),
+            ParamValue::Int64(1),
+        ],
+    );
+}
+
 fn check_nested(plan_root: PlanNode, types: Vec<DataType>, params: &[ParamValue<'_>]) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (age_schema, age_layout) = schema(1, 1, "age", DataType::Int64);

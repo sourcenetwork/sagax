@@ -179,6 +179,20 @@ impl ValidityBitmap {
         }
     }
 
+    /// Replace the bitmap with the first `len` bits of `words` (missing words are zero), reusing
+    /// this bitmap's word buffer. Bits at or above `len` are cleared.
+    pub fn set_from_words(&mut self, words: &[u64], len: usize) {
+        let wc = len.div_ceil(64);
+        self.lent = None;
+        self.len = len;
+        self.words.clear();
+        self.words.extend(words.iter().take(wc).copied());
+        self.words.resize(wc, 0);
+        self.mask_last_word();
+        self.all_valid = false;
+        self.recompute_all_valid();
+    }
+
     /// Clear to zero rows while retaining buffer capacity.
     pub fn clear(&mut self) {
         self.lent = None;

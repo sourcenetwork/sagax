@@ -1279,3 +1279,22 @@ fn selection_forms_over_the_same_rows_agree() {
     flat.ensure_indices();
     assert!(flat.is_flat(), "the flat form is left alone");
 }
+
+#[test]
+fn validity_set_from_words_keeps_len_bits_and_reuses_the_buffer() {
+    let mut v = ValidityBitmap::new_all_valid(3);
+    v.set_from_words(&[u64::MAX, u64::MAX], 70);
+    assert_eq!(v.len(), 70);
+    assert!(v.is_all_valid());
+    assert_eq!(v.count_valid(), 70);
+    v.set_from_words(&[0b1010], 5);
+    assert_eq!(v.len(), 5);
+    assert!(!v.is_all_valid());
+    let rows: Vec<bool> = (0..5).map(|i| v.is_valid(i)).collect();
+    assert_eq!(rows, [false, true, false, true, false]);
+    // Missing words read as zero and bits at or above `len` are cleared.
+    v.set_from_words(&[], 65);
+    assert_eq!(v.count_valid(), 0);
+    v.set_from_words(&[u64::MAX, u64::MAX], 65);
+    assert_eq!(v.count_valid(), 65);
+}

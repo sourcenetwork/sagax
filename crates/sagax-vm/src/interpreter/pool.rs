@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use sagax_core::{DataType, ScalarValue};
 
 use super::args::{Arg, Args};
+use super::prims::PrimBufs;
 use sagax_data::vector::ColumnData;
 use sagax_data::{ColumnVector, DataChunk, SelectionVector, ValidityBitmap};
 
@@ -161,7 +162,7 @@ pub struct ExprScratch {
     pub(super) regs: Vec<ColumnVector>,
     pub(super) kinds: Vec<RegKind>,
     pub(super) active: Vec<u64>,
-    pub(super) matched: Vec<u16>,
+    pub(super) prim: PrimBufs,
     pub(super) result: ColumnVector,
     pub(super) children: Vec<ExprScratch>,
     /// The items of one list value as a one-column chunk, when this scratch serves a list
@@ -176,7 +177,7 @@ impl Default for ExprScratch {
             regs: Vec::new(),
             kinds: Vec::new(),
             active: Vec::new(),
-            matched: Vec::new(),
+            prim: PrimBufs::default(),
             result: placeholder(),
             children: Vec::new(),
             items: DataChunk::empty(),

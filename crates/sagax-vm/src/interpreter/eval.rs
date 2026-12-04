@@ -19,6 +19,7 @@ use super::helpers::{
 };
 use super::pool::{ExprScratch, NestBufs, RegFile, RegKind, begin, nested_count, placeholder};
 use super::prepared::PreparedParamTables;
+use super::prims::{self, PrimBufs};
 use crate::bytecode::{ExprCode, RegId, RegInst};
 
 /// Evaluate a compiled [`ExprCode`] over all active rows in `chunk`,
@@ -308,13 +309,12 @@ pub(super) fn eval_core(
         regs,
         kinds,
         active,
-        matched,
+        prim,
         children,
         bufs,
         ..
     } = &mut **scratch;
     let mut next_child = 0;
-    matched.reserve(row_count);
     let active_bmp = prepare_active_bitmap(view.selection, row_count, active);
     let env = Env {
         view,
@@ -379,7 +379,7 @@ pub(super) fn eval_core(
                         arena,
                         tables,
                         (own_children, bufs),
-                        matched,
+                        prim,
                         &mut dst_col,
                     )
                 };
@@ -423,7 +423,7 @@ fn exec_inst(
     scratch_arena: &mut ChunkArena,
     tables: &mut PreparedParamTables,
     nest: (&mut [ExprScratch], &mut NestBufs),
-    matched: &mut Vec<u16>,
+    bufs: &mut PrimBufs,
     out_col: &mut ColumnVector,
 ) -> Result<()> {
     let view = env.view;
@@ -446,7 +446,7 @@ fn exec_inst(
             dialect,
             simd,
             scratch_arena,
-            matched,
+            bufs,
             out_col,
         )?,
         RegInst::FusedColCmpCol {
@@ -463,7 +463,7 @@ fn exec_inst(
             dialect,
             simd,
             scratch_arena,
-            matched,
+            bufs,
             out_col,
         )?,
         RegInst::Binary {
@@ -477,12 +477,24 @@ fn exec_inst(
             dialect,
             simd,
             scratch_arena,
-            matched,
+            bufs,
             out_col,
         )?,
         RegInst::Unary { dst, op, src } => {
             let s = rf.col(*src);
             let out_ty = expr.reg_types[dst.0 as usize].clone();
+            if prims::unary(
+                *op,
+                s,
+                row_count,
+                view.selection,
+                active_bmp,
+                simd,
+                bufs,
+                out_col,
+            )? {
+                return Ok(());
+            }
             begin(out_col, &out_ty);
             let out = &mut *out_col;
             for row in 0..row_count {

@@ -112,14 +112,11 @@ pub(super) struct DriverCore<'p> {
     pub(super) key_bounds: Option<Arc<dyn KeyBounds>>,
     pub(super) ledger: Arc<dyn Ledger>,
     pub(super) spill: Arc<dyn SpillStore>,
-    pub(super) simd: SimdTable,
-    pub(super) scratch: DriverScratch,
+    pub(super) scratch: Box<DriverScratch>,
     pub(super) join_tables: Vec<Option<HashJoinTable>>,
     pub(super) nest_states: Vec<Option<NestJoinState>>,
     pub(super) set_states: Vec<Option<SetOpState>>,
     pub(super) rf_states: Vec<Option<RankFusionState>>,
-    pub(super) active_sink: Option<BlockingSinkState>,
-    pub(super) wait: PipeStageWait,
     pub(super) source_eof: bool,
     pub(super) page_cursor: u64,
     pub(super) scan_rows_seen: usize,
@@ -130,6 +127,18 @@ pub(super) struct DriverCore<'p> {
     pub(super) spilled_join_part: usize,
     pub(super) spilled_join_nulls_done: bool,
     pub(super) right_outer_drained: bool,
+}
+
+impl core::fmt::Debug for PipeStageWait {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("PipeStageWait")
+    }
+}
+
+impl core::fmt::Debug for BlockingSinkState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("BlockingSinkState")
+    }
 }
 
 impl<'p> PipelineDriver<'p> {
@@ -161,7 +170,7 @@ impl<'p> PipelineDriver<'p> {
             knobs,
             native,
             soft_spill_budget,
-            DriverScratch::default(),
+            Box::default(),
         )
     }
 
@@ -180,9 +189,9 @@ impl<'p> PipelineDriver<'p> {
         knobs: ExecutionKnobs,
         native: NativeHooks,
         soft_spill_budget: usize,
-        mut scratch: DriverScratch,
+        mut scratch: Box<DriverScratch>,
     ) -> Result<Self> {
-        scratch.prepare_for_run(&program, params, knobs, native)?;
+        scratch.prepare_for_run(&program, params, knobs, native, simd)?;
 
         let join_tables = (0..program.num_join_tables).map(|_| None).collect();
         let nest_states = (0..program.num_nest_states).map(|_| None).collect();
@@ -201,14 +210,11 @@ impl<'p> PipelineDriver<'p> {
             key_bounds,
             ledger,
             spill,
-            simd,
             scratch,
             join_tables,
             nest_states,
             set_states,
             rf_states,
-            active_sink: None,
-            wait: PipeStageWait::Idle,
             source_eof: false,
             page_cursor: 0,
             scan_rows_seen: 0,
@@ -224,8 +230,12 @@ impl<'p> PipelineDriver<'p> {
     }
 
     /// Recover the reusable [`DriverScratch`] back into a worker workspace after completion.
-    pub fn into_scratch(self) -> DriverScratch {
-        self.core.scratch
+    pub fn into_scratch(self) -> Box<DriverScratch> {
+        let mut scratch = self.core.scratch;
+        // An abandoned run releases its blocking state (and ledger charges) here, not at the next run.
+        scratch.active_sink = None;
+        scratch.wait = PipeStageWait::Idle;
+        scratch
     }
 
     /// Swap native kernel hooks at a step boundary (for mid-query tier switching).
@@ -284,7 +294,7 @@ impl DriverCore<'_> {
             }
 
             // 1. Resume any pending drain, blocking finalization, or async continuation first.
-            match core::mem::replace(&mut self.wait, PipeStageWait::Idle) {
+            match core::mem::replace(&mut self.scratch.wait, PipeStageWait::Idle) {
                 PipeStageWait::FinalizingSort { buf_id, mut cursor } => {
                     let take = budget_left.max(64);
                     let done =
@@ -293,7 +303,7 @@ impl DriverCore<'_> {
                         .state
                         .record_peak_memory(cursor.peak_held_bytes() as u64);
                     if !done {
-                        self.wait = PipeStageWait::FinalizingSort { buf_id, cursor };
+                        self.scratch.wait = PipeStageWait::FinalizingSort { buf_id, cursor };
                         return Ok(Step::Yield);
                     }
                     self.scratch.state.record_spill(cursor.spill_bytes());
@@ -311,7 +321,7 @@ impl DriverCore<'_> {
                         .state
                         .record_peak_memory(cursor.peak_held_bytes() as u64);
                     if !done {
-                        self.wait = PipeStageWait::FinalizingAggregate { buf_id, cursor };
+                        self.scratch.wait = PipeStageWait::FinalizingAggregate { buf_id, cursor };
                         return Ok(Step::Yield);
                     }
                     self.scratch.state.record_spill(cursor.spill_bytes());
@@ -326,7 +336,7 @@ impl DriverCore<'_> {
                 } => {
                     while offset < pending_rows.len() {
                         if budget_left == 0 {
-                            self.wait = PipeStageWait::DrainingEmit {
+                            self.scratch.wait = PipeStageWait::DrainingEmit {
                                 pending_rows,
                                 offset,
                                 mode,
@@ -339,7 +349,7 @@ impl DriverCore<'_> {
                         budget_left -= 1;
                         self.scratch.state.stats.total_rows_out += 1;
                         if status == SinkStatus::Full {
-                            self.wait = PipeStageWait::DrainingEmit {
+                            self.scratch.wait = PipeStageWait::DrainingEmit {
                                 pending_rows,
                                 offset,
                                 mode,
@@ -366,7 +376,7 @@ impl DriverCore<'_> {
                     let buf_len = self.scratch.buffers[buf_id as usize].len();
                     while offset < buf_len {
                         if budget_left == 0 {
-                            self.wait = PipeStageWait::DrainingBufferEmit {
+                            self.scratch.wait = PipeStageWait::DrainingBufferEmit {
                                 buf_id,
                                 offset,
                                 mode,
@@ -380,7 +390,7 @@ impl DriverCore<'_> {
                         budget_left -= 1;
                         self.scratch.state.stats.total_rows_out += 1;
                         if status == SinkStatus::Full {
-                            self.wait = PipeStageWait::DrainingBufferEmit {
+                            self.scratch.wait = PipeStageWait::DrainingBufferEmit {
                                 buf_id,
                                 offset,
                                 mode,
@@ -629,7 +639,7 @@ impl DriverCore<'_> {
                             .output_schema
                             .last()
                             .is_some_and(|t| matches!(t, DataType::List(inner) if matches!(**inner, DataType::Tuple(_))));
-                        self.wait = PipeStageWait::DrainingBufferEmit {
+                        self.scratch.wait = PipeStageWait::DrainingBufferEmit {
                             buf_id: *buf_id,
                             offset: 0,
                             mode,
@@ -673,7 +683,7 @@ impl DriverCore<'_> {
                         ParamValue::List(items) => items.to_vec(),
                         single => vec![single.to_owned()],
                     };
-                    self.wait = PipeStageWait::WaitingPage { cursor: 0 };
+                    self.scratch.wait = PipeStageWait::WaitingPage { cursor: 0 };
                     self.scratch.state.stats.steps_requested += 1;
                     return Ok(Step::NeedKeys(KeysRequest {
                         collection: *collection,
@@ -712,7 +722,7 @@ impl DriverCore<'_> {
                         range,
                         cursor,
                     };
-                    self.wait = PipeStageWait::WaitingPage { cursor };
+                    self.scratch.wait = PipeStageWait::WaitingPage { cursor };
                     self.scratch.state.stats.steps_requested += 1;
                     return Ok(Step::NeedPage(req));
                 }
@@ -749,7 +759,7 @@ impl DriverCore<'_> {
                         range,
                         cursor,
                     };
-                    self.wait = PipeStageWait::WaitingPage { cursor };
+                    self.scratch.wait = PipeStageWait::WaitingPage { cursor };
                     self.scratch.state.stats.steps_requested += 1;
                     return Ok(Step::NeedPage(req));
                 }
@@ -780,7 +790,7 @@ impl DriverCore<'_> {
                         range,
                         cursor,
                     };
-                    self.wait = PipeStageWait::WaitingPage { cursor };
+                    self.scratch.wait = PipeStageWait::WaitingPage { cursor };
                     self.scratch.state.stats.steps_requested += 1;
                     return Ok(Step::NeedPage(req));
                 }
@@ -811,7 +821,7 @@ impl DriverCore<'_> {
                         range,
                         cursor,
                     };
-                    self.wait = PipeStageWait::WaitingPage { cursor };
+                    self.scratch.wait = PipeStageWait::WaitingPage { cursor };
                     self.scratch.state.stats.steps_requested += 1;
                     return Ok(Step::NeedPage(req));
                 }

@@ -5,7 +5,10 @@ use std::sync::Arc;
 use sagax_core::{DataType, FieldId, ParamValue, Result, SagaxError, ScalarValue, ScanRange};
 use sagax_data::{DataChunk, DecodeScratch};
 
+use sagax_simd::SimdTable;
+
 use super::pools::{ChunkPools, schemas_match};
+use super::{BlockingSinkState, PipeStageWait};
 use crate::bytecode::{BytecodeProgram, PipelineCode, PipelineSource};
 use crate::interpreter::{FilterScratch, ParamCache, PreparedParamTables};
 use crate::state::{ExecutionKnobs, NativeHooks, PipelineState};
@@ -48,6 +51,12 @@ pub struct DriverScratch {
     /// Range of the current pipeline's scan, built at its first page request.
     pub(super) scan_range: Arc<ScanRange>,
     pub(super) scan_range_built: bool,
+    /// Vector kernels of the current run, copied from the engine in place at `prepare_for_run`.
+    pub(super) simd: SimdTable,
+    /// Blocking sink state of the current pipeline; empty between runs.
+    pub(super) active_sink: Option<BlockingSinkState>,
+    /// What the driver waits on next; `Idle` between runs.
+    pub(super) wait: PipeStageWait,
 }
 
 impl Default for DriverScratch {
@@ -87,6 +96,9 @@ impl Default for DriverScratch {
             empty_proj: Arc::from([]),
             scan_range: Arc::new(ScanRange::default()),
             scan_range_built: false,
+            simd: SimdTable::scalar(),
+            active_sink: None,
+            wait: PipeStageWait::Idle,
         }
     }
 }
@@ -99,6 +111,7 @@ impl DriverScratch {
         params: &[ParamValue<'_>],
         knobs: ExecutionKnobs,
         native: NativeHooks,
+        simd: SimdTable,
     ) -> Result<()> {
         if params.len() != program.param_types.len() {
             return Err(SagaxError::ParamMismatch {
@@ -119,6 +132,9 @@ impl DriverScratch {
             }
         }
         self.param_cache.reset(params.len());
+        self.simd = simd;
+        self.active_sink = None;
+        self.wait = PipeStageWait::Idle;
 
         self.state.reset_for_program(program.num_ops, knobs, native);
         self.param_tables.clear();
@@ -203,7 +219,13 @@ mod tests {
         let mut scratch = DriverScratch::default();
         let mut prog = program(UnnestMode::List);
         scratch
-            .prepare_for_run(&prog, &[], knobs, NativeHooks::default())
+            .prepare_for_run(
+                &prog,
+                &[],
+                knobs,
+                NativeHooks::default(),
+                SimdTable::scalar(),
+            )
             .unwrap();
         assert!(scratch.matches_program(&prog));
         // Same slot, same column counts, but the exploded column now keeps its list type.
@@ -214,7 +236,13 @@ mod tests {
         };
         assert!(!scratch.matches_program(&prog));
         scratch
-            .prepare_for_run(&prog, &[], knobs, NativeHooks::default())
+            .prepare_for_run(
+                &prog,
+                &[],
+                knobs,
+                NativeHooks::default(),
+                SimdTable::scalar(),
+            )
             .unwrap();
         assert!(scratch.matches_program(&prog));
     }

@@ -68,14 +68,14 @@ impl DriverCore<'_> {
                         chunk,
                         self.scratch.param_cache.args(self.params),
                         &*self.dialect,
-                        &self.simd,
+                        &self.scratch.simd,
                         &mut eval_arena,
                         &mut self.scratch.param_tables,
                     )?);
                 }
                 let rows = chunk_to_rows(chunk);
                 let Some(BlockingSinkState::Sort(sorter, specs, prefix_sorted_len)) =
-                    &mut self.active_sink
+                    &mut self.scratch.active_sink
                 else {
                     return Err(SagaxError::Execution("missing Sort state".to_owned()));
                 };
@@ -113,14 +113,14 @@ impl DriverCore<'_> {
                         chunk,
                         self.scratch.param_cache.args(self.params),
                         &*self.dialect,
-                        &self.simd,
+                        &self.scratch.simd,
                         &mut eval_arena,
                         &mut self.scratch.param_tables,
                     )?),
                     _ => None,
                 };
                 let (mut topk, mut unlimited) = (None, None);
-                let specs = match &mut self.active_sink {
+                let specs = match &mut self.scratch.active_sink {
                     Some(BlockingSinkState::TopK(t, specs)) => {
                         topk = Some(t);
                         specs
@@ -152,7 +152,7 @@ impl DriverCore<'_> {
                             chunk,
                             self.scratch.param_cache.args(self.params),
                             &*self.dialect,
-                            &self.simd,
+                            &self.scratch.simd,
                             &mut eval_arena,
                             &mut self.scratch.param_tables,
                         )?);
@@ -238,7 +238,7 @@ impl DriverCore<'_> {
                         chunk,
                         self.scratch.param_cache.args(self.params),
                         &*self.dialect,
-                        &self.simd,
+                        &self.scratch.simd,
                         &mut eval_arena,
                         &mut self.scratch.param_tables,
                     )?);
@@ -254,7 +254,7 @@ impl DriverCore<'_> {
                                 chunk,
                                 self.scratch.param_cache.args(self.params),
                                 &*self.dialect,
-                                &self.simd,
+                                &self.scratch.simd,
                                 &mut eval_arena,
                                 &mut self.scratch.param_tables,
                             )
@@ -269,7 +269,7 @@ impl DriverCore<'_> {
                                 chunk,
                                 self.scratch.param_cache.args(self.params),
                                 &*self.dialect,
-                                &self.simd,
+                                &self.scratch.simd,
                                 &mut eval_arena,
                                 &mut self.scratch.param_tables,
                             )
@@ -277,7 +277,8 @@ impl DriverCore<'_> {
                         .transpose()?;
                     acols.push((expr_col, filt_col));
                 }
-                let Some(BlockingSinkState::Aggregate(agg_state)) = &mut self.active_sink else {
+                let Some(BlockingSinkState::Aggregate(agg_state)) = &mut self.scratch.active_sink
+                else {
                     return Err(SagaxError::Execution("missing Aggregate state".to_owned()));
                 };
 
@@ -347,14 +348,14 @@ impl DriverCore<'_> {
                         chunk,
                         self.scratch.param_cache.args(self.params),
                         &*self.dialect,
-                        &self.simd,
+                        &self.scratch.simd,
                         &mut eval_arena,
                         false,
                         &mut self.scratch.param_tables,
                     )?);
                 }
                 let rows = chunk_to_rows(chunk);
-                let Some(BlockingSinkState::HashBuild(tbl)) = &mut self.active_sink else {
+                let Some(BlockingSinkState::HashBuild(tbl)) = &mut self.scratch.active_sink else {
                     return Err(SagaxError::Execution("missing HashBuild state".to_owned()));
                 };
                 for (pos, row) in rows.into_iter().enumerate() {
@@ -378,7 +379,7 @@ impl DriverCore<'_> {
                     chunk,
                     self.scratch.param_cache.args(self.params),
                     &*self.dialect,
-                    &self.simd,
+                    &self.scratch.simd,
                     &mut eval_arena,
                     false,
                     &mut self.scratch.param_tables,
@@ -391,7 +392,7 @@ impl DriverCore<'_> {
                             chunk,
                             self.scratch.param_cache.args(self.params),
                             &*self.dialect,
-                            &self.simd,
+                            &self.scratch.simd,
                             &mut eval_arena,
                             false,
                             &mut self.scratch.param_tables,
@@ -403,7 +404,8 @@ impl DriverCore<'_> {
                 let specs: Vec<(SortDir, NullOrder)> =
                     child_sort.iter().map(|s| (s.dir, s.nulls)).collect();
                 let rows = chunk_to_rows(chunk);
-                let Some(BlockingSinkState::NestChild(state, _, _, _)) = &mut self.active_sink
+                let Some(BlockingSinkState::NestChild(state, _, _, _)) =
+                    &mut self.scratch.active_sink
                 else {
                     return Err(SagaxError::Execution("missing NestChild state".to_owned()));
                 };
@@ -431,7 +433,7 @@ impl DriverCore<'_> {
                     chunk,
                     self.scratch.param_cache.args(self.params),
                     &*self.dialect,
-                    &self.simd,
+                    &self.scratch.simd,
                     &mut eval_arena,
                     false,
                     &mut self.scratch.param_tables,
@@ -463,7 +465,7 @@ impl DriverCore<'_> {
             }
             PipelineSink::Distinct { .. } => {
                 let rows = chunk_to_rows(chunk);
-                let Some(BlockingSinkState::Distinct(dist)) = &mut self.active_sink else {
+                let Some(BlockingSinkState::Distinct(dist)) = &mut self.scratch.active_sink else {
                     return Err(SagaxError::Execution("missing Distinct state".to_owned()));
                 };
                 for row in rows {

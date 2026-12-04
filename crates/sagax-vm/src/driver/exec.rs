@@ -29,16 +29,16 @@ impl DriverCore<'_> {
         self.right_outer_drained = false;
         self.scratch.pack_active = false;
         self.scratch.scan_range_built = false;
-        self.wait = PipeStageWait::Idle;
+        self.scratch.wait = PipeStageWait::Idle;
     }
 
     pub(super) fn ensure_sink_initialized(&mut self, prog: &BytecodeProgram) -> Result<()> {
-        if self.active_sink.is_some() {
+        if self.scratch.active_sink.is_some() {
             return Ok(());
         }
         let sink = prog.pipelines[self.scratch.state.pipeline_idx].sink.clone();
         let params = self.params;
-        self.active_sink = match sink {
+        self.scratch.active_sink = match sink {
             PipelineSink::Sort {
                 keys,
                 prefix_sorted_len,
@@ -176,16 +176,16 @@ impl DriverCore<'_> {
 
         // 3. Finalize blocking sink state (Sort/Aggregate use incremental cursors yielding on budget).
         let sink_desc = prog.pipelines[self.scratch.state.pipeline_idx].sink.clone();
-        let active = self.active_sink.take();
+        let active = self.scratch.active_sink.take();
         match (sink_desc, active) {
             (PipelineSink::Sort { buf_id, .. }, Some(BlockingSinkState::Sort(sorter, _, _))) => {
                 let cursor = sorter.into_cursor()?;
-                self.wait = PipeStageWait::FinalizingSort { buf_id, cursor };
+                self.scratch.wait = PipeStageWait::FinalizingSort { buf_id, cursor };
                 return Ok(None);
             }
             (PipelineSink::Aggregate { buf_id, .. }, Some(BlockingSinkState::Aggregate(agg))) => {
                 let cursor = agg.into_cursor()?;
-                self.wait = PipeStageWait::FinalizingAggregate { buf_id, cursor };
+                self.scratch.wait = PipeStageWait::FinalizingAggregate { buf_id, cursor };
                 return Ok(None);
             }
             (
@@ -193,7 +193,7 @@ impl DriverCore<'_> {
                 Some(BlockingSinkState::TopKUnlimited(sorter, _, offset, _)),
             ) => {
                 let cursor = sorter.into_cursor()?.with_skip(offset);
-                self.wait = PipeStageWait::FinalizingSort { buf_id, cursor };
+                self.scratch.wait = PipeStageWait::FinalizingSort { buf_id, cursor };
                 return Ok(None);
             }
             (PipelineSink::TopK { buf_id, .. }, Some(BlockingSinkState::TopK(topk, _))) => {
@@ -348,7 +348,7 @@ impl DriverCore<'_> {
                         &right_schema,
                         self.scratch.param_cache.args(self.params),
                         &*self.dialect,
-                        &self.simd,
+                        &self.scratch.simd,
                         &mut self.scratch.param_tables,
                     )?;
                     if matches!(kind, JoinKind::Right | JoinKind::Full) {

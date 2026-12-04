@@ -9,9 +9,7 @@ use sagax_core::{DataType, ParamValue, Result, RunStats, ScalarValue};
 use sagax_data::{RowEntry, RowPage};
 use sagax_jit::LoadMode;
 use sagax_vm::state::NativeHooks;
-use sagax_vm::{
-    DriverScratch, MemoryRowSink, PipelineDriver, ResumeInput, RowSink, SinkStatus, Step,
-};
+use sagax_vm::{MemoryRowSink, PipelineDriver, ResumeInput, RowSink, SinkStatus, Step};
 
 use crate::dissemination::infer_engine_compile_spec;
 use crate::engine::{EngineInner, Workspace, hooks_for_kernel};
@@ -185,7 +183,7 @@ impl QueryRun<'_> {
             self.engine.knobs,
             NativeHooks::default(),
             self.engine.soft_spill_budget,
-            DriverScratch::default(),
+            Box::default(),
         ) else {
             return;
         };
@@ -257,7 +255,7 @@ impl QueryRun<'_> {
         }
     }
 
-    /// Return this run's internal [`DriverScratch`] into `workspace` for zero-alloc reuse on the
+    /// Return this run's internal [`sagax_vm::DriverScratch`] into `workspace` for zero-alloc reuse on the
     /// next warm hit.
     pub fn recycle_into(self, workspace: &mut Workspace) {
         workspace.scratch = Some(self.driver.into_scratch());

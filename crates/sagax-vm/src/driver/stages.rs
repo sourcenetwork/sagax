@@ -47,7 +47,7 @@ impl DriverCore<'_> {
                         chunk,
                         self.scratch.param_cache.args(self.params),
                         &*self.dialect,
-                        &self.simd,
+                        &self.scratch.simd,
                         &mut self.scratch.state,
                         &mut self.scratch.filter_scratch,
                         &mut self.scratch.param_tables,
@@ -125,7 +125,7 @@ impl DriverCore<'_> {
                             chunk,
                             self.scratch.param_cache.args(self.params),
                             &*self.dialect,
-                            &self.simd,
+                            &self.scratch.simd,
                             &mut slots[ci],
                             &mut self.scratch.param_tables,
                             &mut next.arena,
@@ -201,7 +201,7 @@ impl DriverCore<'_> {
                         .iter()
                         .map(|r| r[*left_key_col as usize].clone())
                         .collect();
-                    self.wait = PipeStageWait::WaitingKeysLookup {
+                    self.scratch.wait = PipeStageWait::WaitingKeysLookup {
                         left_rows: rows,
                         left_key_col: *left_key_col,
                         kind: *kind,
@@ -232,7 +232,7 @@ impl DriverCore<'_> {
                             chunk,
                             self.scratch.param_cache.args(self.params),
                             &*self.dialect,
-                            &self.simd,
+                            &self.scratch.simd,
                             &mut eval_arena,
                             false,
                             &mut self.scratch.param_tables,
@@ -281,7 +281,7 @@ impl DriverCore<'_> {
                         right_schema,
                         self.scratch.param_cache.args(self.params),
                         &*self.dialect,
-                        &self.simd,
+                        &self.scratch.simd,
                         &mut self.scratch.param_tables,
                     )?;
                     self.scratch.state.record_probe(*op_index, hits, misses);
@@ -378,7 +378,7 @@ impl DriverCore<'_> {
                     op_index, step_id, ..
                 } => {
                     let rows = chunk_to_rows(self.scratch.pools.chunk(pipe_idx, cur));
-                    self.wait = PipeStageWait::WaitingHostStep {
+                    self.scratch.wait = PipeStageWait::WaitingHostStep {
                         op_index: *op_index,
                         base_rows: rows.clone(),
                         stage_idx: idx,
@@ -471,7 +471,7 @@ impl DriverCore<'_> {
                 self.scratch.state.stats.total_rows_out += emitted as u64;
                 if emitted < active_len {
                     let pending_rows = chunk_to_rows_range(chunk, emitted);
-                    self.wait = PipeStageWait::DrainingEmit {
+                    self.scratch.wait = PipeStageWait::DrainingEmit {
                         pending_rows,
                         offset: 0,
                         mode,
@@ -484,7 +484,7 @@ impl DriverCore<'_> {
             for pos in 0..active_len {
                 if *budget_left == 0 {
                     let pending_rows = chunk_to_rows_range(chunk, pos);
-                    self.wait = PipeStageWait::DrainingEmit {
+                    self.scratch.wait = PipeStageWait::DrainingEmit {
                         pending_rows,
                         offset: 0,
                         mode,
@@ -504,7 +504,7 @@ impl DriverCore<'_> {
                 self.scratch.state.stats.total_rows_out += 1;
                 if status == SinkStatus::Full {
                     let pending_rows = chunk_to_rows_range(chunk, pos + 1);
-                    self.wait = PipeStageWait::DrainingEmit {
+                    self.scratch.wait = PipeStageWait::DrainingEmit {
                         pending_rows,
                         offset: 0,
                         mode,

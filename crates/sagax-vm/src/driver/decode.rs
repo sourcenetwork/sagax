@@ -57,7 +57,7 @@ impl DriverCore<'_> {
                         .iter()
                         .map(|r| r.first().cloned().unwrap_or(ScalarValue::Null))
                         .collect();
-                    self.wait = PipeStageWait::WaitingIndexDocs {
+                    self.scratch.wait = PipeStageWait::WaitingIndexDocs {
                         schema: schema.clone(),
                         requested_keys: keys.clone(),
                     };
@@ -218,7 +218,7 @@ impl DriverCore<'_> {
                         .iter()
                         .map(|r| r.first().cloned().unwrap_or(ScalarValue::Null))
                         .collect();
-                    self.wait = PipeStageWait::WaitingIndexDocs {
+                    self.scratch.wait = PipeStageWait::WaitingIndexDocs {
                         schema: schema.clone(),
                         requested_keys: rows.clone(),
                     };
@@ -362,7 +362,7 @@ impl DriverCore<'_> {
                 chunk,
                 self.scratch.param_cache.args(self.params),
                 &*self.dialect,
-                &self.simd,
+                &self.scratch.simd,
                 &mut self.scratch.state,
                 &mut self.scratch.filter_scratch,
                 &mut self.scratch.param_tables,
@@ -541,7 +541,7 @@ impl DriverCore<'_> {
                         self.scratch.pools.chunk(pipe_idx, Slot::Source),
                         self.scratch.param_cache.args(self.params),
                         &*self.dialect,
-                        &self.simd,
+                        &self.scratch.simd,
                         &mut self.scratch.state,
                         &mut self.scratch.filter_scratch,
                         &mut self.scratch.param_tables,

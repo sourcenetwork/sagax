@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use sagax_core::{ParamValue, Result, ScalarValue};
 use sagax_data::{DataChunk, FallbackDecoder, RowEntry, RowPage};
-use sagax_vm::{DriverScratch, ResumeInput, RowSink, SinkStatus, Step, eval_single_row_filter};
+use sagax_vm::{ResumeInput, RowSink, SinkStatus, Step, eval_single_row_filter};
 
 use crate::engine::{PreparedPlan, Workspace};
 
@@ -32,7 +32,7 @@ impl PreparedPlan {
         }
 
         let fast_res = {
-            let scratch = workspace.scratch.get_or_insert_with(DriverScratch::default);
+            let scratch = workspace.scratch.get_or_insert_with(Box::default);
             let dia_guard = self.engine.dialect.load();
             let lay_guard = self.engine.layouts.load();
             let fb_guard = self.engine.fallback.load();

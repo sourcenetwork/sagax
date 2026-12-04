@@ -315,7 +315,7 @@ impl Engine {
         Workspace {
             plan_scratch: Vec::with_capacity(1024),
             key_scratch: Vec::with_capacity(1024),
-            scratch: Some(DriverScratch::default()),
+            scratch: Some(Box::default()),
             _not_send: PhantomData,
         }
     }
@@ -448,7 +448,7 @@ impl Engine {
 pub struct Workspace {
     plan_scratch: Vec<u8>,
     key_scratch: Vec<u8>,
-    pub(super) scratch: Option<DriverScratch>,
+    pub(super) scratch: Option<Box<DriverScratch>>,
     _not_send: PhantomData<*mut ()>,
 }
 
@@ -459,7 +459,7 @@ impl Workspace {
         Self {
             plan_scratch: Vec::with_capacity(1024),
             key_scratch: Vec::with_capacity(1024),
-            scratch: Some(DriverScratch::default()),
+            scratch: Some(Box::default()),
             _not_send: PhantomData,
         }
     }
@@ -518,13 +518,13 @@ impl PreparedPlan {
         params: &'p [ParamValue<'p>],
     ) -> Result<QueryRun<'p>> {
         let _ = workspace;
-        self.start_with_scratch(params, DriverScratch::default())
+        self.start_with_scratch(params, Box::default())
     }
 
     fn start_with_scratch<'p>(
         &mut self,
         params: &'p [ParamValue<'p>],
-        scratch: DriverScratch,
+        scratch: Box<DriverScratch>,
     ) -> Result<QueryRun<'p>> {
         if !self.record.in_index.load(Ordering::Acquire) {
             if let Some(shared) = self.engine.cache.lookup(self.record.key.as_bytes()) {

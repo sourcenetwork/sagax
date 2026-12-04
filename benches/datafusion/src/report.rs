@@ -45,7 +45,7 @@ pub struct Timing {
 pub struct Row {
     /// Query name.
     pub query: &'static str,
-    /// Engine label: `datafusion`, `sagax interp` or `sagax jit-loaded`.
+    /// Engine label: `datafusion`, `datafusion (hash table)` (join only), `sagax interp` or `sagax jit-loaded`.
     pub engine: &'static str,
     /// Worker threads.
     pub threads: usize,
@@ -110,7 +110,7 @@ fn rows_cell(o: Option<Outcome>) -> (String, String) {
 pub fn progress(r: &Row) {
     let (rows, sum) = rows_cell(r.outcome);
     println!(
-        "{:<8} {:<16} {:>2}T  min {:>9} s  median {:>9} s  max {:>9} s  {:>8} M rows/s  {:>7}  rows {rows} checksum {sum}  {}",
+        "{:<8} {:<23} {:>2}T  min {:>9} s  median {:>9} s  max {:>9} s  {:>8} M rows/s  {:>7}  rows {rows} checksum {sum}  {}",
         r.query,
         r.engine,
         r.threads,

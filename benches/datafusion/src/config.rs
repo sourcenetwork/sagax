@@ -47,7 +47,8 @@ impl Query {
         matches!(self, Query::Sort | Query::Topk)
     }
 
-    /// DataFusion SQL text.
+    /// DataFusion SQL text. The join names `customers` first so it is the build side by the
+    /// query's own order, as in the SAGAX plan, with no reliance on the optimizer's swap.
     pub fn sql(self) -> &'static str {
         match self {
             Query::Filter => {
@@ -59,7 +60,7 @@ impl Query {
             }
             Query::Join => {
                 "SELECT o.cust_id, o.dept, o.amount, c.cust_id, c.tier \
-                 FROM orders o JOIN customers c ON o.cust_id = c.cust_id"
+                 FROM customers c JOIN orders o ON c.cust_id = o.cust_id"
             }
             Query::Sort => {
                 "SELECT cust_id, dept, amount, sort_key FROM orders \

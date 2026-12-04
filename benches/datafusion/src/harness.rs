@@ -8,7 +8,7 @@ use crate::Error;
 use crate::checksum::Outcome;
 use crate::config::{Config, Query};
 use crate::data::Dataset;
-use crate::df_side::{self, DfSide};
+use crate::df_side::{self, DEFAULT_LABEL, DfSide, HASH_TABLE_LABEL, Tuning};
 use crate::report::{self, Row, Status, Timing};
 use crate::sagax_side::views::views;
 use crate::sagax_side::{SagaxSide, Tier};
@@ -105,7 +105,7 @@ impl Group<'_> {
                          vs reference rows {} checksum {:016x}",
                         o.rows, o.checksum, o.order_violations, reference.rows, reference.checksum,
                     ));
-                } else if engine == "datafusion" {
+                } else if engine == DEFAULT_LABEL {
                     self.df_median = Some(median);
                 } else {
                     row.ratio = self
@@ -142,7 +142,16 @@ pub fn run_against(
     let dfs = cfg
         .thread_configs()
         .into_iter()
-        .map(|t| Ok((t, DfSide::new(ds, t)?)))
+        .map(|t| {
+            let hash_table = cfg.queries.contains(&Query::Join).then(|| {
+                let tuning = Tuning {
+                    hash_table_join: true,
+                    ..Tuning::default()
+                };
+                DfSide::with_tuning(ds, t, tuning)
+            });
+            Ok((t, DfSide::new(ds, t)?, hash_table.transpose()?))
+        })
         .collect::<Result<Vec<_>, Error>>()?;
 
     report::header(cfg, ds.rows, ds.n_customers);
@@ -152,7 +161,7 @@ pub fn run_against(
     };
     for &q in &cfg.queries {
         let mut reference = expected(q);
-        for (t, df) in &dfs {
+        for (t, df, df_hash) in &dfs {
             let t = *t;
             let mut g = Group {
                 q,
@@ -163,15 +172,21 @@ pub fn run_against(
                 res: &mut res,
             };
             // The plan actually used is on record next to the numbers (join mode, partitioning).
-            let m = df.plan(q).and_then(|plan| {
-                println!(
-                    "-- {} datafusion {t}T physical plan\n{}",
-                    q.name(),
-                    df_side::explain(&plan)
-                );
-                measure(cfg.samples, || df.plan(q), |plan| df.run(q, &plan))
-            });
-            g.record("datafusion", m);
+            let mut sides = vec![(DEFAULT_LABEL, df)];
+            if let Some(h) = df_hash.as_ref().filter(|_| q == Query::Join) {
+                sides.push((HASH_TABLE_LABEL, h));
+            }
+            for (label, side) in sides {
+                let m = side.plan(q).and_then(|plan| {
+                    println!(
+                        "-- {} {label} {t}T physical plan\n{}",
+                        q.name(),
+                        df_side::explain(&plan)
+                    );
+                    measure(cfg.samples, || side.plan(q), |plan| side.run(q, &plan))
+                });
+                g.record(label, m);
+            }
 
             let m = interp.prepare(q, t).and_then(|prep| {
                 interp.session(&prep, |s| measure(cfg.samples, || Ok(()), |()| s.run()))
@@ -180,7 +195,7 @@ pub fn run_against(
 
             match jit.prepare(q, t) {
                 Ok(prep) if !prep.jit_loaded => println!(
-                    "{:<8} sagax jit-loaded   {t:>2}T  no kernel compiled for this plan; the interp row stands for it",
+                    "{:<8} sagax jit-loaded        {t:>2}T  no kernel compiled for this plan; the interp row stands for it",
                     q.name()
                 ),
                 Ok(prep) => {

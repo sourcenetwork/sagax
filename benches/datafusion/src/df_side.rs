@@ -6,6 +6,9 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Float64Type, Int64Type};
 use datafusion::datasource::MemTable;
+use datafusion::execution::SessionStateBuilder;
+use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
+use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
@@ -19,6 +22,25 @@ use crate::data::{Dataset, customers_schema, orders_schema, page_range};
 /// DataFusion's default `batch_size`; sizes the checksum scratch once per consumer task.
 const BATCH_ROWS: usize = 8192;
 
+/// Engine label of the join row measured with DataFusion's defaults.
+pub const DEFAULT_LABEL: &str = "datafusion";
+/// Engine label of the join row measured with the direct array lookup switched off.
+pub const HASH_TABLE_LABEL: &str = "datafusion (hash table)";
+
+/// Metric a `HashJoinExec` counts when its build side became a direct array lookup.
+const ARRAY_LOOKUP_METRIC: &str = "array_map_created_count";
+
+/// Session settings that differ from DataFusion's defaults.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tuning {
+    /// Probe a hash table even when the build keys are dense. The array lookup is skipped when
+    /// the key range is at least `perfect_hash_join_small_build_threshold` and the density is at
+    /// most `perfect_hash_join_min_key_density`; 0 and `f64::MAX` make both hold for any input.
+    pub hash_table_join: bool,
+    /// Drop the `join_selection` physical rule, which swaps join inputs by table statistics.
+    pub no_join_selection: bool,
+}
+
 /// A session pinned to `threads` partitions on a runtime with the same number of workers.
 pub struct DfSide {
     rt: Runtime,
@@ -28,6 +50,11 @@ pub struct DfSide {
 impl DfSide {
     /// Register `orders` and `customers` as `threads` contiguous page partitions each.
     pub fn new(ds: &Dataset, threads: usize) -> Result<Self, Error> {
+        Self::with_tuning(ds, threads, Tuning::default())
+    }
+
+    /// [`DfSide::new`] with the session settings of `tuning`.
+    pub fn with_tuning(ds: &Dataset, threads: usize, tuning: Tuning) -> Result<Self, Error> {
         let rt = if threads == 1 {
             Builder::new_current_thread().build()?
         } else {
@@ -35,8 +62,25 @@ impl DfSide {
                 .worker_threads(threads)
                 .build()?
         };
-        let ctx =
-            SessionContext::new_with_config(SessionConfig::new().with_target_partitions(threads));
+        let mut config = SessionConfig::new().with_target_partitions(threads);
+        if tuning.hash_table_join {
+            let exec = &mut config.options_mut().execution;
+            exec.perfect_hash_join_small_build_threshold = 0;
+            exec.perfect_hash_join_min_key_density = f64::MAX;
+        }
+        let mut state = SessionStateBuilder::new()
+            .with_config(config)
+            .with_default_features();
+        if tuning.no_join_selection {
+            state = state.with_physical_optimizer_rules(
+                PhysicalOptimizer::new()
+                    .rules
+                    .into_iter()
+                    .filter(|r| r.name() != "join_selection")
+                    .collect(),
+            );
+        }
+        let ctx = SessionContext::new_with_state(state.build());
         for (name, schema, pages) in [
             ("orders", orders_schema(), &ds.orders),
             ("customers", customers_schema(), &ds.customers),
@@ -84,6 +128,26 @@ impl DfSide {
             Ok(total)
         })
     }
+}
+
+/// Every `HashJoinExec` of `plan`, parents before children.
+pub fn hash_joins(plan: &Arc<dyn ExecutionPlan>) -> Vec<&HashJoinExec> {
+    let mut found = Vec::new();
+    let mut stack = vec![plan];
+    while let Some(p) = stack.pop() {
+        found.extend(p.downcast_ref::<HashJoinExec>());
+        stack.extend(p.children());
+    }
+    found
+}
+
+/// How many hash joins of an executed `plan` replaced their hash table by a direct array lookup.
+pub fn array_lookups(plan: &Arc<dyn ExecutionPlan>) -> usize {
+    hash_joins(plan)
+        .into_iter()
+        .filter_map(|j| j.metrics()?.sum_by_name(ARRAY_LOOKUP_METRIC))
+        .map(|m| m.as_usize())
+        .sum()
 }
 
 /// Indented physical plan text.

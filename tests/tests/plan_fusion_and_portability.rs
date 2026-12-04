@@ -156,8 +156,7 @@ fn compiled_binary_is_pic_portable_across_addresses_and_rejects_mismatched_tags(
     type FilterFn = unsafe extern "C" fn(
         *const core::ffi::c_void,
         *const *const u8,
-        *const *const u8,
-        *const u32,
+        *const [usize; 2],
         usize,
         *const u64,
         *mut u8,
@@ -165,8 +164,7 @@ fn compiled_binary_is_pic_portable_across_addresses_and_rejects_mismatched_tags(
 
     let col_data: [i64; 4] = [1, 10, 3, 25];
     let col_ptrs = [col_data.as_ptr() as *const u8];
-    let valid_ptrs = [core::ptr::null::<u8>()];
-    let valid_offs = [0u32];
+    let valid_ptrs = [[0usize; 2]];
     let params = [5i64 as u64];
     let mut out_a = [0u8; 4];
     let mut out_b = [0u8; 4];
@@ -178,7 +176,6 @@ fn compiled_binary_is_pic_portable_across_addresses_and_rejects_mismatched_tags(
             core::ptr::null(),
             col_ptrs.as_ptr(),
             valid_ptrs.as_ptr(),
-            valid_offs.as_ptr(),
             col_data.len(),
             params.as_ptr(),
             out_a.as_mut_ptr(),
@@ -187,7 +184,6 @@ fn compiled_binary_is_pic_portable_across_addresses_and_rejects_mismatched_tags(
             core::ptr::null(),
             col_ptrs.as_ptr(),
             valid_ptrs.as_ptr(),
-            valid_offs.as_ptr(),
             col_data.len(),
             params.as_ptr(),
             out_b.as_mut_ptr(),

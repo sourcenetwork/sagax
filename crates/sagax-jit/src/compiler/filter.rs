@@ -9,6 +9,11 @@ use super::{CompiledKernel, JitCompiler, NativeFilterTerm};
 #[cfg(feature = "jit")]
 use super::{KernelClass, NativeTermKind};
 
+/// Most terms whose parameter words stay in registers across the loop; with more, the words are
+/// loaded per row instead of spilled.
+#[cfg(feature = "jit")]
+const PARAMS_IN_REGS_MAX: usize = 2;
+
 pub(super) fn compile_multi_filter_impl(
     compiler: &JitCompiler,
     terms: &[NativeFilterTerm],
@@ -37,8 +42,7 @@ pub(super) fn compile_multi_filter_impl(
         let mut sig = Signature::new(compiler.isa.default_call_conv());
         sig.params.push(AbiParam::new(ptr_ty)); // helpers
         sig.params.push(AbiParam::new(ptr_ty)); // col_ptrs: *const *const u8
-        sig.params.push(AbiParam::new(ptr_ty)); // valid_ptrs: *const *const u8, null entry when all valid
-        sig.params.push(AbiParam::new(ptr_ty)); // valid_bit_offs: *const u32, bit of row 0 in its validity bytes
+        sig.params.push(AbiParam::new(ptr_ty)); // valids: *const [usize; 2] per column: (validity bytes, bit of row 0); null bytes when all valid
         sig.params.push(AbiParam::new(ptr_ty)); // len: usize
         sig.params.push(AbiParam::new(ptr_ty)); // param_words: *const u64
         sig.params.push(AbiParam::new(ptr_ty)); // out_mask: *mut u8
@@ -77,10 +81,9 @@ pub(super) fn compile_multi_filter_impl(
             let helpers = b.block_params(entry)[0];
             let cols_ptr = b.block_params(entry)[1];
             let valids_ptr = b.block_params(entry)[2];
-            let valid_offs_ptr = b.block_params(entry)[3];
-            let len = b.block_params(entry)[4];
-            let params_ptr = b.block_params(entry)[5];
-            let out_mask = b.block_params(entry)[6];
+            let len = b.block_params(entry)[3];
+            let params_ptr = b.block_params(entry)[4];
+            let out_mask = b.block_params(entry)[5];
 
             let sv_eq_fn = b.ins().load(ptr_ty, notrap, helpers, sv_eq_off);
             let sv_cmp_fn = b.ins().load(ptr_ty, notrap, helpers, sv_cmp_off);
@@ -92,21 +95,19 @@ pub(super) fn compile_multi_filter_impl(
 
             let mut col_bases = Vec::with_capacity(terms.len());
             let mut valid_bases = Vec::with_capacity(terms.len());
-            let mut valid_offs = Vec::with_capacity(terms.len());
             let mut param_words = Vec::with_capacity(terms.len());
             for t in terms {
                 let c_off = i32::from(t.col_idx) * ptr_bytes;
                 col_bases.push(b.ins().load(ptr_ty, notrap, cols_ptr, c_off));
-                valid_bases.push(b.ins().load(ptr_ty, notrap, valids_ptr, c_off));
-                let o_off = i32::from(t.col_idx) * 4;
-                let bit_off = b.ins().load(I32, notrap, valid_offs_ptr, o_off);
-                valid_offs.push(if ptr_ty == I64 {
-                    b.ins().uextend(I64, bit_off)
-                } else {
-                    bit_off
-                });
-                let p_off = i32::from(t.param_idx) * 8;
-                param_words.push(b.ins().load(I64, notrap, params_ptr, p_off));
+                valid_bases.push(b.ins().load(ptr_ty, notrap, valids_ptr, c_off * 2));
+                if terms.len() <= PARAMS_IN_REGS_MAX {
+                    param_words.push(b.ins().load(
+                        I64,
+                        notrap,
+                        params_ptr,
+                        i32::from(t.param_idx) * 8,
+                    ));
+                }
             }
 
             b.ins().jump(loop_hdr, &[]);
@@ -131,8 +132,15 @@ pub(super) fn compile_multi_filter_impl(
 
                 b.switch_to_block(chk_blk);
                 b.seal_block(chk_blk);
-                // Bit `bit_off + row` of the host bytes: one byte load, one shift, one mask.
-                let bit_pos = b.ins().iadd(cur_i, valid_offs[i]);
+                // Bit `bit_off + row` of the host bytes: against the word form one more load (the offset,
+                // read here so it holds no register across the loop), one add and one `and 7`.
+                let bit_off = b.ins().load(
+                    ptr_ty,
+                    notrap,
+                    valids_ptr,
+                    i32::from(t.col_idx) * ptr_bytes * 2 + ptr_bytes,
+                );
+                let bit_pos = b.ins().iadd(cur_i, bit_off);
                 let byte_off = b.ins().ushr_imm_u(bit_pos, 3);
                 let bit_shift = b.ins().band_imm_u(bit_pos, 7);
                 let v_addr = b.ins().iadd(valid_bases[i], byte_off);
@@ -145,17 +153,25 @@ pub(super) fn compile_multi_filter_impl(
                 b.switch_to_block(eval_blk);
                 b.seal_block(eval_blk);
 
+                // Past a few terms the words would not fit the registers beside the loop state, so
+                // they are read in the term's own block (one L1 load per row) instead of spilled.
+                let param_word = match param_words.get(i) {
+                    Some(&w) => w,
+                    None => b
+                        .ins()
+                        .load(I64, notrap, params_ptr, i32::from(t.param_idx) * 8),
+                };
                 let ok = match t.kind {
                     NativeTermKind::Int64 => {
                         let addr = b.ins().iadd(col_bases[i], off_8);
                         let val = b.ins().load(I64, notrap, addr, 0);
                         let cc = signed_cc(t.op)?;
-                        b.ins().icmp(cc, val, param_words[i])
+                        b.ins().icmp(cc, val, param_word)
                     }
                     NativeTermKind::Float64 => {
                         let addr = b.ins().iadd(col_bases[i], off_8);
                         let col_f = b.ins().load(F64, notrap, addr, 0);
-                        let p_f = b.ins().bitcast(F64, cast_flags, param_words[i]);
+                        let p_f = b.ins().bitcast(F64, cast_flags, param_word);
                         let call = b
                             .ins()
                             .call_indirect(f64_sig_ref, f64_cmp_fn, &[col_f, p_f]);
@@ -166,16 +182,16 @@ pub(super) fn compile_multi_filter_impl(
                     NativeTermKind::Bool => {
                         let addr = b.ins().iadd(col_bases[i], cur_i);
                         let val = b.ins().load(I8, notrap, addr, 0);
-                        let p_i8 = b.ins().ireduce(I8, param_words[i]);
+                        let p_i8 = b.ins().ireduce(I8, param_word);
                         let cc = unsigned_cc(t.op)?;
                         b.ins().icmp(cc, val, p_i8)
                     }
                     NativeTermKind::StringView => {
                         let addr = b.ins().iadd(col_bases[i], off_16);
                         let p_sv_ptr = if ptr_ty == I64 {
-                            param_words[i]
+                            param_word
                         } else {
-                            b.ins().ireduce(ptr_ty, param_words[i])
+                            b.ins().ireduce(ptr_ty, param_word)
                         };
                         match t.op {
                             BinaryOp::Eq | BinaryOp::StrictEq => {

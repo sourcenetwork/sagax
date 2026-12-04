@@ -245,8 +245,7 @@ fn pack_validity(g: &mut Source, valid: &[bool], offset: usize) -> Vec<u8> {
 type MultiFilterFn = unsafe extern "C" fn(
     *const core::ffi::c_void,
     *const *const u8,
-    *const *const u8,
-    *const u32,
+    *const [usize; 2],
     usize,
     *const u64,
     *mut u8,
@@ -332,16 +331,16 @@ fn prop_three_way_parity_lent_validity_bit_offsets() {
 
         let terms = [
             NativeFilterTerm {
-                col_idx: 0,
-                op: op_i,
-                param_idx: 0,
-                kind: NativeTermKind::Int64,
-            },
-            NativeFilterTerm {
                 col_idx: 1,
                 op: op_f,
-                param_idx: 1,
+                param_idx: 0,
                 kind: NativeTermKind::Float64,
+            },
+            NativeFilterTerm {
+                col_idx: 0,
+                op: op_i,
+                param_idx: 1,
+                kind: NativeTermKind::Int64,
             },
         ];
         let kernel = compiler
@@ -353,17 +352,18 @@ fn prop_three_way_parity_lent_validity_bit_offsets() {
         let cols = [ages.as_ptr().cast::<u8>(), scores.as_ptr().cast::<u8>()];
         let (age_ptr, age_bit) = age_bits.abi();
         let (score_ptr, score_bit) = score_bits.abi();
-        let valid_ptrs = [age_ptr, score_ptr];
-        let valid_offs = [age_bit, score_bit];
-        let params = [p_i as u64, p_f.to_bits()];
+        let valids = [
+            [age_ptr as usize, age_bit as usize],
+            [score_ptr as usize, score_bit as usize],
+        ];
+        let params = [p_f.to_bits(), p_i as u64];
         let mut mask = vec![0u8; n];
         // SAFETY: every pointer is live for the call; each column and bitmap covers `n` rows.
         let rc = unsafe {
             f(
                 (&helpers as *const HelperTable).cast(),
                 cols.as_ptr(),
-                valid_ptrs.as_ptr(),
-                valid_offs.as_ptr(),
+                valids.as_ptr(),
                 n,
                 params.as_ptr(),
                 mask.as_mut_ptr(),
@@ -381,7 +381,7 @@ fn prop_three_way_parity_lent_validity_bit_offsets() {
             .collect();
 
         let spec = PlanSpec {
-            param_types: vec![DataType::Int64, DataType::Float64],
+            param_types: vec![DataType::Float64, DataType::Int64],
             root: PlanNode::Project {
                 input: Box::new(PlanNode::Filter {
                     input: Box::new(PlanNode::Scan {
@@ -392,13 +392,13 @@ fn prop_three_way_parity_lent_validity_bit_offsets() {
                     }),
                     predicates: vec![
                         Expr::Binary {
-                            op: op_i,
-                            left: Box::new(Expr::Column(1)),
+                            op: op_f,
+                            left: Box::new(Expr::Column(2)),
                             right: Box::new(Expr::Param(0)),
                         },
                         Expr::Binary {
-                            op: op_f,
-                            left: Box::new(Expr::Column(2)),
+                            op: op_i,
+                            left: Box::new(Expr::Column(1)),
                             right: Box::new(Expr::Param(1)),
                         },
                     ],
@@ -406,7 +406,7 @@ fn prop_three_way_parity_lent_validity_bit_offsets() {
                 exprs: vec![Expr::Column(0), Expr::Column(1), Expr::Column(2)],
             },
         };
-        let param_vals = vec![ScalarValue::Int64(p_i), ScalarValue::Float64(p_f)];
+        let param_vals = vec![ScalarValue::Float64(p_f), ScalarValue::Int64(p_i)];
         let params = borrow_params(&param_vals);
         let expected = ReferenceEvaluator::new(&*dialect, &host)
             .eval(&spec, &params, None)

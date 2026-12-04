@@ -199,8 +199,7 @@ pub(super) fn try_eval_native_multi_filter(
     }
 
     let mut col_ptrs = [core::ptr::null::<u8>(); 32];
-    let mut valid_ptrs = [core::ptr::null::<u8>(); 32];
-    let mut valid_offs = [0u32; 32];
+    let mut valids = [[0usize; 2]; 32];
     for (i, c) in chunk.columns.iter().enumerate() {
         col_ptrs[i] = match &c.data {
             ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.as_ptr().cast::<u8>(),
@@ -209,7 +208,8 @@ pub(super) fn try_eval_native_multi_filter(
             ColumnData::String(v) => v.as_ptr().cast::<u8>(),
             _ => core::ptr::null(),
         };
-        (valid_ptrs[i], valid_offs[i]) = c.validity.abi();
+        let (bytes, bit_off) = c.validity.abi();
+        valids[i] = [bytes as usize, bit_off as usize];
     }
     let mut sv_params = [StringView::EMPTY; 32];
     let mut param_words = [0u64; 32];
@@ -227,12 +227,13 @@ pub(super) fn try_eval_native_multi_filter(
         };
     }
     scratch.native_mask.resize(chunk.row_count, 0);
+    // SAFETY: `abi()` of every column covers `bit_offset + row_count` bits (`lend` copies a
+    // buffer too short for its window), so the kernel's byte reads stay inside the validity bytes.
     let rc = unsafe {
         f(
             native.helpers_ptr,
             col_ptrs.as_ptr(),
-            valid_ptrs.as_ptr(),
-            valid_offs.as_ptr(),
+            valids.as_ptr(),
             chunk.row_count,
             param_words.as_ptr(),
             scratch.native_mask.as_mut_ptr(),

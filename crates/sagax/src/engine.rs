@@ -620,8 +620,7 @@ pub(crate) fn hooks_for_kernel(
                     unsafe extern "C" fn(
                         *const core::ffi::c_void,
                         *const *const u8,
-                        *const *const u8,
-                        *const u32,
+                        *const [usize; 2],
                         usize,
                         *const u64,
                         *mut u8,

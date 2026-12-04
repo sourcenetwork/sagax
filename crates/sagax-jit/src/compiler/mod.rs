@@ -156,7 +156,7 @@ impl JitCompiler {
     }
 
     /// Compile a multi-part short-circuiting filter kernel over `i64`/`f64`/`bool`/`StringView` columns:
-    /// `extern "C" fn(helpers: *const c_void, cols: *const *const u8, valids: *const *const u8, valid_bit_offs: *const u32, len: usize, param_words: *const u64, out_mask: *mut u8) -> i32`.
+    /// `extern "C" fn(helpers: *const c_void, cols: *const *const u8, valids: *const [usize; 2], len: usize, param_words: *const u64, out_mask: *mut u8) -> i32`.
     pub fn compile_multi_filter(&self, terms: &[NativeFilterTerm]) -> Result<CompiledKernel> {
         filter::compile_multi_filter_impl(self, terms)
     }

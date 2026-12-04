@@ -42,6 +42,7 @@ pub mod prim;
 mod prim_call;
 pub mod scalar;
 mod cast;
+pub mod mixed;
 pub mod text;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub mod wasm;

@@ -404,3 +404,40 @@ fn cast_i64_f64_rejects_a_selection_index_past_the_rows() {
     let ix = [9u16];
     assert!(t.cast_i64_f64(&[1, 2, 3, 4], BitsRef::all_ones(4), Sel::Idx(&ix), &mut out, &mut ok).is_err());
 }
+
+#[test]
+fn rewrite_int_col_equals_the_exact_compare_and_runs_through_cmp_i64() {
+    use core::cmp::Ordering;
+    use sagax_core::types::cmp_i64_f64;
+    use sagax_simd::mixed::{IntCmp, flip, rewrite_int_col};
+    let ints = [i64::MIN, i64::MIN + 1, -(1 << 53) - 1, -2, -1, 0, 1, 2, (1 << 53) - 1, 1 << 53, (1 << 53) + 1, i64::MAX - 1, i64::MAX];
+    let floats = [
+        0.0, -0.0, 0.5, -0.5, 1.5, 2.0, 9_007_199_254_740_992.0, 9_223_372_036_854_775_808.0, -9_223_372_036_854_775_808.0,
+        -9_223_372_036_854_777_856.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MIN_POSITIVE, f64::MAX,
+    ];
+    let holds = |op: CmpKind, o: Ordering| match op {
+        CmpKind::Eq => o == Ordering::Equal,
+        CmpKind::Ne => o != Ordering::Equal,
+        CmpKind::Lt => o == Ordering::Less,
+        CmpKind::Le => o != Ordering::Greater,
+        CmpKind::Gt => o == Ordering::Greater,
+        CmpKind::Ge => o != Ordering::Less,
+    };
+    assert_eq!(flip(CmpKind::Lt), CmpKind::Gt);
+    for op in OPS {
+        for x in floats {
+            for param_left in [false, true] {
+                let rw = rewrite_int_col(op, x, param_left);
+                for c in ints {
+                    // `c op x`, or `x op c` which is `c flip(op) x`; NaN is above every integer.
+                    let want = if param_left { holds(op, cmp_i64_f64(c, x).reverse()) } else { holds(op, cmp_i64_f64(c, x)) };
+                    let got = match rw {
+                        IntCmp::Const(b) => b,
+                        IntCmp::Cmp(k, bound) => holds(k, c.cmp(&bound)),
+                    };
+                    assert_eq!(got, want, "{op:?} c {c} x {x:?} left {param_left}");
+                }
+            }
+        }
+    }
+}

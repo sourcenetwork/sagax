@@ -14,6 +14,7 @@ use sagax_core::{DataType, Dialect, ParamValue, Result, SagaxError};
 use sagax_data::vector::ColumnData;
 use sagax_data::{ColumnVector, SelectionVector, ValidityBitmap};
 use sagax_plan::{BinaryOp, UnaryOp};
+use sagax_simd::mixed::{IntCmp, rewrite_int_col};
 use sagax_simd::text::{InTable, LikeShape};
 use sagax_simd::{ArithKind, ArithOut, CmpKind, SimdTable, into_error};
 
@@ -40,6 +41,10 @@ pub(super) struct PrimBufs {
     cmp_out: Vec<Option<core::cmp::Ordering>>,
     eq_out: Vec<Option<bool>>,
     scalar: ScalarScratch,
+    /// The Float64 form of an Int64 operand of a mixed arithmetic instruction, and the validity
+    /// words the cast writes (the arithmetic reads the operand's own validity).
+    cast_vals: Vec<f64>,
+    cast_valid: Vec<u64>,
 }
 
 impl PrimBufs {
@@ -172,7 +177,51 @@ fn arith_kind(op: BinaryOp) -> Option<ArithKind> {
     }
 }
 
-/// Checked or IEEE arithmetic of two numeric sides into `dst`; `Ok(false)` for mixed sides.
+/// Arithmetic of an Int64 operand and a Float64 operand: the Int64 operand is cast to Float64 into
+/// a pooled register (a scalar is cast in place) and the Float64 primitive runs, `int_left` saying
+/// which side the Int64 operand is.
+#[allow(clippy::too_many_arguments)]
+fn arith_mixed(
+    kind: ArithKind,
+    int: NumIn<'_, i64>,
+    flt: NumIn<'_, f64>,
+    int_left: bool,
+    rows: usize,
+    selection: &SelectionVector,
+    simd: &SimdTable,
+    bufs: &mut PrimBufs,
+    dst: &mut ColumnVector,
+) -> Result<bool> {
+    // Taken out of `bufs` so the cast register can be read while `arith` borrows `bufs` again.
+    let mut cast = std::mem::take(&mut bufs.cast_vals);
+    let converted = match int {
+        NumIn::Scalar(i) => NumIn::Scalar(i as f64),
+        NumIn::Col(vals, bits) => {
+            cast.clear();
+            cast.resize(rows, 0.0);
+            bufs.cast_valid.clear();
+            bufs.cast_valid.resize(rows.div_ceil(64), 0);
+            let sel = sel_of(selection, rows);
+            if let Err(e) = simd.cast_i64_f64(vals, bits, sel, &mut cast, &mut bufs.cast_valid) {
+                bufs.cast_vals = cast;
+                return Err(e);
+            }
+            // The operand's own validity is the cast's, so the arithmetic reads that window.
+            NumIn::Col(&cast[..], bits)
+        }
+    };
+    let (a, b) = if int_left {
+        (Side::Flt(converted), Side::Flt(flt))
+    } else {
+        (Side::Flt(flt), Side::Flt(converted))
+    };
+    let done = arith(kind, a, b, rows, selection, simd, bufs, dst);
+    bufs.cast_vals = cast;
+    done
+}
+
+/// Checked or IEEE arithmetic of two numeric sides into `dst`; `Ok(false)` for sides that are
+/// neither numeric nor of one kind (an Int64 and a Float64 side are cast, see [`arith_mixed`]).
 #[allow(clippy::too_many_arguments)]
 fn arith(
     kind: ArithKind,
@@ -212,6 +261,12 @@ fn arith(
                 return Err(into_error(e));
             }
         }
+        (Side::Int(a), Side::Flt(b)) => {
+            return arith_mixed(kind, a, b, true, rows, selection, simd, bufs, dst);
+        }
+        (Side::Flt(a), Side::Int(b)) => {
+            return arith_mixed(kind, b, a, false, rows, selection, simd, bufs, dst);
+        }
         _ => return Ok(false),
     }
     dst.validity.set_from_words(&bufs.valid, rows);
@@ -230,11 +285,41 @@ fn run_cmp(
 ) -> Result<Option<usize>> {
     match (a, b) {
         (Side::Int(a), Side::Int(b)) => simd.cmp_i64(ck, a, b, sel, out).map(Some),
+        // An Int64 column against a Float64 argument compares exactly, as an integer compare.
+        (Side::Int(NumIn::Col(v, bits)), Side::Flt(NumIn::Scalar(x))) => {
+            int_col_float_arg(simd, ck, v, bits, x, false, sel, out).map(Some)
+        }
+        (Side::Flt(NumIn::Scalar(x)), Side::Int(NumIn::Col(v, bits))) => {
+            int_col_float_arg(simd, ck, v, bits, x, true, sel, out).map(Some)
+        }
         (Side::Flt(a), Side::Flt(b)) => simd.cmp_f64(ck, a, b, sel, out).map(Some),
         (Side::Str(a, x), Side::Str(b, y)) if x == y => {
             simd.cmp_view(ck, a, b, sel, out).map(Some)
         }
         _ => Ok(None),
+    }
+}
+
+/// `column ck x` (`x ck column` when `param_left`) over an Int64 column through `cmp_i64`.
+#[allow(clippy::too_many_arguments)]
+fn int_col_float_arg(
+    simd: &SimdTable,
+    ck: CmpKind,
+    vals: &[i64],
+    valid: BitsRef,
+    x: f64,
+    param_left: bool,
+    sel: Sel<'_>,
+    out: CmpOut<'_>,
+) -> Result<usize> {
+    let col = NumIn::Col(vals, valid);
+    match rewrite_int_col(ck, x, param_left) {
+        IntCmp::Cmp(kind, c) => simd.cmp_i64(kind, col, NumIn::Scalar(c), sel, out),
+        // The column against itself: equal where valid, so Eq holds and Ne does not.
+        IntCmp::Const(holds) => {
+            let kind = if holds { CmpKind::Eq } else { CmpKind::Ne };
+            simd.cmp_i64(kind, col, col, sel, out)
+        }
     }
 }
 

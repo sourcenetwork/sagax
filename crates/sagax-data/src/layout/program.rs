@@ -4,7 +4,7 @@
 //! A [`DecodeProgram`] is plain data built from a [`LayoutSpec`] and a wanted field list. Slot `i`
 //! fills column `i` of the destination; slots `[..stage1]` belong to the first decode stage and
 //! the rest to the second. Invariants: every `Name` key indexes `names`, every `Position` is below
-//! `walk_limit`, `cand` holds `256 * words` mask words, and a bucket is a pure function of the
+//! `walk_limit`, `cand` holds `256 * words` mask words for a DFV1 or tagged layout (and none for a tuple), and a bucket is a pure function of the
 //! name (or tag) so the compare, not the bucket, decides a match.
 //!
 //! Contract P (views into a lent page): a view built from a `RowEntry` points into bytes the host
@@ -22,11 +22,7 @@ pub(super) enum Framing {
     /// `DFV\x01` document: parts carry names, first occurrence of a name wins.
     Dfv1,
     /// Tagged part list: the last occurrence of a tag wins.
-    Tagged {
-        magic: Vec<u8>,
-        has_priority: bool,
-        has_name: bool,
-    },
+    Tagged { has_priority: bool, has_name: bool },
     /// Presence bitmap of `bitmap` bytes, then the present fields in declared order.
     Fixed { bitmap: usize },
     /// Declared fields back to back.
@@ -68,6 +64,9 @@ pub(super) struct Slot {
 pub struct DecodeProgram {
     pub(super) layout: Option<LayoutId>,
     pub(super) framing: Framing,
+    /// Tagged magic bytes, kept apart from the framing so a program that alternates layouts
+    /// reuses the buffer.
+    pub(super) magic: Vec<u8>,
     pub(super) slots: Vec<Slot>,
     pub(super) stage1: usize,
     pub(super) words: usize,
@@ -114,31 +113,43 @@ impl DecodeProgram {
                 wanted.len()
             )));
         }
+        let words = wanted.len().div_ceil(64).max(1);
+        let wants_cand = matches!(
+            spec.encoding,
+            LayoutEncoding::DefraDfv1(_) | LayoutEncoding::TaggedPartList(_)
+        );
+        // Same table shape as the last build: zero only the buckets it set (O(slots)), not all of it.
+        let mut cand = core::mem::take(&mut self.cand);
+        if wants_cand && self.words == words && cand.len() == 256 * words {
+            for b in self.slots.iter().filter_map(|s| self.bucket_of(s.key)) {
+                if let Some(masks) = cand.get_mut(b * words..(b + 1) * words) {
+                    masks.fill(0);
+                }
+            }
+        } else {
+            cand.clear();
+            if wants_cand {
+                cand.resize(256 * words, 0);
+            }
+        }
+        self.cand = cand;
         self.slots.clear();
         self.names.clear();
         self.by_pos.clear();
         self.union_fids.clear();
         self.stream.clear();
-        self.cand.clear();
         self.layout = Some(spec.id);
         self.use_key = matches!(spec.id, LayoutId::IndexKey(_));
         self.n_fields = spec.fields.len();
         self.stage1 = stage1;
-        self.words = wanted.len().div_ceil(64).max(1);
-        self.cand.resize(256 * self.words, 0);
+        self.words = words;
         self.walk_limit = 0;
         self.framing = match &spec.encoding {
             LayoutEncoding::DefraDfv1(_) => Framing::Dfv1,
             LayoutEncoding::TaggedPartList(h) => {
-                // Reuse the magic buffer when the framing is already a tagged one.
-                let mut magic = match core::mem::take(&mut self.framing) {
-                    Framing::Tagged { magic, .. } => magic,
-                    _ => Vec::new(),
-                };
-                magic.clear();
-                magic.extend_from_slice(&h.magic);
+                self.magic.clear();
+                self.magic.extend_from_slice(&h.magic);
                 Framing::Tagged {
-                    magic,
                     has_priority: h.has_priority,
                     has_name: h.has_name,
                 }
@@ -165,15 +176,10 @@ impl DecodeProgram {
                 LayoutEncoding::DefraDfv1(names) => {
                     let name = names.get(pos).map(String::as_bytes).unwrap_or(b"");
                     let off = to_u32(self.names.len())?;
+                    let len = to_u32(name.len())?;
                     self.names.extend_from_slice(name);
                     self.add_cand(bucket(name), i);
-                    (
-                        Conv::Dfv1,
-                        SlotKey::Name {
-                            off,
-                            len: to_u32(name.len())?,
-                        },
-                    )
+                    (Conv::Dfv1, SlotKey::Name { off, len })
                 }
                 LayoutEncoding::TaggedPartList(_) => {
                     self.add_cand(field.wire_tag as usize & 255, i);
@@ -196,6 +202,18 @@ impl DecodeProgram {
                 .extend(spec.fields.iter().take(self.walk_limit).map(|f| f.encoding));
         }
         Ok(())
+    }
+
+    /// Bucket the slot with `key` sits in, `None` for a key that is not bucketed.
+    fn bucket_of(&self, key: SlotKey) -> Option<usize> {
+        match key {
+            SlotKey::Name { off, len } => self
+                .names
+                .get(off as usize..off as usize + len as usize)
+                .map(bucket),
+            SlotKey::Tag(t) => Some(t as usize & 255),
+            SlotKey::Position(_) => None,
+        }
     }
 
     fn add_cand(&mut self, bucket: usize, slot: usize) {
@@ -240,7 +258,8 @@ fn to_u32(n: usize) -> Result<u32> {
     u32::try_from(n).map_err(|_| SagaxError::Layout("layout is too large to decode".to_owned()))
 }
 
-/// Progress of one row through the stages.
+/// Progress of one row through the stages. A miss carries its reason in the slot table
+/// ([`SlotTable::miss_of`]), so the state stays one byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowState {
     /// The row was not framed.
@@ -248,12 +267,7 @@ pub enum RowState {
     /// Framed; slots not yet converted or all converted.
     Pending,
     /// Framing or a conversion missed: the host fallback decodes the row.
-    Miss {
-        /// Why the fast path gave up.
-        miss: DecodeMiss,
-        /// The slot that missed (0 for a framing miss).
-        slot: u32,
-    },
+    Miss,
     /// The fallback wrote every slot of the row.
     Filled,
 }
@@ -267,25 +281,59 @@ pub struct SlotTable {
     pub(super) kind: Vec<u8>,
     pub(super) row: Vec<RowState>,
     pub(super) unmatched: Vec<u64>,
+    /// Reason and slot of a row in state `Miss`; stale for every other row.
+    miss: Vec<(DecodeMiss, u32)>,
+    /// The program the table was filled for: layout, first-stage length and wanted fields.
+    shape: Option<(LayoutId, usize)>,
+    fields: Vec<FieldId>,
 }
 
+const NO_MISS: (DecodeMiss, u32) = (DecodeMiss::Msg(""), 0);
+
 impl SlotTable {
-    /// Size for `rows` rows of `slots` slots; every row is unwalked. Allocates only on growth.
-    pub(super) fn reset(&mut self, rows: usize, slots: usize, words: usize) {
+    /// Size for `rows` rows of `program`'s slots; every row is unwalked. Allocates only on growth.
+    pub(super) fn reset(&mut self, program: &DecodeProgram, rows: usize) {
         self.rows = rows;
-        let cells = rows.saturating_mul(slots);
+        let cells = rows.saturating_mul(program.slots.len());
         self.start.resize(cells, 0);
         self.end.resize(cells, 0);
         self.kind.resize(cells, 0);
         self.row.clear();
         self.row.resize(rows, RowState::Unwalked);
+        if self.miss.len() < rows {
+            self.miss.resize(rows, NO_MISS);
+        }
         self.unmatched.clear();
-        self.unmatched.resize(words, 0);
+        self.unmatched.resize(program.words, 0);
+        self.shape = program.layout.map(|l| (l, program.stage1));
+        self.fields.clear();
+        self.fields.extend_from_slice(&program.union_fids);
+    }
+
+    /// Whether the table was filled by a first stage of `program` over a page of `rows` rows.
+    pub(super) fn fits(&self, program: &DecodeProgram, rows: usize) -> bool {
+        self.rows == rows
+            && self.shape == program.layout.map(|l| (l, program.stage1))
+            && self.fields == program.union_fids
     }
 
     /// State of physical row `r`.
     pub fn state(&self, r: usize) -> RowState {
         self.row.get(r).copied().unwrap_or(RowState::Unwalked)
+    }
+
+    /// Mark row `r` as a miss of `slot`.
+    pub(super) fn set_miss(&mut self, r: usize, miss: DecodeMiss, slot: u32) {
+        if let (Some(s), Some(m)) = (self.row.get_mut(r), self.miss.get_mut(r)) {
+            *s = RowState::Miss;
+            *m = (miss, slot);
+        }
+    }
+
+    /// Reason and slot of row `r`, meaningful when its state is [`RowState::Miss`] (slot 0 for a
+    /// framing miss).
+    pub fn miss_of(&self, r: usize) -> (DecodeMiss, u32) {
+        self.miss.get(r).copied().unwrap_or(NO_MISS)
     }
 
     /// Byte range and part kind recorded for `slot` of row `r`, `None` when the field is absent.
@@ -424,6 +472,28 @@ mod tests {
         assert_eq!(p.fields(), [FieldId(12)]);
         assert_eq!(p.name(0), b"");
         assert_eq!(p.cand.iter().map(|w| w.count_ones()).sum::<u32>(), 1);
+    }
+
+    #[test]
+    fn tuple_programs_keep_no_candidate_masks_and_switching_layouts_leaves_no_stale_bits() {
+        let mut key = spec(LayoutEncoding::KeyTuple);
+        key.id = LayoutId::IndexKey(IndexId(2));
+        let mut p = DecodeProgram::build(&dfv1(), &[FieldId(10), FieldId(11)], 2).unwrap();
+        p.build_into(&key, &[FieldId(11)], 1).unwrap();
+        assert!(p.cand.is_empty());
+        p.build_into(&dfv1(), &[FieldId(11)], 1).unwrap();
+        assert_eq!(p.cand.len(), 256 * p.words);
+        assert_eq!(p.cand.iter().map(|w| w.count_ones()).sum::<u32>(), 1);
+        assert_eq!(p.cand[bucket(b"bb") * p.words], 1);
+        let tagged = spec(LayoutEncoding::TaggedPartList(TaggedPartHeader {
+            magic: b"M".to_vec(),
+            has_priority: false,
+            has_name: false,
+        }));
+        p.build_into(&tagged, &[FieldId(12), FieldId(10)], 2)
+            .unwrap();
+        assert_eq!(p.cand.iter().map(|w| w.count_ones()).sum::<u32>(), 2);
+        assert_eq!(p.magic, b"M");
     }
 
     #[test]

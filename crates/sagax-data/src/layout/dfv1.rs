@@ -363,7 +363,6 @@ pub(super) fn walk_dfv1(
                 m &= m - 1;
                 let slot = w * 64 + bit;
                 if name == program.name(slot) {
-                    // vertexia: offsets are u32 because a row over 4 GiB is a miss before the walk.
                     table.put(slot, r, val_start as u32, val_end as u32, kind);
                     table.unmatched[w] &= !(1u64 << bit);
                     left -= 1;

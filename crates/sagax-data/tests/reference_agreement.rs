@@ -183,6 +183,27 @@ fn run(
     wanted: &[FieldId],
     fallback: Option<&dyn FallbackDecoder>,
 ) -> Outcome {
+    run_with(
+        reference,
+        spec,
+        entries,
+        target,
+        wanted,
+        fallback,
+        &mut DecodeScratch::default(),
+    )
+}
+
+/// [`run`] with the production decoder's scratch lent by the caller, so it can be warm.
+fn run_with(
+    reference: bool,
+    spec: &LayoutSpec,
+    entries: &[RowEntry<'_>],
+    target: DecodeTarget<'_>,
+    wanted: &[FieldId],
+    fallback: Option<&dyn FallbackDecoder>,
+    scratch: &mut DecodeScratch,
+) -> Outcome {
     let mut out = chunk(spec, wanted, entries.len());
     let res = if reference {
         ReferenceDecoder::decode_stage_with_scratch(
@@ -204,7 +225,7 @@ fn run(
             &mut out.columns,
             &mut out.arena,
             fallback,
-            &mut DecodeScratch::default(),
+            scratch,
         )
     };
     res.map(|()| out).map_err(|e| e.to_string())
@@ -247,6 +268,25 @@ fn check_page(
     fallback: Option<&dyn FallbackDecoder>,
     label: &str,
 ) {
+    check_page_with(
+        &mut DecodeScratch::default(),
+        spec,
+        blobs,
+        wanted,
+        fallback,
+        label,
+    );
+}
+
+/// [`check_page`] decoding every target through the caller's scratch.
+fn check_page_with(
+    scratch: &mut DecodeScratch,
+    spec: &LayoutSpec,
+    blobs: &[&Vec<u8>],
+    wanted: &[FieldId],
+    fallback: Option<&dyn FallbackDecoder>,
+    label: &str,
+) {
     let key = matches!(spec.id, LayoutId::IndexKey(_));
     let entries: Vec<RowEntry<'_>> = blobs
         .iter()
@@ -264,9 +304,21 @@ fn check_page(
     selection.reset_flat(n);
     let picked: Vec<u16> = (0..n as u16).filter(|i| i % 3 == 1 || n == 1).collect();
     selection.set_indices(&picked);
-    let targets: [(&str, DecodeTarget<'_>); 3] = [
+    // A dense selection may name a row more than once and in any order.
+    let repeated: Vec<u16> = picked
+        .iter()
+        .rev()
+        .chain(&picked)
+        .copied()
+        .chain([0])
+        .collect();
+    let mut repeats = SelectionVector::default();
+    repeats.reset_flat(n);
+    repeats.set_indices(&repeated);
+    let targets: [(&str, DecodeTarget<'_>); 4] = [
         ("all", DecodeTarget::All),
         ("dense", DecodeTarget::Dense(&selection)),
+        ("dense-repeated", DecodeTarget::Dense(&repeats)),
         (
             "at",
             DecodeTarget::AtSelectedRows {
@@ -278,7 +330,7 @@ fn check_page(
     for (name, target) in targets {
         assert_same(
             &format!("{label} {name}"),
-            run(false, spec, &entries, target, wanted, fallback),
+            run_with(false, spec, &entries, target, wanted, fallback, scratch),
             run(true, spec, &entries, target, wanted, fallback),
         );
     }
@@ -523,7 +575,7 @@ fn reference_decoder_equals_production_for_every_column_family_and_miss() {
 /// values, truncated and extended rows, one-stage and two-stage, against the reference.
 mod staged_random {
     use super::*;
-    use sagax_data::layout::{DecodeProgram, Stage};
+    use sagax_data::layout::{DecodeProgram, SlotTable, Stage};
 
     const N: u32 = 8;
     const LONG: &str = "a text value well past the twelve byte inline size of a view";
@@ -779,6 +831,8 @@ mod staged_random {
     #[test]
     fn one_stage_decode_equals_the_reference_for_random_wanted_sets() {
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        // One scratch for every layout, page and wanted set: stale program or table state shows.
+        let mut scratch = DecodeScratch::default();
         for spec in layouts() {
             let blobs = rows(&spec, &mut rng);
             let consistent = Consistent(spec.clone());
@@ -802,7 +856,8 @@ mod staged_random {
                 let fallbacks: [(&str, Option<&dyn FallbackDecoder>); 2] =
                     [("none", None), ("consistent", Some(&consistent))];
                 for (fname, fallback) in fallbacks {
-                    check_page(
+                    check_page_with(
+                        &mut scratch,
                         &spec,
                         &page,
                         &wanted,
@@ -837,6 +892,7 @@ mod staged_random {
 
                 let mut out = chunk(&spec, &wanted, n);
                 let mut scratch = DecodeScratch::default();
+                let mut table = SlotTable::default();
                 let mut all = SelectionVector::default();
                 all.reset_flat(n);
                 for (stage, target) in [
@@ -857,6 +913,7 @@ mod staged_random {
                         &mut out.columns,
                         &mut out.arena,
                         Some(&consistent),
+                        &mut table,
                         &mut scratch,
                     )
                     .unwrap();
@@ -930,6 +987,7 @@ mod staged_random {
         let fb = Counting(Consistent(spec.clone()), AtomicUsize::new(0));
         let mut out = chunk(&spec, &wanted, 1);
         let mut scratch = DecodeScratch::default();
+        let mut table = SlotTable::default();
         let mut sel = SelectionVector::default();
         sel.reset_flat(1);
         for (stage, target) in [
@@ -950,6 +1008,7 @@ mod staged_random {
                 &mut out.columns,
                 &mut out.arena,
                 Some(&fb),
+                &mut table,
                 &mut scratch,
             )
             .unwrap();
@@ -964,5 +1023,158 @@ mod staged_random {
             "the first stage value is the layout's"
         );
         assert_eq!(b, ScalarValue::String("sentinel".to_owned()));
+    }
+
+    #[test]
+    fn page_sizes_up_to_a_full_chunk_agree_with_the_reference_through_one_warm_scratch() {
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let mut scratch = DecodeScratch::default();
+        for spec in layouts() {
+            let blobs = rows(&spec, &mut rng);
+            let consistent = Consistent(spec.clone());
+            for size in [1usize, 2, 63, 64, 65, 129, 511, 1023, 1024] {
+                let page: Vec<&Vec<u8>> = (0..size)
+                    .map(|i| &blobs[(i * 7 + 3) % blobs.len()])
+                    .collect();
+                let len = if size % 2 == 1 {
+                    65 + rng.below(20)
+                } else {
+                    1 + rng.below(6)
+                };
+                let wanted: Vec<FieldId> = (0..len)
+                    .map(|_| FieldId(rng.below(N as usize) as u32))
+                    .collect();
+                for (fname, fallback) in [
+                    ("none", None),
+                    ("consistent", Some(&consistent as &dyn FallbackDecoder)),
+                ] {
+                    check_page_with(
+                        &mut scratch,
+                        &spec,
+                        &page,
+                        &wanted,
+                        fallback,
+                        &format!(
+                            "{:?} {fname} size {size} wanted {}",
+                            spec.encoding,
+                            wanted.len()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// A tagged row whose second field (tag 1, a String) is not UTF-8: a second-stage miss only.
+    fn second_stage_miss_row() -> Vec<u8> {
+        let mut b = b"TPL\x01".to_vec();
+        varint(2, &mut b);
+        for (tag, val) in [(1u64, vec![10u8]), (2, vec![0xff, 0xfe])] {
+            varint(tag, &mut b);
+            b.push(0);
+            varint(1, &mut b);
+            varint(0, &mut b);
+            varint(val.len() as u64, &mut b);
+            b.extend_from_slice(&val);
+        }
+        b
+    }
+
+    #[test]
+    fn a_second_stage_miss_overwrites_the_first_stage_columns_with_the_fallback() {
+        struct Other;
+        impl FallbackDecoder for Other {
+            fn decode_fallback(
+                &self,
+                _: LayoutId,
+                _: &RowEntry<'_>,
+                wanted: &[FieldId],
+            ) -> sagax_core::Result<Vec<ScalarValue>> {
+                Ok(wanted.iter().map(|_| ScalarValue::Null).collect())
+            }
+        }
+        let spec = layouts().remove(1);
+        let bad = second_stage_miss_row();
+        let blobs = [&bad];
+        let entries = entries_of(&spec, &blobs);
+        let wanted = [FieldId(0), FieldId(1)];
+        let program = DecodeProgram::build(&spec, &wanted, 1).unwrap();
+        let mut out = chunk(&spec, &wanted, 1);
+        let (mut table, mut scratch) = (SlotTable::default(), DecodeScratch::default());
+        let mut sel = SelectionVector::default();
+        sel.reset_flat(1);
+        for (stage, target) in [
+            (Stage::First, DecodeTarget::All),
+            (
+                Stage::Second,
+                DecodeTarget::AtSelectedRows {
+                    selection: &sel,
+                    row_count: 1,
+                },
+            ),
+        ] {
+            LayoutDecoder::decode_staged(
+                &program,
+                &entries,
+                stage,
+                target,
+                &mut out.columns,
+                &mut out.arena,
+                Some(&Other),
+                &mut table,
+                &mut scratch,
+            )
+            .unwrap();
+        }
+        // The first stage decoded Int64(5); the whole row went to the fallback, which says null.
+        assert!(
+            !out.columns[0].validity.is_valid(0),
+            "the stage 1 column holds the fallback"
+        );
+        assert!(!out.columns[1].validity.is_valid(0));
+    }
+
+    #[test]
+    fn the_second_stage_refuses_a_table_another_program_or_page_filled() {
+        let spec = layouts().remove(1);
+        let bad = second_stage_miss_row();
+        let blobs = [&bad, &bad];
+        let entries = entries_of(&spec, &blobs);
+        let a = DecodeProgram::build(&spec, &[FieldId(0), FieldId(1)], 1).unwrap();
+        let b = DecodeProgram::build(&spec, &[FieldId(1), FieldId(0)], 1).unwrap();
+        let mut sel = SelectionVector::default();
+        sel.reset_flat(2);
+        let second = DecodeTarget::AtSelectedRows {
+            selection: &sel,
+            row_count: 2,
+        };
+        let mut out = chunk(&spec, &[FieldId(0), FieldId(1)], 2);
+        let mut scratch = DecodeScratch::default();
+        let mut table = SlotTable::default();
+        let mut stage =
+            |program: &DecodeProgram, stage, rows: &[RowEntry<'_>], table: &mut SlotTable| {
+                let target = if stage == Stage::First {
+                    DecodeTarget::All
+                } else {
+                    second
+                };
+                LayoutDecoder::decode_staged(
+                    program,
+                    rows,
+                    stage,
+                    target,
+                    &mut out.columns,
+                    &mut out.arena,
+                    None,
+                    table,
+                    &mut scratch,
+                )
+            };
+        // Never filled, then filled by another program, then by another page.
+        assert!(stage(&a, Stage::Second, &entries, &mut table).is_err());
+        let _ = stage(&b, Stage::First, &entries, &mut table);
+        assert!(stage(&a, Stage::Second, &entries, &mut table).is_err());
+        let _ = stage(&a, Stage::First, &entries[..1], &mut table);
+        assert!(stage(&a, Stage::Second, &entries, &mut table).is_err());
     }
 }

@@ -447,6 +447,7 @@ impl LayoutDecoder {
             )));
         }
         let mut program = core::mem::take(&mut scratch.program);
+        let mut table = core::mem::take(&mut scratch.table);
         let res = program
             .build_into(spec, wanted, wanted.len())
             .and_then(|()| {
@@ -458,10 +459,12 @@ impl LayoutDecoder {
                     dst,
                     arena,
                     fallback,
+                    &mut table,
                     scratch,
                 )
             });
         scratch.program = program;
+        scratch.table = table;
         res
     }
 }

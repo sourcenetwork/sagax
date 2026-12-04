@@ -34,9 +34,27 @@ pub enum Stage {
 struct Rows<'a> {
     target: DecodeTarget<'a>,
     page: usize,
+    /// Leading selection positions that are valid; a position at or past it fails [`Self::check`].
+    valid: usize,
 }
 
-impl Rows<'_> {
+impl<'a> Rows<'a> {
+    /// The rows of `target` over a page of `page` rows, with the selection validated once.
+    fn new(target: DecodeTarget<'a>, page: usize) -> Self {
+        let mut rows = Self {
+            target,
+            page,
+            valid: 0,
+        };
+        rows.valid = match target {
+            DecodeTarget::All => page,
+            _ => (0..rows.len())
+                .take_while(|&pos| rows.check(pos).is_ok())
+                .count(),
+        };
+        rows
+    }
+
     fn len(&self) -> usize {
         match self.target {
             DecodeTarget::All => self.page,
@@ -54,8 +72,18 @@ impl Rows<'_> {
         }
     }
 
+    /// Physical row of selection position `pos`, which must be below `valid`.
+    fn phys(&self, pos: usize) -> usize {
+        match self.target {
+            DecodeTarget::All => pos,
+            DecodeTarget::Dense(sel) | DecodeTarget::AtSelectedRows { selection: sel, .. } => {
+                usize::from(sel.get(pos))
+            }
+        }
+    }
+
     /// Physical row of selection position `pos`, or the error of a selection that is not valid.
-    fn phys(&self, pos: usize) -> Result<usize> {
+    fn check(&self, pos: usize) -> Result<usize> {
         let (r, checked) = match self.target {
             DecodeTarget::All => (pos, true),
             DecodeTarget::Dense(sel) => (usize::from(sel.get(pos)), true),
@@ -110,11 +138,10 @@ fn walk_chunk(
     match &program.framing {
         Framing::Dfv1 => walk_rows(program, entries, rows, table, walk_dfv1),
         Framing::Tagged {
-            magic,
             has_priority,
             has_name,
         } => walk_rows(program, entries, rows, table, |p, raw, r, t| {
-            walk_tagged(p, magic, *has_priority, *has_name, raw, r, t)
+            walk_tagged(p, &p.magic, *has_priority, *has_name, raw, r, t)
         }),
         Framing::Fixed { bitmap } => walk_rows(program, entries, rows, table, |p, raw, r, t| {
             walk_stream(
@@ -141,20 +168,21 @@ fn walk_rows(
     walk: impl Fn(&DecodeProgram, &[u8], usize, &mut SlotTable) -> Miss<()>,
 ) {
     let n = table.rows;
-    for pos in 0..rows.len() {
-        let Ok(r) = rows.phys(pos) else { break };
+    for pos in 0..rows.valid {
+        let r = rows.phys(pos);
         let Some(entry) = entries.get(r) else { break };
         for slot in 0..program.slots.len() {
             table.put(slot, r, 1, 0, 0);
         }
         debug_assert!(r < n);
         let raw = raw_of(program, entry);
-        let state = match check_row_len(raw.len()).and_then(|()| walk(program, raw, r, table)) {
-            Ok(()) => RowState::Pending,
-            Err(miss) => RowState::Miss { miss, slot: 0 },
-        };
-        if let Some(s) = table.row.get_mut(r) {
-            *s = state;
+        match check_row_len(raw.len()).and_then(|()| walk(program, raw, r, table)) {
+            Ok(()) => {
+                if let Some(s) = table.row.get_mut(r) {
+                    *s = RowState::Pending;
+                }
+            }
+            Err(miss) => table.set_miss(r, miss, 0),
         }
     }
 }
@@ -222,7 +250,6 @@ fn walk_tagged(
                 let slot = w * 64 + bit;
                 if matches!(program.slots.get(slot).map(|s| s.key), Some(SlotKey::Tag(t)) if t == wire_tag)
                 {
-                    // vertexia: offsets are u32 because a row over 4 GiB is a miss before the walk.
                     table.put(slot, r, start as u32, end as u32, 0);
                 }
             }
@@ -268,7 +295,6 @@ fn walk_stream(
             && at as usize == idx
         {
             if let Some((s, e)) = range {
-                // vertexia: offsets are u32 because a row over 4 GiB is a miss before the walk.
                 table.put(slot as usize, r, s as u32, e as u32, 0);
             }
             cur += 1;
@@ -298,7 +324,8 @@ fn convert_payload(
 }
 
 /// Convert one slot of every pending row into a flat column, written at each row's destination.
-/// The conversion is matched once per chunk; each arm is its own row loop.
+/// The conversion kind is matched once per chunk and each arm is its own row loop; the encoding
+/// and column type are still matched per row inside the field decoders.
 fn convert_slot(
     program: &DecodeProgram,
     slot: usize,
@@ -357,8 +384,8 @@ fn convert_rows(
     arena: &mut crate::ChunkArena,
     f: impl Fn(u8, &[u8], &mut ColumnVector, Option<usize>, &mut crate::ChunkArena) -> Miss<()>,
 ) {
-    for pos in 0..rows.len() {
-        let Ok(r) = rows.phys(pos) else { break };
+    for pos in 0..rows.valid {
+        let r = rows.phys(pos);
         if table.state(r) != RowState::Pending {
             continue;
         }
@@ -370,13 +397,8 @@ fn convert_rows(
             Some(payload) => f(kind, payload, col, Some(rows.dst(pos, r)), arena),
             None => Err(DecodeMiss::Msg("recorded field is outside its row")),
         };
-        if let Err(miss) = res
-            && let Some(state) = table.row.get_mut(r)
-        {
-            *state = RowState::Miss {
-                miss: miss.in_column(slot),
-                slot: slot as u32,
-            };
+        if let Err(miss) = res {
+            table.set_miss(r, miss.in_column(slot), slot as u32);
         }
     }
 }
@@ -424,7 +446,9 @@ impl LayoutDecoder {
     /// stage framed; it converts the remaining slots from the slot table with no re-walk, and a
     /// row that misses there is fallback-decoded as a whole. A two-stage program needs flat
     /// columns and a target whose destination row is its page row (`All` or `AtSelectedRows`);
-    /// a one-stage program accepts any column and any target.
+    /// a one-stage program accepts any column and any target. `table` holds the framing between
+    /// the stages: [`Stage::Second`] fails unless `table` was filled by a first stage of the same
+    /// program over the same page.
     #[allow(clippy::too_many_arguments)]
     pub fn decode_staged<'p>(
         program: &DecodeProgram,
@@ -434,6 +458,7 @@ impl LayoutDecoder {
         dst: &mut [ColumnVector],
         arena: &mut crate::ChunkArena,
         fallback: Option<&dyn FallbackDecoder>,
+        table: &mut SlotTable,
         scratch: &mut DecodeScratch,
     ) -> Result<()> {
         if dst.len() != program.slots.len() {
@@ -468,14 +493,10 @@ impl LayoutDecoder {
         if stage == Stage::Second && range.is_empty() {
             return Ok(());
         }
-        let rows = Rows {
-            target,
-            page: entries.len(),
-        };
+        let rows = Rows::new(target, entries.len());
         let width = rows.width();
-        let table = &mut scratch.table;
         if stage == Stage::First {
-            table.reset(entries.len(), program.slots.len(), program.words);
+            table.reset(program, entries.len());
             for col in dst.iter_mut() {
                 col.clear();
                 if col.is_flat() {
@@ -483,32 +504,38 @@ impl LayoutDecoder {
                 }
             }
             walk_chunk(program, entries, rows, table);
-        } else if table.rows != entries.len() {
+        } else if !table.fits(program, entries.len()) {
             return Err(SagaxError::Layout(
-                "the second decode stage needs the page of the first".to_owned(),
+                "the second decode stage needs the page and program of the first".to_owned(),
             ));
         }
         for slot in range.clone() {
             if let Some(col) = dst.get_mut(slot)
                 && col.is_flat()
             {
-                convert_slot(program, slot, entries, rows, table, col, arena);
+                convert_slot(program, slot, entries, rows, &mut *table, col, arena);
             }
         }
         let has_nonflat = dst[range.clone()].iter().any(|c| !c.is_flat());
 
         for pos in 0..rows.len() {
-            let r = match rows.phys(pos) {
-                Ok(r) => r,
-                Err(e) => {
-                    let failed =
-                        (!matches!(target, DecodeTarget::AtSelectedRows { .. })).then_some(pos);
-                    return Err(abandon(dst, target, failed, e));
+            let r = if pos < rows.valid {
+                rows.phys(pos)
+            } else {
+                match rows.check(pos) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let failed =
+                            (!matches!(target, DecodeTarget::AtSelectedRows { .. })).then_some(pos);
+                        return Err(abandon(dst, target, failed, e));
+                    }
                 }
             };
             let d = rows.dst(pos, r);
-            pad_owned(&mut dst[range.clone()], d);
-            let mut state = table.state(r);
+            if has_nonflat {
+                pad_owned(&mut dst[range.clone()], d);
+            }
+            let state = table.state(r);
             match state {
                 RowState::Unwalked => {
                     return Err(SagaxError::Layout(
@@ -518,6 +545,7 @@ impl LayoutDecoder {
                 RowState::Filled => continue,
                 _ => {}
             }
+            let mut miss = (state == RowState::Miss).then(|| table.miss_of(r));
             if has_nonflat {
                 let entry = entries.get(r).ok_or_else(|| {
                     SagaxError::Layout(format!(
@@ -530,11 +558,7 @@ impl LayoutDecoder {
                     if dst[j].is_flat() {
                         continue;
                     }
-                    let live = match state {
-                        RowState::Pending => true,
-                        RowState::Miss { slot, .. } => (j as u32) < slot,
-                        _ => false,
-                    };
+                    let live = miss.is_none_or(|(_, slot)| (j as u32) < slot);
                     if !live {
                         break;
                     }
@@ -553,19 +577,16 @@ impl LayoutDecoder {
                             None => Err(DecodeMiss::Msg("recorded field is outside its row")),
                         },
                     };
-                    if let Err(miss) = res {
-                        state = RowState::Miss {
-                            miss: miss.in_column(j),
-                            slot: j as u32,
-                        };
+                    if let Err(m) = res {
+                        miss = Some((m.in_column(j), j as u32));
                         break;
                     }
                 }
-                if matches!(state, RowState::Miss { .. }) {
+                if miss.is_some() {
                     truncate_owned(&mut dst[range.clone()], d);
                 }
             }
-            let RowState::Miss { miss, .. } = state else {
+            let Some((miss, _)) = miss else {
                 continue;
             };
             let Some(fb) = fallback else {
@@ -591,7 +612,11 @@ impl LayoutDecoder {
                 ));
             }
             scratch.fallback_rows += 1;
-            if let Some(s) = table.row.get_mut(r) {
+            // A dense selection may name a row twice and each position needs its own fallback
+            // call, so only a target with one position per row marks the row as filled.
+            if !matches!(target, DecodeTarget::Dense(_))
+                && let Some(s) = table.row.get_mut(r)
+            {
                 *s = RowState::Filled;
             }
         }

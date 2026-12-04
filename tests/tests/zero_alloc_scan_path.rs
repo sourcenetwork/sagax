@@ -1,6 +1,8 @@
-//! Dedicated integration binary asserting that a warm row-page scan through a Filter and a
-//! column-dropping Project allocates the same number of times for 4 pages as for 32 pages, so the
-//! scan path allocates nothing per chunk or per row.
+//! Dedicated integration binary asserting that a warm row-page scan and a warm lent batch through
+//! a Filter and a column-dropping Project allocate the same number of times for 4 pages as for 32
+//! pages, so the scan path allocates nothing per chunk or per row. Every measured run is also
+//! checked against the reference evaluator for its row count and column sum. The lent batch with
+//! validity buffers has its counts printed, not asserted.
 
 mod common;
 
@@ -10,7 +12,7 @@ use std::alloc::System;
 use std::sync::Arc;
 
 use sagax::{
-    BinaryOp, CacheConfig, CollectionId, CollectionSchema, ColumnBatch, ColumnBufferRef, DataChunk,
+    BinaryOp, CacheConfig, CollectionId, CollectionSchema, ColumnBatch, ColumnBufferRef, ColumnData, DataChunk,
     DataType, Engine, Expr, FieldEncoding, FieldId, FieldSchema, LayoutEncoder, LayoutEncoding,
     LayoutField, LayoutId, LayoutRegistry, LayoutSpec, MemoryCatalog, MemoryRowSink, ParamValue,
     PlanNode, ReferenceEvaluator, ResumeInput, RowEntry, RowPage, RowSink, ScalarValue, SinkStatus,
@@ -45,17 +47,31 @@ type Cols<'a> = [(FieldId, ColumnBufferRef<'a>)];
 #[derive(Default)]
 struct ChunkSink {
     rows: u64,
+    sum: i64,
 }
 
 impl RowSink for ChunkSink {
     fn emit_chunk(&mut self, chunk: &DataChunk) -> sagax::Result<Option<usize>> {
         let n = chunk.selection.len();
         self.rows += n as u64;
+        if let Some(col) = chunk.columns.first()
+            && let ColumnData::Int64(values) = &col.data
+        {
+            for pos in 0..n {
+                let r = chunk.selection.get(pos) as usize;
+                if col.validity.is_valid(r) {
+                    self.sum = self.sum.wrapping_add(values[r]);
+                }
+            }
+        }
         Ok(Some(n))
     }
 
-    fn emit_row(&mut self, _row: &[ScalarValue]) -> sagax::Result<SinkStatus> {
+    fn emit_row(&mut self, row: &[ScalarValue]) -> sagax::Result<SinkStatus> {
         self.rows += 1;
+        if let Some(ScalarValue::Int64(v)) = row.first() {
+            self.sum = self.sum.wrapping_add(*v);
+        }
         Ok(SinkStatus::Ok)
     }
 }
@@ -78,7 +94,7 @@ fn field(id: u32, tag: u32, name: &str) -> (FieldSchema, LayoutField) {
 }
 
 #[test]
-fn warm_row_page_scan_allocation_count_does_not_grow_with_pages() {
+fn warm_scan_allocation_counts_do_not_grow_with_pages() {
     let (age_schema, age_layout) = field(1, 1, "age");
     let (score_schema, score_layout) = field(2, 2, "score");
     let mut catalog = MemoryCatalog::new(1);
@@ -202,38 +218,61 @@ fn warm_row_page_scan_allocation_count_does_not_grow_with_pages() {
     };
     let pair = |i: i64| vec![ScalarValue::Int64(i % 4), ScalarValue::Int64(i)];
 
+    // Row count and column sum of a reference result.
+    let fold = |rows: &[Vec<ScalarValue>]| {
+        rows.iter().fold((0u64, 0i64), |(n, sum), row| match row.first() {
+            Some(ScalarValue::Int64(v)) => (n + 1, sum.wrapping_add(*v)),
+            _ => (n + 1, sum),
+        })
+    };
+    let row_docs = |pages: usize| -> Vec<_> {
+        (0..pages)
+            .flat_map(|_| (0..PAGE_DOCS as i64).map(pair))
+            .collect()
+    };
+    let lent_docs = |pages: usize| -> Vec<_> { (0..(pages * PAGE_DOCS) as i64).map(pair).collect() };
     // Row pages: every page repeats the same 256 documents.
     for pages in [4usize, 32] {
         let mut got = MemoryRowSink::default();
         run(&mut ws, pages, None, &mut got, false);
-        let docs: Vec<_> = (0..pages)
-            .flat_map(|_| (0..PAGE_DOCS as i64).map(pair))
-            .collect();
-        assert_eq!(got.rows, reference(docs), "row pages {pages}");
+        assert_eq!(got.rows, reference(row_docs(pages)), "row pages {pages}");
     }
     // Lent batch without validity.
     for pages in [4usize, 32] {
         let mut got = MemoryRowSink::default();
         run(&mut ws, pages, Some(&cols), &mut got, false);
-        let docs: Vec<_> = (0..(pages * PAGE_DOCS) as i64).map(pair).collect();
-        assert_eq!(got.rows, reference(docs), "lent batch {pages}");
+        assert_eq!(got.rows, reference(lent_docs(pages)), "lent batch {pages}");
     }
 
+    // One counted run through the chunk sink, its output checked against `docs`.
+    let measure = |ws: &mut Workspace,
+                   sink: &mut ChunkSink,
+                   pages: usize,
+                   cols: Option<&Cols<'_>>,
+                   expected: (u64, i64),
+                   label: &str| {
+        let before = (sink.rows, sink.sum);
+        let ops = run(ws, pages, cols, sink, true);
+        let got = (sink.rows - before.0, sink.sum.wrapping_sub(before.1));
+        assert_eq!(got, expected, "{label}: rows and sum against the reference");
+        ops
+    };
     let mut sink = ChunkSink::default();
     // Warm-up runs size every pooled buffer for the largest input.
     for _ in 0..3 {
         run(&mut ws, 32, None, &mut sink, false);
     }
-    let few = run(&mut ws, 4, None, &mut sink, true);
-    let many = run(&mut ws, 32, None, &mut sink, true);
+    let exp = |docs: Vec<_>| fold(&reference(docs));
+    let few = measure(&mut ws, &mut sink, 4, None, exp(row_docs(4)), "row pages 4");
+    let many = measure(&mut ws, &mut sink, 32, None, exp(row_docs(32)), "row pages 32");
     eprintln!("scan path allocation ops: 4 pages = {few}, 32 pages = {many}");
     assert_eq!(few, many, "allocations must not grow with the page count");
 
     for _ in 0..3 {
         run(&mut ws, 32, Some(&cols), &mut sink, false);
     }
-    let lent_few = run(&mut ws, 4, Some(&cols), &mut sink, true);
-    let lent_many = run(&mut ws, 32, Some(&cols), &mut sink, true);
+    let lent_few = measure(&mut ws, &mut sink, 4, Some(&cols), exp(lent_docs(4)), "lent 4");
+    let lent_many = measure(&mut ws, &mut sink, 32, Some(&cols), exp(lent_docs(32)), "lent 32");
     eprintln!("lent batch allocation ops: 4 pages = {lent_few}, 32 pages = {lent_many}");
     assert_eq!(lent_few, lent_many, "lent batch allocations must not grow");
 
@@ -287,8 +326,9 @@ fn warm_row_page_scan_allocation_count_does_not_grow_with_pages() {
     for _ in 0..3 {
         run(&mut ws, 32, Some(&vcols), &mut sink, false);
     }
-    let null_few = run(&mut ws, 4, Some(&vcols), &mut sink, true);
-    let null_many = run(&mut ws, 32, Some(&vcols), &mut sink, true);
+    let nul = |pages: usize| fold(&reference((0..pages * PAGE_DOCS).map(nullable).collect()));
+    let null_few = measure(&mut ws, &mut sink, 4, Some(&vcols), nul(4), "lent validity 4");
+    let null_many = measure(&mut ws, &mut sink, 32, Some(&vcols), nul(32), "lent validity 32");
     eprintln!("lent validity allocation ops: 4 pages = {null_few}, 32 pages = {null_many}");
     if null_few == null_many {
         assert_eq!(null_few, lent_few, "validity must not add allocations");

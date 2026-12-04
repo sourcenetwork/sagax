@@ -38,10 +38,10 @@ pub use sagax_core::{
     UnlimitedLedger, default_encode_sort_key, sort_cmp_column, sort_cmp_column_scalar, std_func,
 };
 pub use sagax_data::{
-    ChunkArena, ColumnBatch, ColumnBufferRef, ColumnData, ColumnVector, DEFAULT_CHUNK_CAP,
+    CellRef, ChunkArena, ColumnBatch, ColumnBufferRef, ColumnData, ColumnVector, DEFAULT_CHUNK_CAP,
     DataChunk, FallbackDecoder, FieldEncoding, LayoutDecoder, LayoutEncoder, LayoutEncoding,
-    LayoutField, LayoutId, LayoutRegistry, LayoutSpec, RowEntry, RowPage, SelectionMode,
-    SelectionVector, SortKeyEncoder, StringView, TaggedPartHeader, ValidityBitmap,
+    LayoutField, LayoutId, LayoutRegistry, LayoutSpec, RowEntry, RowPage, RowRef, Rows,
+    SelectionMode, SelectionVector, SortKeyEncoder, StringView, TaggedPartHeader, ValidityBitmap,
 };
 pub use sagax_jit as jit;
 pub use sagax_jit::{

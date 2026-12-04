@@ -316,7 +316,7 @@ request was profiled at d6718a5 because it read 2.5% more cycles than the publis
 (5,524 against 5,387 per request, with fewer instructions: 11,613 against 11,674). No function
 gained more than 1% of the request. What the profile did show: 22% of the request's cycles (about
 1,250 of 5,640) are `memcpy` of the run's buffers, moved by value on start, on return to the host
-and on recycle (2.5 KB of scratch, a 4.2 KB driver, a 4.5 KB run). The plan has a run take "the
+and on recycle (1.9 KB of scratch, a 2.9 KB driver, a 3.2 KB run). The plan has a run take "the
 pipeline state and buffers" from its worker's `Workspace`; passing them as one pointer is in work.
 
 Found on the way and fixed in this batch:
@@ -382,6 +382,16 @@ questions for the operator" of the spec.
 | `perf/4-join-and-group.md` | 11 | 1 to 10 (bench lines, Sum, the scalar and SIMD hash, key column hashing, aggregate primitives, the non-copying pack, the join table); 11 to 21 wait |
 | `perf/6-primitives.md` | 10 | 1 and 5a on today's tree; 24 more follow earlier steps of phases 1, 2 and 7, with AVX-512 and NEON bodies built but off |
 | `perf/8-native-tier.md` | 10 | 3 and 4 on today's tree; 1, 2 and 5 to 9 follow steps of phases 1, 4, 6 and 7 |
+
+Open after the run's buffers moved behind one pointer (2026-12-04):
+
+- A run dropped without `recycle_into` frees its buffers, and the next start on that workspace
+  allocates them again (so did the code before). The plan's fixed-cost gate names "`prepare`,
+  `start`, one `resume` and the drop" with no allocation. Either the run borrows the `Workspace`
+  and hands the buffers back when it is dropped, which changes the type of `QueryRun`, or
+  `recycle_into` stays the contract a host must follow. Today: the second.
+- `PipelineDriver::new_with_scratch` and `into_scratch`, public in `sagax-vm` and re-exported by
+  `sagax`, now take and return `Box<DriverScratch>`. Nothing outside the `sagax` crate calls them.
 
 ## Deferred, named by the master plan
 

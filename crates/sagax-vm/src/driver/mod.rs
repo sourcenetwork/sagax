@@ -630,7 +630,14 @@ impl DriverCore<'_> {
                             "expected ResumeInput page/batch/rows after NeedPage".to_owned(),
                         ));
                     };
-                    match self.process_source_input(prog, inp, fresh, &mut budget_left, sink)? {
+                    let processed =
+                        self.process_source_input(prog, inp, fresh, &mut budget_left, sink);
+                    if processed.is_err() {
+                        // The page request stays outstanding: the host's next input is checked
+                        // as a new one, never taken for a continuation of the failed one.
+                        self.scratch.wait = PipeStageWait::WaitingPage;
+                    }
+                    match processed? {
                         Some(step) => return Ok(step),
                         None => {
                             if self.can_finish()

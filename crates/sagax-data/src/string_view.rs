@@ -94,6 +94,51 @@ impl StringView {
         }
     }
 
+    /// Construct the view of `data[start..end]` for any offsets: `end` is clamped to `data.len()`
+    /// and `start` to `end`, so a wrong offset gives a wrong view and never a read outside
+    /// `data`. Equal to [`Self::from_borrowed`] of the clamped slice. A short value with 16 bytes
+    /// readable from its start is built from one unaligned load masked to its length (the zero
+    /// padding stays), with no call; near the end of `data` a byte loop with a constant bound runs.
+    ///
+    /// # Safety
+    /// As [`Self::from_borrowed`], for `data`.
+    #[inline]
+    pub unsafe fn from_span(data: &[u8], start: usize, end: usize) -> Self {
+        let end = end.min(data.len());
+        let start = start.min(end);
+        let n = end - start;
+        if n <= 12 {
+            let mut bytes = [0u8; 12];
+            if data.len() - start >= 16 {
+                // SAFETY: 16 bytes are readable from `start` (checked above); the load is
+                // unaligned.
+                let w = unsafe {
+                    core::ptr::read_unaligned(data.as_ptr().add(start).cast::<[u8; 16]>())
+                };
+                let masked = u128::from_le_bytes(w) & ((1u128 << (8 * n)) - 1);
+                bytes.copy_from_slice(&masked.to_le_bytes()[..12]);
+            } else {
+                // Near the end of `data`: a loop with a constant bound, no call.
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    // SAFETY: `i < n` gives `start + i < end <= data.len()`.
+                    *b = if i < n {
+                        unsafe { *data.get_unchecked(start + i) }
+                    } else {
+                        0
+                    };
+                }
+            }
+            return Self {
+                inline: InlineView {
+                    len: n as u32,
+                    bytes,
+                },
+            };
+        }
+        // SAFETY: `start <= end <= data.len()`; the lifetime rule is this function's contract.
+        unsafe { Self::from_borrowed(data.get_unchecked(start..end)) }
+    }
+
     /// Construct a view whose bytes (> 12) are copied into `arena`, or stored inline if `<= 12`.
     #[inline]
     pub fn from_arena(bytes: &[u8], arena: &mut ChunkArena) -> Self {
@@ -332,5 +377,45 @@ impl ChunkArena {
     /// Total heap capacity currently owned by this arena in bytes.
     pub fn capacity_bytes(&self) -> usize {
         self.blocks.iter().map(Vec::capacity).sum()
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::StringView;
+
+    fn bytes(v: StringView) -> [u8; 16] {
+        // SAFETY: a view is 16 plain bytes; the padding of an inline view is zero.
+        unsafe { core::mem::transmute(v) }
+    }
+
+    #[test]
+    fn from_span_equals_from_borrowed_at_every_length_and_position() {
+        let data: Vec<u8> = (1..=60u8).collect();
+        for start in 0..=data.len() {
+            for len in 0..=40.min(data.len() - start) {
+                let slice = &data[start..start + len];
+                // SAFETY: `data` outlives both views.
+                let (a, b) = unsafe {
+                    (
+                        StringView::from_borrowed(slice),
+                        StringView::from_span(&data, start, start + len),
+                    )
+                };
+                assert_eq!(bytes(a), bytes(b), "start {start} len {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn from_span_clamps_offsets_into_the_data() {
+        let data = [7u8; 20];
+        // SAFETY: `data` outlives the views.
+        unsafe {
+            assert_eq!(StringView::from_span(&data, 5, 500).len(), 15);
+            assert_eq!(StringView::from_span(&data, 500, 900).len(), 0);
+            assert_eq!(StringView::from_span(&data, 9, 3).len(), 0);
+            assert_eq!(StringView::from_span(&data, usize::MAX, 4).len(), 0);
+        }
     }
 }

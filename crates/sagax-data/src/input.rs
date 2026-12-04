@@ -172,9 +172,12 @@ impl<'a> ColumnBatch<'a> {
     /// otherwise every row is bound and the selection is reset to all rows.
     ///
     /// # Safety
-    /// [`ColumnBatch::check_columns`] must have passed for `projection` on this batch, and the
-    /// buffers must stay readable and unchanged until `dst`'s columns are cleared (the driver does
-    /// so before the host's borrow of the batch ends). No per-value writer may run on the bound
+    /// [`ColumnBatch::check_columns`] must have passed for `projection` on this batch, for the
+    /// UTF-8 validity of `Utf8` values. No read outside a buffer depends on it: offsets are
+    /// clamped into the data and buffers are range-checked at every bind. The buffers
+    /// must stay readable until `dst`'s columns are read for the last time: after a `Yield` the
+    /// lent pointers stay in the pool slot unread until the next bind or `release_lent`, and are
+    /// read only inside a call that verified the input. No per-value writer may run on the bound
     /// columns meanwhile.
     pub unsafe fn bind_range(
         &self,
@@ -244,6 +247,9 @@ fn check_buffer(buf: &ColumnBufferRef<'_>, rows: usize) -> Result<()> {
         ColumnBufferRef::Utf8 { offsets, data, .. } => check_offsets(offsets, data, rows, true),
         ColumnBufferRef::Binary { offsets, data, .. } => check_offsets(offsets, data, rows, false),
         ColumnBufferRef::List { offsets, child, .. } => {
+            if rows == 0 {
+                return Ok(());
+            }
             if offsets.len() <= rows {
                 return Err(SagaxError::ColumnBatch(
                     "List offsets buffer shorter than batch length + 1".to_owned(),
@@ -272,6 +278,10 @@ fn check_buffer(buf: &ColumnBufferRef<'_>, rows: usize) -> Result<()> {
 /// character, so every value between two offsets is valid UTF-8 on its own.
 fn check_offsets(offsets: &[i32], data: &[u8], rows: usize, utf8: bool) -> Result<()> {
     let bad = |m: &str| Err(SagaxError::ColumnBatch(m.to_owned()));
+    if rows == 0 {
+        // A column of no rows needs no offsets.
+        return Ok(());
+    }
     if offsets.len() <= rows {
         return bad("offsets buffer shorter than batch length + 1");
     }
@@ -308,6 +318,11 @@ fn check_offsets(offsets: &[i32], data: &[u8], rows: usize, utf8: bool) -> Resul
     Ok(())
 }
 
+/// The error for a buffer that does not cover the rows being bound.
+fn short_buffer(what: &str) -> SagaxError {
+    SagaxError::ColumnBatch(format!("{what} buffer shorter than batch length"))
+}
+
 /// Bind one column of a checked batch (see [`ColumnBatch::bind_range`]). `sel` limits the views
 /// of `Utf8` and `Binary` columns to the selected rows.
 unsafe fn bind_column(
@@ -325,25 +340,34 @@ unsafe fn bind_column(
             return Ok(());
         }
         (ColumnBufferRef::Bool { bits, validity }, ColumnData::Bool(dst)) => {
+            let bits = bits
+                .get(..end.div_ceil(8))
+                .ok_or_else(|| short_buffer("Bool"))?;
             dst.reserve(count);
-            for i in start..end {
-                dst.push((bits[i / 8] >> (i % 8)) & 1);
-            }
+            dst.extend(
+                (start..end).map(|i| (bits.get(i / 8).copied().unwrap_or(0) >> (i % 8)) & 1),
+            );
             // SAFETY: the buffer outlives the binding (contract of `bind_range`).
             unsafe { out.validity.lend(validity, start, count) };
         }
         (ColumnBufferRef::Int64 { values, validity }, ColumnData::Int64(dst))
         | (ColumnBufferRef::Timestamp { values, validity }, ColumnData::Timestamp(dst)) => {
-            // SAFETY: as above; `check_columns` ensured `values.len() >= end`.
+            let values = values
+                .get(start..end)
+                .ok_or_else(|| short_buffer("Int64"))?;
+            // SAFETY: as above; `values` is the checked sub-slice.
             unsafe {
-                dst.lend(&values[start..end]);
+                dst.lend(values);
                 out.validity.lend(validity, start, count);
             }
         }
         (ColumnBufferRef::Float64 { values, validity }, ColumnData::Float64(dst)) => {
-            // SAFETY: as above.
+            let values = values
+                .get(start..end)
+                .ok_or_else(|| short_buffer("Float64"))?;
+            // SAFETY: as above; `values` is the checked sub-slice.
             unsafe {
-                dst.lend(&values[start..end]);
+                dst.lend(values);
                 out.validity.lend(validity, start, count);
             }
         }
@@ -363,26 +387,39 @@ unsafe fn bind_column(
             },
             ColumnData::Bytes(dst),
         ) => {
-            let offs = &offsets[start..=end];
+            // A column of no rows needs no offsets (Arrow hosts send none for an empty array).
+            let offs = if count == 0 {
+                &[][..]
+            } else {
+                offsets
+                    .get(start..=end)
+                    .ok_or_else(|| short_buffer("offsets"))?
+            };
+            // Offsets are data read here, never trusted from an earlier check: `from_span`
+            // clamps them into `data`, so wrong offsets give wrong views and no read outside it.
             match sel {
                 None => {
                     dst.reserve(count);
-                    for w in offs.windows(2) {
-                        // SAFETY: `check_columns` ensured `0 <= w[0] <= w[1] <= data.len()`.
-                        let bytes = unsafe { data.get_unchecked(w[0] as usize..w[1] as usize) };
+                    let spare = dst.spare_capacity_mut();
+                    for (slot, w) in spare.iter_mut().zip(offs.windows(2)) {
                         // SAFETY: the data buffer outlives the binding.
-                        dst.push(unsafe { StringView::from_borrowed(bytes) });
+                        slot.write(unsafe {
+                            StringView::from_span(data, w[0] as usize, w[1] as usize)
+                        });
                     }
+                    // SAFETY: `offs` has `count + 1` entries (or `count` is 0), so `count` slots
+                    // of the reserved spare capacity were written.
+                    unsafe { dst.set_len(dst.len() + count) };
                 }
                 Some(sel) => {
                     dst.resize(count, StringView::EMPTY);
                     for p in 0..sel.len() {
                         let i = sel.get(p) as usize;
-                        // SAFETY: as above, for the row `i < count` of the checked batch.
-                        let bytes =
-                            unsafe { data.get_unchecked(offs[i] as usize..offs[i + 1] as usize) };
-                        // SAFETY: the data buffer outlives the binding.
-                        dst[i] = unsafe { StringView::from_borrowed(bytes) };
+                        let (s, e) = (offs.get(i), offs.get(i + 1));
+                        if let (Some(&s), Some(&e)) = (s, e) {
+                            // SAFETY: the data buffer outlives the binding.
+                            dst[i] = unsafe { StringView::from_span(data, s as usize, e as usize) };
+                        }
                     }
                 }
             }
@@ -406,12 +443,16 @@ unsafe fn bind_column(
                 )));
             }
             let d = *bdim as usize;
-            dst.extend_from_slice(&data[start * d..end * d]);
+            let rows = data
+                .get(start * d..end * d)
+                .ok_or_else(|| short_buffer("FixedVector"))?;
+            dst.extend_from_slice(rows);
             // SAFETY: as above.
             unsafe { out.validity.lend(validity, start, count) };
         }
         (ColumnBufferRef::Json { values, validity }, ColumnData::Json(dst)) => {
-            dst.extend_from_slice(&values[start..end]);
+            let rows = values.get(start..end).ok_or_else(|| short_buffer("Json"))?;
+            dst.extend_from_slice(rows);
             // SAFETY: as above.
             unsafe { out.validity.lend(validity, start, count) };
         }
@@ -429,17 +470,24 @@ unsafe fn bind_column(
         ) => {
             // SAFETY: as above.
             unsafe { out.validity.lend(validity, start, count) };
+            let offs = if count == 0 {
+                &[][..]
+            } else {
+                offsets
+                    .get(start..=end)
+                    .ok_or_else(|| short_buffer("List offsets"))?
+            };
             let mut sub_vec = ColumnVector::with_capacity(elem_type.clone(), 0);
             for pos in 0..count {
                 if !out.validity.is_valid(pos) {
                     doff.push(dchild.len() as u32);
                     continue;
                 }
-                let (s_off, e_off) = (
-                    offsets[start + pos] as usize,
-                    offsets[start + pos + 1] as usize,
-                );
-                // SAFETY: the child buffer was checked over `0..offsets[len]` by `check_columns`.
+                let (s_off, e_off) = match (offs.get(pos), offs.get(pos + 1)) {
+                    (Some(&s), Some(&e)) => (s as usize, e as usize),
+                    _ => return Err(short_buffer("List offsets")),
+                };
+                // SAFETY: as above; the child bind range-checks its buffers itself.
                 unsafe { bind_column(child, s_off, e_off, None, &mut sub_vec)? };
                 dchild.append_range(&sub_vec, 0, sub_vec.len(), None)?;
                 doff.push(dchild.len() as u32);

@@ -99,10 +99,12 @@ pub(super) fn decode_cbor_scalar_into(
                 ColumnData::Int64(dst) => {
                     let iv = i64::try_from(v)
                         .map_err(|_| SagaxError::Layout("CBOR uint exceeds i64::MAX".to_owned()))?;
-                    put_at(dst.vec_mut(), &mut col.validity, at, iv)?;
+                    // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                    put_at(unsafe { dst.vec_mut() }, &mut col.validity, at, iv)?;
                 }
                 ColumnData::Float64(dst) => {
-                    put_at(dst.vec_mut(), &mut col.validity, at, v as f64)?;
+                    // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                    put_at(unsafe { dst.vec_mut() }, &mut col.validity, at, v as f64)?;
                 }
                 _ => {
                     return Err(SagaxError::Layout(format!(
@@ -126,10 +128,12 @@ pub(super) fn decode_cbor_scalar_into(
                 })?;
             match &mut col.data {
                 ColumnData::Int64(dst) => {
-                    put_at(dst.vec_mut(), &mut col.validity, at, iv)?;
+                    // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                    put_at(unsafe { dst.vec_mut() }, &mut col.validity, at, iv)?;
                 }
                 ColumnData::Float64(dst) => {
-                    put_at(dst.vec_mut(), &mut col.validity, at, iv as f64)?;
+                    // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                    put_at(unsafe { dst.vec_mut() }, &mut col.validity, at, iv as f64)?;
                 }
                 _ => {
                     return Err(SagaxError::Layout(format!(
@@ -225,7 +229,8 @@ pub(super) fn decode_cbor_scalar_into(
                     )));
                 };
                 put_at(
-                    dst.vec_mut(),
+                    // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                    unsafe { dst.vec_mut() },
                     &mut col.validity,
                     at,
                     f64::from(f32::from_be_bytes([b[0], b[1], b[2], b[3]])),
@@ -246,7 +251,8 @@ pub(super) fn decode_cbor_scalar_into(
                     )));
                 };
                 put_at(
-                    dst.vec_mut(),
+                    // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                    unsafe { dst.vec_mut() },
                     &mut col.validity,
                     at,
                     f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
@@ -392,10 +398,12 @@ pub(super) fn decode_defra_dfv1(
                 };
                 match &mut dst[i].data {
                     ColumnData::Int64(vec) => {
-                        put_at(vec.vec_mut(), &mut dst[i].validity, at, v)?;
+                        // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                        put_at(unsafe { vec.vec_mut() }, &mut dst[i].validity, at, v)?;
                     }
                     ColumnData::Float64(vec) => {
-                        put_at(vec.vec_mut(), &mut dst[i].validity, at, v as f64)?;
+                        // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                        put_at(unsafe { vec.vec_mut() }, &mut dst[i].validity, at, v as f64)?;
                     }
                     _ => return Err(SagaxError::Layout("DFV01 Int64 type mismatch".to_owned())),
                 }
@@ -415,7 +423,8 @@ pub(super) fn decode_defra_dfv1(
                 let ColumnData::Float64(vec) = &mut dst[i].data else {
                     return Err(SagaxError::Layout("DFV01 Float32 type mismatch".to_owned()));
                 };
-                put_at(vec.vec_mut(), &mut dst[i].validity, at, v)?;
+                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                put_at(unsafe { vec.vec_mut() }, &mut dst[i].validity, at, v)?;
             }
             KIND_FLOAT64 => {
                 let v = if payload.is_empty() {
@@ -433,7 +442,8 @@ pub(super) fn decode_defra_dfv1(
                 let ColumnData::Float64(vec) = &mut dst[i].data else {
                     return Err(SagaxError::Layout("DFV01 Float64 type mismatch".to_owned()));
                 };
-                put_at(vec.vec_mut(), &mut dst[i].validity, at, v)?;
+                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                put_at(unsafe { vec.vec_mut() }, &mut dst[i].validity, at, v)?;
             }
             _ => {
                 return Err(SagaxError::Layout(format!(

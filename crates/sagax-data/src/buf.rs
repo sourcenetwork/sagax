@@ -75,10 +75,13 @@ impl<T: Copy> Buf<T> {
     }
 
     /// The owned vector of a buffer the caller already made owned (by [`Buf::clear`] or
-    /// [`Buf::owned_mut`]), for a per-value writer that must carry no test. On a lent buffer
-    /// the write would be invisible to readers, so debug builds assert it is owned.
+    /// [`Buf::owned_mut`]), for a per-value writer that must carry no test.
+    ///
+    /// # Safety
+    /// The buffer must be owned. On a lent buffer the write lands in a hidden vector that
+    /// readers never see and a later [`Buf::owned_mut`] discards. Debug builds assert it.
     #[inline(always)]
-    pub fn vec_mut(&mut self) -> &mut Vec<T> {
+    pub unsafe fn vec_mut(&mut self) -> &mut Vec<T> {
         debug_assert!(!self.is_lent, "per-value write into a lent buffer");
         &mut self.owned
     }

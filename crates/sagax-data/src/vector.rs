@@ -194,8 +194,10 @@ impl ColumnVector {
         match &mut self.data {
             ColumnData::Null => {}
             ColumnData::Bool(v) => v.push(0),
-            ColumnData::Int64(v) | ColumnData::Timestamp(v) => v.vec_mut().push(0),
-            ColumnData::Float64(v) => v.vec_mut().push(0.0),
+            // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+            ColumnData::Int64(v) | ColumnData::Timestamp(v) => unsafe { v.vec_mut() }.push(0),
+            // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+            ColumnData::Float64(v) => unsafe { v.vec_mut() }.push(0.0),
             ColumnData::String(v) | ColumnData::Bytes(v) => v.push(StringView::EMPTY),
             ColumnData::Json(v) => v.push(JsonValue::Null),
             ColumnData::List { offsets, child, .. } => {
@@ -263,9 +265,11 @@ impl ColumnVector {
         match &mut self.data {
             ColumnData::Bool(v) => v.get_mut(idx).map(|x| *x = 0),
             ColumnData::Int64(v) | ColumnData::Timestamp(v) => {
-                v.vec_mut().get_mut(idx).map(|x| *x = 0)
+                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                unsafe { v.vec_mut() }.get_mut(idx).map(|x| *x = 0)
             }
-            ColumnData::Float64(v) => v.vec_mut().get_mut(idx).map(|x| *x = 0.0),
+            // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+            ColumnData::Float64(v) => unsafe { v.vec_mut() }.get_mut(idx).map(|x| *x = 0.0),
             ColumnData::String(v) | ColumnData::Bytes(v) => {
                 v.get_mut(idx).map(|x| *x = StringView::EMPTY)
             }
@@ -319,16 +323,20 @@ impl ColumnVector {
                 put(try_put_at(v, validity, at, u8::from(*b)))
             }
             (ColumnData::Int64(v), ScalarValue::Int64(i)) => {
-                put(try_put_at(v.vec_mut(), validity, at, *i))
+                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                put(try_put_at(unsafe { v.vec_mut() }, validity, at, *i))
             }
             (ColumnData::Float64(v), ScalarValue::Float64(f)) => {
-                put(try_put_at(v.vec_mut(), validity, at, *f))
+                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                put(try_put_at(unsafe { v.vec_mut() }, validity, at, *f))
             }
             (ColumnData::Float64(v), ScalarValue::Int64(i)) => {
-                put(try_put_at(v.vec_mut(), validity, at, *i as f64))
+                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                put(try_put_at(unsafe { v.vec_mut() }, validity, at, *i as f64))
             }
             (ColumnData::Timestamp(v), ScalarValue::Timestamp(t)) => {
-                put(try_put_at(v.vec_mut(), validity, at, *t))
+                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                put(try_put_at(unsafe { v.vec_mut() }, validity, at, *t))
             }
             (ColumnData::String(v), ScalarValue::String(s)) => {
                 if u32::try_from(s.len()).is_err() {
@@ -479,18 +487,6 @@ impl ColumnVector {
                 dst.push(s[r]);
                 self.validity.push(true);
             }
-            (ColumnData::Int64(dst), ColumnData::Int64(s)) => {
-                dst.vec_mut().push(s[r]);
-                self.validity.push(true);
-            }
-            (ColumnData::Float64(dst), ColumnData::Float64(s)) => {
-                dst.vec_mut().push(s[r]);
-                self.validity.push(true);
-            }
-            (ColumnData::Timestamp(dst), ColumnData::Timestamp(s)) => {
-                dst.vec_mut().push(s[r]);
-                self.validity.push(true);
-            }
             (ColumnData::String(dst), ColumnData::String(s))
             | (ColumnData::Bytes(dst), ColumnData::Bytes(s)) => {
                 let view = s[r];
@@ -557,18 +553,47 @@ impl ColumnVector {
         Ok(())
     }
 
+    /// Append the physical rows `rows` of `src`. The numeric kinds run one hoisted loop over
+    /// `src` as a slice into the owned destination; the rest go row by row.
+    fn append_rows(
+        &mut self,
+        src: &Self,
+        rows: impl Iterator<Item = usize>,
+        mut arena: Option<&mut ChunkArena>,
+    ) -> Result<()> {
+        match (&mut self.data, &src.data) {
+            (ColumnData::Int64(d), ColumnData::Int64(s))
+            | (ColumnData::Timestamp(d), ColumnData::Timestamp(s)) => {
+                copy_rows(d.owned_mut(), s, &mut self.validity, &src.validity, rows, 0);
+            }
+            (ColumnData::Float64(d), ColumnData::Float64(s)) => {
+                copy_rows(
+                    d.owned_mut(),
+                    s,
+                    &mut self.validity,
+                    &src.validity,
+                    rows,
+                    0.0,
+                );
+            }
+            _ => {
+                for r in rows {
+                    self.append_single_row(src, r, arena.as_deref_mut())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Append a contiguous physical row range `start..end` from `src` into `self`.
     pub fn append_range(
         &mut self,
         src: &Self,
         start: usize,
         end: usize,
-        mut copy_long_views_into: Option<&mut ChunkArena>,
+        copy_long_views_into: Option<&mut ChunkArena>,
     ) -> Result<()> {
-        for r in start..end {
-            self.append_single_row(src, r, copy_long_views_into.as_deref_mut())?;
-        }
-        Ok(())
+        self.append_rows(src, start..end, copy_long_views_into)
     }
 
     /// Append selected rows from `src` at indices `sel` into `self`.
@@ -579,13 +604,34 @@ impl ColumnVector {
         &mut self,
         src: &Self,
         sel: &SelectionVector,
-        mut copy_long_views_into: Option<&mut ChunkArena>,
+        copy_long_views_into: Option<&mut ChunkArena>,
     ) -> Result<()> {
-        for pos in 0..sel.len() {
-            let r = sel.get(pos) as usize;
-            self.append_single_row(src, r, copy_long_views_into.as_deref_mut())?;
+        self.append_rows(
+            src,
+            (0..sel.len()).map(|pos| sel.get(pos) as usize),
+            copy_long_views_into,
+        )
+    }
+}
+
+/// Append rows `rows` of `s` (null where `sv` says so) to `d`, one validity bit per row.
+#[inline]
+fn copy_rows<T: Copy>(
+    d: &mut Vec<T>,
+    s: &[T],
+    validity: &mut ValidityBitmap,
+    sv: &ValidityBitmap,
+    rows: impl Iterator<Item = usize>,
+    null: T,
+) {
+    for r in rows {
+        if sv.is_valid(r) {
+            d.push(s[r]);
+            validity.push(true);
+        } else {
+            validity.push(false);
+            d.push(null);
         }
-        Ok(())
     }
 }
 
@@ -711,5 +757,44 @@ mod tests {
         send_sync::<ColumnData>();
         send_sync::<ValidityBitmap>();
         send_sync::<Buf<i64>>();
+    }
+
+    #[test]
+    fn numeric_appends_keep_values_order_and_nulls() {
+        let mut arena = ChunkArena::default();
+        for (ty, mk) in [
+            (
+                DataType::Int64,
+                (|i| ScalarValue::Int64(i * 7)) as fn(i64) -> ScalarValue,
+            ),
+            (DataType::Float64, |i| ScalarValue::Float64(i as f64 + 0.5)),
+            (DataType::Timestamp, |i| ScalarValue::Timestamp(i * 3)),
+        ] {
+            let mut src = ColumnVector::with_capacity(ty.clone(), 8);
+            for i in 0..8 {
+                if i % 3 == 1 {
+                    src.push_null();
+                } else {
+                    src.push_scalar(&mk(i), &mut arena).unwrap();
+                }
+            }
+            let mut sel = SelectionVector::new_flat(0);
+            sel.set_indices(&[6, 0, 1, 5]);
+            let mut a = ColumnVector::with_capacity(ty.clone(), 8);
+            a.append_selected(&src, &sel, None).unwrap();
+            let mut b = ColumnVector::with_capacity(ty.clone(), 8);
+            b.append_range(&src, 2, 7, None).unwrap();
+            for (col, rows) in [(&a, vec![6usize, 0, 1, 5]), (&b, (2..7).collect())] {
+                assert_eq!(col.len(), rows.len());
+                for (k, &r) in rows.iter().enumerate() {
+                    assert_eq!(col.validity.is_valid(k), src.validity.is_valid(r));
+                    if src.validity.is_valid(r) {
+                        // SAFETY: numeric columns hold no views.
+                        let (got, want) = unsafe { (col.get_scalar(k), src.get_scalar(r)) };
+                        assert_eq!(got, want, "{ty:?} row {r}");
+                    }
+                }
+            }
+        }
     }
 }

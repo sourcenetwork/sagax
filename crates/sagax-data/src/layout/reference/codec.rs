@@ -184,7 +184,8 @@ pub(super) fn decode_field_value_raw(
                 return Err(SagaxError::Layout("invalid FixedI64Le len".to_owned()));
             }
             put_at(
-                dst.vec_mut(),
+                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                unsafe { dst.vec_mut() },
                 &mut col.validity,
                 at,
                 i64::from_le_bytes(
@@ -199,7 +200,8 @@ pub(super) fn decode_field_value_raw(
                 return Err(SagaxError::Layout("invalid FixedI64Be len".to_owned()));
             }
             put_at(
-                dst.vec_mut(),
+                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                unsafe { dst.vec_mut() },
                 &mut col.validity,
                 at,
                 i64::from_be_bytes(
@@ -214,7 +216,8 @@ pub(super) fn decode_field_value_raw(
                 return Err(SagaxError::Layout("invalid FixedF64Le len".to_owned()));
             }
             put_at(
-                dst.vec_mut(),
+                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                unsafe { dst.vec_mut() },
                 &mut col.validity,
                 at,
                 f64::from_le_bytes(
@@ -229,7 +232,8 @@ pub(super) fn decode_field_value_raw(
                 return Err(SagaxError::Layout("invalid FixedF64Be len".to_owned()));
             }
             put_at(
-                dst.vec_mut(),
+                // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+                unsafe { dst.vec_mut() },
                 &mut col.validity,
                 at,
                 f64::from_be_bytes(
@@ -249,7 +253,8 @@ pub(super) fn decode_field_value_raw(
             }
             let i = i64::try_from(v)
                 .map_err(|_| SagaxError::Layout("unsigned varint exceeds i64::MAX".to_owned()))?;
-            put_at(dst.vec_mut(), &mut col.validity, at, i)?;
+            // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+            put_at(unsafe { dst.vec_mut() }, &mut col.validity, at, i)?;
         }
         (FieldEncoding::VarIntSigned, ColumnData::Int64(dst) | ColumnData::Timestamp(dst)) => {
             let mut pos = 0usize;
@@ -259,7 +264,13 @@ pub(super) fn decode_field_value_raw(
                     "trailing bytes in VarIntSigned payload".to_owned(),
                 ));
             }
-            put_at(dst.vec_mut(), &mut col.validity, at, zigzag_decode(v))?;
+            // SAFETY: the caller owns this column buffer (see `Buf::vec_mut`).
+            put_at(
+                unsafe { dst.vec_mut() },
+                &mut col.validity,
+                at,
+                zigzag_decode(v),
+            )?;
         }
         (FieldEncoding::LengthPrefixedString, _) => decode_string_slice(payload, col, at, arena)?,
         (FieldEncoding::LengthPrefixedBytes | FieldEncoding::OpaqueHostStep(_), _) => {

@@ -1,15 +1,10 @@
 //! Pre-built lookup tables and reusable per-stage scratch buffers for the interpreter.
 
-use rapidhash::RapidHashSet;
-use rapidhash::v3::{RapidSecrets, rapidhash_v3_seeded};
-use sagax_core::types::cmp_i64_f64;
+use sagax_core::types::{canon_f64_bits, cmp_i64_f64};
 use sagax_core::{DataType, Dialect, ParamValue, Result, SagaxError, ScalarValue};
-use sagax_data::ChunkArena;
+use sagax_data::{ChunkArena, StringView};
 use sagax_data::vector::{ColumnData, ColumnVector};
-use std::hash::{BuildHasher, RandomState};
-use std::sync::OnceLock;
-
-use sagax_simd::text::LikeShape;
+use sagax_simd::text::{IN_EMPTY, InTable, LikeShape};
 
 use super::like::PreparedLike;
 use super::pool::ExprPool;
@@ -41,113 +36,6 @@ impl FilterScratch {
     }
 }
 
-fn canon_f64_bits(f: f64) -> u64 {
-    if f.is_nan() {
-        f64::NAN.to_bits()
-    } else if f == 0.0 {
-        0.0f64.to_bits()
-    } else {
-        f.to_bits()
-    }
-}
-
-/// Hash of a string or bytes key, seeded once per process so that a client who controls the
-/// list values cannot craft keys that all land in one region of a table.
-fn table_hash(key: &[u8]) -> u64 {
-    static SECRETS: OnceLock<RapidSecrets> = OnceLock::new();
-    rapidhash_v3_seeded(
-        key,
-        SECRETS.get_or_init(|| RapidSecrets::seed(RandomState::new().hash_one(0u64))),
-    )
-}
-
-/// Open-addressing table of indices into a borrowed list, keyed by the bytes of each item.
-///
-/// The table stores no item data: a slot holds the index of a `String` or `Bytes` item, and a
-/// lookup compares the probe with that item in the list the caller passes back in.
-#[derive(Clone, Debug, Default)]
-pub(super) struct IndexTable {
-    slots: Vec<u32>,
-}
-
-const EMPTY_SLOT: u32 = u32::MAX;
-
-fn item_bytes(items: &[ScalarValue], idx: u32) -> Option<&[u8]> {
-    match items.get(idx as usize)? {
-        ScalarValue::String(s) => Some(s.as_bytes()),
-        ScalarValue::Bytes(b) => Some(b.as_slice()),
-        _ => None,
-    }
-}
-
-impl IndexTable {
-    /// Longest run of occupied slots, the cost of a missing probe in the worst place.
-    #[cfg(test)]
-    pub(super) fn longest_run(&self) -> usize {
-        let n = self.slots.len();
-        let mut best = 0;
-        let mut run = 0;
-        for i in 0..2 * n {
-            if self.slots[i % n] == EMPTY_SLOT {
-                run = 0;
-            } else {
-                run += 1;
-                best = best.max(run.min(n));
-            }
-        }
-        best
-    }
-
-    /// Empty the table and size it for `count` items, keeping its allocation when it fits.
-    pub(super) fn reset(&mut self, count: usize) {
-        self.slots.clear();
-        if count > 0 {
-            self.slots
-                .resize((count * 2).next_power_of_two().max(4), EMPTY_SLOT);
-        }
-    }
-
-    pub(super) fn insert(&mut self, items: &[ScalarValue], idx: u32, key: &[u8]) {
-        let mask = self.slots.len() - 1;
-        let mut i = table_hash(key) as usize & mask;
-        loop {
-            match self.slots[i] {
-                EMPTY_SLOT => {
-                    self.slots[i] = idx;
-                    return;
-                }
-                other if item_bytes(items, other) == Some(key) => return,
-                _ => i = (i + 1) & mask,
-            }
-        }
-    }
-
-    pub(super) fn find(&self, items: &[ScalarValue], key: &[u8]) -> bool {
-        if self.slots.is_empty() {
-            return false;
-        }
-        let mask = self.slots.len() - 1;
-        let mut i = table_hash(key) as usize & mask;
-        loop {
-            match self.slots[i] {
-                EMPTY_SLOT => return false,
-                idx if item_bytes(items, idx) == Some(key) => return true,
-                _ => i = (i + 1) & mask,
-            }
-        }
-    }
-}
-
-/// Empty `set` for `count` new items. It keeps its allocation unless it is far larger than the
-/// list needs, so a long list that ran once does not tax every later short one.
-fn reset_set<T>(set: &mut RapidHashSet<T>, count: usize) {
-    if set.capacity() > count * 4 + 64 {
-        *set = RapidHashSet::default();
-    } else {
-        set.clear();
-    }
-}
-
 /// The items of an `InList` parameter (empty for a `NULL` parameter).
 pub(super) fn list_items<'a>(list_val: &ParamValue<'a>) -> &'a [ScalarValue] {
     match *list_val {
@@ -156,22 +44,47 @@ pub(super) fn list_items<'a>(list_val: &ParamValue<'a>) -> &'a [ScalarValue] {
     }
 }
 
+/// Bits of [`PreparedInList::fast`]: the types whose dialect order is the engine's, so a hashed
+/// table answers for them.
+const T_BOOL: u8 = 1;
+const T_INT: u8 = 2;
+const T_FLOAT: u8 = 4;
+const T_TS: u8 = 8;
+const T_STR: u8 = 16;
+const T_BYTES: u8 = 32;
+
+/// The type bit a probe or an item has a table for; `None` for NULL and the nested types.
+fn type_bit(v: &ScalarValue) -> Option<u8> {
+    Some(match v {
+        ScalarValue::Bool(_) => T_BOOL,
+        ScalarValue::Int64(_) => T_INT,
+        ScalarValue::Float64(_) => T_FLOAT,
+        ScalarValue::Timestamp(_) => T_TS,
+        ScalarValue::String(_) => T_STR,
+        ScalarValue::Bytes(_) => T_BYTES,
+        _ => return None,
+    })
+}
+
 /// Pre-built lookup table for O(1) `InList` membership under SQL 3-valued null rules.
 ///
-/// String and byte items are held as indices into the borrowed list, never copied, so every
-/// probe passes the same `items` slice the table was built from.
+/// Fixed-width items are held as key words and String and Bytes items as views into the borrowed
+/// list, in [`InTable`]s the vector probe and the per-value probe both read, so every probe passes
+/// the same `items` slice the table was built from. An item of a type whose dialect order is not
+/// the engine's, and an item of a nested type, is kept as an index in `raw` and compared with the
+/// dialect's `equals`.
 #[derive(Clone, Debug, Default)]
 pub struct PreparedInList {
     is_null_param: bool,
     has_null: bool,
-    use_fast_hash: bool,
+    /// Type bits the dialect orders as the engine does.
+    fast: u8,
     bool_mask: u8,
-    ints: RapidHashSet<i64>,
-    timestamps: RapidHashSet<i64>,
-    floats: RapidHashSet<u64>,
-    strings: IndexTable,
-    bytes: IndexTable,
-    other: Vec<u32>,
+    ints: InTable,
+    timestamps: InTable,
+    floats: InTable,
+    strings: InTable,
+    bytes: InTable,
     raw: Vec<u32>,
 }
 
@@ -180,20 +93,20 @@ impl PreparedInList {
     pub fn rebuild(&mut self, list_val: &ParamValue<'_>, dialect: &dyn Dialect) -> Result<()> {
         self.is_null_param = false;
         self.has_null = false;
-        // The hashed probe is the engine's equality: it runs only where the dialect declares the
-        // engine's order for every type a list holds.
-        self.use_fast_hash = [
-            DataType::Bool,
-            DataType::Int64,
-            DataType::Float64,
-            DataType::Timestamp,
-            DataType::String,
-            DataType::Bytes,
+        // A hashed table is the engine's equality: a type uses one only where the dialect
+        // declares the engine's order for it.
+        self.fast = [
+            (DataType::Bool, T_BOOL),
+            (DataType::Int64, T_INT),
+            (DataType::Float64, T_FLOAT),
+            (DataType::Timestamp, T_TS),
+            (DataType::String, T_STR),
+            (DataType::Bytes, T_BYTES),
         ]
         .iter()
-        .all(|t| dialect.engine_order(t));
+        .filter(|(ty, _)| dialect.engine_order(ty))
+        .fold(0, |m, (_, bit)| m | bit);
         self.bool_mask = 0;
-        self.other.clear();
         self.raw.clear();
         let items = match *list_val {
             ParamValue::Null => {
@@ -207,65 +120,59 @@ impl PreparedInList {
                 )));
             }
         };
-        if items.len() >= EMPTY_SLOT as usize {
+        if items.len() >= IN_EMPTY as usize {
             return Err(SagaxError::Execution(
                 "InList parameter has too many items".to_owned(),
             ));
         }
-        let [mut n_int, mut n_ts, mut n_float, mut n_str, mut n_bytes] = [0usize; 5];
-        if self.use_fast_hash {
-            for item in items {
-                match item {
-                    ScalarValue::Int64(_) => n_int += 1,
-                    ScalarValue::Timestamp(_) => n_ts += 1,
-                    ScalarValue::Float64(_) => n_float += 1,
-                    ScalarValue::String(_) => n_str += 1,
-                    ScalarValue::Bytes(_) => n_bytes += 1,
-                    _ => {}
-                }
+        let mut n = [0usize; 6];
+        for item in items {
+            if let Some(bit) = type_bit(item).filter(|b| self.fast & b != 0) {
+                n[bit.trailing_zeros() as usize] += 1;
             }
         }
-        reset_set(&mut self.ints, n_int);
-        reset_set(&mut self.timestamps, n_ts);
-        reset_set(&mut self.floats, n_float);
-        self.strings.reset(n_str);
-        self.bytes.reset(n_bytes);
+        self.ints.reset(n[1]);
+        self.floats.reset(n[2]);
+        self.timestamps.reset(n[3]);
+        self.strings.reset(n[4]);
+        self.bytes.reset(n[5]);
         for (idx, item) in items.iter().enumerate() {
-            let idx = idx as u32;
             if item.is_null() {
                 self.has_null = true;
                 continue;
             }
-            if !self.use_fast_hash {
-                self.raw.push(idx);
+            if type_bit(item).is_none_or(|b| self.fast & b == 0) {
+                self.raw.push(idx as u32);
                 continue;
             }
             match item {
                 ScalarValue::Bool(b) => self.bool_mask |= 1 << u8::from(*b),
-                ScalarValue::Int64(i) => {
-                    self.ints.insert(*i);
-                }
-                ScalarValue::Timestamp(t) => {
-                    self.timestamps.insert(*t);
-                }
-                ScalarValue::Float64(f) => {
-                    self.floats.insert(canon_f64_bits(*f));
-                }
-                ScalarValue::String(s) => self.strings.insert(items, idx, s.as_bytes()),
-                ScalarValue::Bytes(b) => self.bytes.insert(items, idx, b),
-                _ => self.other.push(idx),
+                ScalarValue::Int64(i) => self.ints.insert_word(*i as u64),
+                ScalarValue::Timestamp(t) => self.timestamps.insert_word(*t as u64),
+                ScalarValue::Float64(f) => self.floats.insert_word(canon_f64_bits(*f)),
+                // SAFETY: the views borrow the list, whose storage the owner keeps unchanged for
+                // as long as this table is probed (it rebuilds when the list's address or length
+                // changes and the cache clears with the parameters).
+                ScalarValue::String(s) => unsafe {
+                    self.strings.insert_view(StringView::from_borrowed(s.as_bytes()));
+                },
+                ScalarValue::Bytes(b) => unsafe {
+                    self.bytes.insert_view(StringView::from_borrowed(b));
+                },
+                _ => {}
             }
         }
         Ok(())
     }
 
-    /// Largest capacity among the numeric sets.
+    /// Largest slot capacity among the tables.
     #[cfg(test)]
     pub(super) fn set_capacity(&self) -> usize {
-        self.ints
-            .capacity()
-            .max(self.timestamps.capacity())
-            .max(self.floats.capacity())
+        [&self.ints, &self.timestamps, &self.floats, &self.strings, &self.bytes]
+            .iter()
+            .map(|t| t.slot_capacity())
+            .max()
+            .unwrap_or(0)
     }
 
     #[inline]
@@ -279,6 +186,40 @@ impl PreparedInList {
         }
     }
 
+    /// Whether the list holds a NULL item (a valid row that is not found is then NULL).
+    pub(super) fn has_null(&self) -> bool {
+        self.has_null
+    }
+
+    /// The table a vector probe of a column of `data` reads, `None` when the probe cannot answer
+    /// for the whole list on its own: a NULL list, an item compared through the dialect, an Int64
+    /// column against Float64 items (or the reverse, the question-7 mixed list), a Bool or nested
+    /// column. Such a column runs the per-value probe.
+    pub(super) fn probe_table(&self, data: &ColumnData) -> Option<&InTable> {
+        if self.is_null_param || !self.raw.is_empty() {
+            return None;
+        }
+        match data {
+            ColumnData::Int64(_) if self.fast & T_INT != 0 && self.floats.is_empty() => {
+                Some(&self.ints)
+            }
+            ColumnData::Timestamp(_) if self.fast & T_TS != 0 => Some(&self.timestamps),
+            ColumnData::Float64(_) if self.fast & T_FLOAT != 0 && self.ints.is_empty() => {
+                Some(&self.floats)
+            }
+            ColumnData::String(_) if self.fast & T_STR != 0 => Some(&self.strings),
+            ColumnData::Bytes(_) if self.fast & T_BYTES != 0 => Some(&self.bytes),
+            _ => None,
+        }
+    }
+
+    fn raw_hit(&self, items: &[ScalarValue], probe: &ScalarValue, dialect: &dyn Dialect) -> bool {
+        self.raw
+            .iter()
+            .filter_map(|&i| items.get(i as usize))
+            .any(|item| dialect.equals(probe, item, true) == Some(true))
+    }
+
     /// Evaluate membership of `probe` in `items`, the list this table was built from,
     /// returning `None` for SQL `NULL` (3-valued).
     pub fn contains(
@@ -290,23 +231,32 @@ impl PreparedInList {
         if self.is_null_param || probe.is_null() {
             return None;
         }
-        if !self.use_fast_hash {
-            let hit = self
-                .raw
+        let hit = match type_bit(probe) {
+            // A type with no table (nested values) compares with the items kept for the dialect.
+            None => self.raw_hit(items, probe, dialect),
+            // A type the dialect orders differently compares with every item.
+            Some(bit) if self.fast & bit == 0 => items
                 .iter()
-                .filter_map(|&i| items.get(i as usize))
-                .any(|item| dialect.equals(probe, item, true) == Some(true));
-            return self.finish(hit);
-        }
-        let hit = match probe {
+                .filter(|item| !item.is_null())
+                .any(|item| dialect.equals(probe, item, true) == Some(true)),
+            Some(_) => self.table_hit(items, probe) || self.raw_hit(items, probe, dialect),
+        };
+        self.finish(hit)
+    }
+
+    /// Whether the tables of the types the dialect orders as the engine does hold `probe`
+    /// (Int64 and Float64 compare across, exactly, when both have tables).
+    fn table_hit(&self, items: &[ScalarValue], probe: &ScalarValue) -> bool {
+        let both = self.fast & (T_INT | T_FLOAT) == T_INT | T_FLOAT;
+        match probe {
             ScalarValue::Bool(b) => (self.bool_mask & (1 << u8::from(*b))) != 0,
             ScalarValue::Int64(i) => {
-                if self.ints.contains(i) {
+                if self.ints.contains_word(*i as u64) {
                     true
-                } else if !self.floats.is_empty() {
+                } else if both && !self.floats.is_empty() {
                     let exact = *i as f64;
                     if cmp_i64_f64(*i, exact) == core::cmp::Ordering::Equal {
-                        self.floats.contains(&canon_f64_bits(exact))
+                        self.floats.contains_word(canon_f64_bits(exact))
                     } else {
                         items.iter().any(|item| {
                             matches!(item, ScalarValue::Float64(f)
@@ -317,13 +267,13 @@ impl PreparedInList {
                     false
                 }
             }
-            ScalarValue::Timestamp(t) => self.timestamps.contains(t),
+            ScalarValue::Timestamp(t) => self.timestamps.contains_word(*t as u64),
             ScalarValue::Float64(f) => {
-                if self.floats.contains(&canon_f64_bits(*f)) {
+                if self.floats.contains_word(canon_f64_bits(*f)) {
                     true
-                } else if !self.ints.is_empty() && f.is_finite() {
+                } else if both && !self.ints.is_empty() && f.is_finite() {
                     let approx = *f as i64;
-                    if (approx as f64) == *f && self.ints.contains(&approx) {
+                    if (approx as f64) == *f && self.ints.contains_word(approx as u64) {
                         true
                     } else {
                         items.iter().any(|item| {
@@ -335,15 +285,17 @@ impl PreparedInList {
                     false
                 }
             }
-            ScalarValue::String(s) => self.strings.find(items, s.as_bytes()),
-            ScalarValue::Bytes(b) => self.bytes.find(items, b),
-            other => self
-                .other
-                .iter()
-                .filter_map(|&i| items.get(i as usize))
-                .any(|item| dialect.equals(other, item, true) == Some(true)),
-        };
-        self.finish(hit)
+            // SAFETY: the view borrows `s`, alive for the call; the stored views borrow the list
+            // by the contract of `rebuild`.
+            ScalarValue::String(s) => unsafe {
+                self.strings
+                    .contains_view(&StringView::from_borrowed(s.as_bytes()))
+            },
+            ScalarValue::Bytes(b) => unsafe {
+                self.bytes.contains_view(&StringView::from_borrowed(b))
+            },
+            _ => false,
+        }
     }
 
     /// Evaluate membership of row `row` of `col` in `items` without building an owned
@@ -366,13 +318,14 @@ impl PreparedInList {
         match &col.data {
             ColumnData::String(v) => {
                 if let Some(view) = v.get(row) {
+                    if self.fast & T_STR != 0 && self.raw.is_empty() {
+                        // SAFETY: the caller keeps the view's backing memory alive.
+                        return self.finish(unsafe { self.strings.contains_view(view) });
+                    }
                     // SAFETY: the caller keeps the view's backing memory alive.
                     let bytes = unsafe { view.as_bytes() };
                     // Invalid UTF-8 is compared in its lossy form, the same text `get_scalar` produces.
                     let text = String::from_utf8_lossy(bytes);
-                    if self.use_fast_hash {
-                        return self.finish(self.strings.find(items, text.as_bytes()));
-                    }
                     let mut buf = match std::mem::replace(probe, ScalarValue::Null) {
                         ScalarValue::String(s) => s,
                         _ => String::new(),
@@ -385,11 +338,12 @@ impl PreparedInList {
             }
             ColumnData::Bytes(v) => {
                 if let Some(view) = v.get(row) {
+                    if self.fast & T_BYTES != 0 && self.raw.is_empty() {
+                        // SAFETY: the caller keeps the view's backing memory alive.
+                        return self.finish(unsafe { self.bytes.contains_view(view) });
+                    }
                     // SAFETY: the caller keeps the view's backing memory alive.
                     let bytes = unsafe { view.as_bytes() };
-                    if self.use_fast_hash {
-                        return self.finish(self.bytes.find(items, bytes));
-                    }
                     let mut buf = match std::mem::replace(probe, ScalarValue::Null) {
                         ScalarValue::Bytes(b) => b,
                         _ => Vec::new(),

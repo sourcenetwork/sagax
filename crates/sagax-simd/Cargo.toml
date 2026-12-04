@@ -14,3 +14,4 @@ description = "SAGAX: Per-CPU-tier hand-written SIMD primitives shared by the in
 
 [dependencies]
 sagax-core.workspace = true
+rapidhash.workspace = true

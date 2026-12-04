@@ -7,7 +7,8 @@ use core::cmp::Ordering;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::alloc::System;
 
-use sagax_core::vector::{ArgVec, BitsRef, ColRef, ScalarScratch, Sel, StringView};
+use sagax_core::vector::{ArgVec, BitsRef, CmpOut, ColRef, ScalarScratch, Sel, SelOut, StringView};
+use sagax_simd::text::InTable;
 use sagax_core::{Dialect, ParamValue, StandardDialect};
 
 struct CountingAlloc;
@@ -69,5 +70,27 @@ fn text_primitives_allocate_nothing_per_chunk() {
             dialect.compare_vec(&col, &arg, sel, &mut scratch, &mut out).unwrap();
         });
         assert_eq!(n, 0, "compare_vec on a String column, {label} selection");
+    }
+
+    // IN over Int64 and String columns against a prebuilt table, every output form.
+    let ints: Vec<i64> = (0..ROWS as i64).map(|i| i % 211).collect();
+    let mut int_tbl = InTable::default();
+    int_tbl.reset(64);
+    (0..64u64).for_each(|i| int_tbl.insert_word(i * 3));
+    let mut str_tbl = InTable::default();
+    str_tbl.reset(64);
+    // SAFETY: `text` outlives the table and is never modified.
+    text[..64].iter().for_each(|s| unsafe { str_tbl.insert_view(StringView::from_borrowed(s.as_bytes())) });
+    let simd = sagax_simd::SimdTable::for_tier(sagax_core::SimdTier::Scalar).unwrap();
+    let mut idx = vec![0u16; ROWS];
+    let mut words = vec![0u64; ROWS / 64];
+    let (mut vals, mut ok) = (vec![0u64; ROWS / 64], vec![0u64; ROWS / 64]);
+    for (label, sel) in [("flat", Sel::All(ROWS as u32)), ("bits", Sel::Bits(&bits, ROWS as u32))] {
+        let n = allocs(|| {
+            simd.in_i64(&int_tbl, true, &ints, valid, sel, CmpOut::Filter(SelOut::Idx(&mut idx))).unwrap();
+            simd.in_i64(&int_tbl, false, &ints, valid, sel, CmpOut::Filter(SelOut::Bits(&mut words))).unwrap();
+            simd.in_view(&str_tbl, true, &views, valid, sel, CmpOut::Bool { vals: &mut vals, valid: &mut ok }).unwrap();
+        });
+        assert_eq!(n, 0, "IN probes, {label} selection");
     }
 }

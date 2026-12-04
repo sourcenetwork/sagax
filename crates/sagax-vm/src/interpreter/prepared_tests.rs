@@ -3,11 +3,13 @@
 use sagax_core::{
     DataType, Dialect, Digest32, FuncId, FuncMeta, ParamValue, Result, ScalarValue, StandardDialect,
 };
-use sagax_data::{ChunkArena, ColumnVector};
+use sagax_data::vector::ColumnData;
+use sagax_data::{ChunkArena, ColumnVector, StringView};
+use sagax_simd::text::InTable;
 use sagax_plan::reference::like_match;
 
 use super::like::PreparedLike;
-use super::prepared::{IndexTable, PreparedInList, PreparedParamTables, list_items};
+use super::prepared::{PreparedInList, PreparedParamTables, list_items};
 
 /// The borrowed argument that holds the same value as `v` (a list borrows its items).
 fn pv(v: &ScalarValue) -> ParamValue<'_> {
@@ -213,19 +215,65 @@ fn string_table_resists_keys_crafted_against_the_default_secrets() {
         .filter(|k| rapidhash_v3(k.as_bytes()) as usize & (SLOTS - 1) < SLOTS / 16)
         .take(N)
         .collect();
-    let items: Vec<ScalarValue> = keys.iter().map(|k| s(k)).collect();
-    let mut table = IndexTable::default();
+    let mut table = InTable::default();
     table.reset(N);
-    for (i, k) in keys.iter().enumerate() {
-        table.insert(&items, i as u32, k.as_bytes());
+    // SAFETY: `keys` outlives every use of the table in this test.
+    for k in &keys {
+        unsafe { table.insert_view(StringView::from_borrowed(k.as_bytes())) };
     }
     assert!(
         table.longest_run() < 100,
         "crafted keys cluster: run of {}",
         table.longest_run()
     );
-    assert!(keys.iter().all(|k| table.find(&items, k.as_bytes())));
-    assert!(!table.find(&items, b"absent"));
+    // SAFETY: as above, and the probe views borrow `keys` and a literal.
+    unsafe {
+        assert!(keys.iter().all(|k| table.contains_view(&StringView::from_borrowed(k.as_bytes()))));
+        assert!(!table.contains_view(&StringView::from_borrowed(b"absent")));
+    }
+}
+
+/// Strings are equal ignoring ASCII case, and it says so: the engine's order is not its order.
+struct CaseFold(StandardDialect);
+
+impl Dialect for CaseFold {
+    fn digest(&self) -> Digest32 {
+        Digest32([9; 32])
+    }
+    fn function_meta(&self, id: FuncId) -> Option<&FuncMeta> {
+        self.0.function_meta(id)
+    }
+    fn eval_scalar(&self, id: FuncId, args: &[ScalarValue]) -> Result<ScalarValue> {
+        self.0.eval_scalar(id, args)
+    }
+    fn engine_order(&self, ty: &DataType) -> bool {
+        *ty != DataType::String && self.0.engine_order(ty)
+    }
+    fn equals(&self, a: &ScalarValue, b: &ScalarValue, coerce: bool) -> Option<bool> {
+        match (a, b) {
+            (ScalarValue::String(x), ScalarValue::String(y)) => Some(x.eq_ignore_ascii_case(y)),
+            _ => self.0.equals(a, b, coerce),
+        }
+    }
+}
+
+#[test]
+fn a_type_the_dialect_orders_differently_takes_the_dialect_equality_and_no_table() {
+    let items = vec![s("a"), s("B")];
+    let list = ScalarValue::List(items.clone());
+    let d = CaseFold(StandardDialect::new());
+    let mut tbl = PreparedInList::default();
+    tbl.rebuild(&pv(&list), &d).unwrap();
+    // Strings go through the dialect, so the vector probe may not answer for them.
+    assert!(tbl.probe_table(&ColumnData::String(Vec::new())).is_none());
+    for (p, want) in [("A", true), ("b", true), ("c", false)] {
+        assert_eq!(tbl.contains(list_items(&pv(&list)), &s(p), &d), Some(want));
+    }
+    // Other types still use their tables under the same dialect.
+    let ints = ScalarValue::List(vec![ScalarValue::Int64(1)]);
+    tbl.rebuild(&pv(&ints), &d).unwrap();
+    assert!(tbl.probe_table(&ColumnData::Int64(Vec::new())).is_some());
+    assert_eq!(tbl.contains(list_items(&pv(&ints)), &ScalarValue::Int64(1), &d), Some(true));
 }
 
 #[test]

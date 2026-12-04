@@ -18,3 +18,4 @@ import SagaxProofs.SelectionForms
 import SagaxProofs.Primitives
 import SagaxProofs.Conjunction
 import SagaxProofs.ViewCompare
+import SagaxProofs.InProbe

@@ -5,7 +5,7 @@
 //! as not available and measured nowhere.
 
 use sagax::{
-    ArithKind, ArithOut, BitsRef, CmpKind, CmpOut, LikeShape, NumIn, Sel, SelOut, SimdTable, SimdTier, StringView,
+    ArithKind, ArithOut, BitsRef, CmpKind, CmpOut, InTable, LikeShape, NumIn, Sel, SelOut, SimdTable, SimdTier, StringView,
 };
 use sagax_benches::{FastRng, run_bench};
 
@@ -66,6 +66,22 @@ fn main() {
             let views: Vec<StringView> = text.iter().map(|b| unsafe { StringView::from_borrowed(b) }).collect();
             let needle = unsafe { StringView::from_borrowed(b"key-00000000000000000000025") };
             let mut idx_out = vec![0u16; n];
+            // IN lists of 4 (a short list), 64 and 1,024 items: the item counts a hashed probe
+            // and a linear scan are measured at.
+            let in_tables: Vec<(usize, InTable, InTable)> = [4usize, 64, 1024]
+                .iter()
+                .map(|&k| {
+                    let (mut ints, mut strs) = (InTable::default(), InTable::default());
+                    ints.reset(k);
+                    strs.reset(k);
+                    for i in 0..k {
+                        ints.insert_word(((i as i64 * 7) % 1000 - 500) as u64);
+                        // SAFETY: `text` outlives the tables, which are dropped with this chunk size.
+                        unsafe { strs.insert_view(StringView::from_borrowed(&text[i % text.len()])) };
+                    }
+                    (k, ints, strs)
+                })
+                .collect();
             let mut vi = vec![0i64; n];
             let mut vf = vec![0f64; n];
             let mut valid_words = vec![0u64; n.div_ceil(64)];
@@ -194,6 +210,30 @@ fn main() {
                                         CmpOut::Filter(SelOut::Idx(&mut idx_out)),
                                     )
                                     .map_or(u64::MAX, |k| k as u64)
+                                },
+                            );
+                        }
+                        for (k, ints, strs) in &in_tables {
+                            run_bench(
+                                name(&format!("in_i64_{k}"), tier, n, pct, body, vname),
+                                items,
+                                20,
+                                60,
+                                20,
+                                || {
+                                    t.in_i64(ints, false, &ai, valid, sel, CmpOut::Filter(SelOut::Idx(&mut idx_out)))
+                                        .map_or(u64::MAX, |c| c as u64)
+                                },
+                            );
+                            run_bench(
+                                name(&format!("in_view_{k}"), tier, n, pct, body, vname),
+                                items,
+                                20,
+                                60,
+                                20,
+                                || {
+                                    t.in_view(strs, false, &views, valid, sel, CmpOut::Filter(SelOut::Idx(&mut idx_out)))
+                                        .map_or(u64::MAX, |c| c as u64)
                                 },
                             );
                         }

@@ -14,7 +14,7 @@ use sagax_core::{DataType, Dialect, ParamValue, Result, SagaxError};
 use sagax_data::vector::ColumnData;
 use sagax_data::{ColumnVector, SelectionVector, ValidityBitmap};
 use sagax_plan::{BinaryOp, UnaryOp};
-use sagax_simd::text::LikeShape;
+use sagax_simd::text::{InTable, LikeShape};
 use sagax_simd::{ArithKind, ArithOut, CmpKind, SimdTable, into_error};
 
 use super::helpers::op_to_cmp_kind;
@@ -445,6 +445,38 @@ pub(super) fn like(
     };
     let (vals, valid) = bufs.sized(rows);
     simd.like(shape, hay, piece, sel_of(selection, rows), CmpOut::Bool { vals, valid })?;
+    begin(dst, &DataType::Bool);
+    store_bool(dst, &bufs.vals, &bufs.valid, rows)?;
+    Ok(true)
+}
+
+/// Evaluate `src IN list` over a column into `dst` as a Bool column through the list's table: a
+/// row is NULL where it is not selected, the value is NULL, or it is not found and the list holds
+/// a NULL. `tbl` is [`PreparedInList::probe_table`] of `src`. `Ok(false)` when `src` is not a
+/// column the primitive can read: `dst` is then untouched.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn in_probe(
+    tbl: &InTable,
+    has_null: bool,
+    src: &ColumnVector,
+    rows: usize,
+    selection: &SelectionVector,
+    simd: &SimdTable,
+    bufs: &mut PrimBufs,
+    dst: &mut ColumnVector,
+) -> Result<bool> {
+    let Some(side) = Side::of_col(src, rows) else {
+        return Ok(false);
+    };
+    let sel = sel_of(selection, rows);
+    let (vals, valid) = bufs.sized(rows);
+    let out = CmpOut::Bool { vals, valid };
+    match side {
+        Side::Int(NumIn::Col(v, bits)) => simd.in_i64(tbl, has_null, v, bits, sel, out)?,
+        Side::Flt(NumIn::Col(v, bits)) => simd.in_f64(tbl, has_null, v, bits, sel, out)?,
+        Side::Str(NumIn::Col(v, bits), _) => simd.in_view(tbl, has_null, v, bits, sel, out)?,
+        _ => return Ok(false),
+    };
     begin(dst, &DataType::Bool);
     store_bool(dst, &bufs.vals, &bufs.valid, rows)?;
     Ok(true)

@@ -380,7 +380,7 @@ pub(crate) fn range_mask(n: usize, w: usize) -> u64 {
 /// # Safety
 /// For `Bits`, `sel.ptr` must hold `rows.div_ceil(64)` words and `w` must be below that.
 #[inline(always)]
-unsafe fn sel_word(sel: &SelArg, w: usize) -> u64 {
+pub(crate) unsafe fn sel_word(sel: &SelArg, w: usize) -> u64 {
     if sel.kind == SEL_BITS {
         // SAFETY: the caller guarantees word `w` exists.
         unsafe { *sel.ptr.cast::<u64>().add(w) & range_mask(sel.rows as usize, w) }
@@ -423,7 +423,7 @@ unsafe fn push_word_idx(mut word: u64, w: usize, out: *mut u16, mut n: usize) {
 /// # Safety
 /// `out` must hold the slots its `kind` and `cap` state, with `w` and `count` inside them.
 #[inline(always)]
-unsafe fn emit_word(out: &OutArg, w: usize, pass: u64, valid: u64, count: usize) {
+pub(crate) unsafe fn emit_word(out: &OutArg, w: usize, pass: u64, valid: u64, count: usize) {
     // SAFETY: per the caller's contract; the wrappers size every output to the chunk.
     unsafe {
         match out.kind {
@@ -442,7 +442,7 @@ unsafe fn emit_word(out: &OutArg, w: usize, pass: u64, valid: u64, count: usize)
 /// # Safety
 /// As [`emit_word`], for every word below `words`.
 #[inline(always)]
-unsafe fn zero_words(out: &OutArg, words: usize) {
+pub(crate) unsafe fn zero_words(out: &OutArg, words: usize) {
     // SAFETY: per the caller's contract.
     unsafe {
         match out.kind {
@@ -598,7 +598,7 @@ unsafe fn arith_blk<T: ArithElem, K: ArithBlock<T>, const OP: u8>(
 /// `out` must hold the slots its `kind` states, with `r` and `count` inside them, and its bit
 /// words must be zeroed before the first row.
 #[inline(always)]
-unsafe fn emit_row(out: &OutArg, r: usize, hit: bool, count: usize) {
+pub(crate) unsafe fn emit_row(out: &OutArg, r: usize, hit: bool, count: usize) {
     // SAFETY: per the caller's contract.
     unsafe {
         match out.kind {

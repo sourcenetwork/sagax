@@ -11,6 +11,7 @@ use crate::prim::{
     OutArg, PRIM_BAD, PRIM_ERR, PRIM_OK, RawErr, SEL_ALL, SEL_BITS, SEL_IDX, SelArg, decode_kind,
     error_message,
 };
+use crate::text::{IN_F64, IN_I64, IN_VIEW, InArgsBase, InTable};
 use crate::{CmpKind, SimdTable};
 
 fn bad_shape() -> SagaxError {
@@ -84,25 +85,10 @@ pub fn into_error(e: PrimError) -> SagaxError {
     SagaxError::Execution(error_message(e.kind).to_owned())
 }
 
-/// The shared body of every compare wrapper: checks the shapes once, builds the arguments and
-/// calls `entry`. `zero` is the filler of a column operand's scalar slot (never read).
-pub(crate) fn run_cmp<T: Copy>(
-    entry: unsafe extern "C" fn(*const CmpArgs<T>) -> u32,
-    op: u8,
-    a: NumIn<'_, T>,
-    b: NumIn<'_, T>,
-    sel: Sel<'_>,
-    out: CmpOut<'_>,
-    zero: T,
-) -> Result<usize> {
-    let rows = domain_rows(operand_len(&a), operand_len(&b), &sel)?;
+/// The output slots of `out` as the entry writes them, checked against the chunk's `rows`.
+fn out_arg(out: CmpOut<'_>, rows: usize) -> Result<OutArg> {
     let words = rows.div_ceil(64);
-    let slot = |n: &NumIn<'_, T>| match n {
-        NumIn::Scalar(v) => *v,
-        NumIn::Col(..) => zero,
-    };
-    let (sa, sb) = (slot(&a), slot(&b));
-    let out_arg = match out {
+    Ok(match out {
         CmpOut::Filter(SelOut::Idx(buf)) if buf.len() >= rows => OutArg {
             kind: OUT_IDX,
             cap: buf.len() as u32,
@@ -122,7 +108,27 @@ pub(crate) fn run_cmp<T: Copy>(
             b: valid.as_mut_ptr(),
         },
         _ => return Err(bad_shape()),
+    })
+}
+
+/// The shared body of every compare wrapper: checks the shapes once, builds the arguments and
+/// calls `entry`. `zero` is the filler of a column operand's scalar slot (never read).
+pub(crate) fn run_cmp<T: Copy>(
+    entry: unsafe extern "C" fn(*const CmpArgs<T>) -> u32,
+    op: u8,
+    a: NumIn<'_, T>,
+    b: NumIn<'_, T>,
+    sel: Sel<'_>,
+    out: CmpOut<'_>,
+    zero: T,
+) -> Result<usize> {
+    let rows = domain_rows(operand_len(&a), operand_len(&b), &sel)?;
+    let slot = |n: &NumIn<'_, T>| match n {
+        NumIn::Scalar(v) => *v,
+        NumIn::Col(..) => zero,
     };
+    let (sa, sb) = (slot(&a), slot(&b));
+    let out_arg = out_arg(out, rows)?;
     let args = CmpArgs {
         op,
         rows: rows as u32,
@@ -294,6 +300,82 @@ impl SimdTable {
         // SAFETY: the view borrows `piece`, which outlives the call.
         let pat = NumIn::Scalar(LikeText(unsafe { StringView::from_borrowed(piece) }));
         run_cmp(like_view, shape as u8, hay, pat, sel, out, LikeText::default())
+    }
+
+    /// Probe an Int64 or Timestamp column against `table` (built from `i64` bits): the rows that
+    /// are selected, valid and found pass. A Bool output is NULL where a valid row is not found
+    /// and `has_null` says the list holds a NULL. Lists of at most the gate's short-list length
+    /// are scanned linearly.
+    pub fn in_i64(
+        &self,
+        table: &InTable,
+        has_null: bool,
+        vals: &[i64],
+        valid: BitsRef,
+        sel: Sel<'_>,
+        out: CmpOut<'_>,
+    ) -> Result<usize> {
+        self.run_in(IN_I64, table, has_null, vals.as_ptr().cast(), vals.len(), valid, sel, out)
+    }
+
+    /// As [`SimdTable::in_i64`] for a Float64 column, probed by its canonical bits (the table
+    /// holds `canon_f64_bits` words).
+    pub fn in_f64(
+        &self,
+        table: &InTable,
+        has_null: bool,
+        vals: &[f64],
+        valid: BitsRef,
+        sel: Sel<'_>,
+        out: CmpOut<'_>,
+    ) -> Result<usize> {
+        self.run_in(IN_F64, table, has_null, vals.as_ptr().cast(), vals.len(), valid, sel, out)
+    }
+
+    /// As [`SimdTable::in_i64`] for a String or Bytes column against a view table. Every view
+    /// must point at bytes that stay alive and unmoved for the call.
+    pub fn in_view(
+        &self,
+        table: &InTable,
+        has_null: bool,
+        vals: &[StringView],
+        valid: BitsRef,
+        sel: Sel<'_>,
+        out: CmpOut<'_>,
+    ) -> Result<usize> {
+        self.run_in(IN_VIEW, table, has_null, vals.as_ptr().cast(), vals.len(), valid, sel, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_in(
+        &self,
+        kind: u32,
+        table: &InTable,
+        has_null: bool,
+        col: *const u8,
+        rows: usize,
+        valid: BitsRef,
+        sel: Sel<'_>,
+        out: CmpOut<'_>,
+    ) -> Result<usize> {
+        if rows > MAX_ROWS || valid.len as usize != rows {
+            return Err(bad_shape());
+        }
+        let base = InArgsBase {
+            rows: rows as u32,
+            col,
+            valid,
+            sel: sel_arg(&sel, rows)?,
+            out: out_arg(out, rows)?,
+        };
+        let args = table.args(kind, has_null, crate::gate::short_list(self.tier), base);
+        // SAFETY: the column length, validity window, selection and output were checked against
+        // `rows`; the table's pointers come from its own vectors, alive for the call.
+        let n = unsafe { crate::text::in_probe(&args) };
+        if n == PRIM_BAD {
+            return Err(bad_shape());
+        }
+        Ok(n as usize)
     }
 
     /// The set rows of `words` below `rows` as ascending indices in `out`; returns the count.

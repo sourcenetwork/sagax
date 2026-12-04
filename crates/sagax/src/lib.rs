@@ -98,7 +98,7 @@ pub use sagax_core::vector::{
 pub use sagax_simd::agg::{AggPrims, ExtF64, ExtI64, SumF64, SumInt, SumMixed};
 pub use sagax_simd::gate as simd_gate;
 pub use sagax_simd::hash::{RawView, ValidBits};
-pub use sagax_simd::text::LikeShape;
+pub use sagax_simd::text::{InTable, LikeShape};
 pub use sagax_simd::{ArithKind, ArithOut, CmpKind, SimdTable, into_error as prim_error_into};
 pub use sagax_vm::{
     BytecodeProgram, BytecodeVerifier, DocIdSink, DriverEnv, DriverScratch, HostStepRequest,

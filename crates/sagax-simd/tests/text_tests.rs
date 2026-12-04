@@ -5,8 +5,10 @@
 mod common;
 
 use common::*;
-use sagax_core::vector::StringView;
+use sagax_core::types::canon_f64_bits;
+use sagax_core::vector::{BitsRef, CmpOut, Sel, SelOut, StringView};
 use sagax_simd::CmpKind;
+use sagax_simd::text::InTable;
 
 /// Byte strings that cross the inline limit (12), the prefix width (4) and share prefixes.
 fn text_pool() -> Vec<Vec<u8>> {
@@ -83,7 +85,7 @@ fn cmp_view_equals_the_bytewise_order() {
 // ---------------------------------------------------------------------------------------------
 // LIKE
 
-use sagax_core::vector::{CmpOut, NumIn, SelOut};
+use sagax_core::vector::NumIn;
 use sagax_simd::text::{LikeShape, like_bytes};
 
 /// The reference `like_match` (`sagax-plan`, `reference/expr.rs`), copied: the oracle of the
@@ -210,4 +212,155 @@ fn like_entry_applies_selection_validity_and_output_forms() {
             }
         }
     }
+}
+
+/// Probe `n` rows against an item list under every selection form, validity offset and output
+/// form: `hit(r)` is the oracle's membership of row `r`.
+#[allow(clippy::too_many_arguments)]
+fn exercise_in(
+    call: &dyn Fn(bool, BitsRef, Sel<'_>, CmpOut<'_>) -> sagax_core::Result<usize>,
+    hit: &dyn Fn(usize) -> bool,
+    rng: &mut Rng,
+    n: usize,
+    has_null: bool,
+    tag: &str,
+) {
+    for off in [0u32, 5] {
+        let valid = Valid::random(rng, n, off, 15);
+        for sel in selections(rng, n) {
+            let active: Vec<usize> = sel.rows.iter().map(|&r| r as usize).filter(|&r| valid.flags[r]).collect();
+            let found: Vec<usize> = active.iter().copied().filter(|&r| hit(r)).collect();
+            for form in sel.forms() {
+                let ctx = format!("{tag} n {n} off {off} sel {} null {has_null}", sel.rows.len());
+                let mut idx = vec![u16::MAX; n];
+                let k = call(has_null, valid.bits(), form, CmpOut::Filter(SelOut::Idx(&mut idx))).unwrap();
+                let got: Vec<usize> = idx[..k].iter().map(|&r| r as usize).collect();
+                assert_eq!(got, found, "idx out, {ctx}");
+                let mut bits = vec![u64::MAX; n.div_ceil(64)];
+                let k = call(has_null, valid.bits(), form, CmpOut::Filter(SelOut::Bits(&mut bits))).unwrap();
+                assert_eq!(bits, word_bits(found.iter().copied(), n), "bits out, {ctx}");
+                assert_eq!(k, found.len(), "bits count, {ctx}");
+                // Bool: true on a hit, false on a miss, unknown on a miss when the list holds a NULL.
+                let mut vals = vec![u64::MAX; n.div_ceil(64)];
+                let mut ok = vec![u64::MAX; n.div_ceil(64)];
+                let k = call(has_null, valid.bits(), form, CmpOut::Bool { vals: &mut vals, valid: &mut ok }).unwrap();
+                assert_eq!(k, found.len(), "bool count, {ctx}");
+                assert_eq!(vals, word_bits(found.iter().copied(), n), "bool vals, {ctx}");
+                let known = active.iter().copied().filter(|&r| hit(r) || !has_null);
+                assert_eq!(ok, word_bits(known, n), "bool validity, {ctx}");
+            }
+        }
+    }
+}
+
+const LIST_SIZES: [usize; 5] = [0, 1, 5, 40, 300];
+const ROW_COUNTS: [usize; 4] = [0, 65, 130, 200];
+
+#[test]
+fn in_i64_equals_membership() {
+    let pool = [i64::MIN, -1, 0, 1, 2, 3, i64::MAX, 1 << 53, (1 << 53) + 1];
+    for t in tables() {
+        let mut rng = Rng(0x5eed_0019);
+        for &k in &LIST_SIZES {
+            let items: Vec<i64> = (0..k).map(|_| pool[rng.below(pool.len() as u64) as usize]).collect();
+            let mut tbl = InTable::default();
+            tbl.reset(k);
+            items.iter().for_each(|&i| tbl.insert_word(i as u64));
+            for &n in &ROW_COUNTS {
+                let vals: Vec<i64> = (0..n).map(|_| pool[rng.below(pool.len() as u64) as usize]).collect();
+                for has_null in [false, true] {
+                    exercise_in(
+                        &|hn, valid, sel, out| t.in_i64(&tbl, hn, &vals, valid, sel, out),
+                        &|r| items.contains(&vals[r]),
+                        &mut rng,
+                        n,
+                        has_null,
+                        &format!("i64 {:?} items {k}", t.tier),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Float membership as SQL equality: signed zeros equal, every NaN equal.
+fn f64_same(a: f64, b: f64) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
+#[test]
+fn in_f64_equals_membership_with_zero_and_nan_payloads() {
+    let pool = [
+        0.0,
+        -0.0,
+        f64::NAN,
+        f64::from_bits(0x7ff8_0000_0000_0001),
+        f64::from_bits(0xfff8_0000_0000_0002),
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        1.5,
+        2.0,
+        9_007_199_254_740_993.0,
+    ];
+    for t in tables() {
+        let mut rng = Rng(0x5eed_0020);
+        for &k in &LIST_SIZES {
+            let items: Vec<f64> = (0..k).map(|_| pool[rng.below(pool.len() as u64) as usize]).collect();
+            let mut tbl = InTable::default();
+            tbl.reset(k);
+            items.iter().for_each(|&f| tbl.insert_word(canon_f64_bits(f)));
+            for &n in &ROW_COUNTS {
+                let vals: Vec<f64> = (0..n).map(|_| pool[rng.below(pool.len() as u64) as usize]).collect();
+                for has_null in [false, true] {
+                    exercise_in(
+                        &|hn, valid, sel, out| t.in_f64(&tbl, hn, &vals, valid, sel, out),
+                        &|r| items.iter().any(|&i| f64_same(i, vals[r])),
+                        &mut rng,
+                        n,
+                        has_null,
+                        &format!("f64 {:?} items {k}", t.tier),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn in_view_equals_membership_on_strings_and_bytes() {
+    for t in tables() {
+        let mut rng = Rng(0x5eed_0021);
+        for &k in &LIST_SIZES {
+            let list = texts(&mut rng, k);
+            let mut tbl = InTable::default();
+            tbl.reset(k);
+            // SAFETY: `list` keeps the item bytes alive for the whole loop body.
+            list.views.iter().for_each(|&v| unsafe { tbl.insert_view(v) });
+            for &n in &ROW_COUNTS {
+                let col = texts(&mut rng, n);
+                for has_null in [false, true] {
+                    exercise_in(
+                        &|hn, valid, sel, out| t.in_view(&tbl, hn, &col.views, valid, sel, out),
+                        &|r| list.bytes.contains(&col.bytes[r]),
+                        &mut rng,
+                        n,
+                        has_null,
+                        &format!("view {:?} items {k}", t.tier),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn in_rejects_a_validity_window_of_another_length() {
+    let t = &tables()[0];
+    let tbl = InTable::default();
+    let vals = [1i64, 2, 3];
+    let mut idx = [0u16; 3];
+    let valid = BitsRef::all_ones(2);
+    assert!(t
+        .in_i64(&tbl, false, &vals, valid, Sel::All(3), CmpOut::Filter(SelOut::Idx(&mut idx)))
+        .is_err());
 }

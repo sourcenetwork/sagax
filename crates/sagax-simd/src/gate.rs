@@ -100,6 +100,20 @@ pub(crate) fn pick(tier: SimdTier, simd: PrimTable) -> PrimTable {
     }
 }
 
+/// The IN short-list length of every measured tier. Empty: nothing is measured yet, so no tier
+/// scans a list linearly and every IN list takes the table probe. NEON and `simd128` stay out
+/// until a machine measures them (question 4 of the primitives plan, option A).
+pub const SHORT_LISTS: &[(SimdTier, usize)] = &[];
+
+/// The longest IN list a probe on `tier` scans item by item instead of hashing: the measured
+/// entry of the tier, `0` (never) when none was entered.
+pub fn short_list(tier: SimdTier) -> usize {
+    SHORT_LISTS
+        .iter()
+        .find(|(t, _)| *t == tier)
+        .map_or(0, |(_, n)| *n)
+}
+
 /// The cost of one row of each dialect cost class, relative to a cheap one, used to weigh the
 /// rows a filter part drops when the parts are reordered.
 #[derive(Clone, Copy, Debug, PartialEq)]

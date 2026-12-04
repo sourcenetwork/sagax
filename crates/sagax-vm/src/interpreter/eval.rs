@@ -537,6 +537,24 @@ fn exec_inst(
             let s = rf.col(*src);
             let list_val = params.value(*list_param as usize);
             let items = super::prepared::list_items(&list_val);
+            // Built on the first live row; later rows find it by slot.
+            if view.selection.len() > 0 {
+                let (tbl, _) = tables.in_list(*list_param, &list_val, dialect)?;
+                if let Some(t) = tbl.probe_table(&s.data)
+                    && prims::in_probe(
+                        t,
+                        tbl.has_null(),
+                        s,
+                        row_count,
+                        view.selection,
+                        simd,
+                        bufs,
+                        out_col,
+                    )?
+                {
+                    return Ok(());
+                }
+            }
             begin(out_col, &DataType::Bool);
             let out = &mut *out_col;
             for row in 0..row_count {
@@ -544,7 +562,6 @@ fn exec_inst(
                     out.push_null();
                     continue;
                 }
-                // Built on the first live row; later rows find it by slot.
                 let (tbl, probe) = tables.in_list(*list_param, &list_val, dialect)?;
                 // SAFETY: the column's backing pages and arena outlive this evaluation.
                 match unsafe { tbl.contains_row(items, s, row, probe, dialect) } {

@@ -516,7 +516,10 @@ fn protocol_error_then_retry(wrong: Option<u64>) {
         Step::Yield
     ));
     let bad = run.resume(wrong.map(page), 4, &mut sink);
-    assert!(matches!(bad, Err(sagax::SagaxError::Protocol(_))), "{bad:?}");
+    assert!(
+        matches!(bad, Err(sagax::SagaxError::Protocol(_))),
+        "{bad:?}"
+    );
     let mut done = false;
     for _ in 0..100 {
         match run.resume(Some(page(1)), 4, &mut sink).unwrap() {

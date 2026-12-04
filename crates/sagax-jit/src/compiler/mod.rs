@@ -9,6 +9,13 @@ use sagax_plan::BinaryOp;
 
 use crate::tag::CodeTag;
 
+#[cfg(feature = "jit")]
+thread_local! {
+    /// `Some(_)` while [`JitCompiler::with_ir_digest`] runs on this thread; holds the digest once
+    /// the compile reaches the code generator.
+    static IR_DIGEST: std::cell::Cell<Option<Option<[u8; 32]>>> = const { std::cell::Cell::new(None) };
+}
+
 /// Kernel class targeted by the native tier (the three hotspots where interpretation lags).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -30,9 +37,6 @@ pub struct CompiledKernel {
     pub tag: CodeTag,
     /// Reloc-free, trap-free machine code bytes.
     pub code: Vec<u8>,
-    /// BLAKE3 digest of the Cranelift IR text handed to the code generator; set only by a
-    /// compiler built with [`JitCompiler::with_ir_digest`], `None` otherwise.
-    pub ir_digest: Option<[u8; 32]>,
 }
 
 /// Scalar column representation supported by [`KernelClass::MultiFilter`].
@@ -93,7 +97,6 @@ pub struct TaggedDecodeSpec {
 /// Native compiler wrapping an immutable `Send + Sync` Cranelift `TargetIsa`.
 pub struct JitCompiler {
     tag: CodeTag,
-    ir_digest: bool,
     #[cfg(feature = "jit")]
     isa: std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>,
 }
@@ -144,11 +147,7 @@ impl JitCompiler {
                 .collect::<Vec<_>>()
                 .join(",");
             let tag = CodeTag::current(&settings_str, &triple, &features);
-            Ok(Self {
-                tag,
-                ir_digest: false,
-                isa,
-            })
+            Ok(Self { tag, isa })
         }
         #[cfg(not(feature = "jit"))]
         {
@@ -158,11 +157,32 @@ impl JitCompiler {
         }
     }
 
-    /// Make every kernel this compiler produces carry the digest of its IR (the codegen
-    /// digest test); the digest costs one IR print per compile, so production leaves it off.
-    pub fn with_ir_digest(mut self) -> Self {
-        self.ir_digest = true;
-        self
+    /// Run one compile and also return the BLAKE3 digest of the Cranelift IR text it handed to
+    /// the code generator (the codegen digest test). The digest costs one IR print, paid only
+    /// inside this call on this thread, so a plain compile pays nothing and the kernel stays
+    /// as small as it is.
+    pub fn with_ir_digest(
+        &self,
+        compile: impl FnOnce(&Self) -> Result<CompiledKernel>,
+    ) -> Result<(CompiledKernel, [u8; 32])> {
+        #[cfg(feature = "jit")]
+        {
+            IR_DIGEST.with(|c| c.set(Some(None)));
+            let kernel = compile(self);
+            let digest = IR_DIGEST.with(|c| c.replace(None));
+            let kernel = kernel?;
+            let digest = digest.flatten().ok_or_else(|| {
+                SagaxError::JitRejected("the compile did not reach the code generator".into())
+            })?;
+            Ok((kernel, digest))
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = compile;
+            Err(SagaxError::JitRejected(
+                "native compilation is not built into this binary".into(),
+            ))
+        }
     }
 
     /// Return the process [`CodeTag`] stamped onto kernels produced by this compiler.
@@ -200,9 +220,12 @@ impl JitCompiler {
         mut ctx: cranelift_codegen::Context,
         class: KernelClass,
     ) -> Result<CompiledKernel> {
-        let ir_digest = self
-            .ir_digest
-            .then(|| *blake3::hash(ctx.func.display().to_string().as_bytes()).as_bytes());
+        IR_DIGEST.with(|c| {
+            if c.get().is_some() {
+                let d = *blake3::hash(ctx.func.display().to_string().as_bytes()).as_bytes();
+                c.set(Some(Some(d)));
+            }
+        });
         let mut ctrl = cranelift_codegen::control::ControlPlane::default();
         let compiled = ctx
             .compile(&*self.isa, &mut ctrl)
@@ -226,7 +249,6 @@ impl JitCompiler {
             class,
             tag: self.tag.clone(),
             code: compiled.buffer.data().to_vec(),
-            ir_digest,
         })
     }
 }

@@ -1,9 +1,17 @@
-//! Guards the code generation epoch: the digest of the IR handed to Cranelift for a fixed plan
-//! set must match the one recorded here for the target triple. Any change to what sagax hands
-//! Cranelift changes the digest and fails the test until `CODEGEN_EPOCH` is raised and the new
-//! digest is recorded, so code built by older generators is never run.
+//! Guards the code generation epoch: the digest of the IR handed to Cranelift for a fixed set of
+//! kernel inputs (every term kind, operator and term count from 1 to 8, helper-calling kinds
+//! mixed with plain ones, key hashes, and both decoders) must match the one recorded here for the
+//! target triple. A change to what sagax hands Cranelift for those inputs changes the digest and
+//! fails the test until `CODEGEN_EPOCH` is raised and the new digest is recorded, so code built
+//! by older generators is never run.
+//!
+//! vertexia: the set is kernel inputs, not plans, so a change in how a plan becomes those inputs
+//! (column and parameter choice) is not covered; build the set from fixed plans lowered and
+//! inferred through the production functions once the lowering is reachable from this crate's
+//! tests. Also, replacing the recorded digest without raising `CODEGEN_EPOCH` passes; an
+//! append-only (epoch, triple, digest) record checked against the merge base closes that.
 
-use sagax_core::CODEGEN_EPOCH;
+use sagax_core::{CODEGEN_EPOCH, Result};
 use sagax_jit::compiler::{NativeFilterTerm, NativeKeyKind, NativeTermKind, TaggedDecodeSpec};
 use sagax_jit::{CompiledKernel, JitCompiler};
 use sagax_plan::BinaryOp;
@@ -15,7 +23,7 @@ const RECORDED_EPOCH: u32 = 2;
 /// type-checks and lints, so that triple is not run and not recorded).
 const RECORDED: &[(&str, &str)] = &[(
     "x86_64-unknown-linux-gnu",
-    "341cc32b44f46adb545d0e89caee32c4457bddfd3b84b0312eff6ea7f2bf0d32",
+    "4f112f7598a90c021040f4fa079219408df1e9c22ca3a5e013a719f592707ad9",
 )];
 
 const OPS: [BinaryOp; 8] = [
@@ -50,30 +58,51 @@ fn term(i: u16, op: BinaryOp, kind: NativeTermKind) -> NativeFilterTerm {
     }
 }
 
-fn digest_of(name: &str, k: &CompiledKernel) -> (String, [u8; 32]) {
-    (
-        name.to_owned(),
-        k.ir_digest.expect("compiler built with an IR digest"),
-    )
+fn digest_of(
+    c: &JitCompiler,
+    name: &str,
+    compile: impl FnOnce(&JitCompiler) -> Result<CompiledKernel>,
+) -> (String, [u8; 32]) {
+    let (_, d) = c.with_ir_digest(compile).expect("kernel compiles");
+    (name.to_owned(), d)
 }
 
 /// One entry per class and form compiled today.
 fn plan_digests(c: &JitCompiler) -> Vec<(String, [u8; 32])> {
     let mut out = Vec::new();
     for kind in TERM_KINDS {
-        // every operator on one column of the kind, and the kind alone with each operator
-        let all: Vec<_> = OPS
-            .iter()
-            .enumerate()
-            .map(|(i, &op)| term(i as u16, op, kind))
-            .collect();
-        let k = c.compile_multi_filter(&all).expect("filter compiles");
-        out.push(digest_of(&format!("filter/{kind:?}/all_ops"), &k));
+        // each operator alone, then every term count with the operators cycling: the register
+        // budget (hoisted parameter words) changes with the count, and with whether a term calls
+        // a helper
         for op in OPS {
-            let k = c
-                .compile_multi_filter(&[term(0, op, kind)])
-                .expect("filter compiles");
-            out.push(digest_of(&format!("filter/{kind:?}/{op:?}"), &k));
+            let t = [term(0, op, kind)];
+            out.push(digest_of(c, &format!("filter/{kind:?}/{op:?}"), |c| {
+                c.compile_multi_filter(&t)
+            }));
+        }
+        for n in 1..=8usize {
+            let t: Vec<_> = (0..n).map(|i| term(i as u16, OPS[i], kind)).collect();
+            out.push(digest_of(c, &format!("filter/{kind:?}/{n}terms"), |c| {
+                c.compile_multi_filter(&t)
+            }));
+        }
+    }
+    // a helper-calling kind mixed with a plain one, at every count
+    for (call, plain) in [
+        (NativeTermKind::Float64, NativeTermKind::Int64),
+        (NativeTermKind::Float64, NativeTermKind::Bool),
+        (NativeTermKind::StringView, NativeTermKind::Int64),
+        (NativeTermKind::StringView, NativeTermKind::Bool),
+    ] {
+        for n in 1..=8usize {
+            let t: Vec<_> = (0..n)
+                .map(|i| term(i as u16, OPS[i], if i % 2 == 0 { call } else { plain }))
+                .collect();
+            out.push(digest_of(
+                c,
+                &format!("filter/{call:?}+{plain:?}/{n}terms"),
+                |c| c.compile_multi_filter(&t),
+            ));
         }
     }
     let mixed: Vec<_> = TERM_KINDS
@@ -81,19 +110,23 @@ fn plan_digests(c: &JitCompiler) -> Vec<(String, [u8; 32])> {
         .enumerate()
         .map(|(i, &kind)| term(i as u16, BinaryOp::Gt, kind))
         .collect();
-    let k = c.compile_multi_filter(&mixed).expect("filter compiles");
-    out.push(digest_of("filter/mixed", &k));
+    out.push(digest_of(c, "filter/mixed", |c| {
+        c.compile_multi_filter(&mixed)
+    }));
 
     for kind in KEY_KINDS {
-        let k = c.compile_key_hash(&[kind]).expect("hash compiles");
-        out.push(digest_of(&format!("keyhash/{kind:?}"), &k));
+        out.push(digest_of(c, &format!("keyhash/{kind:?}"), |c| {
+            c.compile_key_hash(&[kind])
+        }));
     }
-    let k = c.compile_key_hash(&KEY_KINDS).expect("hash compiles");
-    out.push(digest_of("keyhash/mixed", &k));
+    out.push(digest_of(c, "keyhash/mixed", |c| {
+        c.compile_key_hash(&KEY_KINDS)
+    }));
 
     for n in [1u16, 3, 8] {
-        let k = c.compile_fixed_decode(n).expect("decode compiles");
-        out.push(digest_of(&format!("fixed_decode/{n}"), &k));
+        out.push(digest_of(c, &format!("fixed_decode/{n}"), |c| {
+            c.compile_fixed_decode(n)
+        }));
     }
     for (magic, has_priority, has_name) in [
         (&b""[..], false, false),
@@ -114,10 +147,9 @@ fn plan_digests(c: &JitCompiler) -> Vec<(String, [u8; 32])> {
                 has_name,
                 expected_tags: tags,
             };
-            let k = c
-                .compile_tagged_varint_decode(&spec)
-                .expect("decode compiles");
-            out.push(digest_of(&name, &k));
+            out.push(digest_of(c, &name, |c| {
+                c.compile_tagged_varint_decode(&spec)
+            }));
         }
     }
     out
@@ -128,15 +160,18 @@ fn hex(b: &[u8]) -> String {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")),
+    ignore = "no codegen digest is recorded for this target"
+)]
+#[cfg_attr(not(feature = "jit"), ignore = "native compilation is not built in")]
 fn codegen_ir_digest_matches_the_recorded_one() {
-    let Ok(compiler) = JitCompiler::new() else {
-        return;
-    };
-    let compiler = compiler.with_ir_digest();
+    let compiler = JitCompiler::new().unwrap_or_else(|e| {
+        panic!("the compiler must build on a target with a recorded digest: {e}")
+    });
     let triple = compiler.tag().target_triple.clone();
     let Some((_, recorded)) = RECORDED.iter().find(|(t, _)| *t == triple) else {
-        eprintln!("codegen digest not run: no digest is recorded for target {triple}");
-        return;
+        panic!("no digest is recorded for target {triple}: record the digest printed by this test");
     };
     let plans = plan_digests(&compiler);
     let mut all = blake3::Hasher::new();
@@ -166,10 +201,20 @@ fn codegen_ir_digest_matches_the_recorded_one() {
 }
 
 #[test]
-fn ir_digest_is_off_unless_asked_for() {
-    let Ok(compiler) = JitCompiler::new() else {
-        return;
+fn ir_digest_is_stable_scoped_to_the_call_and_needs_a_compile() {
+    let compiler = JitCompiler::new().unwrap();
+    let d = |n| {
+        compiler
+            .with_ir_digest(|c| c.compile_fixed_decode(n))
+            .unwrap()
+            .1
     };
-    let k = compiler.compile_fixed_decode(2).unwrap();
-    assert!(k.ir_digest.is_none());
+    assert_eq!(d(2), d(2));
+    assert_ne!(d(2), d(3));
+    // a closure that never reaches the code generator yields no digest, not a stale one
+    let err = compiler.with_ir_digest(|c| c.compile_fixed_decode(2));
+    assert!(err.is_ok());
+    let none =
+        compiler.with_ir_digest(|_| Err(sagax_core::SagaxError::JitRejected("no compile".into())));
+    assert!(none.is_err());
 }

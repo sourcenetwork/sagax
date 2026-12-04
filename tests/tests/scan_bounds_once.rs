@@ -8,6 +8,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::alloc::System;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use sagax::{
     CacheConfig, CollectionId, CollectionSchema, DataType, Engine, FieldId, FieldSchema, IndexId,
@@ -19,16 +20,17 @@ use sagax::{
 struct CountingAlloc;
 
 thread_local! {
-    /// Counts only the thread under test: other test threads allocate concurrently.
-    static COUNTING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// Allocations of the calling thread: other test threads allocate concurrently.
+    static ALLOC_OPS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
-static ALLOC_OPS: AtomicU64 = AtomicU64::new(0);
+
+fn alloc_ops() -> u64 {
+    ALLOC_OPS.with(core::cell::Cell::get)
+}
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.try_with(core::cell::Cell::get).unwrap_or(false) {
-            ALLOC_OPS.fetch_add(1, Ordering::Relaxed);
-        }
+        let _ = ALLOC_OPS.try_with(|c| c.set(c.get() + 1));
         unsafe { System.alloc(layout) }
     }
 
@@ -45,6 +47,9 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 struct CountingBounds {
     builds: AtomicUsize,
     fail: AtomicBool,
+    /// Allocations inside the latest build, and whether `out` arrived holding a buffer.
+    last_allocs: AtomicU64,
+    saw_buffer: AtomicUsize,
 }
 
 fn fill(bound: &mut ScanBound, value: Option<&[ParamValue<'_>]>) {
@@ -87,9 +92,15 @@ impl KeyBounds for CountingBounds {
         if self.fail.load(Ordering::SeqCst) {
             return Err(SagaxError::Layout("bounds refused".to_owned()));
         }
+        if matches!(&out.lower, ScanBound::Included(v) if v.capacity() > 0) {
+            self.saw_buffer.fetch_add(1, Ordering::SeqCst);
+        }
+        let before = alloc_ops();
         fill(&mut out.lower, lower);
         fill(&mut out.upper, upper);
         out.reverse = reverse;
+        self.last_allocs
+            .store(alloc_ops() - before, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -109,6 +120,10 @@ fn plan() -> PlanSpec {
 }
 
 fn engine(bounds: Arc<CountingBounds>) -> Engine {
+    engine_with(bounds)
+}
+
+fn engine_with(bounds: Arc<dyn KeyBounds>) -> Engine {
     let mut catalog = MemoryCatalog::new(1);
     catalog.insert_collection(CollectionSchema {
         id: CollectionId(1),
@@ -120,13 +135,15 @@ fn engine(bounds: Arc<CountingBounds>) -> Engine {
             nullable: false,
         }],
     });
-    catalog.insert_index(IndexSchema {
-        id: IndexId(1),
-        collection: CollectionId(1),
-        name: "idx_id".to_owned(),
-        key_fields: vec![FieldId(1)],
-        unique: false,
-    });
+    for i in 1..=2u32 {
+        catalog.insert_index(IndexSchema {
+            id: IndexId(i),
+            collection: CollectionId(1),
+            name: format!("idx_{i}"),
+            key_fields: vec![FieldId(1)],
+            unique: false,
+        });
+    }
     Engine::builder()
         .catalog(Arc::new(catalog))
         .dialect(Arc::new(StandardDialect::new()))
@@ -152,14 +169,38 @@ fn run_scan(
     count: bool,
     keep: &mut Vec<PageRequest>,
 ) -> sagax::Result<(Vec<Vec<ScalarValue>>, u64)> {
-    let bytes = common::encode_spec(&plan());
+    run_spec(engine, ws, &plan(), params, pages, per_page, count, keep)
+}
+
+fn run_with(
+    engine: &Engine,
+    ws: &mut sagax::Workspace,
+    spec: &PlanSpec,
+    params: &[ParamValue<'_>],
+    pages: usize,
+    keep: &mut Vec<PageRequest>,
+) -> sagax::Result<(Vec<Vec<ScalarValue>>, u64)> {
+    run_spec(engine, ws, spec, params, pages, 1, false, keep)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_spec(
+    engine: &Engine,
+    ws: &mut sagax::Workspace,
+    spec: &PlanSpec,
+    params: &[ParamValue<'_>],
+    pages: usize,
+    per_page: usize,
+    count: bool,
+    keep: &mut Vec<PageRequest>,
+) -> sagax::Result<(Vec<Vec<ScalarValue>>, u64)> {
+    let bytes = common::encode_spec(spec);
     let mut prepared = engine.prepare(ws, &bytes)?;
     let mut run = prepared.start_in_workspace(ws, params)?;
     let mut sink = MemoryRowSink::default();
     let mut inp = None;
     let mut fed = 0usize;
-    ALLOC_OPS.store(0, Ordering::SeqCst);
-    COUNTING.set(count);
+    let start = alloc_ops();
     let out = loop {
         match run.resume(inp.take(), 1 << 20, &mut sink) {
             Ok(Step::NeedPage(req)) => {
@@ -185,8 +226,7 @@ fn run_scan(
             Err(e) => break Err(e),
         }
     };
-    COUNTING.set(false);
-    let ops = ALLOC_OPS.load(Ordering::SeqCst);
+    let ops = if count { alloc_ops() - start } else { 0 };
     run.recycle_into(ws);
     out.map(|()| (sink.rows, ops))
 }
@@ -236,6 +276,12 @@ fn index_scan_builds_bounds_once_and_matches_reference() {
         .unwrap()
         .1;
     assert_eq!(few, many, "allocations must not grow with the page count");
+    assert_eq!(
+        bounds.last_allocs.load(Ordering::SeqCst),
+        0,
+        "a refilling host allocates nothing on a warm build"
+    );
+    assert!(bounds.saw_buffer.load(Ordering::SeqCst) >= 3);
 }
 
 #[test]
@@ -265,4 +311,148 @@ fn held_request_keeps_its_range() {
     assert_eq!(held.range.lower, ScanBound::Included(b"aa".to_vec()));
     assert_eq!(held.range.upper, ScanBound::Included(b"bb".to_vec()));
     assert_eq!(later[0].range.lower, ScanBound::Included(b"cc".to_vec()));
+}
+
+/// Implements only `build_bounds`, so the provided `build_composite_bounds_into` runs.
+struct PlainBounds {
+    builds: AtomicUsize,
+    seen: Mutex<Vec<bool>>,
+}
+
+impl KeyBounds for PlainBounds {
+    fn build_bounds(
+        &self,
+        _index: IndexId,
+        lower: Option<&ScalarValue>,
+        upper: Option<&ScalarValue>,
+        reverse: bool,
+    ) -> sagax::Result<ScanRange> {
+        self.builds.fetch_add(1, Ordering::SeqCst);
+        let bound = |v: Option<&ScalarValue>| match v {
+            Some(ScalarValue::Bytes(b)) => ScanBound::Included(b.to_vec()),
+            _ => ScanBound::Unbounded,
+        };
+        if let Ok(mut s) = self.seen.lock() {
+            s.push(reverse);
+        }
+        Ok(ScanRange {
+            lower: bound(lower),
+            upper: bound(upper),
+            reverse,
+        })
+    }
+}
+
+#[test]
+fn default_composite_into_assigns_the_built_range() {
+    let plain = Arc::new(PlainBounds {
+        builds: AtomicUsize::new(0),
+        seen: Mutex::new(Vec::new()),
+    });
+    let engine = engine_with(Arc::clone(&plain) as Arc<dyn KeyBounds>);
+    let mut ws = engine.workspace();
+    for (lo, hi) in [(b"aa", b"bb"), (b"cc", b"dd")] {
+        let params = [ParamValue::Bytes(lo), ParamValue::Bytes(hi)];
+        let mut keep = Vec::new();
+        run_scan(&engine, &mut ws, &params, 4, 1, false, &mut keep).unwrap();
+        assert_eq!(keep.len(), 4);
+        for req in &keep {
+            assert_eq!(req.range.lower, ScanBound::Included(lo.to_vec()));
+            assert_eq!(req.range.upper, ScanBound::Included(hi.to_vec()));
+            assert!(!req.range.reverse);
+        }
+    }
+    assert_eq!(plain.builds.load(Ordering::SeqCst), 2, "one build per scan");
+}
+
+#[test]
+fn default_composite_into_carries_reverse() {
+    let plain = Arc::new(PlainBounds {
+        builds: AtomicUsize::new(0),
+        seen: Mutex::new(Vec::new()),
+    });
+    let engine = engine_with(Arc::clone(&plain) as Arc<dyn KeyBounds>);
+    let mut ws = engine.workspace();
+    let mut spec = plan();
+    if let PlanNode::IndexScan { reverse, .. } = &mut spec.root {
+        *reverse = true;
+    }
+    let params = [ParamValue::Bytes(b"aa"), ParamValue::Bytes(b"bb")];
+    let mut keep = Vec::new();
+    run_with(&engine, &mut ws, &spec, &params, 2, &mut keep).unwrap();
+    assert!(keep.iter().all(|r| r.range.reverse));
+    // A forward scan after a reverse one must not inherit the flag.
+    let mut keep = Vec::new();
+    run_with(&engine, &mut ws, &plan(), &params, 2, &mut keep).unwrap();
+    assert!(keep.iter().all(|r| !r.range.reverse));
+}
+
+fn iscan(index: u32, lo: u16, hi: u16) -> PlanNode {
+    PlanNode::IndexScan {
+        collection: CollectionId(1),
+        index: IndexId(index),
+        key_fields: vec![FieldId(1)],
+        reverse: false,
+        bound_params: Some((lo, hi)),
+        fetch_docs: false,
+    }
+}
+
+#[test]
+fn second_scan_of_a_run_gets_its_own_range() {
+    let bounds = Arc::new(CountingBounds::default());
+    let engine = engine(Arc::clone(&bounds));
+    let mut ws = engine.workspace();
+    let spec = PlanSpec {
+        param_types: vec![DataType::Bytes; 4],
+        root: PlanNode::SetOp {
+            left: Box::new(iscan(1, 0, 1)),
+            right: Box::new(iscan(2, 2, 3)),
+            kind: sagax::SetOpKind::UnionAll,
+        },
+    };
+    let params = [
+        ParamValue::Bytes(b"aa"),
+        ParamValue::Bytes(b"bb"),
+        ParamValue::Bytes(b"cc"),
+        ParamValue::Bytes(b"dd"),
+    ];
+    let mut keep = Vec::new();
+    run_with(&engine, &mut ws, &spec, &params, 2, &mut keep).unwrap();
+    assert!(keep.iter().any(|r| r.index == Some(IndexId(2))));
+    for req in &keep {
+        let want: (&[u8], &[u8]) = match req.index {
+            Some(IndexId(1)) => (b"aa", b"bb"),
+            Some(IndexId(2)) => (b"cc", b"dd"),
+            _ => panic!("unexpected request"),
+        };
+        assert_eq!(req.range.lower, ScanBound::Included(want.0.to_vec()));
+        assert_eq!(req.range.upper, ScanBound::Included(want.1.to_vec()));
+    }
+}
+
+#[test]
+fn abandoned_run_does_not_leak_its_range() {
+    let bounds = Arc::new(CountingBounds::default());
+    let engine = engine(Arc::clone(&bounds));
+    let mut ws = engine.workspace();
+    let bytes = common::encode_spec(&plan());
+    let first = [ParamValue::Bytes(b"aa"), ParamValue::Bytes(b"bb")];
+    {
+        let mut prepared = engine.prepare(&mut ws, &bytes).unwrap();
+        let mut run = prepared.start_in_workspace(&mut ws, &first).unwrap();
+        let mut sink = MemoryRowSink::default();
+        match run.resume(None, 1 << 20, &mut sink).unwrap() {
+            Step::NeedPage(req) => {
+                assert_eq!(req.range.lower, ScanBound::Included(b"aa".to_vec()))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        run.recycle_into(&mut ws);
+    }
+    let second = [ParamValue::Bytes(b"cc"), ParamValue::Bytes(b"dd")];
+    let mut later = Vec::new();
+    run_scan(&engine, &mut ws, &second, 2, 1, false, &mut later).unwrap();
+    assert_eq!(later[0].range.lower, ScanBound::Included(b"cc".to_vec()));
+    assert_eq!(later[0].range.upper, ScanBound::Included(b"dd".to_vec()));
 }

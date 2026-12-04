@@ -161,7 +161,7 @@ pub trait KeySink {
     /// Record that the encoder stopped with bytes left to write.
     fn mark_cut(&mut self);
     /// Bytes held so far, including any written before this key.
-    fn len(&self) -> usize;
+    fn written_len(&self) -> usize;
     /// The bytes from offset `from` on, for in-place complement.
     fn written_mut(&mut self, from: usize) -> &mut [u8];
 }
@@ -188,7 +188,7 @@ impl KeySink for KeyWriter<'_> {
         KeyWriter::mark_cut(self);
     }
     #[inline]
-    fn len(&self) -> usize {
+    fn written_len(&self) -> usize {
         KeyWriter::len(self)
     }
     #[inline]
@@ -217,7 +217,7 @@ impl KeySink for Vec<u8> {
     #[inline]
     fn mark_cut(&mut self) {}
     #[inline]
-    fn len(&self) -> usize {
+    fn written_len(&self) -> usize {
         Vec::len(self)
     }
     #[inline]
@@ -261,7 +261,7 @@ fn encode_key<S: KeySink>(val: ParamValue<'_>, dir: SortDir, nulls: NullOrder, o
         return;
     }
     out.push(0x80);
-    let body_start = out.len();
+    let body_start = out.written_len();
     encode_non_null(val, out);
     if dir == SortDir::Desc {
         for b in out.written_mut(body_start) {

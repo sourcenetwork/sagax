@@ -1,11 +1,12 @@
 //! Pre-built lookup tables and reusable per-stage scratch buffers for the interpreter.
 
 use rapidhash::RapidHashSet;
-use rapidhash::v3::rapidhash_v3;
-use sagax_core::types::{canon_f64_cmp, cmp_i64_f64};
+use rapidhash::v3::{RapidSecrets, rapidhash_v3_seeded};
+use sagax_core::types::cmp_i64_f64;
 use sagax_core::{Dialect, Result, SagaxError, ScalarValue, StandardDialect};
 use sagax_data::ChunkArena;
 use sagax_data::vector::{ColumnData, ColumnVector};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::OnceLock;
 
 use super::like::PreparedLike;
@@ -53,12 +54,22 @@ fn standard_dialect_digest() -> sagax_core::Digest32 {
     *DIGEST.get_or_init(|| StandardDialect::new().digest())
 }
 
+/// Hash of a string or bytes key, seeded once per process so that a client who controls the
+/// list values cannot craft keys that all land in one region of a table.
+fn table_hash(key: &[u8]) -> u64 {
+    static SECRETS: OnceLock<RapidSecrets> = OnceLock::new();
+    rapidhash_v3_seeded(
+        key,
+        SECRETS.get_or_init(|| RapidSecrets::seed(RandomState::new().hash_one(0u64))),
+    )
+}
+
 /// Open-addressing table of indices into a borrowed list, keyed by the bytes of each item.
 ///
 /// The table stores no item data: a slot holds the index of a `String` or `Bytes` item, and a
 /// lookup compares the probe with that item in the list the caller passes back in.
 #[derive(Clone, Debug, Default)]
-struct IndexTable {
+pub(super) struct IndexTable {
     slots: Vec<u32>,
 }
 
@@ -73,8 +84,25 @@ fn item_bytes(items: &[ScalarValue], idx: u32) -> Option<&[u8]> {
 }
 
 impl IndexTable {
+    /// Longest run of occupied slots, the cost of a missing probe in the worst place.
+    #[cfg(test)]
+    pub(super) fn longest_run(&self) -> usize {
+        let n = self.slots.len();
+        let mut best = 0;
+        let mut run = 0;
+        for i in 0..2 * n {
+            if self.slots[i % n] == EMPTY_SLOT {
+                run = 0;
+            } else {
+                run += 1;
+                best = best.max(run.min(n));
+            }
+        }
+        best
+    }
+
     /// Empty the table and size it for `count` items, keeping its allocation when it fits.
-    fn reset(&mut self, count: usize) {
+    pub(super) fn reset(&mut self, count: usize) {
         self.slots.clear();
         if count > 0 {
             self.slots
@@ -82,9 +110,9 @@ impl IndexTable {
         }
     }
 
-    fn insert(&mut self, items: &[ScalarValue], idx: u32, key: &[u8]) {
+    pub(super) fn insert(&mut self, items: &[ScalarValue], idx: u32, key: &[u8]) {
         let mask = self.slots.len() - 1;
-        let mut i = rapidhash_v3(key) as usize & mask;
+        let mut i = table_hash(key) as usize & mask;
         loop {
             match self.slots[i] {
                 EMPTY_SLOT => {
@@ -97,12 +125,12 @@ impl IndexTable {
         }
     }
 
-    fn find(&self, items: &[ScalarValue], key: &[u8]) -> bool {
+    pub(super) fn find(&self, items: &[ScalarValue], key: &[u8]) -> bool {
         if self.slots.is_empty() {
             return false;
         }
         let mask = self.slots.len() - 1;
-        let mut i = rapidhash_v3(key) as usize & mask;
+        let mut i = table_hash(key) as usize & mask;
         loop {
             match self.slots[i] {
                 EMPTY_SLOT => return false,
@@ -110,6 +138,16 @@ impl IndexTable {
                 _ => i = (i + 1) & mask,
             }
         }
+    }
+}
+
+/// Empty `set` for `count` new items. It keeps its allocation unless it is far larger than the
+/// list needs, so a long list that ran once does not tax every later short one.
+fn reset_set<T>(set: &mut RapidHashSet<T>, count: usize) {
+    if set.capacity() > count * 4 + 64 {
+        *set = RapidHashSet::default();
+    } else {
+        set.clear();
     }
 }
 
@@ -147,13 +185,8 @@ impl PreparedInList {
         self.has_null = false;
         self.use_fast_hash = dialect.digest() == standard_dialect_digest();
         self.bool_mask = 0;
-        self.ints.clear();
-        self.timestamps.clear();
-        self.floats.clear();
         self.other.clear();
         self.raw.clear();
-        self.strings.reset(0);
-        self.bytes.reset(0);
         let items = match list_val {
             ScalarValue::Null => {
                 self.is_null_param = true;
@@ -171,18 +204,24 @@ impl PreparedInList {
                 "InList parameter has too many items".to_owned(),
             ));
         }
+        let [mut n_int, mut n_ts, mut n_float, mut n_str, mut n_bytes] = [0usize; 5];
         if self.use_fast_hash {
-            let n_str = items
-                .iter()
-                .filter(|i| matches!(i, ScalarValue::String(_)))
-                .count();
-            let n_bytes = items
-                .iter()
-                .filter(|i| matches!(i, ScalarValue::Bytes(_)))
-                .count();
-            self.strings.reset(n_str);
-            self.bytes.reset(n_bytes);
+            for item in items {
+                match item {
+                    ScalarValue::Int64(_) => n_int += 1,
+                    ScalarValue::Timestamp(_) => n_ts += 1,
+                    ScalarValue::Float64(_) => n_float += 1,
+                    ScalarValue::String(_) => n_str += 1,
+                    ScalarValue::Bytes(_) => n_bytes += 1,
+                    _ => {}
+                }
+            }
         }
+        reset_set(&mut self.ints, n_int);
+        reset_set(&mut self.timestamps, n_ts);
+        reset_set(&mut self.floats, n_float);
+        self.strings.reset(n_str);
+        self.bytes.reset(n_bytes);
         for (idx, item) in items.iter().enumerate() {
             let idx = idx as u32;
             if item.is_null() {
@@ -210,6 +249,15 @@ impl PreparedInList {
             }
         }
         Ok(())
+    }
+
+    /// Largest capacity among the numeric sets.
+    #[cfg(test)]
+    pub(super) fn set_capacity(&self) -> usize {
+        self.ints
+            .capacity()
+            .max(self.timestamps.capacity())
+            .max(self.floats.capacity())
     }
 
     #[inline]
@@ -252,8 +300,9 @@ impl PreparedInList {
                     if cmp_i64_f64(*i, exact) == core::cmp::Ordering::Equal {
                         self.floats.contains(&canon_f64_bits(exact))
                     } else {
-                        self.floats.iter().any(|&bits| {
-                            cmp_i64_f64(*i, f64::from_bits(bits)) == core::cmp::Ordering::Equal
+                        items.iter().any(|item| {
+                            matches!(item, ScalarValue::Float64(f)
+                                if cmp_i64_f64(*i, *f) == core::cmp::Ordering::Equal)
                         })
                     }
                 } else {
@@ -269,10 +318,9 @@ impl PreparedInList {
                     if (approx as f64) == *f && self.ints.contains(&approx) {
                         true
                     } else {
-                        self.ints.iter().any(|&i| {
-                            cmp_i64_f64(i, *f) == core::cmp::Ordering::Equal
-                                || canon_f64_cmp(i as f64, *f) == core::cmp::Ordering::Equal
-                                    && cmp_i64_f64(i, *f) == core::cmp::Ordering::Equal
+                        items.iter().any(|item| {
+                            matches!(item, ScalarValue::Int64(i)
+                                if cmp_i64_f64(*i, *f) == core::cmp::Ordering::Equal)
                         })
                     }
                 } else {
@@ -291,7 +339,8 @@ impl PreparedInList {
     }
 
     /// Evaluate membership of row `row` of `col` in `items` without building an owned
-    /// scalar for string and bytes columns.
+    /// scalar for string and bytes columns. `probe` is a pooled scalar the raw path refills in
+    /// place, so a warm call allocates nothing.
     ///
     /// # Safety
     /// Any non-inline view of `col` must still have live backing memory.
@@ -300,38 +349,54 @@ impl PreparedInList {
         items: &[ScalarValue],
         col: &ColumnVector,
         row: usize,
+        probe: &mut ScalarValue,
         dialect: &dyn Dialect,
     ) -> Option<bool> {
         if self.is_null_param || !col.validity.is_valid(row) {
             return None;
         }
-        if self.use_fast_hash {
-            match &col.data {
-                ColumnData::String(v) => {
-                    if let Some(view) = v.get(row) {
-                        // SAFETY: the caller keeps the view's backing memory alive.
-                        let bytes = unsafe { view.as_bytes() };
-                        // A valid string borrows; invalid bytes take the lossy form the owned
-                        // scalar path used.
-                        let text = String::from_utf8_lossy(bytes);
+        match &col.data {
+            ColumnData::String(v) => {
+                if let Some(view) = v.get(row) {
+                    // SAFETY: the caller keeps the view's backing memory alive.
+                    let bytes = unsafe { view.as_bytes() };
+                    // Invalid UTF-8 is compared in its lossy form, the same text `get_scalar` produces.
+                    let text = String::from_utf8_lossy(bytes);
+                    if self.use_fast_hash {
                         return self.finish(self.strings.find(items, text.as_bytes()));
                     }
+                    let mut buf = match std::mem::replace(probe, ScalarValue::Null) {
+                        ScalarValue::String(s) => s,
+                        _ => String::new(),
+                    };
+                    buf.clear();
+                    buf.push_str(&text);
+                    *probe = ScalarValue::String(buf);
+                    return self.contains(items, probe, dialect);
                 }
-                ColumnData::Bytes(v) => {
-                    if let Some(view) = v.get(row) {
-                        // SAFETY: the caller keeps the view's backing memory alive.
-                        let bytes = unsafe { view.as_bytes() };
+            }
+            ColumnData::Bytes(v) => {
+                if let Some(view) = v.get(row) {
+                    // SAFETY: the caller keeps the view's backing memory alive.
+                    let bytes = unsafe { view.as_bytes() };
+                    if self.use_fast_hash {
                         return self.finish(self.bytes.find(items, bytes));
                     }
+                    let mut buf = match std::mem::replace(probe, ScalarValue::Null) {
+                        ScalarValue::Bytes(b) => b,
+                        _ => Vec::new(),
+                    };
+                    buf.clear();
+                    buf.extend_from_slice(bytes);
+                    *probe = ScalarValue::Bytes(buf);
+                    return self.contains(items, probe, dialect);
                 }
-                _ => {}
             }
+            _ => {}
         }
-        // vertexia: a non-standard dialect, or a column that is not a string, builds an owned
-        // probe per row; add typed probes if such a dialect ever sits on a hot path.
         // SAFETY: forwarded from the caller.
-        let probe = unsafe { col.get_scalar(row) };
-        self.contains(items, &probe, dialect)
+        let scalar = unsafe { col.get_scalar(row) };
+        self.contains(items, &scalar, dialect)
     }
 }
 
@@ -357,7 +422,7 @@ struct LikeEntry {
 /// A table indexes the parameter storage it was built from. It is rebuilt when the slot's
 /// storage address or length differs, and the owner clears the cache whenever the parameter
 /// storage is rebuilt, so a table never reads a list or pattern that is gone or rewritten.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PreparedParamTables {
     in_lists: Vec<InEntry>,
     /// Entries of `in_lists` in use; the rest keep their allocations for the next run.
@@ -366,6 +431,22 @@ pub struct PreparedParamTables {
     pat_chars: Vec<char>,
     hay_chars: Vec<char>,
     builds: u64,
+    /// Pooled probe the raw `IN` path refills per row.
+    probe: ScalarValue,
+}
+
+impl Default for PreparedParamTables {
+    fn default() -> Self {
+        Self {
+            in_lists: Vec::new(),
+            in_live: 0,
+            likes: Vec::new(),
+            pat_chars: Vec::new(),
+            hay_chars: Vec::new(),
+            builds: 0,
+            probe: ScalarValue::Null,
+        }
+    }
 }
 
 impl PreparedParamTables {
@@ -384,13 +465,14 @@ impl PreparedParamTables {
 
     /// The table for `probe IN params[param_slot]`, built once per slot.
     ///
-    /// Probe it with [`list_items`] of the same `list_val`.
+    /// Probe it with [`list_items`] of the same `list_val`; the scalar is the pooled probe for
+    /// [`PreparedInList::contains_row`].
     pub(super) fn in_list(
         &mut self,
         param_slot: u16,
         list_val: &ScalarValue,
         dialect: &dyn Dialect,
-    ) -> Result<&PreparedInList> {
+    ) -> Result<(&PreparedInList, &mut ScalarValue)> {
         let items = list_items(list_val);
         let ident = (items.as_ptr() as usize, items.len());
         let found = self.in_lists[..self.in_live]
@@ -416,7 +498,7 @@ impl PreparedParamTables {
                 p
             }
         };
-        Ok(&self.in_lists[idx].table)
+        Ok((&self.in_lists[idx].table, &mut self.probe))
     }
 
     /// Evaluate `probe IN params[param_slot]`, building the table once per slot.
@@ -427,7 +509,7 @@ impl PreparedParamTables {
         probe: &ScalarValue,
         dialect: &dyn Dialect,
     ) -> Result<Option<bool>> {
-        let tbl = self.in_list(param_slot, list_val, dialect)?;
+        let (tbl, _) = self.in_list(param_slot, list_val, dialect)?;
         Ok(tbl.contains(list_items(list_val), probe, dialect))
     }
 

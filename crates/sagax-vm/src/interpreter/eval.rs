@@ -42,6 +42,9 @@ pub fn eval_expr_chunk(
 }
 
 /// Evaluate `expr` over `chunk`, allocating newly produced strings/bytes in `scratch_arena`.
+///
+/// Builds its own `IN` and `LIKE` tables per call; a driver that evaluates many chunks passes its
+/// run's tables to [`eval_expr_chunk_with_tables`] instead.
 pub fn eval_expr_chunk_in_arena(
     expr: &ExprCode,
     chunk: &DataChunk,
@@ -51,7 +54,30 @@ pub fn eval_expr_chunk_in_arena(
     scratch_arena: &mut ChunkArena,
     copy_loaded_views: bool,
 ) -> Result<ColumnVector> {
-    let mut tables = PreparedParamTables::default();
+    eval_expr_chunk_with_tables(
+        expr,
+        chunk,
+        params,
+        dialect,
+        simd,
+        scratch_arena,
+        copy_loaded_views,
+        &mut PreparedParamTables::default(),
+    )
+}
+
+/// [`eval_expr_chunk_in_arena`] with the caller's parameter tables, built once per run.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_expr_chunk_with_tables(
+    expr: &ExprCode,
+    chunk: &DataChunk,
+    params: &[ScalarValue],
+    dialect: &dyn Dialect,
+    simd: &SimdTable,
+    scratch_arena: &mut ChunkArena,
+    copy_loaded_views: bool,
+    tables: &mut PreparedParamTables,
+) -> Result<ColumnVector> {
     eval_nested(
         expr,
         &EvalView::from_chunk(chunk),
@@ -60,7 +86,7 @@ pub fn eval_expr_chunk_in_arena(
         simd,
         scratch_arena,
         copy_loaded_views,
-        &mut tables,
+        tables,
     )
 }
 
@@ -447,9 +473,9 @@ fn exec_inst(
                     continue;
                 }
                 // Built on the first live row; later rows find it by slot.
-                let tbl = tables.in_list(*list_param, list_val, dialect)?;
+                let (tbl, probe) = tables.in_list(*list_param, list_val, dialect)?;
                 // SAFETY: the column's backing pages and arena outlive this evaluation.
-                match unsafe { tbl.contains_row(items, s, row, dialect) } {
+                match unsafe { tbl.contains_row(items, s, row, probe, dialect) } {
                     Some(hit) => out.push_scalar(&ScalarValue::Bool(hit), scratch_arena)?,
                     None => out.push_null(),
                 }

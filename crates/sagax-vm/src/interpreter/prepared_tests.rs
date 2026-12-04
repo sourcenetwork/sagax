@@ -1,11 +1,13 @@
 //! `IN` and `LIKE` tables against the reference evaluator's answers.
 
-use sagax_core::{DataType, Dialect, ScalarValue, StandardDialect};
+use sagax_core::{
+    DataType, Dialect, Digest32, FuncId, FuncMeta, Result, ScalarValue, StandardDialect,
+};
 use sagax_data::{ChunkArena, ColumnVector};
 use sagax_plan::reference::like_match;
 
 use super::like::PreparedLike;
-use super::prepared::{PreparedInList, PreparedParamTables, list_items};
+use super::prepared::{IndexTable, PreparedInList, PreparedParamTables, list_items};
 
 fn s(v: &str) -> ScalarValue {
     ScalarValue::String(v.to_owned())
@@ -31,30 +33,57 @@ fn reference_in(items: &[ScalarValue], probe: &ScalarValue, d: &dyn Dialect) -> 
     if saw_null { None } else { Some(false) }
 }
 
+/// `StandardDialect` under another digest, so `IN` takes the raw path.
+struct OtherDialect(StandardDialect);
+
+impl Dialect for OtherDialect {
+    fn digest(&self) -> Digest32 {
+        Digest32([7; 32])
+    }
+    fn function_meta(&self, id: FuncId) -> Option<&FuncMeta> {
+        self.0.function_meta(id)
+    }
+    fn eval_scalar(&self, id: FuncId, args: &[ScalarValue]) -> Result<ScalarValue> {
+        self.0.eval_scalar(id, args)
+    }
+    fn equals(&self, a: &ScalarValue, b: &ScalarValue, coerce: bool) -> Option<bool> {
+        self.0.equals(a, b, coerce)
+    }
+}
+
 fn check_in(items: Vec<ScalarValue>, probes: &[ScalarValue]) {
-    let d = StandardDialect::new();
+    check_in_with(&StandardDialect::new(), items, probes);
+}
+
+fn check_in_with(d: &dyn Dialect, items: Vec<ScalarValue>, probes: &[ScalarValue]) {
     let list = ScalarValue::List(items);
     let items = list_items(&list);
     let mut tbl = PreparedInList::default();
-    tbl.rebuild(&list, &d).unwrap();
+    tbl.rebuild(&list, d).unwrap();
     let mut tables = PreparedParamTables::default();
-    let mut col = ColumnVector::with_capacity(DataType::String, probes.len());
+    let mut str_col = ColumnVector::with_capacity(DataType::String, probes.len());
+    let mut bytes_col = ColumnVector::with_capacity(DataType::Bytes, probes.len());
     let mut arena = ChunkArena::default();
+    let mut pooled = ScalarValue::Null;
     for probe in probes {
-        let want = reference_in(items, probe, &d);
-        assert_eq!(tbl.contains(items, probe, &d), want, "probe {probe:?}");
+        let want = reference_in(items, probe, d);
+        assert_eq!(tbl.contains(items, probe, d), want, "probe {probe:?}");
         assert_eq!(
-            tables.in_list_contains(3, &list, probe, &d).unwrap(),
+            tables.in_list_contains(3, &list, probe, d).unwrap(),
             want,
             "probe {probe:?} through the tables"
         );
-        if matches!(probe, ScalarValue::String(_) | ScalarValue::Null) {
-            col.push_scalar(probe, &mut arena).unwrap();
-            let row = col.len() - 1;
-            // SAFETY: `arena` outlives the column reads in this test.
-            let got = unsafe { tbl.contains_row(items, &col, row, &d) };
-            assert_eq!(got, want, "probe {probe:?} through a column");
-        }
+        let col = match probe {
+            ScalarValue::String(_) => &mut str_col,
+            ScalarValue::Bytes(_) => &mut bytes_col,
+            ScalarValue::Null => &mut str_col,
+            _ => continue,
+        };
+        col.push_scalar(probe, &mut arena).unwrap();
+        let row = col.len() - 1;
+        // SAFETY: `arena` outlives the column reads in this test.
+        let got = unsafe { tbl.contains_row(items, col, row, &mut pooled, d) };
+        assert_eq!(got, want, "probe {probe:?} through a column");
     }
     assert_eq!(tables.builds(), 1, "one build per slot");
 }
@@ -108,6 +137,123 @@ fn in_list_bytes_against_string() {
             b(b""),
         ],
     );
+}
+
+#[test]
+fn in_list_bytes_column_probes() {
+    let items = vec![
+        b(b"ab"),
+        s("cd"),
+        ScalarValue::Null,
+        b(b""),
+        b(&[0xff, 0x00]),
+    ];
+    let probes = [
+        b(b"ab"),
+        b(b"cd"),
+        b(b""),
+        b(&[0xff, 0x00]),
+        b(b"zz"),
+        ScalarValue::Null,
+    ];
+    check_in(items.clone(), &probes);
+    check_in_with(&OtherDialect(StandardDialect::new()), items, &probes);
+}
+
+#[test]
+fn in_list_through_a_non_standard_dialect() {
+    let d = OtherDialect(StandardDialect::new());
+    check_in_with(
+        &d,
+        vec![
+            s("a"),
+            s("a"),
+            ScalarValue::Null,
+            s("long-enough-to-not-inline-1"),
+        ],
+        &[
+            s("a"),
+            s("b"),
+            s("long-enough-to-not-inline-1"),
+            s("long-enough-to-not-inline-2"),
+            ScalarValue::Null,
+        ],
+    );
+    check_in_with(&d, vec![], &[s("a"), ScalarValue::Null]);
+    check_in_with(
+        &d,
+        vec![ScalarValue::Int64(1), ScalarValue::Float64(2.5), s("x")],
+        &[
+            ScalarValue::Int64(1),
+            ScalarValue::Float64(1.0),
+            ScalarValue::Float64(2.5),
+            s("x"),
+            s("y"),
+        ],
+    );
+}
+
+#[test]
+fn string_table_resists_keys_crafted_against_the_default_secrets() {
+    use rapidhash::v3::rapidhash_v3;
+    const N: usize = 2000;
+    const SLOTS: usize = 4096;
+    // Keys whose unseeded hash lands in the first sixteenth of the table.
+    let keys: Vec<String> = (0u64..)
+        .map(|i| format!("crafted-{i}"))
+        .filter(|k| rapidhash_v3(k.as_bytes()) as usize & (SLOTS - 1) < SLOTS / 16)
+        .take(N)
+        .collect();
+    let items: Vec<ScalarValue> = keys.iter().map(|k| s(k)).collect();
+    let mut table = IndexTable::default();
+    table.reset(N);
+    for (i, k) in keys.iter().enumerate() {
+        table.insert(&items, i as u32, k.as_bytes());
+    }
+    assert!(
+        table.longest_run() < 100,
+        "crafted keys cluster: run of {}",
+        table.longest_run()
+    );
+    assert!(keys.iter().all(|k| table.find(&items, k.as_bytes())));
+    assert!(!table.find(&items, b"absent"));
+}
+
+#[test]
+fn in_list_does_not_keep_the_capacity_of_a_larger_earlier_list() {
+    let d = StandardDialect::new();
+    let big = ScalarValue::List((0..100_000).map(ScalarValue::Int64).collect());
+    let small = ScalarValue::List(vec![
+        ScalarValue::Int64(1),
+        ScalarValue::Int64(2),
+        ScalarValue::Int64(3),
+    ]);
+    let mut tbl = PreparedInList::default();
+    tbl.rebuild(&big, &d).unwrap();
+    assert!(tbl.set_capacity() >= 100_000);
+    tbl.rebuild(&small, &d).unwrap();
+    assert!(
+        tbl.set_capacity() <= 3 * 4 + 64 + 64,
+        "capacity {}",
+        tbl.set_capacity()
+    );
+    let items = list_items(&small);
+    for probe in [
+        ScalarValue::Int64(2),
+        ScalarValue::Int64(4),
+        ScalarValue::Float64(2.0),
+        ScalarValue::Float64(2.5),
+        ScalarValue::Null,
+    ] {
+        assert_eq!(
+            tbl.contains(items, &probe, &d),
+            reference_in(items, &probe, &d)
+        );
+    }
+    // A same-size rebuild keeps its allocation.
+    let cap = tbl.set_capacity();
+    tbl.rebuild(&small, &d).unwrap();
+    assert_eq!(tbl.set_capacity(), cap);
 }
 
 #[test]

@@ -18,7 +18,9 @@ mod prepared;
 mod prepared_tests;
 mod scalar_ops;
 
-pub use eval::{eval_expr_chunk, eval_expr_chunk_in_arena, eval_expr_into};
+pub use eval::{
+    eval_expr_chunk, eval_expr_chunk_in_arena, eval_expr_chunk_with_tables, eval_expr_into,
+};
 pub use helpers::eval_expr_into_arena;
 pub use pool::{ExprPool, ExprScratch};
 pub use prepared::{FilterScratch, PreparedParamTables};

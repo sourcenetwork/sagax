@@ -90,19 +90,27 @@ pub(super) fn view_data(col: &ColumnVector) -> Result<&[StringView]> {
     }
 }
 
-/// Copy fixed width values of the selected positions into `count` word slots of the page.
+/// `v` when position `hi`, the largest one a window selects, is inside it. This is the one bounds
+/// decision per window and column that lets the copy loops index without a check.
+fn covered<T>(v: &[T], hi: usize) -> Result<&[T]> {
+    if v.len() > hi { Ok(v) } else { Err(outside()) }
+}
+
+/// Copy fixed width values of the selected positions into `count` word slots of the page. `hi` is
+/// the largest selected position.
 fn write_words<T: Copy>(
     buf: &mut PageBuf,
     at: usize,
     v: &[T],
-    sel: &SelectionVector,
-    from: usize,
-    count: usize,
+    (sel, from, count, hi): (&SelectionVector, usize, usize, usize),
     bits: impl Fn(T) -> u64,
 ) -> Result<()> {
+    let v = covered(v, hi)?;
     let dst = buf.region_mut(at, count * 8)?;
     for (i, d) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        let x = *v.get(sel.get(from + i) as usize).ok_or_else(outside)?;
+        // SAFETY: `covered` checked that `v` is longer than `hi`, which is at least every
+        // selected position.
+        let x = unsafe { *v.get_unchecked(sel.get(from + i) as usize) };
         d.copy_from_slice(&bits(x).to_le_bytes());
     }
     Ok(())
@@ -472,6 +480,11 @@ impl KeptStore {
         let mut top = start;
         let mut nci = 0;
         let buf = &mut page.buf;
+        // The largest selected position: each column is checked against it once, not per row.
+        let hi = (0..count)
+            .map(|i| sel.get(pos + i) as usize)
+            .max()
+            .ok_or_else(outside)?;
         for (kc, &ci) in layout.cols.iter().zip(src.cols) {
             let col = src.chunk.columns.get(ci).ok_or_else(mismatch)?;
             write_valid(buf, kc, r0, count, col, sel, pos)?;
@@ -482,47 +495,56 @@ impl KeptStore {
                     let ColumnData::Bool(v) = &col.data else {
                         return Err(mismatch());
                     };
+                    let v = covered(v, hi)?;
                     let dst = buf.region_mut(at + r0, count)?;
                     for (i, d) in dst.iter_mut().enumerate() {
-                        *d = *v.get(sel.get(pos + i) as usize).ok_or_else(outside)?;
+                        // SAFETY: `covered` checked `v` is longer than every selected position.
+                        *d = unsafe { *v.get_unchecked(sel.get(pos + i) as usize) };
                     }
                 }
                 Kind::Int64 | Kind::Timestamp => {
                     let (ColumnData::Int64(v) | ColumnData::Timestamp(v)) = &col.data else {
                         return Err(mismatch());
                     };
-                    write_words(buf, at + r0 * 8, v, sel, pos, count, |x| x as u64)?;
+                    write_words(buf, at + r0 * 8, v, (sel, pos, count, hi), |x| x as u64)?;
                 }
                 Kind::Float64 => {
                     let ColumnData::Float64(v) = &col.data else {
                         return Err(mismatch());
                     };
-                    write_words(buf, at + r0 * 8, v, sel, pos, count, f64::to_bits)?;
+                    write_words(buf, at + r0 * 8, v, (sel, pos, count, hi), f64::to_bits)?;
                 }
                 Kind::Fixed(d) => {
                     let ColumnData::FixedVector { data, .. } = &col.data else {
                         return Err(mismatch());
                     };
                     let d = d as usize;
+                    let reach = hi.checked_add(1).and_then(|n| n.checked_mul(d));
+                    if reach.is_none_or(|r| data.len() < r) {
+                        return Err(outside());
+                    }
                     let dst = buf.region_mut(at + r0 * d * 4, count * d * 4)?;
                     for (i, row) in dst.chunks_exact_mut((d * 4).max(1)).enumerate().take(count) {
                         let phys = sel.get(pos + i) as usize;
-                        let s = data.get(phys * d..phys * d + d).ok_or_else(outside)?;
+                        // SAFETY: `phys <= hi`, so `phys * d + d <= (hi + 1) * d <= data.len()`,
+                        // checked above.
+                        let s = unsafe { data.get_unchecked(phys * d..phys * d + d) };
                         for (b, f) in row.as_chunks_mut::<4>().0.iter_mut().zip(s) {
                             b.copy_from_slice(&f.to_le_bytes());
                         }
                     }
                 }
                 Kind::Str | Kind::Bytes => {
-                    let v = view_data(col)?;
-                    // Pass one: long values into the heap, their offsets into `need`.
+                    let v = covered(view_data(col)?, hi)?;
+                    // Pass one: long values into the heap, their offsets into `offs`.
                     for (i, n) in offs.as_mut_slice().iter_mut().enumerate().take(count) {
                         let phys = sel.get(pos + i) as usize;
                         *n = 0;
                         if !col.validity.is_valid(phys) {
                             continue;
                         }
-                        let view = v.get(phys).ok_or_else(outside)?;
+                        // SAFETY: `covered` checked `v` is longer than every selected position.
+                        let view = unsafe { v.get_unchecked(phys) };
                         if view.len() > 12 && view.len() as usize <= LARGE_MIN {
                             // SAFETY: forwarded from the caller's contract.
                             let bytes = unsafe { view.as_bytes() };
@@ -532,35 +554,44 @@ impl KeptStore {
                         }
                     }
                     // Pass two: the 16-byte slots.
+                    let heap_offs = offs.as_slice().get(..count).ok_or_else(outside)?;
                     let dst = buf.region_mut(at + r0 * 16, count * 16)?;
-                    for (i, slot) in dst.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                    for (i, (slot, o)) in dst
+                        .as_chunks_mut::<16>()
+                        .0
+                        .iter_mut()
+                        .zip(heap_offs)
+                        .enumerate()
+                    {
                         let phys = sel.get(pos + i) as usize;
                         if !col.validity.is_valid(phys) {
                             continue;
                         }
-                        let view = v.get(phys).ok_or_else(outside)?;
+                        // SAFETY: as in pass one.
+                        let view = unsafe { v.get_unchecked(phys) };
                         let len = view.len();
                         if len <= 12 {
                             // SAFETY: an inline view has all 16 bytes initialized and the page
                             // view of a short string is the same bytes (little endian, asserted).
                             let raw: [u8; 16] = unsafe { core::mem::transmute_copy(view) };
-                            slot.copy_from_slice(&raw);
+                            *slot = raw;
                         } else if len as usize <= LARGE_MIN {
-                            let o = offs.as_slice().get(i).ok_or_else(outside)?;
-                            put(slot, 0, &len.to_le_bytes())?;
-                            put(slot, 4, &view.prefix_bytes())?;
-                            put(slot, 8, &o.to_le_bytes())?;
-                            put(slot, 12, &[0; 4])?;
+                            slot[0..4].copy_from_slice(&len.to_le_bytes());
+                            slot[4..8].copy_from_slice(&view.prefix_bytes());
+                            slot[8..12].copy_from_slice(&o.to_le_bytes());
+                            slot[12..16].copy_from_slice(&[0; 4]);
                         }
                     }
                 }
                 Kind::Json | Kind::List | Kind::Tuple => {
-                    let base = nci * rpp;
+                    let base = nci * rpp + off;
                     nci += 1;
-                    let dst_at = at + r0 * 8;
-                    for (i, n) in offs.as_mut_slice().iter_mut().enumerate().take(count) {
+                    let ranges = spans
+                        .as_slice()
+                        .get(base..base + count)
+                        .ok_or_else(outside)?;
+                    for (n, &(s, e)) in offs.as_mut_slice().iter_mut().zip(ranges) {
                         *n = 0;
-                        let (s, e) = *spans.as_slice().get(base + off + i).ok_or_else(outside)?;
                         if e > s && (e - s) as usize <= LARGE_MIN {
                             let b = nested
                                 .as_slice()
@@ -571,13 +602,18 @@ impl KeptStore {
                             top += (e - s) as usize;
                         }
                     }
-                    let dst = buf.region_mut(dst_at, count * 8)?;
-                    for (i, slot) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-                        let (s, e) = *spans.as_slice().get(base + off + i).ok_or_else(outside)?;
+                    let heap_offs = offs.as_slice().get(..count).ok_or_else(outside)?;
+                    let dst = buf.region_mut(at + r0 * 8, count * 8)?;
+                    for ((slot, &(s, e)), o) in dst
+                        .as_chunks_mut::<8>()
+                        .0
+                        .iter_mut()
+                        .zip(ranges)
+                        .zip(heap_offs)
+                    {
                         if e > s && (e - s) as usize <= LARGE_MIN {
-                            let o = offs.as_slice().get(i).ok_or_else(outside)?;
-                            put(slot, 0, &o.to_le_bytes())?;
-                            put(slot, 4, &(e - s).to_le_bytes())?;
+                            slot[0..4].copy_from_slice(&o.to_le_bytes());
+                            slot[4..8].copy_from_slice(&(e - s).to_le_bytes());
                         }
                     }
                 }

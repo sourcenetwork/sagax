@@ -1268,3 +1268,34 @@ fn gather_checks_every_address_before_it_reads_a_slot() {
     s.spill_page(0, &mut mem, &sp).unwrap();
     assert!(s.gather(&addrs, &cols, &mut out).is_err());
 }
+
+#[test]
+fn a_selected_position_past_a_column_is_an_error_for_every_copy_loop() {
+    for ty in [
+        DataType::Bool,
+        DataType::Int64,
+        DataType::Float64,
+        DataType::Timestamp,
+        DataType::FixedVector(2),
+        DataType::String,
+        DataType::Bytes,
+    ] {
+        let schema = [ty.clone()];
+        let rows = vec![vec![ScalarValue::Null], vec![ScalarValue::Null]];
+        let mut c = build(&schema, &rows);
+        c.selection.set_indices(&[0, 7]);
+        let (_l, mut mem) = ledger();
+        let sp = Spy::default();
+        let mut s = KeptStore::new(&schema, cfg(8, 1 << 30)).unwrap();
+        let mut addrs = [RowAddr::new(0, 0); 2];
+        let src = AppendSrc {
+            chunk: &c,
+            from: 0,
+            cols: &[0],
+            keys: None,
+        };
+        // SAFETY: the chunk is alive; the position past the column is what is under test.
+        let r = unsafe { s.append_selected(&src, &mut mem, &sp, &mut addrs) };
+        assert!(r.is_err(), "{ty:?}");
+    }
+}

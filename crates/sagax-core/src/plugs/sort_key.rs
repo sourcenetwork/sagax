@@ -146,6 +146,87 @@ pub fn sort_cmp_column(
     }
 }
 
+/// Destination of an encoded key: a bounded [`KeyWriter`] or an unbounded `Vec<u8>`.
+///
+/// One generic encoder body serves both, so the two byte layouts cannot drift apart.
+pub trait KeySink {
+    /// Append one byte, or drop it and record the cut.
+    fn push(&mut self, b: u8);
+    /// Append as many of `bytes` as fit; a dropped byte records the cut.
+    fn extend(&mut self, bytes: &[u8]);
+    /// Whether no more bytes are accepted.
+    fn is_full(&self) -> bool;
+    /// Bytes still accepted.
+    fn room(&self) -> usize;
+    /// Record that the encoder stopped with bytes left to write.
+    fn mark_cut(&mut self);
+    /// Bytes held so far, including any written before this key.
+    fn len(&self) -> usize;
+    /// The bytes from offset `from` on, for in-place complement.
+    fn written_mut(&mut self, from: usize) -> &mut [u8];
+}
+
+impl KeySink for KeyWriter<'_> {
+    #[inline]
+    fn push(&mut self, b: u8) {
+        KeyWriter::push(self, b);
+    }
+    #[inline]
+    fn extend(&mut self, bytes: &[u8]) {
+        KeyWriter::extend(self, bytes);
+    }
+    #[inline]
+    fn is_full(&self) -> bool {
+        KeyWriter::is_full(self)
+    }
+    #[inline]
+    fn room(&self) -> usize {
+        KeyWriter::room(self)
+    }
+    #[inline]
+    fn mark_cut(&mut self) {
+        KeyWriter::mark_cut(self);
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        KeyWriter::len(self)
+    }
+    #[inline]
+    fn written_mut(&mut self, from: usize) -> &mut [u8] {
+        KeyWriter::written_mut(self, from)
+    }
+}
+
+impl KeySink for Vec<u8> {
+    #[inline]
+    fn push(&mut self, b: u8) {
+        Vec::push(self, b);
+    }
+    #[inline]
+    fn extend(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+    #[inline]
+    fn is_full(&self) -> bool {
+        false
+    }
+    #[inline]
+    fn room(&self) -> usize {
+        usize::MAX
+    }
+    #[inline]
+    fn mark_cut(&mut self) {}
+    #[inline]
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+    #[inline]
+    fn written_mut(&mut self, from: usize) -> &mut [u8] {
+        let from = from.min(Vec::len(self));
+        &mut self[from..]
+    }
+}
+
 /// Default canonical byte-order sort-key encoder matching [`ParamValue::total_cmp`].
 ///
 /// Writes the marker (0x00 or 0xFF for NULL, 0x80 otherwise, never complemented) and then
@@ -156,6 +237,22 @@ pub fn default_encode_sort_key(
     nulls: NullOrder,
     out: &mut KeyWriter<'_>,
 ) {
+    encode_key(val, dir, nulls, out);
+}
+
+/// The same key as [`default_encode_sort_key`], appended in full to a growable buffer.
+#[inline]
+pub fn encode_sort_key_unbounded(
+    val: ParamValue<'_>,
+    dir: SortDir,
+    nulls: NullOrder,
+    out: &mut Vec<u8>,
+) {
+    encode_key(val, dir, nulls, out);
+}
+
+#[inline]
+fn encode_key<S: KeySink>(val: ParamValue<'_>, dir: SortDir, nulls: NullOrder, out: &mut S) {
     if val.is_null() {
         out.push(match nulls {
             NullOrder::NullsFirst => 0x00,
@@ -173,7 +270,7 @@ pub fn default_encode_sort_key(
     }
 }
 
-fn encode_non_null(val: ParamValue<'_>, out: &mut KeyWriter<'_>) {
+fn encode_non_null<S: KeySink>(val: ParamValue<'_>, out: &mut S) {
     match val {
         ParamValue::Null => {}
         ParamValue::Bool(b) => {
@@ -271,7 +368,7 @@ fn encode_canon_f32(v: f32) -> [u8; 4] {
 
 /// Escape 0x00 as 0x00 0x01 and end with 0x00 0x00. Only the first `room` input bytes can
 /// reach the key, so a huge value costs the segment width, not its length.
-fn encode_escaped_bytes(bytes: &[u8], out: &mut KeyWriter<'_>) {
+fn encode_escaped_bytes<S: KeySink>(bytes: &[u8], out: &mut S) {
     let mut rest = bytes;
     while !rest.is_empty() && !out.is_full() {
         let window = &rest[..rest.len().min(out.room())];
@@ -292,7 +389,7 @@ fn encode_escaped_bytes(bytes: &[u8], out: &mut KeyWriter<'_>) {
     out.push(0x00);
 }
 
-fn encode_num_f64_tail(f: f64, out: &mut KeyWriter<'_>) {
+fn encode_num_f64_tail<S: KeySink>(f: f64, out: &mut S) {
     if f.is_nan() {
         out.extend(&[0xFF; 9]);
     } else if f >= 9_223_372_036_854_775_808.0 {
@@ -318,7 +415,7 @@ fn encode_num_f64_tail(f: f64, out: &mut KeyWriter<'_>) {
     }
 }
 
-fn encode_json_key(j: &JsonValue, out: &mut KeyWriter<'_>) {
+fn encode_json_key<S: KeySink>(j: &JsonValue, out: &mut S) {
     match j {
         JsonValue::Null => out.push(0),
         JsonValue::Bool(b) => {
@@ -567,11 +664,126 @@ mod tests {
     }
 
     #[test]
-    fn param_total_cmp_equals_scalar_total_cmp() {
-        let vals = samples();
-        for a in &vals {
-            for b in &vals {
-                assert_eq!(a.as_param().total_cmp(&b.as_param()), a.total_cmp(b));
+    fn multi_column_key_is_the_concatenation_of_its_segments() {
+        let long = "x".repeat(30);
+        let cols: Vec<(S, SortDir, NullOrder)> = vec![
+            (S::Int64(7), SortDir::Asc, NullOrder::NullsFirst),
+            (S::String("ab".into()), SortDir::Desc, NullOrder::NullsLast),
+            (S::Null, SortDir::Asc, NullOrder::NullsLast),
+            (
+                S::String(long.clone()),
+                SortDir::Desc,
+                NullOrder::NullsFirst,
+            ),
+            (S::Int64(9), SortDir::Asc, NullOrder::NullsFirst),
+        ];
+        for width in [1usize, 2, 4, 9, 16, 40] {
+            let mut buf = vec![0u8; 4096];
+            let mut w = KeyWriter::new(&mut buf);
+            let mut want = Vec::new();
+            let mut first_cut = false;
+            for (v, dir, nulls) in &cols {
+                w.begin_segment(width);
+                default_encode_sort_key(v.as_param(), *dir, *nulls, &mut w);
+                let (seg, seg_cut) = encode(v, *dir, *nulls, width);
+                want.extend_from_slice(&seg);
+                assert_eq!(w.cut(), seg_cut, "W={width} {v:?}");
+                if seg_cut {
+                    first_cut = true;
+                    break;
+                }
+            }
+            assert_eq!(w.written(), want, "W={width}");
+            assert_eq!(w.cut(), first_cut, "W={width}");
+        }
+    }
+
+    /// Value classes in strictly ascending order; members of one class compare equal.
+    /// Written by hand, not derived from `total_cmp`, so it pins the order independently.
+    fn ladder() -> Vec<Vec<S>> {
+        let (i, f) = (S::Int64, S::Float64);
+        let j = S::Json;
+        let two53 = 9_007_199_254_740_992i64;
+        let mut l: Vec<Vec<S>> = vec![
+            vec![S::Null],
+            vec![S::Bool(false)],
+            vec![S::Bool(true)],
+            vec![f(f64::NEG_INFINITY)],
+            vec![f(-9_223_372_036_854_777_856.0)],
+            vec![i(i64::MIN), f(-9_223_372_036_854_775_808.0)],
+            vec![i(-2), f(-2.0)],
+            vec![f(-1.5)],
+            vec![i(-1), f(-1.0)],
+            vec![f(-0.5)],
+            vec![i(0), f(0.0), f(-0.0)],
+            vec![f(0.5)],
+            vec![i(1), f(1.0)],
+            vec![f(1.5)],
+            vec![i(two53), f(two53 as f64)],
+            vec![i(two53 + 1)],
+            vec![f((two53 + 2) as f64), i(two53 + 2)],
+            vec![i(i64::MAX)],
+            vec![f(9_223_372_036_854_775_808.0)],
+            vec![f(1e30)],
+            vec![f(f64::INFINITY)],
+            vec![f(f64::NAN), f(-f64::NAN)],
+            vec![S::Timestamp(i64::MIN)],
+            vec![S::Timestamp(0)],
+            vec![S::Timestamp(i64::MAX)],
+        ];
+        for s in ["", "a", "a\0", "a\0b", "b"] {
+            l.push(vec![S::String(s.to_owned())]);
+        }
+        for b in [&[][..], &[0], &[0, 1], &[1]] {
+            l.push(vec![S::Bytes(b.to_vec())]);
+        }
+        l.extend([
+            vec![j(JsonValue::Null)],
+            vec![j(JsonValue::Bool(false))],
+            vec![j(JsonValue::Int(1)), j(JsonValue::Float(1.0))],
+            vec![j(JsonValue::Float(1.5))],
+            vec![j(JsonValue::Int(2))],
+            vec![j(JsonValue::String("a".into()))],
+            vec![j(JsonValue::Array(vec![]))],
+            vec![j(JsonValue::Array(vec![JsonValue::Int(1)]))],
+            vec![j(JsonValue::Array(vec![
+                JsonValue::Float(1.0),
+                JsonValue::Null,
+            ]))],
+            vec![j(JsonValue::Object(vec![]))],
+            vec![j(JsonValue::Object(vec![("a".into(), JsonValue::Null)]))],
+            vec![j(JsonValue::Object(vec![("b".into(), JsonValue::Null)]))],
+            vec![S::List(vec![])],
+            vec![S::List(vec![S::Null])],
+            vec![S::List(vec![S::Null, i(1)])],
+            vec![S::List(vec![i(1)]), S::List(vec![f(1.0)])],
+            vec![S::List(vec![f(1.0), S::Null])],
+            vec![S::List(vec![i(1), i(2)])],
+            vec![S::List(vec![f(1.5)])],
+            vec![S::FixedVector(vec![])],
+            vec![S::FixedVector(vec![0.0]), S::FixedVector(vec![-0.0])],
+            vec![S::FixedVector(vec![0.0, 1.0])],
+            vec![S::FixedVector(vec![1.0])],
+            vec![
+                S::FixedVector(vec![f32::NAN]),
+                S::FixedVector(vec![-f32::NAN]),
+            ],
+        ]);
+        l
+    }
+
+    #[test]
+    fn total_cmp_follows_the_hand_written_ladder() {
+        let l = ladder();
+        for (ca, ga) in l.iter().enumerate() {
+            for (cb, gb) in l.iter().enumerate() {
+                for a in ga {
+                    for b in gb {
+                        let want = ca.cmp(&cb);
+                        assert_eq!(a.as_param().total_cmp(&b.as_param()), want, "{a:?} {b:?}");
+                        assert_eq!(a.total_cmp(b), want, "{a:?} {b:?}");
+                    }
+                }
             }
         }
     }

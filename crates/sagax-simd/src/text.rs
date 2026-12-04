@@ -326,7 +326,9 @@ pub struct InTable {
 impl InTable {
     /// Empty the table and size it for `count` items.
     pub fn reset(&mut self, count: usize) {
-        if self.slots.capacity() > count * 8 + 64 {
+        // A far larger list is gone: release it. The slack keeps lists of a few thousand items
+        // alternating with small ones from reallocating.
+        if self.slots.capacity() > count * 64 + 4096 {
             *self = Self::default();
         }
         self.slots.clear();

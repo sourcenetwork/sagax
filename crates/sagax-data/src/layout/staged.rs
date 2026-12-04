@@ -1,0 +1,612 @@
+//! One walk per chunk per stage: frame every row once into a slot table, then convert the table
+//! column at a time into the destination, with the host fallback patching the rows that missed.
+//!
+//! Invariants: the framing is matched once per chunk and each arm is its own row loop; the walk
+//! checks every frame to the end of the row (a row's validity never depends on which fields are
+//! wanted) while matching stops once every wanted field is found; a row reaches the fallback at
+//! most once per chunk, as a whole; flat columns are sized to the chunk and written at their row,
+//! the rest append in row order.
+
+use sagax_core::{Result, SagaxError};
+
+use super::codec::{
+    decode_field_payload, decode_field_value_raw, read_byte, read_field_range_from_stream,
+    read_uvarint, truncate_vector,
+};
+use super::dfv1::{convert_dfv1_value, walk_dfv1};
+use super::miss::{DecodeMiss, Miss, check_row_len};
+use super::program::{Conv, DecodeProgram, Framing, RowState, SlotKey, SlotTable};
+use super::{DecodeScratch, DecodeTarget, FallbackDecoder, FallbackRow, LayoutDecoder};
+use crate::input::RowEntry;
+use crate::vector::ColumnVector;
+
+/// Which decode stage of a two-stage [`DecodeProgram`] to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Frame every selected row and convert the first-stage slots.
+    First,
+    /// Convert the second-stage slots for the rows the first stage framed, with no re-walk.
+    Second,
+}
+
+/// The rows of a page one stage works on, and where each lands in the destination.
+#[derive(Clone, Copy)]
+struct Rows<'a> {
+    target: DecodeTarget<'a>,
+    page: usize,
+}
+
+impl Rows<'_> {
+    fn len(&self) -> usize {
+        match self.target {
+            DecodeTarget::All => self.page,
+            DecodeTarget::Dense(sel) => sel.len(),
+            DecodeTarget::AtSelectedRows { selection, .. } => selection.len(),
+        }
+    }
+
+    /// Row count of the destination columns.
+    fn width(&self) -> usize {
+        match self.target {
+            DecodeTarget::All => self.page,
+            DecodeTarget::Dense(sel) => sel.len(),
+            DecodeTarget::AtSelectedRows { row_count, .. } => row_count,
+        }
+    }
+
+    /// Physical row of selection position `pos`, or the error of a selection that is not valid.
+    fn phys(&self, pos: usize) -> Result<usize> {
+        let (r, checked) = match self.target {
+            DecodeTarget::All => (pos, true),
+            DecodeTarget::Dense(sel) => (usize::from(sel.get(pos)), true),
+            DecodeTarget::AtSelectedRows {
+                selection,
+                row_count,
+            } => {
+                let r = usize::from(selection.get(pos));
+                let behind = pos > 0 && r <= usize::from(selection.get(pos - 1));
+                if behind || r >= row_count {
+                    return Err(SagaxError::Layout(format!(
+                        "selection row {r} is not ascending within {row_count} rows"
+                    )));
+                }
+                (r, true)
+            }
+        };
+        if checked && r >= self.page {
+            return Err(SagaxError::Layout(format!(
+                "selection row {r} out of page len {}",
+                self.page
+            )));
+        }
+        Ok(r)
+    }
+
+    /// Destination row of selection position `pos` whose physical row is `r`.
+    fn dst(&self, pos: usize, r: usize) -> usize {
+        match self.target {
+            DecodeTarget::AtSelectedRows { .. } => r,
+            _ => pos,
+        }
+    }
+}
+
+fn raw_of<'p>(program: &DecodeProgram, entry: &RowEntry<'p>) -> &'p [u8] {
+    if program.use_key {
+        entry.key
+    } else {
+        entry.value
+    }
+}
+
+/// Walk every selected row once, recording each wanted slot of each row. A row that cannot be
+/// framed is marked as a miss; a selection that is not valid stops the walk (the stage reports it).
+fn walk_chunk(
+    program: &DecodeProgram,
+    entries: &[RowEntry<'_>],
+    rows: Rows<'_>,
+    table: &mut SlotTable,
+) {
+    match &program.framing {
+        Framing::Dfv1 => walk_rows(program, entries, rows, table, walk_dfv1),
+        Framing::Tagged {
+            magic,
+            has_priority,
+            has_name,
+        } => walk_rows(program, entries, rows, table, |p, raw, r, t| {
+            walk_tagged(p, magic, *has_priority, *has_name, raw, r, t)
+        }),
+        Framing::Fixed { bitmap } => walk_rows(program, entries, rows, table, |p, raw, r, t| {
+            walk_stream(
+                p,
+                Some(*bitmap),
+                "trailing bytes in FixedTuple row",
+                raw,
+                r,
+                t,
+            )
+        }),
+        Framing::Key => walk_rows(program, entries, rows, table, |p, raw, r, t| {
+            walk_stream(p, None, "trailing bytes in KeyTuple row", raw, r, t)
+        }),
+    }
+}
+
+#[inline]
+fn walk_rows(
+    program: &DecodeProgram,
+    entries: &[RowEntry<'_>],
+    rows: Rows<'_>,
+    table: &mut SlotTable,
+    walk: impl Fn(&DecodeProgram, &[u8], usize, &mut SlotTable) -> Miss<()>,
+) {
+    let n = table.rows;
+    for pos in 0..rows.len() {
+        let Ok(r) = rows.phys(pos) else { break };
+        let Some(entry) = entries.get(r) else { break };
+        for slot in 0..program.slots.len() {
+            table.put(slot, r, 1, 0, 0);
+        }
+        debug_assert!(r < n);
+        let raw = raw_of(program, entry);
+        let state = match check_row_len(raw.len()).and_then(|()| walk(program, raw, r, table)) {
+            Ok(()) => RowState::Pending,
+            Err(miss) => RowState::Miss { miss, slot: 0 },
+        };
+        if let Some(s) = table.row.get_mut(r) {
+            *s = state;
+        }
+    }
+}
+
+fn walk_tagged(
+    program: &DecodeProgram,
+    magic: &[u8],
+    has_priority: bool,
+    has_name: bool,
+    raw: &[u8],
+    r: usize,
+    table: &mut SlotTable,
+) -> Miss<()> {
+    let mut pos = 0usize;
+    if !magic.is_empty() {
+        let end = magic.len();
+        if raw.len() < end || &raw[..end] != magic {
+            return Err(DecodeMiss::Msg("bad TaggedPartList magic"));
+        }
+        pos = end;
+    }
+    let part_count = read_uvarint(raw, &mut pos)? as usize;
+    if part_count > 65_536 {
+        return Err(DecodeMiss::Msg("unreasonable part count"));
+    }
+    let words = program.words;
+    for _ in 0..part_count {
+        let wire_tag = read_uvarint(raw, &mut pos)? as u32;
+        let _kind = read_byte(raw, &mut pos)?;
+        if has_priority {
+            let _priority = read_uvarint(raw, &mut pos)?;
+        }
+        if has_name {
+            let name_len = read_uvarint(raw, &mut pos)? as usize;
+            let name_end = pos
+                .checked_add(name_len)
+                .ok_or(DecodeMiss::Msg("part name overflow"))?;
+            if name_end > raw.len() {
+                return Err(DecodeMiss::Msg("truncated part name"));
+            }
+            let _name = core::str::from_utf8(&raw[pos..name_end])
+                .map_err(|_| DecodeMiss::Msg("invalid UTF-8 part name"))?;
+            pos = name_end;
+        }
+        let len = read_uvarint(raw, &mut pos)? as usize;
+        let end = pos
+            .checked_add(len)
+            .ok_or(DecodeMiss::Msg("part length overflow"))?;
+        if end > raw.len() {
+            return Err(DecodeMiss::Msg("truncated part payload in TaggedPartList"));
+        }
+        let start = pos;
+        pos = end;
+
+        // The last occurrence of a tag wins, so every part is looked up (a mask load each).
+        let base = (wire_tag as usize & 255) * words;
+        for w in 0..words {
+            let Some(&cand) = program.cand.get(base + w) else {
+                break;
+            };
+            let mut m = cand;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let slot = w * 64 + bit;
+                if matches!(program.slots.get(slot).map(|s| s.key), Some(SlotKey::Tag(t)) if t == wire_tag)
+                {
+                    // vertexia: offsets are u32 because a row over 4 GiB is a miss before the walk.
+                    table.put(slot, r, start as u32, end as u32, 0);
+                }
+            }
+        }
+    }
+    if pos != raw.len() {
+        return Err(DecodeMiss::Msg("trailing bytes in TaggedPartList row"));
+    }
+    Ok(())
+}
+
+/// Fixed (`bitmap` bytes of presence flags) and key tuples: walk to the largest wanted position;
+/// the tail is checked only when the last declared field is wanted.
+fn walk_stream(
+    program: &DecodeProgram,
+    bitmap: Option<usize>,
+    tail_msg: &'static str,
+    raw: &[u8],
+    r: usize,
+    table: &mut SlotTable,
+) -> Miss<()> {
+    let mut pos = 0usize;
+    let mut presence: &[u8] = &[];
+    if let Some(bytes) = bitmap {
+        presence = raw.get(..bytes).ok_or(DecodeMiss::Msg(
+            "FixedTuple truncated before presence bitmap",
+        ))?;
+        pos = bytes;
+    }
+    if program.walk_limit == 0 {
+        return Ok(());
+    }
+    let mut cur = 0usize;
+    for (idx, &enc) in program.stream.iter().enumerate() {
+        let present =
+            bitmap.is_none() || (presence.get(idx / 8).copied().unwrap_or(0) >> (idx % 8)) & 1 == 1;
+        let range = if present {
+            Some(read_field_range_from_stream(enc, raw, &mut pos)?)
+        } else {
+            None
+        };
+        while let Some(&(at, slot)) = program.by_pos.get(cur)
+            && at as usize == idx
+        {
+            if let Some((s, e)) = range {
+                // vertexia: offsets are u32 because a row over 4 GiB is a miss before the walk.
+                table.put(slot as usize, r, s as u32, e as u32, 0);
+            }
+            cur += 1;
+        }
+    }
+    if program.walk_limit == program.n_fields && pos != raw.len() {
+        return Err(DecodeMiss::Msg(tail_msg));
+    }
+    Ok(())
+}
+
+/// Value of one recorded range, by the slot's conversion.
+#[inline]
+fn convert_payload(
+    conv: Conv,
+    kind: u8,
+    payload: &[u8],
+    col: &mut ColumnVector,
+    at: Option<usize>,
+    arena: &mut crate::ChunkArena,
+) -> Miss<()> {
+    match conv {
+        Conv::Dfv1 => convert_dfv1_value(kind, payload, col, at),
+        Conv::Tagged(enc) => decode_field_payload(enc, payload, col, at, arena),
+        Conv::Stream(enc) => decode_field_value_raw(enc, payload, col, at, arena),
+    }
+}
+
+/// Convert one slot of every pending row into a flat column, written at each row's destination.
+/// The conversion is matched once per chunk; each arm is its own row loop.
+fn convert_slot(
+    program: &DecodeProgram,
+    slot: usize,
+    entries: &[RowEntry<'_>],
+    rows: Rows<'_>,
+    table: &mut SlotTable,
+    col: &mut ColumnVector,
+    arena: &mut crate::ChunkArena,
+) {
+    let Some(conv) = program.slots.get(slot).map(|s| s.conv) else {
+        return;
+    };
+    match conv {
+        Conv::Dfv1 => convert_rows(
+            program,
+            slot,
+            entries,
+            rows,
+            table,
+            col,
+            arena,
+            |k, p, c, at, _| convert_dfv1_value(k, p, c, at),
+        ),
+        Conv::Tagged(enc) => convert_rows(
+            program,
+            slot,
+            entries,
+            rows,
+            table,
+            col,
+            arena,
+            |_, p, c, at, a| decode_field_payload(enc, p, c, at, a),
+        ),
+        Conv::Stream(enc) => convert_rows(
+            program,
+            slot,
+            entries,
+            rows,
+            table,
+            col,
+            arena,
+            |_, p, c, at, a| decode_field_value_raw(enc, p, c, at, a),
+        ),
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn convert_rows(
+    program: &DecodeProgram,
+    slot: usize,
+    entries: &[RowEntry<'_>],
+    rows: Rows<'_>,
+    table: &mut SlotTable,
+    col: &mut ColumnVector,
+    arena: &mut crate::ChunkArena,
+    f: impl Fn(u8, &[u8], &mut ColumnVector, Option<usize>, &mut crate::ChunkArena) -> Miss<()>,
+) {
+    for pos in 0..rows.len() {
+        let Ok(r) = rows.phys(pos) else { break };
+        if table.state(r) != RowState::Pending {
+            continue;
+        }
+        let Some((s, e, kind)) = table.range(slot, r) else {
+            continue;
+        };
+        let Some(entry) = entries.get(r) else { break };
+        let res = match raw_of(program, entry).get(s..e) {
+            Some(payload) => f(kind, payload, col, Some(rows.dst(pos, r)), arena),
+            None => Err(DecodeMiss::Msg("recorded field is outside its row")),
+        };
+        if let Err(miss) = res
+            && let Some(state) = table.row.get_mut(r)
+        {
+            *state = RowState::Miss {
+                miss: miss.in_column(slot),
+                slot: slot as u32,
+            };
+        }
+    }
+}
+
+/// Append nulls until every non-flat column holds `len` rows.
+fn pad_owned(dst: &mut [ColumnVector], len: usize) {
+    for col in dst.iter_mut().filter(|c| !c.is_flat()) {
+        while col.len() < len {
+            col.push_null();
+        }
+    }
+}
+
+/// Leave the columns as a failed row-atomic decode does: appended targets keep the rows before
+/// the failing destination row; an in-place target clears that row. `None` leaves them as they are.
+fn abandon(
+    dst: &mut [ColumnVector],
+    target: DecodeTarget<'_>,
+    failed: Option<usize>,
+    err: SagaxError,
+) -> SagaxError {
+    let Some(d) = failed else { return err };
+    for col in dst.iter_mut() {
+        match target {
+            DecodeTarget::AtSelectedRows { .. } if col.is_flat() => col.clear_at(d),
+            _ => truncate_vector(col, d),
+        }
+    }
+    err
+}
+
+fn truncate_owned(dst: &mut [ColumnVector], len: usize) {
+    for col in dst.iter_mut().filter(|c| !c.is_flat()) {
+        truncate_vector(col, len);
+    }
+}
+
+impl LayoutDecoder {
+    /// Decode one stage of `program` for the selected rows of `entries` into `dst`, where column
+    /// `i` holds slot `i`.
+    ///
+    /// [`Stage::First`] frames every selected row once, converts the first-stage slots and sends
+    /// each row that missed to `fallback` once, asking for every slot of the program. A program
+    /// with a second stage needs [`Stage::Second`] to follow with a selection of rows the first
+    /// stage framed; it converts the remaining slots from the slot table with no re-walk, and a
+    /// row that misses there is fallback-decoded as a whole. A two-stage program needs flat
+    /// columns and a target whose destination row is its page row (`All` or `AtSelectedRows`);
+    /// a one-stage program accepts any column and any target.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_staged<'p>(
+        program: &DecodeProgram,
+        entries: &[RowEntry<'p>],
+        stage: Stage,
+        target: DecodeTarget<'_>,
+        dst: &mut [ColumnVector],
+        arena: &mut crate::ChunkArena,
+        fallback: Option<&dyn FallbackDecoder>,
+        scratch: &mut DecodeScratch,
+    ) -> Result<()> {
+        if dst.len() != program.slots.len() {
+            return Err(SagaxError::Layout(format!(
+                "destination columns ({}) do not match wanted fields ({})",
+                dst.len(),
+                program.slots.len()
+            )));
+        }
+        let Some(layout) = program.layout else {
+            return Err(SagaxError::Layout(
+                "decode program was never built".to_owned(),
+            ));
+        };
+        let two_stage = program.is_two_stage();
+        if two_stage {
+            if matches!(target, DecodeTarget::Dense(_)) {
+                return Err(SagaxError::Layout(
+                    "a two-stage decode needs every row at its page position".to_owned(),
+                ));
+            }
+            if dst.iter().any(|c| !c.is_flat()) {
+                return Err(SagaxError::Layout(
+                    "a two-stage decode needs fixed-width destination columns".to_owned(),
+                ));
+            }
+        }
+        let range = match stage {
+            Stage::First => 0..program.stage1,
+            Stage::Second => program.stage1..program.slots.len(),
+        };
+        if stage == Stage::Second && range.is_empty() {
+            return Ok(());
+        }
+        let rows = Rows {
+            target,
+            page: entries.len(),
+        };
+        let width = rows.width();
+        let table = &mut scratch.table;
+        if stage == Stage::First {
+            table.reset(entries.len(), program.slots.len(), program.words);
+            for col in dst.iter_mut() {
+                col.clear();
+                if col.is_flat() {
+                    col.reset_all_null(width);
+                }
+            }
+            walk_chunk(program, entries, rows, table);
+        } else if table.rows != entries.len() {
+            return Err(SagaxError::Layout(
+                "the second decode stage needs the page of the first".to_owned(),
+            ));
+        }
+        for slot in range.clone() {
+            if let Some(col) = dst.get_mut(slot)
+                && col.is_flat()
+            {
+                convert_slot(program, slot, entries, rows, table, col, arena);
+            }
+        }
+        let has_nonflat = dst[range.clone()].iter().any(|c| !c.is_flat());
+
+        for pos in 0..rows.len() {
+            let r = match rows.phys(pos) {
+                Ok(r) => r,
+                Err(e) => {
+                    let failed =
+                        (!matches!(target, DecodeTarget::AtSelectedRows { .. })).then_some(pos);
+                    return Err(abandon(dst, target, failed, e));
+                }
+            };
+            let d = rows.dst(pos, r);
+            pad_owned(&mut dst[range.clone()], d);
+            let mut state = table.state(r);
+            match state {
+                RowState::Unwalked => {
+                    return Err(SagaxError::Layout(
+                        "the row was not framed by the first decode stage".to_owned(),
+                    ));
+                }
+                RowState::Filled => continue,
+                _ => {}
+            }
+            if has_nonflat {
+                let entry = entries.get(r).ok_or_else(|| {
+                    SagaxError::Layout(format!(
+                        "selection row {r} out of page len {}",
+                        entries.len()
+                    ))
+                })?;
+                let raw = raw_of(program, entry);
+                for j in range.clone() {
+                    if dst[j].is_flat() {
+                        continue;
+                    }
+                    let live = match state {
+                        RowState::Pending => true,
+                        RowState::Miss { slot, .. } => (j as u32) < slot,
+                        _ => false,
+                    };
+                    if !live {
+                        break;
+                    }
+                    let Some(slot) = program.slots.get(j) else {
+                        break;
+                    };
+                    let res = match table.range(j, r) {
+                        None => {
+                            dst[j].push_null_at(Some(d));
+                            Ok(())
+                        }
+                        Some((s, e, kind)) => match raw.get(s..e) {
+                            Some(p) => {
+                                convert_payload(slot.conv, kind, p, &mut dst[j], Some(d), arena)
+                            }
+                            None => Err(DecodeMiss::Msg("recorded field is outside its row")),
+                        },
+                    };
+                    if let Err(miss) = res {
+                        state = RowState::Miss {
+                            miss: miss.in_column(j),
+                            slot: j as u32,
+                        };
+                        break;
+                    }
+                }
+                if matches!(state, RowState::Miss { .. }) {
+                    truncate_owned(&mut dst[range.clone()], d);
+                }
+            }
+            let RowState::Miss { miss, .. } = state else {
+                continue;
+            };
+            let Some(fb) = fallback else {
+                let e = miss.into_error(dst);
+                return Err(abandon(dst, target, Some(d), e));
+            };
+            for col in dst.iter_mut().filter(|c| c.is_flat()) {
+                col.clear_at(d);
+            }
+            let entry = entries.get(r).ok_or_else(|| {
+                SagaxError::Layout(format!(
+                    "selection row {r} out of page len {}",
+                    entries.len()
+                ))
+            })?;
+            scratch.fallback_set.clear();
+            scratch.fallback_set.resize(dst.len(), false);
+            let mut row = FallbackRow::new(dst, Some(d), arena, &mut scratch.fallback_set);
+            fb.decode_fallback_into(layout, entry, &program.union_fids, &mut row)?;
+            if scratch.fallback_set.iter().any(|set| !set) {
+                return Err(SagaxError::Layout(
+                    "fallback decoder did not set every wanted field".to_owned(),
+                ));
+            }
+            scratch.fallback_rows += 1;
+            if let Some(s) = table.row.get_mut(r) {
+                *s = RowState::Filled;
+            }
+        }
+
+        pad_owned(&mut dst[range.clone()], width);
+        for col in &mut dst[range] {
+            if col.len() != width {
+                return Err(SagaxError::Layout(
+                    "decoded column does not match the chunk row count".to_owned(),
+                ));
+            }
+            if col.is_flat() {
+                col.validity.recompute_all_valid();
+            }
+        }
+        Ok(())
+    }
+}

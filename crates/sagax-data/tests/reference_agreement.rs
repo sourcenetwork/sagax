@@ -518,3 +518,451 @@ fn reference_decoder_equals_production_for_every_column_family_and_miss() {
         }
     }
 }
+
+/// Random wanted sets (order, duplicates, missing fields), shuffled and duplicated parts, long
+/// values, truncated and extended rows, one-stage and two-stage, against the reference.
+mod staged_random {
+    use super::*;
+    use sagax_data::layout::{DecodeProgram, Stage};
+
+    const N: u32 = 8;
+    const LONG: &str = "a text value well past the twelve byte inline size of a view";
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn data_type(i: u32) -> DataType {
+        match i % 3 {
+            0 => DataType::Int64,
+            1 => DataType::String,
+            _ => DataType::Float64,
+        }
+    }
+
+    fn layouts() -> Vec<LayoutSpec> {
+        let make = |encoding: LayoutEncoding| {
+            let dfv1 = matches!(encoding, LayoutEncoding::DefraDfv1(_));
+            LayoutSpec {
+                id: if matches!(encoding, LayoutEncoding::KeyTuple) {
+                    LayoutId::IndexKey(IndexId(1))
+                } else {
+                    LayoutId::CollectionValue(CollectionId(1))
+                },
+                encoding,
+                fields: (0..N)
+                    .map(|i| LayoutField {
+                        field_id: FieldId(i),
+                        wire_tag: i + 1,
+                        data_type: data_type(i),
+                        encoding: if dfv1 {
+                            FieldEncoding::DefraCborScalar
+                        } else {
+                            match i % 3 {
+                                0 => FieldEncoding::VarIntSigned,
+                                1 => FieldEncoding::LengthPrefixedString,
+                                _ => FieldEncoding::FixedF64Le,
+                            }
+                        },
+                    })
+                    .collect(),
+            }
+        };
+        vec![
+            make(LayoutEncoding::DefraDfv1(
+                (0..N).map(|i| format!("f{i}")).collect(),
+            )),
+            make(LayoutEncoding::TaggedPartList(TaggedPartHeader {
+                magic: b"TPL\x01".to_vec(),
+                has_priority: true,
+                has_name: true,
+            })),
+            make(LayoutEncoding::FixedTuple),
+            make(LayoutEncoding::KeyTuple),
+        ]
+    }
+
+    fn value(rng: &mut Rng, i: u32, row: usize, key: bool) -> ScalarValue {
+        if !key && rng.below(5) == 0 {
+            return ScalarValue::Null;
+        }
+        match i % 3 {
+            0 => ScalarValue::Int64(rng.below(100) as i64 - 50),
+            1 if rng.below(2) == 0 => ScalarValue::String(format!("{LONG} {row} {i}")),
+            1 => ScalarValue::String(format!("s{i}")),
+            _ => ScalarValue::Float64(row as f64 * 0.5 + i as f64),
+        }
+    }
+
+    fn cbor(v: &ScalarValue) -> Vec<u8> {
+        match v {
+            ScalarValue::Int64(n) if *n >= 0 => vec![0x18, *n as u8],
+            ScalarValue::Int64(n) => vec![0x38, (-1 - *n) as u8],
+            ScalarValue::String(s) => [&[0x78, s.len() as u8][..], s.as_bytes()].concat(),
+            ScalarValue::Float64(f) => [&[0xfb][..], &f.to_be_bytes()].concat(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            out.push(if v == 0 { b } else { b | 0x80 });
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn payload(v: &ScalarValue) -> Vec<u8> {
+        let mut out = Vec::new();
+        match v {
+            ScalarValue::Int64(n) => varint(((n << 1) ^ (n >> 63)) as u64, &mut out),
+            ScalarValue::String(s) => out.extend_from_slice(s.as_bytes()),
+            ScalarValue::Float64(f) => out.extend_from_slice(&f.to_le_bytes()),
+            _ => {}
+        }
+        out
+    }
+
+    /// Parts in the given order, duplicates allowed, as a `DFV\x01` document.
+    fn dfv1_doc(parts: &[(u32, ScalarValue)]) -> Vec<u8> {
+        let mut b = b"DFV\x01".to_vec();
+        b.extend_from_slice(&(parts.len() as u32).to_be_bytes());
+        for (i, v) in parts {
+            let name = format!("f{i}");
+            let val = cbor(v);
+            b.extend_from_slice(&[0, 0, 0, 1, 0]);
+            b.extend_from_slice(&1u64.to_be_bytes());
+            b.extend_from_slice(&(name.len() as u32).to_be_bytes());
+            b.extend_from_slice(name.as_bytes());
+            b.extend_from_slice(&(val.len() as u32).to_be_bytes());
+            b.extend_from_slice(&val);
+        }
+        b
+    }
+
+    fn tagged_doc(parts: &[(u32, ScalarValue)]) -> Vec<u8> {
+        let mut b = b"TPL\x01".to_vec();
+        varint(parts.len() as u64, &mut b);
+        for (i, v) in parts {
+            let name = format!("n{i}");
+            let val = payload(v);
+            varint(u64::from(i + 1), &mut b);
+            b.push(0);
+            varint(1, &mut b);
+            varint(name.len() as u64, &mut b);
+            b.extend_from_slice(name.as_bytes());
+            varint(val.len() as u64, &mut b);
+            b.extend_from_slice(&val);
+        }
+        b
+    }
+
+    /// Valid, shuffled, duplicated, truncated, extended and bit-flipped rows of one layout.
+    fn rows(spec: &LayoutSpec, rng: &mut Rng) -> Vec<Vec<u8>> {
+        let key = matches!(spec.encoding, LayoutEncoding::KeyTuple);
+        let mut valid = Vec::new();
+        for row in 0..14 {
+            let vals: Vec<ScalarValue> = (0..N).map(|i| value(rng, i, row, key)).collect();
+            let raw = match &spec.encoding {
+                LayoutEncoding::DefraDfv1(_) | LayoutEncoding::TaggedPartList(_) => {
+                    let mut parts: Vec<(u32, ScalarValue)> =
+                        (0..N).zip(vals).filter(|(_, v)| !v.is_null()).collect();
+                    for k in (1..parts.len()).rev() {
+                        parts.swap(k, rng.below(k + 1));
+                    }
+                    if row % 3 == 0 && !parts.is_empty() {
+                        let (i, _) = parts[rng.below(parts.len())];
+                        parts.push((i, value(rng, i, row + 100, false)));
+                    }
+                    if matches!(spec.encoding, LayoutEncoding::DefraDfv1(_)) {
+                        dfv1_doc(&parts)
+                    } else {
+                        tagged_doc(&parts)
+                    }
+                }
+                _ => {
+                    let mut raw = Vec::new();
+                    LayoutEncoder::encode_row(spec, &vals, &mut raw).unwrap();
+                    raw
+                }
+            };
+            valid.push(raw);
+        }
+        let mut out = valid.clone();
+        for raw in &valid {
+            out.push([raw.as_slice(), &[0u8, 1]].concat());
+            for cut in [0, 1, raw.len() / 3, raw.len() / 2, raw.len() - 1] {
+                out.push(raw[..cut].to_vec());
+            }
+            for _ in 0..3 {
+                let mut m = raw.clone();
+                let at = rng.below(m.len());
+                m[at] ^= 1 << rng.below(8);
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    /// The reference's single-field decode per field, else a sentinel: a consistent fallback.
+    struct Consistent(LayoutSpec);
+
+    impl FallbackDecoder for Consistent {
+        fn decode_fallback(
+            &self,
+            _: LayoutId,
+            entry: &RowEntry<'_>,
+            wanted: &[FieldId],
+        ) -> sagax_core::Result<Vec<ScalarValue>> {
+            let spec = &self.0;
+            Ok(wanted
+                .iter()
+                .map(|fid| {
+                    let mut out = chunk(spec, &[*fid], 1);
+                    let one = [*entry];
+                    ReferenceDecoder::decode_stage_with_scratch(
+                        spec,
+                        &one,
+                        &[*fid],
+                        DecodeTarget::All,
+                        &mut out.columns,
+                        &mut out.arena,
+                        None,
+                        &mut ReferenceScratch::default(),
+                    )
+                    .ok()
+                    .map(|()| {
+                        // SAFETY: `out` owns the arena its view points into; the value is
+                        // copied out before it drops.
+                        unsafe { out.columns[0].get_scalar(0) }
+                    })
+                    .unwrap_or_else(|| {
+                        match spec.field(*fid).map(|f| &f.data_type) {
+                            Some(DataType::Int64) => ScalarValue::Int64(-999),
+                            Some(DataType::Float64) => ScalarValue::Float64(-9.5),
+                            _ => ScalarValue::String("sentinel".to_owned()),
+                        }
+                    })
+                })
+                .collect())
+        }
+    }
+
+    fn entries_of<'a>(spec: &LayoutSpec, blobs: &[&'a Vec<u8>]) -> Vec<RowEntry<'a>> {
+        let key = matches!(spec.id, LayoutId::IndexKey(_));
+        blobs
+            .iter()
+            .enumerate()
+            .map(|(i, raw)| RowEntry {
+                key: if key { raw } else { &[] },
+                value: if key { &[] } else { raw },
+                doc_id: None,
+                deleted: false,
+                version: i as u64 + 1,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_stage_decode_equals_the_reference_for_random_wanted_sets() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for spec in layouts() {
+            let blobs = rows(&spec, &mut rng);
+            let consistent = Consistent(spec.clone());
+            for set in 0..30 {
+                // Every tenth set is wider than 64 slots: a second mask word per bucket.
+                let len = if set % 10 == 0 {
+                    65 + rng.below(70)
+                } else {
+                    rng.below(8)
+                };
+                let wanted: Vec<FieldId> = (0..len)
+                    .map(|_| FieldId(rng.below(N as usize) as u32))
+                    .collect();
+                let page: Vec<&Vec<u8>> = if set % 3 == 0 {
+                    blobs.iter().collect()
+                } else {
+                    (0..1 + rng.below(8))
+                        .map(|_| &blobs[rng.below(blobs.len())])
+                        .collect()
+                };
+                let fallbacks: [(&str, Option<&dyn FallbackDecoder>); 2] =
+                    [("none", None), ("consistent", Some(&consistent))];
+                for (fname, fallback) in fallbacks {
+                    check_page(
+                        &spec,
+                        &page,
+                        &wanted,
+                        fallback,
+                        &format!("{:?} {fname} {wanted:?} set {set}", spec.encoding),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_stage_decode_equals_the_reference_union_with_a_consistent_fallback() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for spec in layouts() {
+            let blobs = rows(&spec, &mut rng);
+            let consistent = Consistent(spec.clone());
+            let page: Vec<&Vec<u8>> = blobs.iter().collect();
+            let entries = entries_of(&spec, &page);
+            let n = entries.len();
+            for set in 0..25 {
+                let len = 1 + rng.below(7);
+                let wanted: Vec<FieldId> = (0..len)
+                    .map(|_| FieldId(rng.below(N as usize) as u32))
+                    .collect();
+                let stage1 = rng.below(len + 1);
+                let program = DecodeProgram::build(&spec, &wanted, stage1).unwrap();
+                let survivors: Vec<u16> = (0..n as u16).filter(|_| rng.below(3) == 0).collect();
+                let mut sel = SelectionVector::default();
+                sel.reset_flat(n);
+                sel.set_indices(&survivors);
+
+                let mut out = chunk(&spec, &wanted, n);
+                let mut scratch = DecodeScratch::default();
+                let mut all = SelectionVector::default();
+                all.reset_flat(n);
+                for (stage, target) in [
+                    (Stage::First, DecodeTarget::All),
+                    (
+                        Stage::Second,
+                        DecodeTarget::AtSelectedRows {
+                            selection: &sel,
+                            row_count: n,
+                        },
+                    ),
+                ] {
+                    LayoutDecoder::decode_staged(
+                        &program,
+                        &entries,
+                        stage,
+                        target,
+                        &mut out.columns,
+                        &mut out.arena,
+                        Some(&consistent),
+                        &mut scratch,
+                    )
+                    .unwrap();
+                }
+                let expect = run(
+                    true,
+                    &spec,
+                    &entries,
+                    DecodeTarget::All,
+                    &wanted,
+                    Some(&consistent),
+                )
+                .unwrap();
+                let label = format!("{:?} {wanted:?} stage1 {stage1} set {set}", spec.encoding);
+                for (ci, (got, want)) in out.columns.iter().zip(&expect.columns).enumerate() {
+                    for row in 0..n {
+                        if ci >= stage1 && !survivors.contains(&(row as u16)) {
+                            continue;
+                        }
+                        let valid = got.validity.is_valid(row);
+                        assert_eq!(
+                            valid,
+                            want.validity.is_valid(row),
+                            "{label} col {ci} row {row}"
+                        );
+                        if valid {
+                            // SAFETY: both chunks own the arenas their views point into.
+                            let (a, b) = unsafe { (got.get_scalar(row), want.get_scalar(row)) };
+                            assert_eq!(a, b, "{label} col {ci} row {row}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_that_misses_only_in_the_second_stage_reaches_the_fallback_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counting(Consistent, AtomicUsize);
+        impl FallbackDecoder for Counting {
+            fn decode_fallback(
+                &self,
+                id: LayoutId,
+                entry: &RowEntry<'_>,
+                wanted: &[FieldId],
+            ) -> sagax_core::Result<Vec<ScalarValue>> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.decode_fallback(id, entry, wanted)
+            }
+        }
+        let spec = layouts().remove(1);
+        // A String field whose payload is not UTF-8: a miss in the second-stage slot only.
+        let bad = {
+            let mut b = b"TPL\x01".to_vec();
+            varint(2, &mut b);
+            for (tag, val) in [(1u64, vec![10u8]), (2, vec![0xff, 0xfe])] {
+                varint(tag, &mut b);
+                b.push(0);
+                varint(1, &mut b);
+                varint(0, &mut b);
+                varint(val.len() as u64, &mut b);
+                b.extend_from_slice(&val);
+            }
+            b
+        };
+        let blobs = [&bad];
+        let entries = entries_of(&spec, &blobs);
+        let wanted = [FieldId(0), FieldId(1)];
+        let program = DecodeProgram::build(&spec, &wanted, 1).unwrap();
+        let fb = Counting(Consistent(spec.clone()), AtomicUsize::new(0));
+        let mut out = chunk(&spec, &wanted, 1);
+        let mut scratch = DecodeScratch::default();
+        let mut sel = SelectionVector::default();
+        sel.reset_flat(1);
+        for (stage, target) in [
+            (Stage::First, DecodeTarget::All),
+            (
+                Stage::Second,
+                DecodeTarget::AtSelectedRows {
+                    selection: &sel,
+                    row_count: 1,
+                },
+            ),
+        ] {
+            LayoutDecoder::decode_staged(
+                &program,
+                &entries,
+                stage,
+                target,
+                &mut out.columns,
+                &mut out.arena,
+                Some(&fb),
+                &mut scratch,
+            )
+            .unwrap();
+        }
+        assert_eq!(fb.1.load(Ordering::Relaxed), 1);
+        assert_eq!(scratch.fallback_rows(), 1);
+        // SAFETY: the chunk owns the arena its views point into.
+        let (a, b) = unsafe { (out.columns[0].get_scalar(0), out.columns[1].get_scalar(0)) };
+        assert_eq!(
+            a,
+            ScalarValue::Int64(5),
+            "the first stage value is the layout's"
+        );
+        assert_eq!(b, ScalarValue::String("sentinel".to_owned()));
+    }
+}

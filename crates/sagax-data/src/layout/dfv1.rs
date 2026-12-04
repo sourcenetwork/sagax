@@ -2,10 +2,11 @@
 
 use sagax_core::{DataType, Result, SagaxError, ScalarValue};
 
+use super::LayoutSpec;
 use super::miss::{DecodeMiss, Miss, put_miss};
-use super::{DecodeScratch, LayoutSpec};
+use super::program::{DecodeProgram, SlotTable, bucket};
+use crate::StringView;
 use crate::vector::{ColumnData, ColumnVector};
-use crate::{ChunkArena, StringView};
 
 const MAGIC: &[u8; 4] = b"DFV\x01";
 const KIND_LWW: u8 = 0;
@@ -75,7 +76,6 @@ pub(super) fn decode_cbor_scalar_into(
     payload: &[u8],
     col: &mut ColumnVector,
     at: Option<usize>,
-    arena: &mut ChunkArena,
 ) -> Miss<()> {
     if payload.is_empty() {
         col.push_null_at(at);
@@ -158,7 +158,9 @@ pub(super) fn decode_cbor_scalar_into(
                 dst,
                 &mut col.validity,
                 at,
-                StringView::from_arena(slice, arena),
+                // SAFETY: contract P (layout/program.rs): the bytes are the page lent to this
+                // resume; every holder that outlives it copies.
+                unsafe { StringView::from_borrowed(slice) },
             )?;
         }
         3 => {
@@ -185,7 +187,9 @@ pub(super) fn decode_cbor_scalar_into(
                 dst,
                 &mut col.validity,
                 at,
-                StringView::from_arena(slice, arena),
+                // SAFETY: contract P (layout/program.rs): the bytes are the page lent to this
+                // resume; every holder that outlives it copies.
+                unsafe { StringView::from_borrowed(slice) },
             )?;
         }
         7 => match info {
@@ -260,15 +264,16 @@ pub(super) fn decode_cbor_scalar_into(
     Ok(())
 }
 
-/// Decode a single `DFV\x01` document blob, parsing ONLY requested `scratch.wanted_indices`.
-pub(super) fn decode_defra_dfv1(
-    spec: &LayoutSpec,
-    field_names: &[String],
+/// Frame one `DFV\x01` document and record the byte range and kind of every wanted part.
+///
+/// Every frame is checked to the end of the row (header bounds, count bound, no trailing bytes),
+/// but once every wanted name is matched the remaining parts are only skipped by length: no name
+/// lookup. The first occurrence of a name wins.
+pub(super) fn walk_dfv1(
+    program: &DecodeProgram,
     raw: &[u8],
-    dst: &mut [ColumnVector],
-    at: Option<usize>,
-    arena: &mut ChunkArena,
-    scratch: &mut DecodeScratch,
+    r: usize,
+    table: &mut SlotTable,
 ) -> Miss<()> {
     if raw.len() < 8 || &raw[..4] != MAGIC {
         return Err(DecodeMiss::Msg("not a DFV\\x01 blob"));
@@ -278,13 +283,17 @@ pub(super) fn decode_defra_dfv1(
     if count > (raw.len() - pos) / 21 {
         return Err(DecodeMiss::Msg("DFV01 part count exceeds bounds"));
     }
-
-    scratch.dfv1_matched.clear();
-    scratch
-        .dfv1_matched
-        .resize(scratch.wanted_indices.len(), None);
-    let target_matches = scratch.wanted_indices.len();
-    let mut matched_count = 0usize;
+    let words = program.words;
+    let slots = program.slots.len();
+    for (w, m) in table.unmatched.iter_mut().enumerate() {
+        let used = slots.saturating_sub(w * 64).min(64);
+        *m = if used == 64 {
+            u64::MAX
+        } else {
+            (1u64 << used) - 1
+        };
+    }
+    let mut left = slots;
 
     for _ in 0..count {
         // id: u32 BE
@@ -339,17 +348,25 @@ pub(super) fn decode_defra_dfv1(
         }
         pos = val_end;
 
-        if matched_count < target_matches {
-            for (w_i, &field_idx) in scratch.wanted_indices.iter().enumerate() {
-                if scratch.dfv1_matched[w_i].is_none() {
-                    let fname = field_names
-                        .get(field_idx)
-                        .map(String::as_bytes)
-                        .unwrap_or(b"");
-                    if name.len() == fname.len() && name == fname {
-                        scratch.dfv1_matched[w_i] = Some((kind, val_start, val_end));
-                        matched_count += 1;
-                    }
+        if left == 0 {
+            continue;
+        }
+        let base = bucket(name) * words;
+        for w in 0..words {
+            let (Some(&cand), Some(open)) = (program.cand.get(base + w), table.unmatched.get(w))
+            else {
+                break;
+            };
+            let mut m = cand & *open;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let slot = w * 64 + bit;
+                if name == program.name(slot) {
+                    // vertexia: offsets are u32 because a row over 4 GiB is a miss before the walk.
+                    table.put(slot, r, val_start as u32, val_end as u32, kind);
+                    table.unmatched[w] &= !(1u64 << bit);
+                    left -= 1;
                 }
             }
         }
@@ -358,73 +375,59 @@ pub(super) fn decode_defra_dfv1(
     if pos != raw.len() {
         return Err(DecodeMiss::Msg("trailing bytes in DFV01 row"));
     }
+    Ok(())
+}
 
-    for (i, slot) in scratch.dfv1_matched.iter().enumerate() {
-        let Some((kind, s, e)) = *slot else {
-            let _ = spec;
-            dst[i].push_null_at(at);
-            continue;
-        };
-        let payload = &raw[s..e];
-        match kind {
-            KIND_LWW => decode_cbor_scalar_into(payload, &mut dst[i], at, arena)
-                .map_err(|m| m.in_column(i))?,
-            KIND_INT64 => {
-                let v = if payload.is_empty() {
-                    0i64
-                } else if payload.len() == 8 {
-                    i64::from_be_bytes([
-                        payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
-                        payload[6], payload[7],
-                    ])
-                } else {
-                    return Err(DecodeMiss::Msg("invalid DFV01 Int64 counter len"));
-                };
-                match &mut dst[i].data {
-                    ColumnData::Int64(vec) => {
-                        put_miss(vec, &mut dst[i].validity, at, v)?;
-                    }
-                    ColumnData::Float64(vec) => {
-                        put_miss(vec, &mut dst[i].validity, at, v as f64)?;
-                    }
-                    _ => return Err(DecodeMiss::Msg("DFV01 Int64 type mismatch")),
-                }
-            }
-            KIND_FLOAT32 => {
-                let v = if payload.is_empty() {
-                    0.0f64
-                } else if payload.len() == 4 {
-                    f64::from(f32::from_be_bytes([
-                        payload[0], payload[1], payload[2], payload[3],
-                    ]))
-                } else {
-                    return Err(DecodeMiss::Msg("invalid DFV01 Float32 counter len"));
-                };
-                let ColumnData::Float64(vec) = &mut dst[i].data else {
-                    return Err(DecodeMiss::Msg("DFV01 Float32 type mismatch"));
-                };
-                put_miss(vec, &mut dst[i].validity, at, v)?;
-            }
-            KIND_FLOAT64 => {
-                let v = if payload.is_empty() {
-                    0.0f64
-                } else if payload.len() == 8 {
-                    f64::from_be_bytes([
-                        payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
-                        payload[6], payload[7],
-                    ])
-                } else {
-                    return Err(DecodeMiss::Msg("invalid DFV01 Float64 counter len"));
-                };
-                let ColumnData::Float64(vec) = &mut dst[i].data else {
-                    return Err(DecodeMiss::Msg("DFV01 Float64 type mismatch"));
-                };
-                put_miss(vec, &mut dst[i].validity, at, v)?;
-            }
-            _ => {
-                return Err(DecodeMiss::DfvKind(kind));
+/// Convert one recorded `DFV\x01` part payload of part `kind` into `col`.
+pub(super) fn convert_dfv1_value(
+    kind: u8,
+    payload: &[u8],
+    col: &mut ColumnVector,
+    at: Option<usize>,
+) -> Miss<()> {
+    match kind {
+        KIND_LWW => decode_cbor_scalar_into(payload, col, at)?,
+        KIND_INT64 => {
+            let v = if payload.is_empty() {
+                0i64
+            } else if let Ok(b) = <[u8; 8]>::try_from(payload) {
+                i64::from_be_bytes(b)
+            } else {
+                return Err(DecodeMiss::Msg("invalid DFV01 Int64 counter len"));
+            };
+            match &mut col.data {
+                ColumnData::Int64(vec) => put_miss(vec, &mut col.validity, at, v)?,
+                ColumnData::Float64(vec) => put_miss(vec, &mut col.validity, at, v as f64)?,
+                _ => return Err(DecodeMiss::Msg("DFV01 Int64 type mismatch")),
             }
         }
+        KIND_FLOAT32 => {
+            let v = if payload.is_empty() {
+                0.0f64
+            } else if let Ok(b) = <[u8; 4]>::try_from(payload) {
+                f64::from(f32::from_be_bytes(b))
+            } else {
+                return Err(DecodeMiss::Msg("invalid DFV01 Float32 counter len"));
+            };
+            let ColumnData::Float64(vec) = &mut col.data else {
+                return Err(DecodeMiss::Msg("DFV01 Float32 type mismatch"));
+            };
+            put_miss(vec, &mut col.validity, at, v)?;
+        }
+        KIND_FLOAT64 => {
+            let v = if payload.is_empty() {
+                0.0f64
+            } else if let Ok(b) = <[u8; 8]>::try_from(payload) {
+                f64::from_be_bytes(b)
+            } else {
+                return Err(DecodeMiss::Msg("invalid DFV01 Float64 counter len"));
+            };
+            let ColumnData::Float64(vec) = &mut col.data else {
+                return Err(DecodeMiss::Msg("DFV01 Float64 type mismatch"));
+            };
+            put_miss(vec, &mut col.validity, at, v)?;
+        }
+        _ => return Err(DecodeMiss::DfvKind(kind)),
     }
     Ok(())
 }

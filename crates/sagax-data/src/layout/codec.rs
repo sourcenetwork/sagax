@@ -317,7 +317,7 @@ pub(super) fn decode_field_value_raw(
             decode_self_describing_scalar(payload, col, at, arena)?;
         }
         (FieldEncoding::DefraCborScalar, _) => {
-            decode_cbor_scalar_into(payload, col, at, arena)?;
+            decode_cbor_scalar_into(payload, col, at)?;
         }
         _ => {
             return Err(DecodeMiss::Incompatible { enc, col: 0 });

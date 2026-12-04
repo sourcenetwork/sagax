@@ -16,6 +16,9 @@ coverage = ["ephyra/coverage"]
 sagax = { path = "../crates/sagax" }
 ephyra = "0.0.1"
 
+[dev-dependencies]
+sagax-data = { path = "../crates/sagax-data", features = ["reference-decoder"] }
+
 [profile.release]
 debug-assertions = true
 overflow-checks = true

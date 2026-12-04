@@ -14,12 +14,20 @@
 (* is left, so emitting its rows costs nothing more. The model stays      *)
 (* small on purpose: the invariants are about the order and count of       *)
 (* emitted rows, not about row contents.                                   *)
+(*                                                                         *)
+(* An input is a row page or a column batch, chosen per delivery. Both are *)
+(* lent: a chunk's columns point into host memory. A batch is checked once *)
+(* when its first call opens it (its offsets and UTF-8, as the check of    *)
+(* the column buffers), and no chunk is bound from an unchecked batch. A   *)
+(* call that finds a chunk held from an earlier call binds its columns     *)
+(* again from the batch the host passed again before it reads them; the    *)
+(* pointers of an earlier call are not read.                               *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
 CONSTANTS Rows, PageSize, Cap, Budget, Bug
 
-ASSUME Bug \in {"None", "EmitAfterDone", "DropRest", "RepeatRest", "KeepLent"}
+ASSUME Bug \in {"None", "EmitAfterDone", "DropRest", "RepeatRest", "KeepLent", "SkipCheck", "NoRebind"}
 
 NPages == (Rows + PageSize - 1) \div PageSize
 Min(a, b) == IF a < b THEN a ELSE b
@@ -42,10 +50,13 @@ VARIABLES
     budgetLeft, \* rows the current call may still admit
     full,       \* the sink answered Full in the current call
     done,       \* the driver returned Done
-    cancelled   \* the host dropped the run, or the driver refused a call
+    cancelled,  \* the host dropped the run, or the driver refused a call
+    kind,       \* "Page" or "Batch": what the host delivered last
+    checked,    \* the delivered batch passed its once-per-batch check
+    bound       \* the held chunk's columns were bound from the input of the current call
 
 vars == <<page, hostPage, nextRow, held, stage, inCall, lent, answer, ansCall, deref,
-          emitted, budgetLeft, full, done, cancelled>>
+          emitted, budgetLeft, full, done, cancelled, kind, checked, bound>>
 
 \* Rows a chunk triple still holds.
 Cnt(t) == IF t = <<>> THEN 0 ELSE t[2] - t[3]
@@ -71,6 +82,9 @@ TypeOK ==
     /\ done \in BOOLEAN
     /\ cancelled \in BOOLEAN
     /\ ~(done /\ cancelled)
+    /\ kind \in {"Page", "Batch"}
+    /\ checked \in BOOLEAN
+    /\ bound \in BOOLEAN
 
 \* Every row is emitted once, in order: the output is always a prefix of 1..Rows.
 ExactlyOnceInOrder ==
@@ -84,6 +98,12 @@ DoneImpliesComplete == done => Len(emitted) = Rows
 \* No chunk refers to a page the host released: a borrow is held only for a chunk that is still held.
 LentOnlyWhileHeld ==
     /\ lent # 0 => (lent = hostPage /\ held # <<>>)
+
+\* No chunk is bound from a batch whose buffers were not checked.
+BatchCheckedBeforeBind == (kind = "Batch" /\ lent # 0) => checked
+
+\* A batch's columns are read only after they were bound in the same call.
+BatchReadOnlyBound == (kind = "Batch" /\ deref # 0) => bound
 
 \* The page is read only inside a call, and only the page that call carries.
 DerefOnlyInCall == deref # 0 => (inCall /\ stage = "Run" /\ deref = hostPage)
@@ -104,6 +124,7 @@ Init ==
     /\ full = FALSE
     /\ done = FALSE
     /\ cancelled = FALSE
+    /\ kind = "Page" /\ checked = FALSE /\ bound = FALSE
 
 Live == ~done /\ ~cancelled
 
@@ -120,6 +141,7 @@ Deliver ==
     /\ lent' = IF Bug = "KeepLent" THEN lent ELSE 0
     /\ stage' = "Run" /\ inCall' = TRUE /\ ansCall' = FALSE /\ deref' = 0
     /\ budgetLeft' = Budget /\ full' = FALSE
+    /\ kind' \in {"Page", "Batch"} /\ checked' = FALSE /\ bound' = FALSE
     /\ UNCHANGED <<answer, emitted, done, cancelled>>
 
 \* After a Yield the host passes the page it still holds again.
@@ -128,7 +150,9 @@ Repass ==
     /\ page # 0 /\ hostPage = page
     /\ stage' = "Run" /\ inCall' = TRUE /\ ansCall' = FALSE /\ deref' = 0
     /\ budgetLeft' = Budget /\ full' = FALSE
-    /\ UNCHANGED <<page, hostPage, nextRow, held, lent, answer, emitted, done, cancelled>>
+    /\ bound' = FALSE
+    /\ UNCHANGED <<page, hostPage, nextRow, held, lent, answer, emitted, done, cancelled, kind,
+                   checked>>
 
 \* The host answers a keyed lookup or a host step: no page goes with this call, and the waiting
 \* owned rows come out of the stage.
@@ -137,14 +161,15 @@ Answer ==
     /\ stage' = "Run" /\ inCall' = TRUE /\ ansCall' = TRUE /\ deref' = 0
     /\ held' = answer /\ answer' = <<>>
     /\ budgetLeft' = Budget /\ full' = FALSE
-    /\ UNCHANGED <<page, hostPage, nextRow, lent, emitted, done, cancelled>>
+    /\ bound' = FALSE
+    /\ UNCHANGED <<page, hostPage, nextRow, lent, emitted, done, cancelled, kind, checked>>
 
 \* The host drops the run between calls.
 Cancel ==
     /\ Live /\ ~inCall
     /\ cancelled' = TRUE
     /\ UNCHANGED <<page, hostPage, nextRow, held, stage, inCall, lent, answer, ansCall, deref,
-                   emitted, budgetLeft, full, done>>
+                   emitted, budgetLeft, full, done, kind, checked, bound>>
 
 \* The host passes a different page while the current one is unfinished: the driver refuses
 \* the call with a protocol error and the run ends without emitting anything.
@@ -152,45 +177,65 @@ PassOther ==
     /\ Live /\ ~inCall /\ stage = "Yield" /\ page # 0 /\ RowsLeft
     /\ cancelled' = TRUE
     /\ UNCHANGED <<page, hostPage, nextRow, held, stage, inCall, lent, answer, ansCall, deref,
-                   emitted, budgetLeft, full, done>>
+                   emitted, budgetLeft, full, done, kind, checked, bound>>
 
 (* Driver actions, all inside a call. *)
+
+\* The first call over a batch checks its buffers once, before any chunk is bound.
+Check ==
+    /\ Live /\ inCall /\ stage = "Run" /\ ~ansCall
+    /\ kind = "Batch" /\ ~checked /\ page # 0
+    /\ checked' = TRUE
+    /\ UNCHANGED <<page, hostPage, nextRow, held, stage, inCall, lent, answer, ansCall, deref,
+                   emitted, budgetLeft, full, done, cancelled, kind, bound>>
+
+\* A call that finds a chunk held from an earlier call binds its columns again from the batch the
+\* host passed again (verified to be the same one).
+Rebind ==
+    /\ Live /\ inCall /\ stage = "Run" /\ ~ansCall
+    /\ kind = "Batch" /\ checked /\ held # <<>> /\ lent # 0 /\ ~bound
+    /\ bound' = TRUE /\ deref' = page
+    /\ UNCHANGED <<page, hostPage, nextRow, held, stage, inCall, lent, answer, ansCall,
+                   emitted, budgetLeft, full, done, cancelled, kind, checked>>
 
 \* Admit the next chunk of the page into its slot. A call that carries no page cannot.
 Admit ==
     /\ Live /\ inCall /\ stage = "Run" /\ ~ansCall
+    /\ kind = "Page" \/ checked \/ Bug = "SkipCheck"
     /\ held = <<>> /\ budgetLeft > 0 /\ ~full
     /\ nextRow < PageEnd(page)
     /\ LET n == Min(Cap, PageEnd(page) - nextRow)
        IN /\ held' = <<nextRow, nextRow + n, nextRow>>
           /\ nextRow' = nextRow + n
           /\ budgetLeft' = budgetLeft - Min(n, budgetLeft)
-    /\ lent' = page /\ deref' = page
+    /\ lent' = page /\ deref' = page /\ bound' = TRUE
     /\ UNCHANGED <<page, hostPage, stage, inCall, answer, ansCall, emitted, full, done,
-                   cancelled>>
+                   cancelled, kind, checked>>
 
 \* Emit the held chunk's next row.
 EmitRow ==
     /\ Live /\ inCall /\ stage = "Run"
     /\ held # <<>> /\ ~full
+    /\ lent = 0 \/ kind = "Page" \/ bound \/ Bug = "NoRebind"
     /\ emitted' = Append(emitted, held[3])
     /\ held' = IF held[3] + 1 = held[2] THEN <<>> ELSE <<held[1], held[2], held[3] + 1>>
     /\ lent' = IF held[3] + 1 = held[2] THEN 0 ELSE lent
     /\ deref' = lent
     /\ UNCHANGED <<page, hostPage, nextRow, stage, inCall, answer, ansCall, budgetLeft, full, done,
-                   cancelled>>
+                   cancelled, kind, checked, bound>>
 
 \* The sink takes the row and answers Full: the call must stop after it.
 SinkFull ==
     /\ Live /\ inCall /\ stage = "Run"
     /\ held # <<>> /\ ~full
+    /\ lent = 0 \/ kind = "Page" \/ bound \/ Bug = "NoRebind"
     /\ emitted' = Append(emitted, held[3])
     /\ held' = IF held[3] + 1 = held[2] THEN <<>> ELSE <<held[1], held[2], held[3] + 1>>
     /\ full' = TRUE
     /\ lent' = IF held[3] + 1 = held[2] THEN 0 ELSE lent
     /\ deref' = lent
     /\ UNCHANGED <<page, hostPage, nextRow, stage, inCall, answer, ansCall, budgetLeft, done,
-                   cancelled>>
+                   cancelled, kind, checked, bound>>
 
 \* The chunk's remaining rows move to a stage that needs an answer. The cursor keeps its place.
 StageStep ==
@@ -199,8 +244,9 @@ StageStep ==
     /\ \E s \in {"NeedKeys", "Host"} : stage' = s
     /\ inCall' = FALSE
     /\ answer' = held /\ held' = <<>>
-    /\ lent' = 0 /\ deref' = 0
-    /\ UNCHANGED <<page, hostPage, nextRow, ansCall, emitted, budgetLeft, full, done, cancelled>>
+    /\ lent' = 0 /\ deref' = 0 /\ bound' = FALSE
+    /\ UNCHANGED <<page, hostPage, nextRow, ansCall, emitted, budgetLeft, full, done, cancelled,
+                   kind, checked>>
 
 \* Leave the call with Yield or NeedPage. A chunk still held keeps its slot and its position.
 Return ==
@@ -213,17 +259,18 @@ Return ==
                ELSE IF Bug = "RepeatRest" /\ held # <<>> THEN <<held[1], held[2], held[1]>>
                ELSE held
     /\ lent' = IF held' = <<>> THEN 0 ELSE lent
-    /\ inCall' = FALSE /\ deref' = 0
-    /\ UNCHANGED <<page, hostPage, nextRow, answer, ansCall, emitted, budgetLeft, full, done, cancelled>>
+    /\ inCall' = FALSE /\ deref' = 0 /\ bound' = FALSE
+    /\ UNCHANGED <<page, hostPage, nextRow, answer, ansCall, emitted, budgetLeft, full, done, cancelled,
+                   kind, checked>>
 
 \* The last page is fully admitted and emitted: the driver is done.
 Finish ==
     /\ Live /\ inCall /\ stage = "Run"
     /\ page = NPages /\ held = <<>> /\ nextRow = PageEnd(page)
     /\ done' = TRUE
-    /\ inCall' = FALSE /\ deref' = 0
+    /\ inCall' = FALSE /\ deref' = 0 /\ bound' = FALSE
     /\ UNCHANGED <<page, hostPage, nextRow, held, stage, lent, answer, ansCall, emitted,
-                   budgetLeft, full, cancelled>>
+                   budgetLeft, full, cancelled, kind, checked>>
 
 \* Terminal self-loop once the run is over.
 Terminal ==
@@ -236,11 +283,11 @@ BugEmitAfterDone ==
     /\ done
     /\ emitted' = Append(emitted, 1)
     /\ UNCHANGED <<page, hostPage, nextRow, held, stage, inCall, lent, answer, ansCall, deref,
-                   budgetLeft, full, done, cancelled>>
+                   budgetLeft, full, done, cancelled, kind, checked, bound>>
 
 Next ==
     \/ Deliver \/ Repass \/ Answer \/ Cancel \/ PassOther
-    \/ Admit \/ EmitRow \/ SinkFull \/ StageStep \/ Return \/ Finish
+    \/ Check \/ Rebind \/ Admit \/ EmitRow \/ SinkFull \/ StageStep \/ Return \/ Finish
     \/ Terminal
     \/ BugEmitAfterDone
 
@@ -249,7 +296,7 @@ FairSpec ==
     /\ Init
     /\ [][Next]_vars
     /\ WF_vars(Deliver) /\ WF_vars(Repass) /\ WF_vars(Answer)
-    /\ WF_vars(Admit) /\ WF_vars(EmitRow) /\ WF_vars(Return) /\ WF_vars(Finish)
+    /\ WF_vars(Check) /\ WF_vars(Rebind) /\ WF_vars(Admit) /\ WF_vars(EmitRow) /\ WF_vars(Return) /\ WF_vars(Finish)
 
 FedRunTerminates == <>(done \/ cancelled)
 

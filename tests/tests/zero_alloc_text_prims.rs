@@ -7,7 +7,7 @@ use core::cmp::Ordering;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::alloc::System;
 
-use sagax_core::vector::{ArgVec, BitsRef, CmpOut, ColRef, ScalarScratch, Sel, SelOut, StringView};
+use sagax_core::vector::{ArgVec, BitsRef, CmpOut, ColRef, NumIn, ScalarScratch, Sel, SelOut, StringView};
 use sagax_simd::text::InTable;
 use sagax_core::{Dialect, ParamValue, StandardDialect};
 
@@ -101,5 +101,35 @@ fn text_primitives_allocate_nothing_per_chunk() {
             simd.cast_i64_f64(&ints, valid, sel, &mut fout, &mut fok).unwrap();
         });
         assert_eq!(n, 0, "Int64 to Float64 cast, {label} selection");
+    }
+
+    // An Int64 column against a Float64 argument (rewritten to an integer compare) and the sum of
+    // an Int64 column and a Float64 argument (cast into the pooled register, then added).
+    let mut sums = vec![0.0f64; ROWS];
+    let mut sum_ok = vec![0u64; ROWS / 64];
+    for (label, sel) in [("flat", Sel::All(ROWS as u32)), ("bits", Sel::Bits(&bits, ROWS as u32))] {
+        let n = allocs(|| {
+            for x in [100.5, f64::NAN, -1.0e30] {
+                match sagax_simd::mixed::rewrite_int_col(sagax_simd::CmpKind::Lt, x, false) {
+                    sagax_simd::mixed::IntCmp::Cmp(k, c) => {
+                        simd.cmp_i64(k, NumIn::Col(&ints, valid), NumIn::Scalar(c), sel, CmpOut::Filter(SelOut::Idx(&mut idx))).unwrap()
+                    }
+                    sagax_simd::mixed::IntCmp::Const(b) => {
+                        let k = if b { sagax_simd::CmpKind::Eq } else { sagax_simd::CmpKind::Ne };
+                        simd.cmp_i64(k, NumIn::Col(&ints, valid), NumIn::Col(&ints, valid), sel, CmpOut::Filter(SelOut::Idx(&mut idx))).unwrap()
+                    }
+                };
+            }
+            simd.cast_i64_f64(&ints, valid, sel, &mut fout, &mut fok).unwrap();
+            simd.arith_f64(
+                sagax_simd::ArithKind::Add,
+                NumIn::Col(&fout, valid),
+                NumIn::Scalar(0.5),
+                sel,
+                sagax_simd::ArithOut { vals: &mut sums, valid: &mut sum_ok },
+            )
+            .unwrap();
+        });
+        assert_eq!(n, 0, "mixed compare and sum, {label} selection");
     }
 }

@@ -7,6 +7,7 @@
 use sagax::{
     ArithKind, ArithOut, BitsRef, CmpKind, CmpOut, InTable, LikeShape, NumIn, Sel, SelOut, SimdTable, SimdTier, StringView,
 };
+use sagax::{IntCmp, rewrite_int_col};
 use sagax_benches::{FastRng, run_bench};
 
 const TIERS: [SimdTier; 6] = [
@@ -84,6 +85,8 @@ fn main() {
                 .collect();
             let mut vi = vec![0i64; n];
             let mut vf = vec![0f64; n];
+            let mut vf2 = vec![0f64; n];
+            let mut valid_words2 = vec![0u64; n.div_ceil(64)];
             let mut valid_words = vec![0u64; n.div_ceil(64)];
             let aligned: Vec<u8> = (0..n.div_ceil(8)).map(|_| rng.bound(256) as u8).collect();
             for (vname, offset) in [("aligned", 0u32), ("offset3", 3)] {
@@ -216,6 +219,26 @@ fn main() {
                         run_bench(name("cast_i64_f64", tier, n, pct, body, vname), items, 20, 60, 20, || {
                             t.cast_i64_f64(&ai, valid, sel, &mut vf, &mut valid_words)
                                 .map_or(u64::MAX, |c| c as u64)
+                        });
+                        run_bench(name("mixed_cmp_i64_col_f64_arg", tier, n, pct, body, vname), items, 20, 60, 20, || {
+                            let IntCmp::Cmp(kind, c) = rewrite_int_col(CmpKind::Lt, 100.5, false) else {
+                                return u64::MAX;
+                            };
+                            t.cmp_i64(kind, NumIn::Col(&ai, valid), NumIn::Scalar(c), sel, CmpOut::Filter(SelOut::Idx(&mut idx_out)))
+                                .map_or(u64::MAX, |c| c as u64)
+                        });
+                        run_bench(name("mixed_add_i64_col_f64_arg", tier, n, pct, body, vname), items, 20, 60, 20, || {
+                            if t.cast_i64_f64(&ai, valid, sel, &mut vf, &mut valid_words).is_err() {
+                                return u64::MAX;
+                            }
+                            t.arith_f64(
+                                ArithKind::Add,
+                                NumIn::Col(&vf, valid),
+                                NumIn::Scalar(0.5),
+                                sel,
+                                ArithOut { vals: &mut vf2, valid: &mut valid_words2 },
+                            )
+                            .map_or(u64::MAX, |e| u64::from(e.is_some()))
                         });
                         for (k, ints, strs) in &in_tables {
                             run_bench(

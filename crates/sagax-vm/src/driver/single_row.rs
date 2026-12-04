@@ -129,7 +129,7 @@ pub fn eval_single_row_filter(
         scratch.last_single_prog_ptr = prog_ptr;
         scratch
             .state
-            .reset_for_program(program.num_ops, knobs, NativeHooks::default());
+            .reset_for_program(program.num_ops, knobs, NativeHooks::none());
         scratch
             .chunk
             .reset_for_schema(&schema[..projection.len()], 1);
@@ -144,7 +144,7 @@ pub fn eval_single_row_filter(
         )?;
     } else {
         scratch.state.knobs = knobs;
-        scratch.state.native = NativeHooks::default();
+        scratch.state.native.reset(NativeHooks::none());
         scratch.filter_scratch.clear();
         scratch.chunk.arena.reset();
         scratch.chunk.row_count = 0;

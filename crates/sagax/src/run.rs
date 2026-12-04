@@ -13,7 +13,7 @@ use sagax_jit::LoadMode;
 use sagax_vm::state::NativeHooks;
 use sagax_vm::{MemoryRowSink, PipelineDriver, ResumeInput, RowSink, SinkStatus, Step};
 
-use crate::engine::{EngineInner, Workspace, hooks_for_kernel, run_env_of};
+use crate::engine::{EngineInner, Workspace, load_kernel, run_env_of};
 
 #[derive(Clone)]
 pub(crate) enum OwnedShadowInput {
@@ -180,10 +180,10 @@ impl QueryRun<'_> {
         let guard = self.record.get().native_slot.load();
         let generation = guard.as_ref().map_or(0, |k| k.generation);
         if generation != self.generation {
-            let hooks = guard
-                .as_ref()
-                .map_or_else(NativeHooks::default, |k| hooks_for_kernel(self.engine, k));
-            self.driver.set_native_hooks(hooks);
+            match guard.as_ref() {
+                Some(k) => load_kernel(self.engine, &mut self.driver, k)?,
+                None => self.driver.unload_native(),
+            }
             self.generation = generation;
         }
 

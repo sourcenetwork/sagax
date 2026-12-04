@@ -22,3 +22,4 @@ import SagaxProofs.InProbe
 import SagaxProofs.MixedCompare
 import SagaxProofs.KeyLoop
 import SagaxProofs.NativeRefCodec
+import SagaxProofs.TierSwitch

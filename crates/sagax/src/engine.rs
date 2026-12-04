@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use kovan::Atom;
 use sagax_cache::{
-    CacheConfig, CacheMetrics, JobStatus, FileOps, FnPlanCallback, LoadedKernel, PlanDisseminationCallback,
+    CacheConfig, CacheMetrics, EntryRef, JobStatus, FileOps, FnPlanCallback, LoadedKernel, PlanDisseminationCallback,
     PlanEvent, PlanRecord, QueryCache, RecordPins,
 };
 use sagax_core::{
@@ -18,7 +18,8 @@ use sagax_data::{FallbackDecoder, LayoutRegistry};
 use sagax_jit::{HelperTable, JitCompiler, KernelClass, LoadMode};
 use sagax_plan::{PlanBuilder, PlanKey, PlanSpec, TypeChecker, decode_plan};
 use sagax_simd::SimdTable;
-use sagax_vm::state::{ExecutionKnobs, NativeHooks};
+use sagax_data::native::NativeStageFn;
+use sagax_vm::state::{ExecutionKnobs, MultiFilterFn, NativeHooks, StageEntry, StageFn, TaggedDecodeFn};
 use sagax_vm::{
     BytecodeProgram, DEFAULT_WORKSPACE_RETAINED_BYTES, DriverEnv, DriverScratch, PipelineDriver,
     PlanLowerer,
@@ -746,7 +747,10 @@ pub(crate) fn begin_run<'p>(
     shadow_seq: &Cell<u64>,
 ) -> Result<QueryRun<'p>> {
     scratch.set_retained_bytes(engine.workspace_retained_bytes);
-    let (native_hooks, generation) = load_native_hooks(engine, record.get());
+    // The slot is read under a guard held to the end of the start: the run keeps the generation
+    // its stage table was filled from, never the kernel.
+    let guard = record.get().native_slot.load();
+    let generation = guard.as_ref().map_or(0, |k| k.generation);
 
     let mut shadow_rec = None;
     if let Some(shadow) = engine.shadow
@@ -765,15 +769,22 @@ pub(crate) fn begin_run<'p>(
     }
 
     let env = run_env_of(engine, &record);
-    let driver = PipelineDriver::with_env(
+    let mut driver = PipelineDriver::with_env(
         env,
         params,
         engine.simd,
         engine.knobs,
-        native_hooks,
+        NativeHooks::none(),
         engine.soft_spill_budget,
         scratch,
     )?;
+    if let Some(plan) = record.get().native_plan() {
+        driver.set_native_plan(&engine.ledger, &plan.entries)?;
+    }
+    if let Some(kernel) = guard.as_ref() {
+        load_kernel(engine, &mut driver, kernel)?;
+    }
+    drop(guard);
 
     Ok(QueryRun {
         engine,
@@ -819,57 +830,38 @@ pub(crate) fn run_env_of<'e>(engine: &'e EngineInner, record: &RunRecord<'e>) ->
     }
 }
 
-/// The stage table of the code in `record`'s slot and the generation it was built from, or no
-/// hooks and generation 0 when the slot is empty. The kernel is read under a guard and not kept.
-fn load_native_hooks(engine: &EngineInner, record: &PlanRecord) -> (NativeHooks, u64) {
-    match record.native_slot.load() {
-        Some(kernel) => (hooks_for_kernel(engine, &kernel), kernel.generation),
-        None => (NativeHooks::default(), 0),
-    }
+/// Load the entries of `kernel` into the stage table of `driver`, with the context of the engine's
+/// helper table. The kernel is read under the caller's guard and not kept: only entry points are
+/// copied, into rows the ledger already holds, so a warm tier switch allocates nothing.
+pub(crate) fn load_kernel(
+    engine: &EngineInner,
+    driver: &mut PipelineDriver<'_>,
+    kernel: &LoadedKernel,
+) -> Result<()> {
+    let entries = kernel.entries.iter().map(|entry| StageEntry {
+        op_index: entry.op_index,
+        class: entry.class,
+        form: entry.form,
+        func: stage_fn(kernel, entry),
+    });
+    driver.load_native(&engine.ledger, engine.helpers.native_ctx(), entries)
 }
 
-/// The hooks for `kernel`: its entry points, and the per-plan facts the cache derived when it
-/// published the kernel. Nothing is derived or checked here, so a tier switch allocates nothing.
-pub(crate) fn hooks_for_kernel(engine: &EngineInner, kernel: &LoadedKernel) -> NativeHooks {
-    let helpers_ptr = (&*engine.helpers as *const HelperTable).cast();
-    let mut hooks = NativeHooks {
-        helpers_ptr,
-        ..NativeHooks::default()
-    };
-    for entry in kernel.entries.iter() {
-        let ptr = kernel.entry_ptr(entry);
-        unsafe {
-            match entry.class {
-                KernelClass::MultiFilter => {
-                    hooks.multi_filter_op = kernel.multi_filter_op;
-                    hooks.multi_filter = Some(core::mem::transmute::<
-                        *const u8,
-                        unsafe extern "C" fn(
-                            *const core::ffi::c_void,
-                            *const *const u8,
-                            *const [usize; 2],
-                            usize,
-                            *const u64,
-                            *mut u8,
-                        ) -> i32,
-                    >(ptr));
-                }
-                KernelClass::LayoutDecode => {
-                    hooks.layout_decode = Some(core::mem::transmute::<
-                        *const u8,
-                        unsafe extern "C" fn(
-                            *const core::ffi::c_void,
-                            *const u8,
-                            usize,
-                            *mut i64,
-                            *mut u8,
-                        ) -> i32,
-                    >(ptr));
-                }
-                // These run through the stage table of a compiled plan, not through a hook.
-                KernelClass::LayoutWalk | KernelClass::FilterLoop | KernelClass::KeyLoop => {}
+/// The entry point of `entry`, typed by the signature of its class.
+fn stage_fn(kernel: &LoadedKernel, entry: &EntryRef) -> StageFn {
+    let ptr = kernel.entry_ptr(entry);
+    // SAFETY: the entry's class names the signature the compiler gave the function at `ptr`.
+    unsafe {
+        match entry.class {
+            KernelClass::MultiFilter => {
+                StageFn::MultiFilter(core::mem::transmute::<*const u8, MultiFilterFn>(ptr))
+            }
+            KernelClass::LayoutDecode => {
+                StageFn::TaggedDecode(core::mem::transmute::<*const u8, TaggedDecodeFn>(ptr))
+            }
+            KernelClass::LayoutWalk | KernelClass::FilterLoop | KernelClass::KeyLoop => {
+                StageFn::Stage(core::mem::transmute::<*const u8, NativeStageFn>(ptr))
             }
         }
     }
-    hooks
 }

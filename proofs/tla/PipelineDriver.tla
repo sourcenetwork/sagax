@@ -36,7 +36,7 @@ EXTENDS Naturals, Sequences
 CONSTANTS Rows, PageSize, Cap, Budget, Bug
 
 ASSUME Bug \in {"None", "EmitAfterDone", "DropRest", "RepeatRest", "KeepLent", "SkipCheck", "NoRebind",
-                 "PackAcrossInput"}
+                 "PackAcrossInput", "NativeRestart"}
 
 NPages == (Rows + PageSize - 1) \div PageSize
 Min(a, b) == IF a < b THEN a ELSE b
@@ -64,12 +64,14 @@ VARIABLES
     cancelled,  \* the host dropped the run, or the driver refused a call
     kind,       \* "Page" or "Batch": what the host delivered last
     checked,    \* the delivered batch passed its once-per-batch check
-    bound       \* the held chunk's columns were bound from the input of the current call
+    bound,      \* the held chunk's columns were bound from the input of the current call
+    tier        \* "Interp" or "Native": the code the stage calls of this step run
 
 vars == <<page, hostPage, nextRow, packed, packPage, held, stage, inCall, lent, answer, ansCall, deref,
-          emitted, budgetLeft, full, done, cancelled, kind, checked, bound>>
+          emitted, budgetLeft, full, done, cancelled, kind, checked, bound, tier>>
 
-pk == <<packed, packPage>>
+\* The pack and the tier: what the host-facing actions leave alone together.
+pk == <<packed, packPage, tier>>
 PackCnt == IF packed = <<>> THEN 0 ELSE packed[2] - packed[1]
 
 \* Rows a chunk triple still holds.
@@ -102,6 +104,7 @@ TypeOK ==
     /\ kind \in {"Page", "Batch"}
     /\ checked \in BOOLEAN
     /\ bound \in BOOLEAN
+    /\ tier \in {"Interp", "Native"}
 
 \* Every row is emitted once, in order: the output is always a prefix of 1..Rows.
 ExactlyOnceInOrder ==
@@ -151,6 +154,7 @@ Init ==
     /\ done = FALSE
     /\ cancelled = FALSE
     /\ kind = "Page" /\ checked = FALSE /\ bound = FALSE
+    /\ tier = "Interp"
 
 Live == ~done /\ ~cancelled
 
@@ -276,7 +280,7 @@ Pack ==
     /\ packed' = IF packed = <<>> THEN <<held[1], held[2]>> ELSE <<packed[1], held[2]>>
     /\ held' = <<>> /\ lent' = 0 /\ deref' = lent
     /\ UNCHANGED <<page, hostPage, nextRow, stage, inCall, answer, ansCall, emitted, budgetLeft,
-                   full, done, cancelled, kind, checked, bound>>
+                   full, done, cancelled, kind, checked, bound, tier>>
 
 \* The pack goes to its operator in row order and empties, whole and without yielding.
 HandOn ==
@@ -284,7 +288,7 @@ HandOn ==
     /\ emitted' = emitted \o [i \in 1..(packed[2] - packed[1]) |-> packed[1] + i - 1]
     /\ packed' = <<>> /\ packPage' = 0
     /\ UNCHANGED <<page, hostPage, nextRow, held, stage, inCall, lent, answer, ansCall, deref,
-                   budgetLeft, full, done, cancelled, kind, checked, bound>>
+                   budgetLeft, full, done, cancelled, kind, checked, bound, tier>>
 
 \* The chunk's remaining rows move to a stage that needs an answer. The cursor keeps its place.
 StageStep ==
@@ -324,6 +328,25 @@ Finish ==
     /\ UNCHANGED <<page, hostPage, nextRow, held, stage, lent, answer, ansCall, emitted,
                    budgetLeft, full, cancelled, kind, checked, pk>>
 
+\* The run reads the kernel slot at the start of every call and loads the code it finds or goes
+\* back to the interpreter: a switch happens only between calls, at any step boundary, a chunk held
+\* from an earlier call included. It changes nothing but the code the next stage calls run.
+SwitchTier ==
+    /\ Live /\ ~inCall
+    /\ tier' = IF tier = "Interp" THEN "Native" ELSE "Interp"
+    /\ UNCHANGED <<page, hostPage, nextRow, packed, packPage, held, stage, inCall, lent, answer,
+                   ansCall, deref, emitted, budgetLeft, full, done, cancelled, kind, checked, bound>>
+
+\* Injected bug: the native tier does not continue from the held chunk's position but starts the
+\* chunk again from its first row, so rows come out twice.
+BugNativeRestart ==
+    /\ Bug = "NativeRestart"
+    /\ Live /\ inCall /\ stage = "Run" /\ tier = "Native"
+    /\ held # <<>> /\ held[3] > held[1]
+    /\ held' = <<held[1], held[2], held[1]>>
+    /\ UNCHANGED <<page, hostPage, nextRow, stage, inCall, lent, answer, ansCall, deref, emitted,
+                   budgetLeft, full, done, cancelled, kind, checked, bound, pk>>
+
 \* Terminal self-loop once the run is over.
 Terminal ==
     /\ done \/ cancelled
@@ -340,6 +363,7 @@ BugEmitAfterDone ==
 Next ==
     \/ Deliver \/ Repass \/ Answer \/ Cancel \/ PassOther
     \/ Check \/ Rebind \/ Admit \/ EmitRow \/ SinkFull \/ StageStep \/ Return \/ Finish \/ Pack \/ HandOn
+    \/ SwitchTier \/ BugNativeRestart
     \/ Terminal
     \/ BugEmitAfterDone
 

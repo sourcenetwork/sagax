@@ -13,6 +13,8 @@ use super::stages::emit_shape;
 use super::{DriverCore, KeysRequest, PipeStageWait, ResumeInput, RowSink, Step};
 use crate::bytecode::{BytecodeProgram, PipelineSource, StageOp};
 use crate::interpreter::eval_filter_stage_with_scratch;
+use crate::state::{StageFn, TaggedDecodeFn};
+use sagax_data::native::KernelClass;
 
 /// Size a pooled source chunk for `rows` rows of `schema`, every row selected.
 fn reset_source_chunk(chunk: &mut DataChunk, schema: &[DataType], rows: usize) {
@@ -696,13 +698,17 @@ impl DriverCore<'_> {
 
                 // Native tagged-i64 LayoutDecode fast path when available. FixedTuple rows carry a presence
                 // bitmap the native kernels do not read, so they stay on the interpreter decoder.
-                let can_native = self.scratch.state.native.layout_decode.is_some()
+                let tagged = match self.scratch.state.native.any_of(KernelClass::LayoutDecode) {
+                    Some(StageFn::TaggedDecode(f)) => Some(f),
+                    _ => None,
+                };
+                let can_native = tagged.is_some()
                     && matches!(spec.encoding, LayoutEncoding::TaggedPartList(_))
                     && !projection.is_empty()
                     && schema[..projection.len()]
                         .iter()
                         .all(|t| *t == DataType::Int64);
-                if let Some(ld_fn) = self.scratch.state.native.layout_decode
+                if let Some(ld_fn) = tagged
                     && can_native
                     && self.try_native_layout_decode(ld_fn, entries, projection.len())
                 {
@@ -798,20 +804,16 @@ impl DriverCore<'_> {
 
     fn try_native_layout_decode(
         &mut self,
-        ld_fn: unsafe extern "C" fn(
-            *const core::ffi::c_void,
-            *const u8,
-            usize,
-            *mut i64,
-            *mut u8,
-        ) -> i32,
+        ld_fn: TaggedDecodeFn,
         entries: &[RowEntry<'_>],
         n_fields: usize,
     ) -> bool {
         let pipe_idx = self.scratch.state.pipeline_idx;
         self.scratch.native_decode_i64.resize(n_fields, 0);
         self.scratch.native_decode_valid.resize(n_fields, 0);
-        let helpers_ptr = self.scratch.state.native.helpers_ptr;
+        let Some(helpers_ptr) = self.scratch.state.native.ctx().map(|c| c.helpers) else {
+            return false;
+        };
         let s = &mut *self.scratch;
         let cols = &mut s.pools.chunk(pipe_idx, Slot::Source).columns[..n_fields];
         let vals = &mut s.native_decode_i64[..n_fields];

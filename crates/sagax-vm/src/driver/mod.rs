@@ -245,9 +245,38 @@ impl<'p> PipelineDriver<'p> {
         self.core.scratch.into_idle()
     }
 
-    /// Swap native kernel hooks at a step boundary (for mid-query tier switching).
+    /// Swap the context native stages are called with at a step boundary.
     pub fn set_native_hooks(&mut self, hooks: NativeHooks) {
         self.core.scratch.state.set_native_hooks(hooks);
+    }
+
+    /// Tell the run which stages of its plan have a native entry and how many rows each needs,
+    /// before any code is loaded. The table's rows are charged to `ledger`.
+    pub fn set_native_plan(
+        &mut self,
+        ledger: &Arc<dyn Ledger>,
+        stages: &[sagax_data::native::NativeStage],
+    ) -> Result<()> {
+        self.core.scratch.state.native.set_plan(ledger, stages)
+    }
+
+    /// Switch the run to native code at a step boundary: load the entries of one kernel. The run's
+    /// state is not touched, so the next stage call reads the same chunks either way.
+    pub fn load_native<I>(
+        &mut self,
+        ledger: &Arc<dyn Ledger>,
+        ctx: sagax_data::native::NativeCtx,
+        entries: I,
+    ) -> Result<()>
+    where
+        I: ExactSizeIterator<Item = crate::state::StageEntry>,
+    {
+        self.core.scratch.state.native.load(ledger, ctx, entries)
+    }
+
+    /// Switch the run back to the interpreter at a step boundary.
+    pub fn unload_native(&mut self) {
+        self.core.scratch.state.native.unload();
     }
 
     /// The sampler of this driver's scratch, which the single-document path times its call with.

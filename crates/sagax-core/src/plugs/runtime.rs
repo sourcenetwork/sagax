@@ -642,6 +642,9 @@ pub struct RunStats {
     pub sampled_calls: u64,
     /// Cycle-counter cycles the sampled calls took (0 when the target has no counter).
     pub sampled_cycles: u64,
+    /// Native stage calls the run made: one per chunk a generated stage ran instead of the
+    /// interpreter's, counted by the run and never shared.
+    pub native_calls: u64,
     /// Number of malformed/opaque rows handled via `FallbackDecoder`.
     pub fallback_decodes: u64,
     /// Lent batches the driver checked itself when their cursor opened (a batch the host passed

@@ -71,14 +71,50 @@ another; specs are written ahead.
 | # | State | Commit | Numbers |
 |---|---|---|---|
 | 0 | done | 662b71d to 996e6c6 | Results fixed, not speed. In-repo benches on a loaded machine: all lines inside the run-to-run spread except `dfv_row_pages` at 1% and 10% selectivity, min 5 to 9% slower, cause not found; to be measured again on an idle machine before phase 1 numbers are read |
-| 1 | spec written and decided; steps 1 to 3 in progress | | |
+| 1 | steps 1 to 5 done; 6 and 7 in work; 8 to 13 open | c3f32df to 8eb0f31 | "Phase 1, steps 1 to 5" below: every in-repo bench line faster or level under both builds; DefraDB row pages 24 to 25% faster |
 | 2 | spec written; waits for phase 1 | | |
 | 3 | spec written (with 2): bounded keys, ties settled on full values read in place, merge of per-worker parts | | |
 | 4 | spec written and decided | | |
 | 5 | spec written (with 4) and decided | | |
 | 6 | spec written and decided | | |
-| 7 | spec written | | |
+| 7 | step 1 done except its before-numbers (bench, reference decoder behind a feature, record framing proof); 2 and 3 in work | 20c285b to 08902b0 | not measured yet |
 | 8 | spec written | | |
+
+### Phase 1, steps 1 to 5
+
+Tip 8eb0f31 against base 5af86cb, both built from the same bench source, 2026-12-04, Xeon W-2295,
+pinned to one core, base and tip interleaved, median of the per-round minimum (5 rounds for
+`scan_filter`, 7 for `workload_e2e`). Each side is built twice: with the bench workspace's flags,
+and with `-C llvm-args=-x86-branches-within-32B-boundaries` added, because code placement alone
+moves these loops by several percent on this CPU. A line counts as slower only when it is slower
+under both builds. Times in ms; ratio is tip over base, below 1 is faster.
+
+| Line | Base | Tip | Ratio | Base, aligned | Tip, aligned | Ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| dfv_row_pages_100k, 1% kept | 12.30 | 9.23 | 0.75 | 12.84 | 9.70 | 0.76 |
+| dfv_row_pages_100k, 10% kept | 13.72 | 10.41 | 0.76 | 14.36 | 10.90 | 0.76 |
+| dfv_row_pages_100k, 45% kept | 12.90 | 9.74 | 0.76 | 13.44 | 10.20 | 0.76 |
+| dfv_row_pages_100k, all kept, output decoded late | 35.43 | 28.81 | 0.81 | 35.34 | 28.61 | 0.81 |
+| lent_col_batch_100k, 1% kept | 1.88 | 1.85 | 0.98 | 1.89 | 1.89 | 1.00 |
+| lent_col_batch_100k, 10% kept | 2.63 | 2.59 | 0.99 | 2.75 | 2.67 | 0.97 |
+| lent_col_batch_100k, 45% kept | 2.23 | 2.19 | 0.98 | 2.28 | 2.20 | 0.97 |
+| lent_col_batch_100k, all kept, output decoded late | 13.76 | 13.54 | 0.98 | 14.17 | 14.12 | 1.00 |
+| col_batch_100k, 3 Int64 predicates, interpreter | 0.543 | 0.507 | 0.93 | 0.518 | 0.477 | 0.92 |
+| col_batch_100k, 3 Int64 predicates, native code | 0.545 | 0.504 | 0.93 | 0.519 | 0.475 | 0.92 |
+| e2e_filter_project_10k | 0.887 | 0.864 | 0.97 | 0.853 | 0.833 | 0.98 |
+| e2e_groupby_sum_10k | 2.49 | 2.44 | 0.98 | 2.46 | 2.43 | 0.99 |
+| e2e_hash_join_5kx2k | 8.77 | 8.67 | 0.99 | 8.51 | 8.63 | 1.01 |
+| e2e_topk_25_of_10k | 0.913 | 0.904 | 0.99 | 0.881 | 0.878 | 1.00 |
+| e2e_warm_workspace_1row_hot_hit (us) | 1.41 | 1.23 | 0.87 | 1.40 | 1.27 | 0.91 |
+
+What these numbers are not: the lent batch, group, join and top-k lines are level, not faster;
+their work is in phases 1 (steps 8 to 12), 2, 3, 4 and 5. The hash join line reads 1% slower under
+the aligned build and 1% faster under the other, which is inside its round-to-round spread (8.49
+to 8.78 ms). Allocation counts per run are pinned by `tests/tests/zero_alloc_*.rs` and are not in
+this table. One regression was found and removed before this table was taken: sizing decode
+targets once per chunk had sent every appended value through a second type test, which cost the
+owned-row lines 5 to 8%; 27bcfde folds it back into one table. A lent batch whose columns carry
+validity still allocates per chunk (2 allocations at 4 pages, 16 at 32) until steps 10 and 12.
 
 Baseline, comparison crate at e1487f3 (phase 0 in, no speed work), 2026-12-04: 100M order rows,
 1M customer rows, pages of 8,192 rows, 5 samples per row, medians, release with lto, one codegen

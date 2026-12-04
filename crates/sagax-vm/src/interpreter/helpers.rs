@@ -1,7 +1,7 @@
 //! Helper kernels, SIMD/bitmap fused paths, and arena-backed expression evaluation.
 
 use sagax_core::types::canon_f64_cmp;
-use sagax_core::{DataType, Dialect, Result, SagaxError, ScalarValue};
+use sagax_core::{DataType, Dialect, ParamValue, Result, SagaxError, ScalarValue};
 use sagax_data::vector::ColumnData;
 use sagax_data::{
     ChunkArena, ColumnVector, DEFAULT_CHUNK_CAP, DataChunk, SelectionMode, SelectionVector,
@@ -11,6 +11,7 @@ use sagax_plan::BinaryOp;
 use sagax_plan::reference::eval_binary_non_null;
 use sagax_simd::{CmpKind, SimdTable};
 
+use super::args::{Arg, Args};
 use super::eval_expr_chunk_in_arena;
 use super::pool::{Operand, begin};
 use super::prepared::FilterScratch;
@@ -50,7 +51,7 @@ impl<'a> EvalView<'a> {
 pub fn eval_expr_into_arena(
     expr: &ExprCode,
     chunk: &DataChunk,
-    params: &[ScalarValue],
+    params: &[ParamValue<'_>],
     dialect: &dyn Dialect,
     simd: &SimdTable,
     target_arena: &mut ChunkArena,
@@ -137,7 +138,7 @@ pub(super) fn try_eval_native_multi_filter(
     op_index: u16,
     predicates: &[ExprCode],
     chunk: &mut DataChunk,
-    params: &[ScalarValue],
+    params: Args<'_>,
     native: &NativeHooks,
     scratch: &mut FilterScratch,
 ) -> bool {
@@ -165,17 +166,17 @@ pub(super) fn try_eval_native_multi_filter(
         let Some(p) = params.get(*param as usize) else {
             return false;
         };
-        if p.is_null() {
+        if matches!(p, ParamValue::Null) {
             return false;
         }
         let type_ok = matches!(
             (&c.data, p),
             (
                 ColumnData::Int64(_) | ColumnData::Timestamp(_),
-                ScalarValue::Int64(_) | ScalarValue::Timestamp(_)
-            ) | (ColumnData::Float64(_), ScalarValue::Float64(_))
-                | (ColumnData::Bool(_), ScalarValue::Bool(_))
-                | (ColumnData::String(_), ScalarValue::String(_))
+                ParamValue::Int64(_) | ParamValue::Timestamp(_)
+            ) | (ColumnData::Float64(_), ParamValue::Float64(_))
+                | (ColumnData::Bool(_), ParamValue::Bool(_))
+                | (ColumnData::String(_), ParamValue::String(_))
         );
         if !type_ok {
             return false;
@@ -212,12 +213,12 @@ pub(super) fn try_eval_native_multi_filter(
     }
     let mut sv_params = [StringView::EMPTY; 32];
     let mut param_words = [0u64; 32];
-    for (i, p) in params.iter().enumerate() {
-        param_words[i] = match p {
-            ScalarValue::Int64(v) | ScalarValue::Timestamp(v) => *v as u64,
-            ScalarValue::Float64(v) => v.to_bits(),
-            ScalarValue::Bool(b) => u64::from(*b),
-            ScalarValue::String(s) => {
+    for i in 0..params.len() {
+        param_words[i] = match params.value(i) {
+            ParamValue::Int64(v) | ParamValue::Timestamp(v) => v as u64,
+            ParamValue::Float64(v) => v.to_bits(),
+            ParamValue::Bool(b) => u64::from(b),
+            ParamValue::String(s) => {
                 // SAFETY: `params` outlives the native call directly below.
                 sv_params[i] = unsafe { StringView::from_borrowed(s.as_bytes()) };
                 (&raw const sv_params[i]) as u64
@@ -315,7 +316,7 @@ pub(super) fn unpack_bitmap_indices(words: &[u64], domain_len: usize, out: &mut 
 pub(super) fn try_eval_fused_filter_in_place(
     col: &ColumnVector,
     op: BinaryOp,
-    param: &ScalarValue,
+    param: ParamValue<'_>,
     domain_len: usize,
     selection: &mut SelectionVector,
     knobs: &ExecutionKnobs,
@@ -327,7 +328,7 @@ pub(super) fn try_eval_fused_filter_in_place(
     };
 
     // In SQL/ReferenceEvaluator, any comparison against Null returns Null (drops row in Filter).
-    if param.is_null() || matches!(col.data, ColumnData::Null) {
+    if matches!(param, ParamValue::Null) || matches!(col.data, ColumnData::Null) {
         selection.set_indices(&[]);
         return true;
     }
@@ -335,14 +336,14 @@ pub(super) fn try_eval_fused_filter_in_place(
     match (&col.data, param) {
         (
             ColumnData::Int64(vals) | ColumnData::Timestamp(vals),
-            ScalarValue::Int64(p) | ScalarValue::Timestamp(p),
+            ParamValue::Int64(p) | ParamValue::Timestamp(p),
         ) => {
             let n = domain_len.min(vals.len());
             if col.validity.is_all_valid() {
                 if selection.is_flat() && should_use_bitmap(knobs, selection.len(), n) {
                     let words = n.div_ceil(64);
                     scratch.bitmap_words.resize(words, 0);
-                    (simd.filter_i64_param_bitmap)(&vals[..n], ck, *p, &mut scratch.bitmap_words);
+                    (simd.filter_i64_param_bitmap)(&vals[..n], ck, p, &mut scratch.bitmap_words);
                     commit_bitmap_selection(
                         &scratch.bitmap_words,
                         n,
@@ -351,12 +352,12 @@ pub(super) fn try_eval_fused_filter_in_place(
                         &mut scratch.indices,
                     );
                 } else if selection.is_flat() {
-                    (simd.filter_i64_param)(&vals[..n], ck, *p, &mut scratch.indices);
+                    (simd.filter_i64_param)(&vals[..n], ck, p, &mut scratch.indices);
                     selection.set_indices(&scratch.indices);
                 } else if selection.is_bitmap() && should_use_bitmap(knobs, selection.len(), n) {
                     let words = n.div_ceil(64);
                     scratch.bitmap_words.resize(words, 0);
-                    (simd.filter_i64_param_bitmap)(&vals[..n], ck, *p, &mut scratch.bitmap_words);
+                    (simd.filter_i64_param_bitmap)(&vals[..n], ck, p, &mut scratch.bitmap_words);
                     if let Some(prev) = selection.bitmap_words() {
                         (simd.bitmap_and)(
                             &mut scratch.bitmap_words[..prev.len().min(words)],
@@ -371,27 +372,25 @@ pub(super) fn try_eval_fused_filter_in_place(
                         &mut scratch.indices,
                     );
                 } else if let Some(sel) = selection.indices() {
-                    (simd.filter_i64_selected)(&vals[..n], sel, ck, *p, &mut scratch.indices);
+                    (simd.filter_i64_selected)(&vals[..n], sel, ck, p, &mut scratch.indices);
                     selection.set_indices(&scratch.indices);
                 } else {
-                    let p = *p;
                     selection.filter_in_place(|row| cmp_i64_val(vals[row], p, ck));
                 }
             } else {
-                let p = *p;
                 selection.filter_in_place(|row| {
                     col.validity.is_valid(row) && cmp_i64_val(vals[row], p, ck)
                 });
             }
             true
         }
-        (ColumnData::Float64(vals), ScalarValue::Float64(p)) => {
+        (ColumnData::Float64(vals), ParamValue::Float64(p)) => {
             let n = domain_len.min(vals.len());
             if col.validity.is_all_valid() {
                 if selection.is_flat() && should_use_bitmap(knobs, selection.len(), n) {
                     let words = n.div_ceil(64);
                     scratch.bitmap_words.resize(words, 0);
-                    (simd.filter_f64_param_bitmap)(&vals[..n], ck, *p, &mut scratch.bitmap_words);
+                    (simd.filter_f64_param_bitmap)(&vals[..n], ck, p, &mut scratch.bitmap_words);
                     commit_bitmap_selection(
                         &scratch.bitmap_words,
                         n,
@@ -400,12 +399,12 @@ pub(super) fn try_eval_fused_filter_in_place(
                         &mut scratch.indices,
                     );
                 } else if selection.is_flat() {
-                    (simd.filter_f64_param)(&vals[..n], ck, *p, &mut scratch.indices);
+                    (simd.filter_f64_param)(&vals[..n], ck, p, &mut scratch.indices);
                     selection.set_indices(&scratch.indices);
                 } else if selection.is_bitmap() && should_use_bitmap(knobs, selection.len(), n) {
                     let words = n.div_ceil(64);
                     scratch.bitmap_words.resize(words, 0);
-                    (simd.filter_f64_param_bitmap)(&vals[..n], ck, *p, &mut scratch.bitmap_words);
+                    (simd.filter_f64_param_bitmap)(&vals[..n], ck, p, &mut scratch.bitmap_words);
                     if let Some(prev) = selection.bitmap_words() {
                         (simd.bitmap_and)(
                             &mut scratch.bitmap_words[..prev.len().min(words)],
@@ -420,33 +419,33 @@ pub(super) fn try_eval_fused_filter_in_place(
                         &mut scratch.indices,
                     );
                 } else if let Some(sel) = selection.indices() {
-                    (simd.filter_f64_selected)(&vals[..n], sel, ck, *p, &mut scratch.indices);
+                    (simd.filter_f64_selected)(&vals[..n], sel, ck, p, &mut scratch.indices);
                     selection.set_indices(&scratch.indices);
                 } else {
-                    selection.filter_in_place(|row| cmp_ordering(canon_f64_cmp(vals[row], *p), ck));
+                    selection.filter_in_place(|row| cmp_ordering(canon_f64_cmp(vals[row], p), ck));
                 }
             } else {
                 selection.filter_in_place(|row| {
-                    col.validity.is_valid(row) && cmp_ordering(canon_f64_cmp(vals[row], *p), ck)
+                    col.validity.is_valid(row) && cmp_ordering(canon_f64_cmp(vals[row], p), ck)
                 });
             }
             true
         }
-        (ColumnData::Bool(vals), ScalarValue::Bool(p)) => {
-            let pb = u8::from(*p);
+        (ColumnData::Bool(vals), ParamValue::Bool(p)) => {
+            let pb = u8::from(p);
             selection.filter_in_place(|row| {
                 col.validity.is_valid(row) && cmp_ordering(vals[row].cmp(&pb), ck)
             });
             true
         }
-        (ColumnData::String(views) | ColumnData::Bytes(views), ScalarValue::String(s)) => {
+        (ColumnData::String(views) | ColumnData::Bytes(views), ParamValue::String(s)) => {
             let pview = unsafe { StringView::from_borrowed(s.as_bytes()) };
             selection.filter_in_place(|row| {
                 col.validity.is_valid(row) && unsafe { eval_view_cmp(&views[row], &pview, op) }
             });
             true
         }
-        (ColumnData::String(views) | ColumnData::Bytes(views), ScalarValue::Bytes(b)) => {
+        (ColumnData::String(views) | ColumnData::Bytes(views), ParamValue::Bytes(b)) => {
             let pview = unsafe { StringView::from_borrowed(b) };
             selection.filter_in_place(|row| {
                 col.validity.is_valid(row) && unsafe { eval_view_cmp(&views[row], &pview, op) }
@@ -485,7 +484,7 @@ fn cmp_ordering(ord: core::cmp::Ordering, ck: CmpKind) -> bool {
 pub(super) fn eval_fused_col_cmp_param(
     col: &ColumnVector,
     op: BinaryOp,
-    param: &ScalarValue,
+    arg: Arg<'_>,
     view: &EvalView<'_>,
     active_bmp: Option<&[u64]>,
     dialect: &dyn Dialect,
@@ -497,8 +496,9 @@ pub(super) fn eval_fused_col_cmp_param(
     let row_count = view.row_count;
     begin(dst, &DataType::Bool);
     let cmp_kind = op_to_cmp_kind(op);
+    let param = arg.value;
 
-    if param.is_null() {
+    if matches!(param, ParamValue::Null) {
         dst.pad_nulls_to(row_count);
         return Ok(());
     }
@@ -506,40 +506,41 @@ pub(super) fn eval_fused_col_cmp_param(
     match (&col.data, param, cmp_kind) {
         (
             ColumnData::Int64(vals) | ColumnData::Timestamp(vals),
-            ScalarValue::Int64(p) | ScalarValue::Timestamp(p),
+            ParamValue::Int64(p) | ParamValue::Timestamp(p),
             Some(ck),
         ) if col.validity.is_all_valid() && view.selection.is_flat() => {
             matched.clear();
-            (simd.filter_i64_param)(&vals[..row_count.min(vals.len())], ck, *p, matched);
+            (simd.filter_i64_param)(&vals[..row_count.min(vals.len())], ck, p, matched);
             fill_matched(dst, matched, row_count)
         }
-        (ColumnData::Float64(vals), ScalarValue::Float64(p), Some(ck))
+        (ColumnData::Float64(vals), ParamValue::Float64(p), Some(ck))
             if col.validity.is_all_valid() && view.selection.is_flat() =>
         {
             matched.clear();
-            (simd.filter_f64_param)(&vals[..row_count.min(vals.len())], ck, *p, matched);
+            (simd.filter_f64_param)(&vals[..row_count.min(vals.len())], ck, p, matched);
             fill_matched(dst, matched, row_count)
         }
-        (ColumnData::String(views) | ColumnData::Bytes(views), ScalarValue::String(s), _)
+        (ColumnData::String(views) | ColumnData::Bytes(views), ParamValue::String(s), _)
             if is_view_cmp_op(op) =>
         {
             eval_fused_view_cmp(col, views, s.as_bytes(), op, dst);
             Ok(())
         }
-        (ColumnData::String(views) | ColumnData::Bytes(views), ScalarValue::Bytes(b), _)
+        (ColumnData::String(views) | ColumnData::Bytes(views), ParamValue::Bytes(b), _)
             if is_view_cmp_op(op) =>
         {
             eval_fused_view_cmp(col, views, b, op, dst);
             Ok(())
         }
         _ => {
+            let pv = arg.scalar();
             for row in 0..row_count {
                 if !is_row_active(active_bmp, row_count, row) || !col.validity.is_valid(row) {
                     dst.push_null();
                     continue;
                 }
                 let lv = unsafe { col.get_scalar(row) };
-                let v = eval_binary_non_null(dialect, op, &lv, param)?;
+                let v = eval_binary_non_null(dialect, op, &lv, &pv)?;
                 dst.push_scalar(&v, arena)?;
             }
             Ok(())
@@ -677,8 +678,8 @@ pub(super) fn eval_binary_into(
             return Ok(());
         }
     } else if let Some((col, param, param_left)) = match (l, r) {
-        (Operand::Param(p, _), other) => other.vector().map(|c| (c, p, true)),
-        (other, Operand::Param(p, _)) => other.vector().map(|c| (c, p, false)),
+        (Operand::Param(p, _), other) => other.vector().map(|c| (c, p.value, true)),
+        (other, Operand::Param(p, _)) => other.vector().map(|c| (c, p.value, false)),
         _ => None,
     } {
         if full
@@ -691,8 +692,8 @@ pub(super) fn eval_binary_into(
             && let (ColumnData::String(views) | ColumnData::Bytes(views), Some(pbytes)) = (
                 &col.data,
                 match param {
-                    ScalarValue::String(s) => Some(s.as_bytes()),
-                    ScalarValue::Bytes(b) => Some(b.as_slice()),
+                    ParamValue::String(s) => Some(s.as_bytes()),
+                    ParamValue::Bytes(b) => Some(b),
                     _ => None,
                 },
             )

@@ -3,7 +3,7 @@
 use rapidhash::RapidHashSet;
 use rapidhash::v3::{RapidSecrets, rapidhash_v3_seeded};
 use sagax_core::types::cmp_i64_f64;
-use sagax_core::{Dialect, Result, SagaxError, ScalarValue, StandardDialect};
+use sagax_core::{Dialect, ParamValue, Result, SagaxError, ScalarValue, StandardDialect};
 use sagax_data::ChunkArena;
 use sagax_data::vector::{ColumnData, ColumnVector};
 use std::hash::{BuildHasher, RandomState};
@@ -152,9 +152,9 @@ fn reset_set<T>(set: &mut RapidHashSet<T>, count: usize) {
 }
 
 /// The items of an `InList` parameter (empty for a `NULL` parameter).
-pub(super) fn list_items(list_val: &ScalarValue) -> &[ScalarValue] {
-    match list_val {
-        ScalarValue::List(items) => items,
+pub(super) fn list_items<'a>(list_val: &ParamValue<'a>) -> &'a [ScalarValue] {
+    match *list_val {
+        ParamValue::List(items) => items,
         _ => &[],
     }
 }
@@ -180,19 +180,19 @@ pub struct PreparedInList {
 
 impl PreparedInList {
     /// Rebuild in place from `list_val`, keeping the allocations of the previous build.
-    pub fn rebuild(&mut self, list_val: &ScalarValue, dialect: &dyn Dialect) -> Result<()> {
+    pub fn rebuild(&mut self, list_val: &ParamValue<'_>, dialect: &dyn Dialect) -> Result<()> {
         self.is_null_param = false;
         self.has_null = false;
         self.use_fast_hash = dialect.digest() == standard_dialect_digest();
         self.bool_mask = 0;
         self.other.clear();
         self.raw.clear();
-        let items = match list_val {
-            ScalarValue::Null => {
+        let items = match *list_val {
+            ParamValue::Null => {
                 self.is_null_param = true;
                 return Ok(());
             }
-            ScalarValue::List(items) => items,
+            ParamValue::List(items) => items,
             other => {
                 return Err(SagaxError::Execution(format!(
                     "InList param not list: {other:?}"
@@ -470,7 +470,7 @@ impl PreparedParamTables {
     pub(super) fn in_list(
         &mut self,
         param_slot: u16,
-        list_val: &ScalarValue,
+        list_val: &ParamValue<'_>,
         dialect: &dyn Dialect,
     ) -> Result<(&PreparedInList, &mut ScalarValue)> {
         let items = list_items(list_val);
@@ -505,7 +505,7 @@ impl PreparedParamTables {
     pub fn in_list_contains(
         &mut self,
         param_slot: u16,
-        list_val: &ScalarValue,
+        list_val: &ParamValue<'_>,
         probe: &ScalarValue,
         dialect: &dyn Dialect,
     ) -> Result<Option<bool>> {

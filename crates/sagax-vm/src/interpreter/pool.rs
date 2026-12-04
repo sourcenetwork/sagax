@@ -7,6 +7,8 @@
 use std::borrow::Cow;
 
 use sagax_core::{DataType, ScalarValue};
+
+use super::args::{Arg, Args};
 use sagax_data::vector::ColumnData;
 use sagax_data::{ColumnVector, DataChunk, SelectionVector, ValidityBitmap};
 
@@ -31,7 +33,7 @@ pub(super) enum Operand<'a> {
     /// A computed register.
     Reg(&'a ColumnVector),
     /// An argument and its declared type: every row reads the same value.
-    Param(&'a ScalarValue, &'a DataType),
+    Param(Arg<'a>, &'a DataType),
 }
 
 impl<'a> Operand<'a> {
@@ -59,7 +61,7 @@ impl<'a> Operand<'a> {
         match self {
             // SAFETY: the evaluated chunk's views stay live for the whole evaluation.
             Self::Col(c) | Self::Reg(c) => Cow::Owned(unsafe { c.get_scalar(row) }),
-            Self::Param(p, _) => Cow::Borrowed(p),
+            Self::Param(p, _) => p.scalar(),
         }
     }
 }
@@ -70,7 +72,7 @@ pub(super) struct RegFile<'a> {
     pub(super) pool: &'a [ColumnVector],
     pub(super) kinds: &'a [RegKind],
     pub(super) cols: &'a [ColumnVector],
-    pub(super) params: &'a [ScalarValue],
+    pub(super) params: Args<'a>,
     pub(super) types: &'a [DataType],
 }
 
@@ -91,7 +93,7 @@ impl<'a> RegFile<'a> {
             RegKind::Col(c) => Operand::Col(&self.cols[c as usize]),
             RegKind::Reg => Operand::Reg(&self.pool[r.0 as usize]),
             RegKind::Param(p) => {
-                Operand::Param(&self.params[p as usize], &self.types[r.0 as usize])
+                Operand::Param(self.params.arg(p as usize), &self.types[r.0 as usize])
             }
         }
     }

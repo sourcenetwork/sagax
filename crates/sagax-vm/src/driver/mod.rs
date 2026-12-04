@@ -96,14 +96,15 @@ pub(super) enum BlockingSinkState {
 ///
 /// The program `Arc` stays here and the execution state lives in `DriverCore`, whose methods
 /// take the program by reference: no worker writes the shared reference count per chunk.
-pub struct PipelineDriver {
+pub struct PipelineDriver<'p> {
     program: Arc<BytecodeProgram>,
-    core: DriverCore,
+    core: DriverCore<'p>,
 }
 
 /// Mutable execution state of a [`PipelineDriver`], separate from its program so methods can
 /// borrow both at once.
-pub(super) struct DriverCore {
+pub(super) struct DriverCore<'p> {
+    pub(super) params: &'p [ParamValue<'p>],
     pub(super) dialect: Arc<dyn Dialect>,
     pub(super) layouts: Arc<LayoutRegistry>,
     pub(super) fallback: Option<Arc<dyn FallbackDecoder>>,
@@ -130,12 +131,12 @@ pub(super) struct DriverCore {
     pub(super) right_outer_drained: bool,
 }
 
-impl PipelineDriver {
+impl<'p> PipelineDriver<'p> {
     /// Construct a new driver for `program`, validating and borrowing `params` once at `start`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         program: Arc<BytecodeProgram>,
-        params: &[ParamValue<'_>],
+        params: &'p [ParamValue<'p>],
         dialect: Arc<dyn Dialect>,
         layouts: Arc<LayoutRegistry>,
         fallback: Option<Arc<dyn FallbackDecoder>>,
@@ -167,7 +168,7 @@ impl PipelineDriver {
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_scratch(
         program: Arc<BytecodeProgram>,
-        params: &[ParamValue<'_>],
+        params: &'p [ParamValue<'p>],
         dialect: Arc<dyn Dialect>,
         layouts: Arc<LayoutRegistry>,
         fallback: Option<Arc<dyn FallbackDecoder>>,
@@ -192,6 +193,7 @@ impl PipelineDriver {
             .collect();
 
         let core = DriverCore {
+            params,
             dialect,
             layouts,
             fallback,
@@ -240,6 +242,12 @@ impl PipelineDriver {
         self.core.scratch.param_tables.builds()
     }
 
+    /// Number of owned copies of an argument made for a dialect call in this run (at most one per
+    /// argument).
+    pub fn param_cache_fills(&self) -> u64 {
+        self.core.scratch.param_cache.fills()
+    }
+
     /// Borrow accumulated filter stage selectivity observations.
     pub fn last_filter_selectivity(&self) -> &[f64] {
         &self.core.scratch.state.filter_last_selectivity
@@ -256,7 +264,7 @@ impl PipelineDriver {
     }
 }
 
-impl DriverCore {
+impl DriverCore<'_> {
     fn resume(
         &mut self,
         prog: &BytecodeProgram,
@@ -660,9 +668,9 @@ impl DriverCore {
                             }
                         }
                     }
-                    let keys = match &self.scratch.params[*key_param as usize] {
-                        ScalarValue::List(items) => items.clone(),
-                        single => vec![single.clone()],
+                    let keys = match self.params[*key_param as usize] {
+                        ParamValue::List(items) => items.to_vec(),
+                        single => vec![single.to_owned()],
                     };
                     self.wait = PipeStageWait::WaitingPage { cursor: 0 };
                     self.scratch.state.stats.steps_requested += 1;
@@ -823,12 +831,12 @@ impl DriverCore {
         let Some((lo_p, hi_p)) = bound_params else {
             return range;
         };
-        let lo_val = &self.scratch.params[lo_p as usize];
-        let hi_val = &self.scratch.params[hi_p as usize];
+        let lo_val = self.params[lo_p as usize];
+        let hi_val = self.params[hi_p as usize];
 
         if let Some(kb) = &self.key_bounds {
-            let lo_param = (!lo_val.is_null()).then(|| [scalar_as_param(lo_val)]);
-            let hi_param = (!hi_val.is_null()).then(|| [scalar_as_param(hi_val)]);
+            let lo_param = (!matches!(lo_val, ParamValue::Null)).then_some([lo_val]);
+            let hi_param = (!matches!(hi_val, ParamValue::Null)).then_some([hi_val]);
             if let Ok(built) = kb.build_composite_bounds(
                 index,
                 lo_param.as_ref().map(|a| a.as_slice()),
@@ -841,25 +849,12 @@ impl DriverCore {
             }
         }
 
-        if let ScalarValue::Bytes(b) = lo_val {
-            range.lower = sagax_core::ScanBound::Included(b.clone());
+        if let ParamValue::Bytes(b) = lo_val {
+            range.lower = sagax_core::ScanBound::Included(b.to_vec());
         }
-        if let ScalarValue::Bytes(b) = hi_val {
-            range.upper = sagax_core::ScanBound::Included(b.clone());
+        if let ParamValue::Bytes(b) = hi_val {
+            range.upper = sagax_core::ScanBound::Included(b.to_vec());
         }
         range
-    }
-}
-
-fn scalar_as_param<'a>(v: &'a ScalarValue) -> ParamValue<'a> {
-    match v {
-        ScalarValue::Null => ParamValue::Null,
-        ScalarValue::Bool(b) => ParamValue::Bool(*b),
-        ScalarValue::Int64(i) => ParamValue::Int64(*i),
-        ScalarValue::Float64(f) => ParamValue::Float64(*f),
-        ScalarValue::Timestamp(t) => ParamValue::Timestamp(*t),
-        ScalarValue::String(s) => ParamValue::String(s.as_str()),
-        ScalarValue::Bytes(b) => ParamValue::Bytes(b.as_slice()),
-        _ => ParamValue::Null,
     }
 }

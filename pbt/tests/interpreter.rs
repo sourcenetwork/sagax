@@ -8,7 +8,7 @@ use sagax::{
     BinaryOp, CacheConfig, CappedLedger, CollectionId, DataType, Engine, ExecutionKnobs, Expr,
     FieldId, ListPredKind, MemoryRowSink, MemorySpillStore, NativeHooks, PipelineDriver,
     PlanLowerer, PlanNode, PlanSpec, ReferenceEvaluator, RowEntry, ScalarValue, SimdTable,
-    StandardDialect, UnaryOp,
+    StandardDialect, UnaryOp, std_func,
 };
 use sagax_pbt::{
     OwnedColumns, SampleHost, borrow_params, check_source, drive_column_batches, drive_row_pages,
@@ -742,4 +742,174 @@ fn single_doc_switching_programs_uses_each_programs_list() {
             "program B read program A's IN table"
         );
     }
+}
+
+/// Arguments of every type: `0` String, `1` Bytes, `2` Timestamp, `3` Float64, `4` Bool, `5` Json,
+/// `6` FixedVector(2), `7` List(String).
+fn gen_every_type_param_types() -> Vec<DataType> {
+    vec![
+        DataType::String,
+        DataType::Bytes,
+        DataType::Timestamp,
+        DataType::Float64,
+        DataType::Bool,
+        DataType::Json,
+        DataType::FixedVector(2),
+        DataType::List(Box::new(DataType::String)),
+    ]
+}
+
+fn gen_every_type_params(g: &mut Source) -> Vec<ScalarValue> {
+    let nullable = |g: &mut Source, v: ScalarValue| {
+        if g.bool_with(0.1) {
+            ScalarValue::Null
+        } else {
+            v
+        }
+    };
+    let text = format!("arg_{}", g.int(0u8..=3));
+    let bytes = vec![g.int(0u8..=3); g.int(0usize..=20)];
+    let ts = g.int(-5i64..=5);
+    let f = g.int(-3i64..=3) as f64 / 2.0;
+    let b = g.bool();
+    let json = sagax::JsonValue::object(vec![(
+        format!("k{}", g.int(0u8..=2)),
+        sagax::JsonValue::Int(g.int(0i64..=2)),
+    )]);
+    let vec2 = vec![g.int(0i64..=2) as f32, 1.0];
+    let list = (0..g.int(0usize..=4))
+        .map(|_| ScalarValue::String(format!("d{}", g.int(0u8..=5))))
+        .collect();
+    vec![
+        nullable(g, ScalarValue::String(text)),
+        nullable(g, ScalarValue::Bytes(bytes)),
+        nullable(g, ScalarValue::Timestamp(ts)),
+        nullable(g, ScalarValue::Float64(f)),
+        nullable(g, ScalarValue::Bool(b)),
+        nullable(g, ScalarValue::Json(json)),
+        nullable(g, ScalarValue::FixedVector(vec2)),
+        nullable(g, ScalarValue::List(list)),
+    ]
+}
+
+/// An expression that reads an argument of some type through a path that hands it to a dialect
+/// (a function call, a cast, a comparison of two arguments) or reads it in place.
+fn gen_every_type_expr(g: &mut Source) -> Expr {
+    let p = Expr::Param;
+    let same = |op: BinaryOp, slot: u16| Expr::Binary {
+        op,
+        left: Box::new(Expr::Param(slot)),
+        right: Box::new(Expr::Param(slot)),
+    };
+    match g.int(0u8..=14) {
+        0 => Expr::Call {
+            func: std_func::STR_CONCAT,
+            args: vec![Expr::Column(0), p(0)],
+        },
+        1 => Expr::Cast {
+            expr: Box::new(p(0)),
+            target: DataType::Bytes,
+        },
+        2 => Expr::Cast {
+            expr: Box::new(p(1)),
+            target: DataType::String,
+        },
+        3 => Expr::Binary {
+            op: *g.pick(&[BinaryOp::Eq, BinaryOp::Lt, BinaryOp::Ge]),
+            left: Box::new(Expr::Column(0)),
+            right: Box::new(p(0)),
+        },
+        4 => same(*g.pick(&[BinaryOp::Eq, BinaryOp::Lt]), 1),
+        5 => same(BinaryOp::Eq, 2),
+        6 => same(*g.pick(&[BinaryOp::Eq, BinaryOp::Gt]), 3),
+        7 => same(BinaryOp::And, 4),
+        8 => same(BinaryOp::Eq, 5),
+        9 => same(BinaryOp::Eq, 6),
+        10 => same(BinaryOp::Eq, 7),
+        11 => Expr::Binary {
+            op: BinaryOp::Add,
+            left: Box::new(Expr::Column(1)),
+            right: Box::new(Expr::Cast {
+                expr: Box::new(p(2)),
+                target: DataType::Int64,
+            }),
+        },
+        12 => p(0),
+        13 => p(5),
+        _ => p(7),
+    }
+}
+
+#[test]
+fn prop_arguments_of_every_type_match_reference_over_many_chunks() {
+    let cat = sample_catalog(1);
+    let dialect = Arc::new(StandardDialect::new());
+    check_source(&Config::default().tests(150), |g: &mut Source| {
+        let rows = gen_rows(g, 700);
+        let cols = OwnedColumns::from_rows(&rows);
+        let param_vals = gen_every_type_params(g);
+        let host = SampleHost::new(rows);
+        let spec = PlanSpec {
+            param_types: gen_every_type_param_types(),
+            root: PlanNode::Project {
+                input: Box::new(PlanNode::Scan {
+                    collection: CollectionId(1),
+                    projection: vec![FieldId(0), FieldId(1)],
+                    reverse: false,
+                    include_meta: false,
+                }),
+                exprs: (0..g.int(1usize..=3))
+                    .map(|_| gen_every_type_expr(g))
+                    .collect(),
+            },
+        };
+        let params = borrow_params(&param_vals);
+        let expected = ReferenceEvaluator::new(&*dialect, &host).eval(&spec, &params, None);
+        let prog = PlanLowerer::lower(&spec, &cat, &*dialect).map_err(|e| e.to_string())?;
+        let prog = Arc::new(prog);
+        for columnar in [false, true] {
+            let mut driver = PipelineDriver::new(
+                Arc::clone(&prog),
+                &params,
+                Arc::clone(&dialect) as Arc<dyn sagax::Dialect>,
+                host.registry(),
+                None,
+                Arc::new(CappedLedger::new(4 * 1024 * 1024)),
+                Arc::new(MemorySpillStore::new()),
+                SimdTable::detect(sagax::SimdTier::Avx512),
+                ExecutionKnobs::default(),
+                NativeHooks::default(),
+                64 * 1024,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut sink = MemoryRowSink::new();
+            let got = if columnar {
+                drive_column_batches(&mut driver, &cols, 8, 256, &mut sink)
+            } else {
+                drive_row_pages(&mut driver, &host, 300, 256, &mut sink)
+            };
+            // One owned copy per argument, however many chunks the run reads.
+            if driver.param_cache_fills() > param_vals.len() as u64 {
+                return Err(format!(
+                    "{} argument copies for {} arguments\n  plan: {spec:?}",
+                    driver.param_cache_fills(),
+                    param_vals.len()
+                ));
+            }
+            match (&expected, &got) {
+                (Ok(want), Ok(())) if same(want, &sink.rows) => {}
+                (Err(a), Err(b)) if core::mem::discriminant(a) == core::mem::discriminant(b) => {}
+                _ => {
+                    return Err(format!(
+                        "diverged (columnar = {columnar})\n  plan: {spec:?}\n  params: {param_vals:?}\n  expected: {:?} / {} rows\n  got: {got:?} / {} rows",
+                        expected.as_ref().err(),
+                        expected.as_ref().map_or(0, Vec::len),
+                        sink.rows.len()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })
+    .assert_passed();
 }

@@ -1,13 +1,22 @@
 //! `IN` and `LIKE` tables against the reference evaluator's answers.
 
 use sagax_core::{
-    DataType, Dialect, Digest32, FuncId, FuncMeta, Result, ScalarValue, StandardDialect,
+    DataType, Dialect, Digest32, FuncId, FuncMeta, ParamValue, Result, ScalarValue, StandardDialect,
 };
 use sagax_data::{ChunkArena, ColumnVector};
 use sagax_plan::reference::like_match;
 
 use super::like::PreparedLike;
 use super::prepared::{IndexTable, PreparedInList, PreparedParamTables, list_items};
+
+/// The borrowed argument that holds the same value as `v` (a list borrows its items).
+fn pv(v: &ScalarValue) -> ParamValue<'_> {
+    match v {
+        ScalarValue::List(items) => ParamValue::List(items),
+        ScalarValue::Int64(i) => ParamValue::Int64(*i),
+        _ => ParamValue::Null,
+    }
+}
 
 fn s(v: &str) -> ScalarValue {
     ScalarValue::String(v.to_owned())
@@ -57,9 +66,9 @@ fn check_in(items: Vec<ScalarValue>, probes: &[ScalarValue]) {
 
 fn check_in_with(d: &dyn Dialect, items: Vec<ScalarValue>, probes: &[ScalarValue]) {
     let list = ScalarValue::List(items);
-    let items = list_items(&list);
+    let items = list_items(&pv(&list));
     let mut tbl = PreparedInList::default();
-    tbl.rebuild(&list, d).unwrap();
+    tbl.rebuild(&pv(&list), d).unwrap();
     let mut tables = PreparedParamTables::default();
     let mut str_col = ColumnVector::with_capacity(DataType::String, probes.len());
     let mut bytes_col = ColumnVector::with_capacity(DataType::Bytes, probes.len());
@@ -69,7 +78,7 @@ fn check_in_with(d: &dyn Dialect, items: Vec<ScalarValue>, probes: &[ScalarValue
         let want = reference_in(items, probe, d);
         assert_eq!(tbl.contains(items, probe, d), want, "probe {probe:?}");
         assert_eq!(
-            tables.in_list_contains(3, &list, probe, d).unwrap(),
+            tables.in_list_contains(3, &pv(&list), probe, d).unwrap(),
             want,
             "probe {probe:?} through the tables"
         );
@@ -229,15 +238,15 @@ fn in_list_does_not_keep_the_capacity_of_a_larger_earlier_list() {
         ScalarValue::Int64(3),
     ]);
     let mut tbl = PreparedInList::default();
-    tbl.rebuild(&big, &d).unwrap();
+    tbl.rebuild(&pv(&big), &d).unwrap();
     assert!(tbl.set_capacity() >= 100_000);
-    tbl.rebuild(&small, &d).unwrap();
+    tbl.rebuild(&pv(&small), &d).unwrap();
     assert!(
         tbl.set_capacity() <= 3 * 4 + 64 + 64,
         "capacity {}",
         tbl.set_capacity()
     );
-    let items = list_items(&small);
+    let items = list_items(&pv(&small));
     for probe in [
         ScalarValue::Int64(2),
         ScalarValue::Int64(4),
@@ -252,7 +261,7 @@ fn in_list_does_not_keep_the_capacity_of_a_larger_earlier_list() {
     }
     // A same-size rebuild keeps its allocation.
     let cap = tbl.set_capacity();
-    tbl.rebuild(&small, &d).unwrap();
+    tbl.rebuild(&pv(&small), &d).unwrap();
     assert_eq!(tbl.set_capacity(), cap);
 }
 
@@ -293,12 +302,12 @@ fn in_list_null_parameter_and_non_list_parameter() {
     let mut tables = PreparedParamTables::default();
     let null = ScalarValue::Null;
     assert_eq!(
-        tables.in_list_contains(0, &null, &s("a"), &d).unwrap(),
+        tables.in_list_contains(0, &pv(&null), &s("a"), &d).unwrap(),
         None
     );
     assert!(
         tables
-            .in_list_contains(1, &ScalarValue::Int64(1), &s("a"), &d)
+            .in_list_contains(1, &ParamValue::Int64(1), &s("a"), &d)
             .is_err()
     );
 }
@@ -310,11 +319,15 @@ fn in_list_rebuilds_when_the_storage_changes() {
     let first = ScalarValue::List(vec![s("a")]);
     let second = ScalarValue::List(vec![s("b"), s("c")]);
     assert_eq!(
-        tables.in_list_contains(0, &first, &s("a"), &d).unwrap(),
+        tables
+            .in_list_contains(0, &pv(&first), &s("a"), &d)
+            .unwrap(),
         Some(true)
     );
     assert_eq!(
-        tables.in_list_contains(0, &second, &s("a"), &d).unwrap(),
+        tables
+            .in_list_contains(0, &pv(&second), &s("a"), &d)
+            .unwrap(),
         Some(false)
     );
     assert_eq!(tables.builds(), 2);

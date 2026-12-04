@@ -4,13 +4,14 @@
 //! A register that only loads a column or an argument is a borrowed operand; computed registers
 //! live in pooled [`ExprScratch`] storage and the result is written into the caller's column.
 
-use sagax_core::{DataType, Dialect, Result, SagaxError, ScalarValue};
+use sagax_core::{DataType, Dialect, ParamValue, Result, SagaxError, ScalarValue};
 use sagax_data::vector::ColumnData;
 use sagax_data::{ChunkArena, ColumnVector, DataChunk};
 use sagax_plan::UnaryOp;
 use sagax_plan::reference::cast_value;
 use sagax_simd::SimdTable;
 
+use super::args::{Args, ParamCache};
 use super::eval_ext::eval_extended_inst;
 use super::helpers::{
     EvalView, broadcast_into, copy_column_into, eval_binary_into, eval_fused_col_cmp_param,
@@ -25,7 +26,7 @@ use crate::bytecode::{ExprCode, RegId, RegInst};
 pub fn eval_expr_chunk(
     expr: &ExprCode,
     chunk: &DataChunk,
-    params: &[ScalarValue],
+    params: &[ParamValue<'_>],
     dialect: &dyn Dialect,
     simd: &SimdTable,
 ) -> Result<ColumnVector> {
@@ -48,16 +49,18 @@ pub fn eval_expr_chunk(
 pub fn eval_expr_chunk_in_arena(
     expr: &ExprCode,
     chunk: &DataChunk,
-    params: &[ScalarValue],
+    params: &[ParamValue<'_>],
     dialect: &dyn Dialect,
     simd: &SimdTable,
     scratch_arena: &mut ChunkArena,
     copy_loaded_views: bool,
 ) -> Result<ColumnVector> {
+    let mut cache = ParamCache::default();
+    cache.reset(params.len());
     eval_expr_chunk_with_tables(
         expr,
         chunk,
-        params,
+        cache.args(params),
         dialect,
         simd,
         scratch_arena,
@@ -71,7 +74,7 @@ pub fn eval_expr_chunk_in_arena(
 pub fn eval_expr_chunk_with_tables(
     expr: &ExprCode,
     chunk: &DataChunk,
-    params: &[ScalarValue],
+    params: Args<'_>,
     dialect: &dyn Dialect,
     simd: &SimdTable,
     scratch_arena: &mut ChunkArena,
@@ -99,7 +102,7 @@ pub fn eval_expr_chunk_with_tables(
 pub fn eval_expr_into(
     expr: &ExprCode,
     chunk: &DataChunk,
-    params: &[ScalarValue],
+    params: Args<'_>,
     dialect: &dyn Dialect,
     simd: &SimdTable,
     scratch: &mut ExprScratch,
@@ -129,7 +132,7 @@ pub fn eval_expr_into(
 pub(super) fn eval_pred_into<'s>(
     expr: &ExprCode,
     chunk: &DataChunk,
-    params: &[ScalarValue],
+    params: Args<'_>,
     dialect: &dyn Dialect,
     simd: &SimdTable,
     scratch: &'s mut ExprScratch,
@@ -158,7 +161,7 @@ pub(super) struct EvalCtx<'s> {
 pub(super) struct Env<'a, 'v> {
     pub(super) view: &'a EvalView<'v>,
     pub(super) active: Option<&'a [u64]>,
-    pub(super) params: &'a [ScalarValue],
+    pub(super) params: Args<'a>,
     pub(super) dialect: &'a dyn Dialect,
     pub(super) simd: &'a SimdTable,
     pub(super) intern_views: bool,
@@ -175,7 +178,7 @@ pub(super) struct Env<'a, 'v> {
 pub(super) fn eval_nested(
     expr: &ExprCode,
     view: &EvalView<'_>,
-    params: &[ScalarValue],
+    params: Args<'_>,
     dialect: &dyn Dialect,
     simd: &SimdTable,
     arena: &mut ChunkArena,
@@ -287,7 +290,7 @@ fn vector_sources(inst: &RegInst, mut f: impl FnMut(RegId)) {
 pub(super) fn eval_core(
     expr: &ExprCode,
     view: &EvalView<'_>,
-    params: &[ScalarValue],
+    params: Args<'_>,
     ctx: &mut EvalCtx<'_>,
     out: &mut ColumnVector,
 ) -> Result<()> {
@@ -335,7 +338,7 @@ pub(super) fn eval_core(
                         && let RegKind::Param(p) = kinds[i]
                     {
                         broadcast = broadcast_into(
-                            &params[p as usize],
+                            &params.scalar(p as usize),
                             &expr.reg_types[i],
                             row_count,
                             &mut regs[i],
@@ -401,7 +404,7 @@ pub(super) fn eval_core(
             intern_views.then_some(&mut **arena),
         ),
         RegKind::Param(p) => broadcast_into(
-            &params[p as usize],
+            &params.scalar(p as usize),
             &expr.reg_types[res],
             row_count,
             out,
@@ -437,7 +440,7 @@ fn exec_inst(
         RegInst::FusedColCmpParam { col, op, param, .. } => eval_fused_col_cmp_param(
             &view.columns[*col as usize],
             *op,
-            &params[*param as usize],
+            params.arg(*param as usize),
             view,
             active_bmp,
             dialect,
@@ -520,8 +523,8 @@ fn exec_inst(
             list_param,
         } => {
             let s = rf.col(*src);
-            let list_val = &params[*list_param as usize];
-            let items = super::prepared::list_items(list_val);
+            let list_val = params.value(*list_param as usize);
+            let items = super::prepared::list_items(&list_val);
             begin(out_col, &DataType::Bool);
             let out = &mut *out_col;
             for row in 0..row_count {
@@ -530,7 +533,7 @@ fn exec_inst(
                     continue;
                 }
                 // Built on the first live row; later rows find it by slot.
-                let (tbl, probe) = tables.in_list(*list_param, list_val, dialect)?;
+                let (tbl, probe) = tables.in_list(*list_param, &list_val, dialect)?;
                 // SAFETY: the column's backing pages and arena outlive this evaluation.
                 match unsafe { tbl.contains_row(items, s, row, probe, dialect) } {
                     Some(hit) => out.push_scalar(&ScalarValue::Bool(hit), scratch_arena)?,
@@ -545,7 +548,7 @@ fn exec_inst(
             case_insensitive,
         } => {
             let s = rf.col(*src);
-            let pat = &params[*pattern_param as usize];
+            let pat = params.value(*pattern_param as usize);
             begin(out_col, &DataType::Bool);
             let out = &mut *out_col;
             for row in 0..row_count {
@@ -555,8 +558,8 @@ fn exec_inst(
                 }
                 match (&s.data, s.validity.is_valid(row)) {
                     (ColumnData::String(v), true) if row < v.len() => {
-                        let ScalarValue::String(pattern) = pat else {
-                            if pat.is_null() {
+                        let ParamValue::String(pattern) = pat else {
+                            if matches!(pat, ParamValue::Null) {
                                 out.push_null();
                                 continue;
                             }
@@ -625,7 +628,7 @@ fn exec_inst(
             key_param,
         } => {
             let s = rf.col(*src);
-            let kp = &params[*key_param as usize];
+            let kp = params.value(*key_param as usize);
             begin(out_col, &DataType::Bool);
             let out = &mut *out_col;
             for row in 0..row_count {
@@ -634,8 +637,8 @@ fn exec_inst(
                     continue;
                 }
                 match (unsafe { s.get_scalar(row) }, kp) {
-                    (ScalarValue::Null, _) | (_, ScalarValue::Null) => out.push_null(),
-                    (ScalarValue::Json(j), ScalarValue::String(k)) => {
+                    (ScalarValue::Null, _) | (_, ParamValue::Null) => out.push_null(),
+                    (ScalarValue::Json(j), ParamValue::String(k)) => {
                         out.push_scalar(&ScalarValue::Bool(j.has_key(k)), scratch_arena)?;
                     }
                     (other, _) => {
@@ -650,7 +653,7 @@ fn exec_inst(
             needle_param,
         } => {
             let s = rf.col(*src);
-            let np = &params[*needle_param as usize];
+            let np = params.value(*needle_param as usize);
             begin(out_col, &DataType::Bool);
             let out = &mut *out_col;
             for row in 0..row_count {
@@ -659,8 +662,8 @@ fn exec_inst(
                     continue;
                 }
                 match (unsafe { s.get_scalar(row) }, np) {
-                    (ScalarValue::Null, _) | (_, ScalarValue::Null) => out.push_null(),
-                    (ScalarValue::Json(j), ScalarValue::Json(n)) => {
+                    (ScalarValue::Null, _) | (_, ParamValue::Null) => out.push_null(),
+                    (ScalarValue::Json(j), ParamValue::Json(n)) => {
                         out.push_scalar(&ScalarValue::Bool(j.contains(n)), scratch_arena)?;
                     }
                     (other, _) => {
@@ -675,7 +678,7 @@ fn exec_inst(
             container_param,
         } => {
             let s = rf.col(*src);
-            let cp = &params[*container_param as usize];
+            let cp = params.value(*container_param as usize);
             begin(out_col, &DataType::Bool);
             let out = &mut *out_col;
             for row in 0..row_count {
@@ -684,8 +687,8 @@ fn exec_inst(
                     continue;
                 }
                 match (unsafe { s.get_scalar(row) }, cp) {
-                    (ScalarValue::Null, _) | (_, ScalarValue::Null) => out.push_null(),
-                    (ScalarValue::Json(j), ScalarValue::Json(c)) => {
+                    (ScalarValue::Null, _) | (_, ParamValue::Null) => out.push_null(),
+                    (ScalarValue::Json(j), ParamValue::Json(c)) => {
                         out.push_scalar(&ScalarValue::Bool(c.contains(&j)), scratch_arena)?;
                     }
                     (other, _) => {

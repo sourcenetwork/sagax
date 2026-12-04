@@ -81,7 +81,6 @@ pub fn eval_single_row_filter(
             ),
         });
     }
-    scratch.params.clear();
     for (i, (p, expected)) in params.iter().zip(program.param_types.iter()).enumerate() {
         if !p.matches_type(expected) {
             return Err(SagaxError::ParamMismatch {
@@ -89,12 +88,11 @@ pub fn eval_single_row_filter(
                 reason: format!("expected {expected:?}"),
             });
         }
-        scratch.params.push(p.to_owned());
     }
-    // vertexia: the tables index `scratch.params`, which is rebuilt from the borrowed arguments on
-    // every call, and a host may pass different contents at the same address and length, so the
-    // tables are rebuilt per call. Reuse them across calls with the same slice once the
-    // arguments are borrowed for the whole run and cannot change underneath the tables.
+    scratch.param_cache.reset(params.len());
+    // vertexia: the tables index the borrowed arguments, and a host may pass different contents at
+    // the same address and length between calls, so the tables are rebuilt per call. A handle that
+    // borrows the arguments for many documents would let them be reused across calls.
     scratch.param_tables.clear();
 
     let pipe = &program.pipelines[0];
@@ -225,7 +223,7 @@ pub fn eval_single_row_filter(
                 *op_index,
                 predicates,
                 &mut scratch.chunk,
-                &scratch.params,
+                scratch.param_cache.args(params),
                 dialect,
                 simd,
                 &mut scratch.state,

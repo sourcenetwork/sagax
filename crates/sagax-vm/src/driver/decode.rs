@@ -35,7 +35,7 @@ impl<'a> FallbackDecoder for CountingFallback<'a> {
     }
 }
 
-impl DriverCore {
+impl DriverCore<'_> {
     pub(super) fn process_source_input(
         &mut self,
         prog: &BytecodeProgram,
@@ -383,7 +383,7 @@ impl DriverCore {
                 op_index,
                 predicates,
                 chunk,
-                &self.scratch.params,
+                self.scratch.param_cache.args(self.params),
                 &*self.dialect,
                 &self.simd,
                 &mut self.scratch.state,
@@ -563,7 +563,7 @@ impl DriverCore {
                         *op_index,
                         predicates,
                         self.scratch.pools.chunk(pipe_idx, Slot::Source),
-                        &self.scratch.params,
+                        self.scratch.param_cache.args(self.params),
                         &*self.dialect,
                         &self.simd,
                         &mut self.scratch.state,

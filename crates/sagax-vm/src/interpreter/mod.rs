@@ -1,6 +1,6 @@
 //! Vectorized register-bytecode interpreter and adaptive filter evaluation.
 
-use sagax_core::{CostClass, Dialect, Result, SagaxError, ScalarValue};
+use sagax_core::{CostClass, Dialect, ParamValue, Result, SagaxError};
 use sagax_data::DataChunk;
 use sagax_data::vector::ColumnData;
 use sagax_simd::SimdTable;
@@ -8,6 +8,7 @@ use sagax_simd::SimdTable;
 use crate::bytecode::{ExprCode, RegInst};
 use crate::state::PipelineState;
 
+mod args;
 mod eval;
 mod eval_ext;
 mod helpers;
@@ -18,6 +19,7 @@ mod prepared;
 mod prepared_tests;
 mod scalar_ops;
 
+pub use args::{Args, ParamCache};
 pub use eval::{
     eval_expr_chunk, eval_expr_chunk_in_arena, eval_expr_chunk_with_tables, eval_expr_into,
 };
@@ -49,18 +51,20 @@ pub fn eval_filter_stage(
     op_index: u16,
     predicates: &[ExprCode],
     chunk: &mut DataChunk,
-    params: &[ScalarValue],
+    params: &[ParamValue<'_>],
     dialect: &dyn Dialect,
     simd: &SimdTable,
     state: &mut PipelineState,
 ) -> Result<()> {
     let mut scratch = FilterScratch::default();
     let mut tables = PreparedParamTables::default();
+    let mut cache = ParamCache::default();
+    cache.reset(params.len());
     eval_filter_stage_with_scratch(
         op_index,
         predicates,
         chunk,
-        params,
+        cache.args(params),
         dialect,
         simd,
         state,
@@ -75,7 +79,7 @@ pub fn eval_filter_stage_with_scratch(
     op_index: u16,
     predicates: &[ExprCode],
     chunk: &mut DataChunk,
-    params: &[ScalarValue],
+    params: Args<'_>,
     dialect: &dyn Dialect,
     simd: &SimdTable,
     state: &mut PipelineState,
@@ -139,7 +143,7 @@ pub fn eval_filter_stage_with_scratch(
             try_eval_fused_filter_in_place(
                 &chunk.columns[*col as usize],
                 *cmp_op,
-                &params[*param as usize],
+                params.value(*param as usize),
                 chunk.row_count,
                 &mut chunk.selection,
                 &state.knobs,

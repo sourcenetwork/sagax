@@ -7,7 +7,7 @@ use sagax_data::{DataChunk, DecodeScratch};
 
 use super::pools::{ChunkPools, schemas_match};
 use crate::bytecode::{BytecodeProgram, PipelineCode, PipelineSource};
-use crate::interpreter::{FilterScratch, PreparedParamTables};
+use crate::interpreter::{FilterScratch, ParamCache, PreparedParamTables};
 use crate::state::{ExecutionKnobs, NativeHooks, PipelineState};
 
 /// Reusable scratch state carried across queries via `Workspace` to avoid per-hit heap allocations.
@@ -23,7 +23,7 @@ pub struct DriverScratch {
     pub(super) decode_scratch: DecodeScratch,
     pub(super) filter_scratch: FilterScratch,
     pub(super) param_tables: PreparedParamTables,
-    pub(super) params: Vec<ScalarValue>,
+    pub(super) param_cache: ParamCache,
     pub(super) buffers: Vec<Vec<Vec<ScalarValue>>>,
     pub(super) emit_row_buf: Vec<ScalarValue>,
     pub(super) staged_pred_cols: Vec<u16>,
@@ -60,7 +60,7 @@ impl Default for DriverScratch {
             decode_scratch: DecodeScratch::default(),
             filter_scratch: FilterScratch::default(),
             param_tables: PreparedParamTables::default(),
-            params: Vec::new(),
+            param_cache: ParamCache::default(),
             buffers: Vec::new(),
             emit_row_buf: Vec::new(),
             staged_pred_cols: Vec::new(),
@@ -105,7 +105,6 @@ impl DriverScratch {
                 ),
             });
         }
-        self.params.truncate(params.len());
         for (i, (p, expected)) in params.iter().zip(program.param_types.iter()).enumerate() {
             if !p.matches_type(expected) {
                 return Err(SagaxError::ParamMismatch {
@@ -113,16 +112,8 @@ impl DriverScratch {
                     reason: format!("expected {expected:?}"),
                 });
             }
-            // A string parameter reuses the previous run's buffer instead of a fresh `String`.
-            match (p, self.params.get_mut(i)) {
-                (ParamValue::String(s), Some(ScalarValue::String(buf))) => {
-                    buf.clear();
-                    buf.push_str(s);
-                }
-                (_, Some(slot)) => *slot = p.to_owned(),
-                (_, None) => self.params.push(p.to_owned()),
-            }
         }
+        self.param_cache.reset(params.len());
 
         self.state.reset_for_program(program.num_ops, knobs, native);
         self.param_tables.clear();

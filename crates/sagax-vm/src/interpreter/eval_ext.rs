@@ -1,6 +1,6 @@
 //! Extended expression instruction handlers (`Case`, `LogicLazy`, `CallDialect`, `Json*`, `ListPred`, `ListAgg`, `Distance`, `TupleCmp`, `TimeBucket`).
 
-use sagax_core::{DataType, Dialect, FuncId, Result, SagaxError, ScalarValue};
+use sagax_core::{DataType, Dialect, FuncId, ParamValue, Result, SagaxError, ScalarValue};
 use sagax_data::vector::ColumnData;
 use sagax_data::{ChunkArena, ColumnVector, DataChunk};
 use sagax_plan::reference::{eval_agg_values, eval_distance};
@@ -531,8 +531,8 @@ pub(super) fn eval_extended_inst(
             width_param,
         } => {
             let s = rf.col(*src);
-            let w = match params[*width_param as usize] {
-                ScalarValue::Int64(v) if v > 0 => v,
+            let w = match params.value(*width_param as usize) {
+                ParamValue::Int64(v) if v > 0 => v,
                 _ => {
                     return Err(SagaxError::Execution(
                         "TimeBucket width must be positive Int64".to_owned(),

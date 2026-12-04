@@ -60,11 +60,12 @@ fn prop_kept_plan_equals_scan() {
             .eval(&scan_plan, &[ParamValue::Int64(thresh)], None)
             .map_err(|e| e.to_string())?;
 
+        let params = [ParamValue::Int64(thresh)];
         let scan_prog =
             Arc::new(PlanLowerer::lower(&scan_plan, &cat, &*dialect).map_err(|e| e.to_string())?);
         let mut scan_drv = PipelineDriver::new(
             scan_prog,
-            &[ParamValue::Int64(thresh)],
+            &params,
             Arc::clone(&dialect) as Arc<dyn sagax::Dialect>,
             host.registry(),
             None,
@@ -83,7 +84,7 @@ fn prop_kept_plan_equals_scan() {
             Arc::new(PlanLowerer::lower(&kept_plan, &cat, &*dialect).map_err(|e| e.to_string())?);
         let mut kept_drv = PipelineDriver::new(
             kept_prog,
-            &[ParamValue::Int64(thresh)],
+            &params,
             dialect.clone(),
             host.registry(),
             None,

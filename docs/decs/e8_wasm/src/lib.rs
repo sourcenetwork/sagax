@@ -3,7 +3,7 @@
 use core::slice;
 
 use sagax::{
-    BinaryOp, ChunkArena, CmpKind, ColumnVector, CostClass, DataChunk, DataType, ScalarValue,
+    BinaryOp, ChunkArena, CmpKind, ColumnVector, CostClass, DataChunk, DataType, ParamValue,
     SelectionVector, SimdTable, SimdTier, StandardDialect, ValidityBitmap,
 };
 use sagax_data::vector::ColumnData;
@@ -38,9 +38,9 @@ pub unsafe extern "C" fn run_sagax_interp_3pred(
     let dialect = StandardDialect::new();
     let simd = SimdTable::detect(SimdTier::Simd128);
     let params = [
-        ScalarValue::Int64(p0),
-        ScalarValue::Int64(p1),
-        ScalarValue::Int64(p2),
+        ParamValue::Int64(p0),
+        ParamValue::Int64(p1),
+        ParamValue::Int64(p2),
     ];
     let preds = [
         fused_pred(0, BinaryOp::Ge, 0),
@@ -100,7 +100,9 @@ pub unsafe extern "C" fn run_sagax_simd_slice_3pred(
         let chunk_end = (chunk_start + 1024).min(len);
         sel.clear();
         (table.filter_i64_param)(&c0[chunk_start..chunk_end], CmpKind::Ge, p0, &mut sel);
-        sel.retain(|&idx| c1[chunk_start + idx as usize] < p1 && c2[chunk_start + idx as usize] == p2);
+        sel.retain(|&idx| {
+            c1[chunk_start + idx as usize] < p1 && c2[chunk_start + idx as usize] == p2
+        });
         out[chunk_start..chunk_end].fill(0);
         for &idx in &sel {
             out[chunk_start + idx as usize] = 1;
@@ -125,7 +127,16 @@ pub extern "C" fn run_wasi_self_bench() -> i32 {
     let mut total = 0i32;
     for _ in 0..10 {
         total = unsafe {
-            run_sagax_interp_3pred(c0.as_ptr(), c1.as_ptr(), c2.as_ptr(), n, 50, 500, 0, out.as_mut_ptr())
+            run_sagax_interp_3pred(
+                c0.as_ptr(),
+                c1.as_ptr(),
+                c2.as_ptr(),
+                n,
+                50,
+                500,
+                0,
+                out.as_mut_ptr(),
+            )
         };
     }
     total

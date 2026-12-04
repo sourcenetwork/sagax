@@ -505,26 +505,30 @@ impl PreparedPlan {
 
     /// Begin executing this plan with borrowed `params` and worker-owned `workspace` scratch buffers,
     /// enabling zero-allocation warm 1-row hot hits when paired with [`QueryRun::recycle_into`].
-    pub fn start_in_workspace(
+    pub fn start_in_workspace<'p>(
         &mut self,
         workspace: &mut Workspace,
-        params: &[ParamValue<'_>],
-    ) -> Result<QueryRun> {
+        params: &'p [ParamValue<'p>],
+    ) -> Result<QueryRun<'p>> {
         let scratch = workspace.scratch.take().unwrap_or_default();
         self.start_with_scratch(params, scratch)
     }
 
-    /// Begin executing this plan with borrowed `params` (never copied).
-    pub fn start(&mut self, workspace: &Workspace, params: &[ParamValue<'_>]) -> Result<QueryRun> {
+    /// Begin executing this plan with borrowed `params` (never copied); they must outlive the run.
+    pub fn start<'p>(
+        &mut self,
+        workspace: &Workspace,
+        params: &'p [ParamValue<'p>],
+    ) -> Result<QueryRun<'p>> {
         let _ = workspace;
         self.start_with_scratch(params, DriverScratch::default())
     }
 
-    fn start_with_scratch(
+    fn start_with_scratch<'p>(
         &mut self,
-        params: &[ParamValue<'_>],
+        params: &'p [ParamValue<'p>],
         scratch: DriverScratch,
-    ) -> Result<QueryRun> {
+    ) -> Result<QueryRun<'p>> {
         if !self.record.in_index.load(Ordering::Acquire) {
             if let Some(shared) = self.engine.cache.lookup(self.record.key.as_bytes()) {
                 self.record = shared;
@@ -696,16 +700,16 @@ impl RowSink for ShadowSinkProxy<'_> {
 }
 
 /// Active query execution state machine driven by `resume`.
-pub struct QueryRun {
+pub struct QueryRun<'p> {
     engine: Arc<EngineInner>,
     record: Arc<PlanRecord>,
-    driver: PipelineDriver,
+    driver: PipelineDriver<'p>,
     _held_kernel: Option<LoadedKernel>,
     shadow: Option<ShadowRecorder>,
     finished: bool,
 }
 
-impl QueryRun {
+impl QueryRun<'_> {
     /// Run one bounded step (`<= budget_rows`) over `input`, writing output to `sink`.
     ///
     /// Checks `record.native_slot` at every step boundary so running queries both upgrade
@@ -918,6 +922,12 @@ impl QueryRun {
     /// Number of `IN` and `LIKE` parameter tables built in this run.
     pub fn param_table_builds(&self) -> u64 {
         self.driver.param_table_builds()
+    }
+
+    /// Number of owned copies of an argument made for a dialect call in this run (at most one per
+    /// argument).
+    pub fn param_cache_fills(&self) -> u64 {
+        self.driver.param_cache_fills()
     }
 }
 

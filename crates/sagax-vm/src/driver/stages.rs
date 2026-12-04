@@ -1,6 +1,6 @@
 //! Streaming stage execution, vectorized hash join probe, sparse packing, and zero-alloc sink feeding.
 
-use sagax_core::{DataType, Result, SagaxError, ScalarValue};
+use sagax_core::{DataType, ParamValue, Result, SagaxError, ScalarValue};
 use sagax_data::ChunkArena;
 use sagax_plan::{JoinKind, SinkMode, UnnestMode, tokenize_text};
 
@@ -18,7 +18,7 @@ use crate::interpreter::{
     eval_expr_chunk_with_tables, eval_expr_into, eval_filter_stage_with_scratch,
 };
 
-impl DriverCore {
+impl DriverCore<'_> {
     /// Run the chunk held in pool slot `cur` through stages `start_stage..`, then into the sink.
     /// Stages that keep the chunk leave it in `cur`; stages that produce a new chunk write the
     /// output slot of their own index and continue from there.
@@ -45,7 +45,7 @@ impl DriverCore {
                         *op_index,
                         predicates,
                         chunk,
-                        &self.scratch.params,
+                        self.scratch.param_cache.args(self.params),
                         &*self.dialect,
                         &self.simd,
                         &mut self.scratch.state,
@@ -123,7 +123,7 @@ impl DriverCore {
                         eval_expr_into(
                             expr,
                             chunk,
-                            &self.scratch.params,
+                            self.scratch.param_cache.args(self.params),
                             &*self.dialect,
                             &self.simd,
                             &mut slots[ci],
@@ -154,12 +154,12 @@ impl DriverCore {
                 } => {
                     let chunk = self.scratch.pools.chunk(pipe_idx, cur);
                     let rows_in = chunk.active_len();
-                    let limit = match self.scratch.params[*limit_param as usize] {
-                        ScalarValue::Int64(v) => v,
+                    let limit = match self.params[*limit_param as usize] {
+                        ParamValue::Int64(v) => v,
                         _ => -1,
                     };
-                    let offset = match self.scratch.params[*offset_param as usize] {
-                        ScalarValue::Int64(v) => v.max(0) as usize,
+                    let offset = match self.params[*offset_param as usize] {
+                        ParamValue::Int64(v) => v.max(0) as usize,
                         _ => 0,
                     };
                     self.scratch.filter_scratch.indices.clear();
@@ -230,7 +230,7 @@ impl DriverCore {
                         eval_keys.push(eval_expr_chunk_with_tables(
                             lk,
                             chunk,
-                            &self.scratch.params,
+                            self.scratch.param_cache.args(self.params),
                             &*self.dialect,
                             &self.simd,
                             &mut eval_arena,
@@ -279,7 +279,7 @@ impl DriverCore {
                         *kind,
                         &left_schema,
                         right_schema,
-                        &self.scratch.params,
+                        self.scratch.param_cache.args(self.params),
                         &*self.dialect,
                         &self.simd,
                         &mut self.scratch.param_tables,

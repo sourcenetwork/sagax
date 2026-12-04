@@ -14,7 +14,7 @@ use crate::blocking::{
     HashJoinTable, HashableKey, encode_composite_sort_key, encode_prefixed_sort_key,
 };
 use crate::bytecode::{ExprCode, PipelineCode, PipelineSink, RegInst, StageOp, unnest_output_type};
-use crate::interpreter::{PreparedParamTables, eval_expr_chunk_with_tables};
+use crate::interpreter::{Args, PreparedParamTables, eval_expr_chunk_with_tables};
 
 enum ColRef<'a> {
     Borrowed(&'a ColumnVector),
@@ -35,7 +35,7 @@ impl Deref for ColRef<'_> {
 fn borrow_or_eval_col<'a>(
     expr: &ExprCode,
     chunk: &'a DataChunk,
-    params: &[ScalarValue],
+    params: Args<'_>,
     dialect: &dyn Dialect,
     simd: &SimdTable,
     arena: &mut ChunkArena,
@@ -51,7 +51,7 @@ fn borrow_or_eval_col<'a>(
     )?))
 }
 
-impl DriverCore {
+impl DriverCore<'_> {
     pub(super) fn feed_blocking_sink_inner(
         &mut self,
         chunk: &DataChunk,
@@ -66,7 +66,7 @@ impl DriverCore {
                     key_cols.push(borrow_or_eval_col(
                         &k.expr,
                         chunk,
-                        &self.scratch.params,
+                        self.scratch.param_cache.args(self.params),
                         &*self.dialect,
                         &self.simd,
                         &mut eval_arena,
@@ -111,7 +111,7 @@ impl DriverCore {
                     key_cols.push(borrow_or_eval_col(
                         &k.expr,
                         chunk,
-                        &self.scratch.params,
+                        self.scratch.param_cache.args(self.params),
                         &*self.dialect,
                         &self.simd,
                         &mut eval_arena,
@@ -211,7 +211,7 @@ impl DriverCore {
                     gcols.push(borrow_or_eval_col(
                         g,
                         chunk,
-                        &self.scratch.params,
+                        self.scratch.param_cache.args(self.params),
                         &*self.dialect,
                         &self.simd,
                         &mut eval_arena,
@@ -227,7 +227,7 @@ impl DriverCore {
                             borrow_or_eval_col(
                                 e,
                                 chunk,
-                                &self.scratch.params,
+                                self.scratch.param_cache.args(self.params),
                                 &*self.dialect,
                                 &self.simd,
                                 &mut eval_arena,
@@ -242,7 +242,7 @@ impl DriverCore {
                             borrow_or_eval_col(
                                 f,
                                 chunk,
-                                &self.scratch.params,
+                                self.scratch.param_cache.args(self.params),
                                 &*self.dialect,
                                 &self.simd,
                                 &mut eval_arena,
@@ -320,7 +320,7 @@ impl DriverCore {
                     kcols.push(eval_expr_chunk_with_tables(
                         rk,
                         chunk,
-                        &self.scratch.params,
+                        self.scratch.param_cache.args(self.params),
                         &*self.dialect,
                         &self.simd,
                         &mut eval_arena,
@@ -351,7 +351,7 @@ impl DriverCore {
                 let kcol = eval_expr_chunk_with_tables(
                     child_key,
                     chunk,
-                    &self.scratch.params,
+                    self.scratch.param_cache.args(self.params),
                     &*self.dialect,
                     &self.simd,
                     &mut eval_arena,
@@ -364,7 +364,7 @@ impl DriverCore {
                         eval_expr_chunk_with_tables(
                             &sk.expr,
                             chunk,
-                            &self.scratch.params,
+                            self.scratch.param_cache.args(self.params),
                             &*self.dialect,
                             &self.simd,
                             &mut eval_arena,
@@ -404,7 +404,7 @@ impl DriverCore {
                 let pcol = eval_expr_chunk_with_tables(
                     parent_key,
                     chunk,
-                    &self.scratch.params,
+                    self.scratch.param_cache.args(self.params),
                     &*self.dialect,
                     &self.simd,
                     &mut eval_arena,
@@ -480,7 +480,7 @@ pub(super) fn eval_hash_join_over_table(
     kind: JoinKind,
     left_schema: &[DataType],
     right_schema: &[DataType],
-    params: &[ScalarValue],
+    params: Args<'_>,
     dialect: &dyn Dialect,
     simd: &SimdTable,
     tables: &mut PreparedParamTables,

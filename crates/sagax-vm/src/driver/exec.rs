@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use sagax_core::{NullOrder, Result, SagaxError, ScalarValue, SortDir};
+use sagax_core::{NullOrder, ParamValue, Result, SagaxError, ScalarValue, SortDir};
 use sagax_plan::JoinKind;
 
 use super::pools::Slot;
@@ -13,7 +13,7 @@ use crate::blocking::{
 };
 use crate::bytecode::{BytecodeProgram, PipelineSink, PipelineSource, StageOp};
 
-impl DriverCore {
+impl DriverCore<'_> {
     pub(super) fn advance_pipeline(&mut self) {
         let finished = self.scratch.state.pipeline_idx;
         self.scratch.pools.chunk(finished, Slot::Pack).reset();
@@ -36,7 +36,7 @@ impl DriverCore {
             return Ok(());
         }
         let sink = prog.pipelines[self.scratch.state.pipeline_idx].sink.clone();
-        let params = &self.scratch.params;
+        let params = self.params;
         self.active_sink = match sink {
             PipelineSink::Sort {
                 keys,
@@ -60,11 +60,11 @@ impl DriverCore {
                 ..
             } => {
                 let limit = match params[limit_param as usize] {
-                    ScalarValue::Int64(v) => usize::try_from(v).ok(),
+                    ParamValue::Int64(v) => usize::try_from(v).ok(),
                     _ => return Err(SagaxError::Execution("TopK limit must be Int64".to_owned())),
                 };
                 let offset = match params[offset_param as usize] {
-                    ScalarValue::Int64(v) => usize::try_from(v.max(0)).unwrap_or(usize::MAX),
+                    ParamValue::Int64(v) => usize::try_from(v.max(0)).unwrap_or(usize::MAX),
                     _ => {
                         return Err(SagaxError::Execution(
                             "TopK offset must be Int64".to_owned(),
@@ -126,7 +126,7 @@ impl DriverCore {
             } => {
                 let limit = child_limit_param
                     .map(|p| match params[p as usize] {
-                        ScalarValue::Int64(v) if v >= 0 => Ok(v as usize),
+                        ParamValue::Int64(v) if v >= 0 => Ok(v as usize),
                         _ => Err(SagaxError::Execution(
                             "NestJoin child limit must be non-negative Int64".to_owned(),
                         )),
@@ -134,7 +134,7 @@ impl DriverCore {
                     .transpose()?;
                 let offset = child_offset_param
                     .map(|p| match params[p as usize] {
-                        ScalarValue::Int64(v) if v >= 0 => Ok(v as usize),
+                        ParamValue::Int64(v) if v >= 0 => Ok(v as usize),
                         _ => Err(SagaxError::Execution(
                             "NestJoin child offset must be non-negative Int64".to_owned(),
                         )),
@@ -255,8 +255,8 @@ impl DriverCore {
                 },
                 _,
             ) if !is_left => {
-                let k = match self.scratch.params[k_param as usize] {
-                    ScalarValue::Int64(v) => v,
+                let k = match self.params[k_param as usize] {
+                    ParamValue::Int64(v) => v,
                     _ => 60,
                 };
                 if let Some(rf) = self.rf_states[rf_id as usize].take() {
@@ -345,7 +345,7 @@ impl DriverCore {
                         kind,
                         &left_schema,
                         &right_schema,
-                        &self.scratch.params,
+                        self.scratch.param_cache.args(self.params),
                         &*self.dialect,
                         &self.simd,
                         &mut self.scratch.param_tables,
@@ -438,14 +438,14 @@ impl DriverCore {
         else {
             return None;
         };
-        let limit = match self.scratch.params.get(lp as usize) {
-            Some(ScalarValue::Int64(v)) if *v >= 0 => *v as usize,
+        let limit = match self.params.get(lp as usize) {
+            Some(ParamValue::Int64(v)) if *v >= 0 => *v as usize,
             _ => return None,
         };
         let offset = match pipe.stages.first() {
             Some(StageOp::Limit { offset_param, .. }) => {
-                match self.scratch.params.get(*offset_param as usize) {
-                    Some(ScalarValue::Int64(v)) if *v > 0 => *v as usize,
+                match self.params.get(*offset_param as usize) {
+                    Some(ParamValue::Int64(v)) if *v > 0 => *v as usize,
                     _ => 0,
                 }
             }

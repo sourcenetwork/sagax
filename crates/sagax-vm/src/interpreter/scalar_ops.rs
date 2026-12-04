@@ -3,7 +3,7 @@
 use core::cmp::Ordering;
 
 use sagax_core::types::canon_f64_cmp;
-use sagax_core::{DataType, ScalarValue};
+use sagax_core::{DataType, ParamValue};
 use sagax_data::vector::ColumnData;
 use sagax_data::{ColumnVector, StringView};
 use sagax_plan::BinaryOp;
@@ -54,7 +54,7 @@ fn fill_checked(vals: &[i64], d: &mut [i64], f: impl Fn(i64) -> (i64, bool)) -> 
 /// result or reports the error; `dst` is then unspecified.
 pub(super) fn col_scalar(
     col: &ColumnVector,
-    param: &ScalarValue,
+    param: ParamValue<'_>,
     param_left: bool,
     op: BinaryOp,
     row_count: usize,
@@ -62,10 +62,9 @@ pub(super) fn col_scalar(
 ) -> bool {
     let n = row_count;
     match (&col.data, param) {
-        (ColumnData::Int64(vals), ScalarValue::Int64(p))
+        (ColumnData::Int64(vals), ParamValue::Int64(p))
             if vals.len() >= n && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) =>
         {
-            let p = *p;
             begin(dst, &DataType::Int64);
             let ColumnData::Int64(d) = &mut dst.data else {
                 return false;
@@ -81,10 +80,9 @@ pub(super) fn col_scalar(
             dst.validity.resize(n, true);
             !overflow
         }
-        (ColumnData::Float64(vals), ScalarValue::Float64(p))
+        (ColumnData::Float64(vals), ParamValue::Float64(p))
             if vals.len() >= n && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) =>
         {
-            let p = *p;
             begin(dst, &DataType::Float64);
             let ColumnData::Float64(d) = &mut dst.data else {
                 return false;
@@ -102,13 +100,13 @@ pub(super) fn col_scalar(
         }
         (
             ColumnData::Int64(vals) | ColumnData::Timestamp(vals),
-            ScalarValue::Int64(p) | ScalarValue::Timestamp(p),
+            ParamValue::Int64(p) | ParamValue::Timestamp(p),
         ) if vals.len() >= n => {
             let Some(ck) = op_to_cmp_kind(op) else {
                 return false;
             };
             let ck = if param_left { swapped(ck) } else { ck };
-            let p = *p;
+
             begin(dst, &DataType::Bool);
             let ColumnData::Bool(d) = &mut dst.data else {
                 return false;
@@ -117,12 +115,12 @@ pub(super) fn col_scalar(
             dst.validity.resize(n, true);
             true
         }
-        (ColumnData::Float64(vals), ScalarValue::Float64(p)) if vals.len() >= n => {
+        (ColumnData::Float64(vals), ParamValue::Float64(p)) if vals.len() >= n => {
             let Some(ck) = op_to_cmp_kind(op) else {
                 return false;
             };
             let ck = if param_left { swapped(ck) } else { ck };
-            let p = *p;
+
             begin(dst, &DataType::Bool);
             let ColumnData::Bool(d) = &mut dst.data else {
                 return false;

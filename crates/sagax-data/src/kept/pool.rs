@@ -19,12 +19,13 @@ pub const PAGE_MIN: usize = 4 * 1024;
 pub const PAGE_MAX: usize = 1024 * 1024;
 
 /// An 8-byte aligned buffer that never moves or reallocates once created. Its bytes start
-/// uninitialized. [`PageBuf::write_at`] and [`PageBuf::fill_exact`] write by raw pointer;
-/// [`PageBuf::region`] and [`PageBuf::region_mut`] hand out slices only after the whole buffer is
-/// initialized ([`PageBuf::zero`] or [`PageBuf::fill_exact`]), each covering one checked range. A
-/// slice stays valid while no `region_mut` or write overlaps its range, which `&mut self` enforces
-/// for a live shared borrow and the caller for a view kept past the borrow (a string view over
-/// the heap is only ever over bytes that are never written again).
+/// zeroed (the allocator hands out zeroed memory, which costs no pass over a large buffer) and a
+/// buffer reused from the pool keeps its earlier bytes, so every byte is always initialized.
+/// [`PageBuf::write_at`] and [`PageBuf::fill_exact`] write by raw pointer; [`PageBuf::region`] and
+/// [`PageBuf::region_mut`] hand out slices, each covering one checked range. A slice stays valid
+/// while no `region_mut` or write overlaps its range, which `&mut self` enforces for a live
+/// shared borrow and the caller for a view kept past the borrow (a string view over the heap is
+/// only ever over bytes that are never written again).
 #[derive(Debug)]
 pub struct PageBuf {
     /// Holds the allocation only; its length stays 0, so a slice over the page is only ever one of
@@ -32,8 +33,6 @@ pub struct PageBuf {
     words: Vec<u64>,
     bytes: usize,
     pooled: bool,
-    /// Every byte has been written, so a slice over any range is sound; see [`PageBuf::zero`].
-    init: bool,
 }
 
 impl PageBuf {
@@ -48,7 +47,7 @@ impl PageBuf {
     }
 
     /// Fill a buffer from `src` when `src` covers it up to the 7 bytes of rounding: the tail is
-    /// zeroed, so every byte is initialized afterwards. Any other length is an error.
+    /// zeroed. Any other length is an error.
     pub fn fill_exact(&mut self, src: &[u8]) -> Result<()> {
         if src.len() > self.bytes || self.bytes - src.len() >= 8 {
             return Err(SagaxError::Execution(
@@ -62,25 +61,16 @@ impl PageBuf {
             std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
             std::ptr::write_bytes(dst.add(src.len()), 0, self.bytes - src.len());
         }
-        self.init = true;
         Ok(())
     }
 
-    /// Zero every byte. A page is read or written as a slice only after this, so no slice ever
-    /// covers uninitialized memory.
-    pub fn zero(&mut self) {
-        // SAFETY: the destination is the whole allocation of `bytes <= capacity * 8` bytes, reached
-        // through the Vec's own allocation pointer, and nothing else borrows the page (`&mut self`).
-        unsafe { std::ptr::write_bytes(self.words.as_mut_ptr().cast::<u8>(), 0, self.bytes) };
-        self.init = true;
+    /// Zero the first `len` bytes, the part of a reused page that must start clear; a length past
+    /// the end is an error.
+    pub fn zero_prefix(&mut self, len: usize) -> Result<()> {
+        self.region_mut(0, len).map(|b| b.fill(0))
     }
 
     fn checked_range(&self, at: usize, len: usize) -> Result<()> {
-        if !self.init {
-            return Err(SagaxError::Execution(
-                "a memory page was used before it was cleared".to_owned(),
-            ));
-        }
         at.checked_add(len)
             .filter(|&e| e <= self.bytes)
             .map(|_| ())
@@ -91,17 +81,16 @@ impl PageBuf {
             })
     }
 
-    /// Borrow `len` bytes at `at` of a page cleared with [`PageBuf::zero`]; a range past the end
-    /// is an error. The slice covers only that range, so a later write elsewhere in the page does
+    /// Borrow `len` bytes at `at`; a range past the end is an error. The slice covers only that range, so a later write elsewhere in the page does
     /// not invalidate it.
     pub fn region(&self, at: usize, len: usize) -> Result<&[u8]> {
         self.checked_range(at, len)?;
-        // SAFETY: the range lies inside the allocation and every byte is initialized (`init`); a
+        // SAFETY: the range lies inside the allocation and every byte is initialized; a
         // `&mut` over this range needs `&mut self`, which cannot coexist with this borrow.
         Ok(unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>().add(at), len) })
     }
 
-    /// Borrow `len` bytes at `at` of a cleared page for writing. Views handed out earlier by
+    /// Borrow `len` bytes at `at` for writing. Views handed out earlier by
     /// [`PageBuf::write_at`] or [`PageBuf::region`] cover other ranges and stay valid as long as
     /// the caller keeps this range off them.
     pub fn region_mut(&mut self, at: usize, len: usize) -> Result<&mut [u8]> {
@@ -130,6 +119,21 @@ impl PageBuf {
             std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
             Ok(dst)
         }
+    }
+}
+
+/// An empty `Vec` with room for `words` zeroed words, or `None` when the allocation fails.
+fn zeroed_words(words: usize) -> Option<Vec<u64>> {
+    if words == 0 {
+        return Some(Vec::new());
+    }
+    let layout = std::alloc::Layout::array::<u64>(words).ok()?;
+    // SAFETY: the layout has a non-zero size. The pointer is checked for null, then handed to a
+    // `Vec` of length 0 and the same capacity and alignment, so the `Vec` frees it with the layout
+    // it was allocated with; its length stays 0, so no element is claimed.
+    unsafe {
+        let ptr = std::alloc::alloc_zeroed(layout).cast::<u64>();
+        (!ptr.is_null()).then(|| Vec::from_raw_parts(ptr, 0, words))
     }
 }
 
@@ -243,17 +247,15 @@ impl PagePool {
 
     fn allocate(&mut self, bytes: usize, pooled: bool) -> Result<PageBuf> {
         self.reserve_or_trim(bytes)?;
-        let mut words = Vec::new();
-        if words.try_reserve_exact(bytes / 8).is_err() {
+        let Some(words) = zeroed_words(bytes / 8) else {
             self.release(bytes);
             return Err(alloc_failed(bytes));
-        }
+        };
         self.charged += bytes;
         Ok(PageBuf {
             words,
             bytes,
             pooled,
-            init: false,
         })
     }
 
@@ -658,6 +660,18 @@ mod tests {
             mem.reclaim_arena(arena).unwrap();
         }
         mem.end_run(usize::MAX);
+    }
+
+    #[test]
+    fn a_new_buffer_is_readable_and_zero_prefix_clears_only_the_prefix() {
+        let mut mem = bound(&counting(None));
+        let mut b = mem.take_page(PAGE_MIN).unwrap();
+        assert!(b.region(0, PAGE_MIN).unwrap().iter().all(|&x| x == 0));
+        b.region_mut(0, 16).unwrap().fill(7);
+        b.zero_prefix(8).unwrap();
+        assert_eq!(b.region(0, 16).unwrap(), [[0u8; 8], [7u8; 8]].concat());
+        assert!(b.zero_prefix(PAGE_MIN + 1).is_err());
+        mem.give_page(b).unwrap();
     }
 
     #[test]

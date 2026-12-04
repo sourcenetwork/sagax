@@ -180,7 +180,6 @@ impl KeptStore {
             None => return Err(damaged()),
         };
         let mut buf = mem.take_page(len)?;
-        buf.zero();
         let read = buf
             .region_mut(0, len)
             .and_then(|dst| spill.read_spill_into(handle, 0, dst))
@@ -241,7 +240,6 @@ impl KeptStore {
         }
         let (handle, off) = l.spilled.ok_or_else(damaged)?;
         let mut buf = mem.take_exact(len as usize)?;
-        buf.zero();
         let read = buf
             .region_mut(0, len as usize)
             .and_then(|dst| spill.read_spill_into(handle, off, dst))

@@ -407,7 +407,8 @@ impl KeptStore {
             Err(e) if is_refusal(&e) && self.held > 0 => return Ok(false),
             Err(e) => return Err(e),
         };
-        buf.zero();
+        // Only the fixed part must start clear; the heap is written before it is read.
+        buf.zero_prefix(heap_start)?;
         self.held += buf.len_bytes();
         let at = self.larges.len() as u32;
         let entry = PageEntry {

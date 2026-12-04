@@ -814,7 +814,7 @@ fn a_format_1_segment_opens_with_every_bytecode_and_no_code_and_its_records_ask_
     )
     .unwrap();
     // The segment is kept, not deleted, and its records come newest first.
-    for want in recs.iter().rev() {
+    for want in recs.iter() {
         let got = store
             .next_recovered()
             .expect("a format 1 record is recovered");

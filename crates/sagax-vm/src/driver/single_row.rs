@@ -228,6 +228,7 @@ pub fn eval_single_row_filter_with(
             predicates,
         } = stage
         {
+            scratch.state.native.note_filter_interpreted(*op_index, 1);
             eval_filter_stage_with_scratch(
                 *op_index,
                 predicates,

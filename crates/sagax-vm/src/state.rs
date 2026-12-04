@@ -309,6 +309,14 @@ impl StageTable {
         }
     }
 
+    /// [`Self::note_interpreted`] for an interpreted filter stage, which either filter class may
+    /// replace.
+    #[inline]
+    pub fn note_filter_interpreted(&mut self, op_index: u16, rows: usize) {
+        self.note_interpreted(op_index, KernelClass::FilterLoop, rows);
+        self.note_interpreted(op_index, KernelClass::MultiFilter, rows);
+    }
+
     /// Whether the run met an interpreted chunk wide enough for an entry of its plan.
     #[inline]
     pub fn wide_seen(&self) -> bool {

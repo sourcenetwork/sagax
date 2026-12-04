@@ -538,6 +538,10 @@ impl DriverCore<'_> {
             chunk.row_count = end - start;
             chunk.selection.reset_flat(end - start);
             self.bind_staged_pred(prog, &batch, start, end)?;
+            self.scratch
+                .state
+                .native
+                .note_filter_interpreted(op_index, end - start);
             let chunk = self.scratch.pools.chunk(pipe_idx, Slot::Source);
             eval_filter_stage_with_scratch(
                 op_index,
@@ -675,6 +679,10 @@ impl DriverCore<'_> {
                             entries,
                         )?;
                     }
+                    self.scratch
+                        .state
+                        .native
+                        .note_filter_interpreted(*op_index, entries.len());
                     eval_filter_stage_with_scratch(
                         *op_index,
                         predicates,

@@ -2,7 +2,6 @@
 
 use sagax_core::{DataType, Dialect, ParamValue, Result, SagaxError, ScalarValue};
 use sagax_data::ChunkArena;
-use sagax_data::native::KernelClass;
 use sagax_plan::{JoinKind, SinkMode, UnnestMode, tokenize_text};
 
 use super::cursor::PendingHold;
@@ -66,13 +65,10 @@ impl DriverCore<'_> {
                     let chunk = self.scratch.pools.chunk(pipe_idx, cur);
                     // A chunk wide enough for a native filter entry is what a compile would
                     // speed up: the run may ask for one (a compare per stage call).
-                    let wide = chunk.row_count;
-                    for class in [KernelClass::FilterLoop, KernelClass::MultiFilter] {
-                        self.scratch
-                            .state
-                            .native
-                            .note_interpreted(*op_index, class, wide);
-                    }
+                    self.scratch
+                        .state
+                        .native
+                        .note_filter_interpreted(*op_index, chunk.row_count);
                     eval_filter_stage_with_scratch(
                         *op_index,
                         predicates,

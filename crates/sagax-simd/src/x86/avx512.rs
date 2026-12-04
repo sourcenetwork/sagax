@@ -43,7 +43,7 @@ pub(crate) fn avx512_table() -> SimdTable {
         hash_bool: hash_bool_entry,
         hash_view: hash_view_entry,
         agg: crate::agg::SCALAR,
-        prims: crate::prim::scalar_prim_table(),
+        prims: crate::gate::pick(SimdTier::Avx512, prims::table()),
     }
 }
 
@@ -645,3 +645,137 @@ unsafe fn mum_xor_avx512(a: &mut [u64], b: &[u64]) {
         *x = sagax_core::hash::mum_xor(*x, y);
     }
 }
+
+/// The AVX-512 lanes: eight `i64` or `f64` per 512-bit register, masks in mask registers.
+///
+/// SAFETY of every method: reached only from the `#[target_feature]` entries of `prims`, which
+/// run only on a CPU that has `avx512f`, `avx512dq` and `avx512vl` (the module invariant);
+/// pointers are valid per the trait.
+struct Avx512L;
+
+impl crate::lanes::Lanes for Avx512L {
+    const N: usize = 8;
+    type I = __m512i;
+    type F = __m512d;
+
+    #[inline(always)]
+    unsafe fn load_i(p: *const i64) -> __m512i {
+        unsafe { _mm512_loadu_si512(p.cast()) }
+    }
+    #[inline(always)]
+    unsafe fn store_i(p: *mut i64, v: __m512i) {
+        unsafe { _mm512_storeu_si512(p.cast(), v) }
+    }
+    #[inline(always)]
+    unsafe fn load_f(p: *const f64) -> __m512d {
+        unsafe { _mm512_loadu_pd(p) }
+    }
+    #[inline(always)]
+    unsafe fn store_f(p: *mut f64, v: __m512d) {
+        unsafe { _mm512_storeu_pd(p, v) }
+    }
+    #[inline(always)]
+    unsafe fn splat_i(x: i64) -> __m512i {
+        unsafe { _mm512_set1_epi64(x) }
+    }
+    #[inline(always)]
+    unsafe fn splat_f(x: f64) -> __m512d {
+        unsafe { _mm512_set1_pd(x) }
+    }
+    #[inline(always)]
+    unsafe fn add_i(a: __m512i, b: __m512i) -> __m512i {
+        unsafe { _mm512_add_epi64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn sub_i(a: __m512i, b: __m512i) -> __m512i {
+        unsafe { _mm512_sub_epi64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn and_i(a: __m512i, b: __m512i) -> __m512i {
+        unsafe { _mm512_and_si512(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn xor_i(a: __m512i, b: __m512i) -> __m512i {
+        unsafe { _mm512_xor_si512(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn srl_i<const K: i32>(a: __m512i) -> __m512i {
+        unsafe { _mm512_srli_epi64::<K>(a) }
+    }
+    #[inline(always)]
+    unsafe fn gt_i(a: __m512i, b: __m512i) -> u32 {
+        unsafe { u32::from(_mm512_cmpgt_epi64_mask(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn eq_i(a: __m512i, b: __m512i) -> u32 {
+        unsafe { u32::from(_mm512_cmpeq_epi64_mask(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn sign_i(a: __m512i) -> u32 {
+        unsafe { u32::from(_mm512_movepi64_mask(a)) }
+    }
+    #[inline(always)]
+    unsafe fn sel_i(m: u32, a: __m512i, b: __m512i) -> __m512i {
+        unsafe { _mm512_mask_blend_epi64(m as u8, b, a) }
+    }
+    #[inline(always)]
+    unsafe fn sel_f(m: u32, a: __m512d, b: __m512d) -> __m512d {
+        unsafe { _mm512_mask_blend_pd(m as u8, b, a) }
+    }
+    #[inline(always)]
+    unsafe fn add_f(a: __m512d, b: __m512d) -> __m512d {
+        unsafe { _mm512_add_pd(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn sub_f(a: __m512d, b: __m512d) -> __m512d {
+        unsafe { _mm512_sub_pd(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn mul_f(a: __m512d, b: __m512d) -> __m512d {
+        unsafe { _mm512_mul_pd(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn div_f(a: __m512d, b: __m512d) -> __m512d {
+        unsafe { _mm512_div_pd(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn eq_f(a: __m512d, b: __m512d) -> u32 {
+        unsafe { u32::from(_mm512_cmp_pd_mask::<_CMP_EQ_OQ>(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn lt_f(a: __m512d, b: __m512d) -> u32 {
+        unsafe { u32::from(_mm512_cmp_pd_mask::<_CMP_LT_OQ>(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn nan_f(a: __m512d) -> u32 {
+        unsafe { u32::from(_mm512_cmp_pd_mask::<_CMP_UNORD_Q>(a, a)) }
+    }
+    #[inline(always)]
+    unsafe fn i_as_f(a: __m512i) -> __m512d {
+        unsafe { _mm512_castsi512_pd(a) }
+    }
+    #[inline(always)]
+    unsafe fn f_as_i(a: __m512d) -> __m512i {
+        unsafe { _mm512_castpd_si512(a) }
+    }
+    #[inline(always)]
+    unsafe fn mul_lo32(a: __m512i, b: __m512i) -> __m512i {
+        unsafe { _mm512_mul_epi32(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn idx_store(out: *mut u16, lut: *const u16, base: u16) {
+        unsafe {
+            let v = _mm_add_epi16(_mm_loadu_si128(lut.cast()), _mm_set1_epi16(base as i16));
+            _mm_storeu_si128(out.cast(), v);
+        }
+    }
+    #[inline(always)]
+    unsafe fn and128(a: *const u8, b: *const u8, out: *mut u8) {
+        unsafe {
+            let v = _mm_and_si128(_mm_loadu_si128(a.cast()), _mm_loadu_si128(b.cast()));
+            _mm_storeu_si128(out.cast(), v);
+        }
+    }
+}
+
+crate::lanes::tier_prims!(prims, "avx512f,avx512dq,avx512vl", Avx512L);

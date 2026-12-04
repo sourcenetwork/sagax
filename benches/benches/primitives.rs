@@ -62,12 +62,24 @@ fn main() {
             let mut vi = vec![0i64; n];
             let mut vf = vec![0f64; n];
             let mut valid_words = vec![0u64; n.div_ceil(64)];
+            let aligned: Vec<u8> = (0..n.div_ceil(8)).map(|_| rng.bound(256) as u8).collect();
+            for (vname, offset) in [("aligned", 0u32), ("offset3", 3)] {
+                let bytes_b = if offset == 0 { aligned.clone() } else { null_bytes(&mut rng, n) };
+                let a_bits = BitsRef::from_bytes(&aligned, 0, n as u32).expect("exact-length window");
+                let b_bits = BitsRef::from_bytes(&bytes_b, offset, n as u32).expect("exact-length window");
+                run_bench(name("validity_and", tier, n, 100, "block", vname), n as u64, 20, 60, 20, || {
+                    t.validity_and(a_bits, b_bits, &mut valid_words).map_or(u64::MAX, |k| k as u64)
+                });
+            }
             for pct in DENSITIES {
                 let rows: Vec<u16> = (0..n as u16).filter(|_| rng.bound(100) < pct).collect();
                 let mut words = vec![0u64; n.div_ceil(64)];
                 for &r in &rows {
                     words[r as usize / 64] |= 1 << (r % 64);
                 }
+                run_bench(name("mask_to_idx", tier, n, pct, "block", "allvalid"), n as u64, 20, 60, 20, || {
+                    t.mask_to_idx(&words, n, &mut idx_out).map_or(u64::MAX, |k| k as u64)
+                });
                 let forms = [
                     ("indexed", Sel::Idx(&rows)),
                     ("block", Sel::Bits(&words, n as u32)),
@@ -105,7 +117,12 @@ fn main() {
                             )
                             .map_or(u64::MAX, |k| k as u64)
                         });
-                        for (label, op) in [("add", ArithKind::Add), ("div", ArithKind::Div)] {
+                        for (label, op) in [
+                            ("add", ArithKind::Add),
+                            ("mul", ArithKind::Mul),
+                            ("div", ArithKind::Div),
+                            ("rem", ArithKind::Rem),
+                        ] {
                             run_bench(
                                 name(&format!("arith_i64_{label}"), tier, n, pct, body, vname),
                                 items,
@@ -127,18 +144,42 @@ fn main() {
                                 },
                             );
                         }
-                        run_bench(name("arith_f64_mul", tier, n, pct, body, vname), items, 20, 60, 20, || {
-                            t.arith_f64(
-                                ArithKind::Mul,
+                        for (label, op) in [
+                            ("add", ArithKind::Add),
+                            ("mul", ArithKind::Mul),
+                            ("div", ArithKind::Div),
+                            ("rem", ArithKind::Rem),
+                        ] {
+                            run_bench(
+                                name(&format!("arith_f64_{label}"), tier, n, pct, body, vname),
+                                items,
+                                20,
+                                60,
+                                20,
+                                || {
+                                    t.arith_f64(
+                                        op,
+                                        NumIn::Col(&af, valid),
+                                        NumIn::Col(&bf, BitsRef::all_ones(n as u32)),
+                                        sel,
+                                        ArithOut {
+                                            vals: &mut vf,
+                                            valid: &mut valid_words,
+                                        },
+                                    )
+                                    .map_or(u64::MAX, |e| u64::from(e.is_some()))
+                                },
+                            );
+                        }
+                        run_bench(name("cmp_f64_col_col", tier, n, pct, body, vname), items, 20, 60, 20, || {
+                            t.cmp_f64(
+                                CmpKind::Eq,
                                 NumIn::Col(&af, valid),
                                 NumIn::Col(&bf, BitsRef::all_ones(n as u32)),
                                 sel,
-                                ArithOut {
-                                    vals: &mut vf,
-                                    valid: &mut valid_words,
-                                },
+                                CmpOut::Filter(SelOut::Idx(&mut idx_out)),
                             )
-                            .map_or(u64::MAX, |e| u64::from(e.is_some()))
+                            .map_or(u64::MAX, |k| k as u64)
                         });
                     }
                 }

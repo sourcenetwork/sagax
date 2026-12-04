@@ -673,3 +673,113 @@ fn a_selection_past_the_chunk_or_a_short_output_is_an_error_not_a_panic() {
         "operands of different lengths"
     );
 }
+
+/// Windows that start on a byte boundary take the 128-row path; every other word is `word_at`.
+#[test]
+fn validity_and_of_byte_aligned_windows_equals_the_bit_loop() {
+    let mut rng = Rng(77);
+    for t in tables() {
+        for n in LENS {
+            for (oa, ob) in [(0u32, 0u32), (0, 8), (8, 16), (16, 0), (0, 3)] {
+                let (va, vb) = (
+                    Valid::random(&mut rng, n, oa, 20),
+                    Valid::random(&mut rng, n, ob, 20),
+                );
+                let mut words = vec![u64::MAX; n.div_ceil(64)];
+                let set = t.validity_and(va.bits(), vb.bits(), &mut words).unwrap();
+                let want = word_bits((0..n).filter(|&r| va.flags[r] && vb.flags[r]), n);
+                assert_eq!(words, want, "{:?} n {n} offsets {oa} {ob}", t.tier);
+                assert_eq!(set, want.iter().map(|w| w.count_ones() as usize).sum::<usize>());
+            }
+        }
+    }
+}
+
+/// Operands around the limits at which a tier body decides a lane itself (both below 2^31 for
+/// Mul, below 2^50 for Div and Rem) and just beyond them, so every body meets lanes of both kinds
+/// in one vector.
+const DECIDE_EDGES: [i64; 28] = [
+    0,
+    1,
+    -1,
+    2,
+    -2,
+    3,
+    7,
+    -7,
+    (1 << 31) - 1,
+    -(1 << 31),
+    1 << 31,
+    -(1 << 31) - 1,
+    (1 << 32) + 5,
+    (1 << 50) - 1,
+    -(1 << 50),
+    1 << 50,
+    -(1 << 50) - 1,
+    (1 << 50) + 3,
+    (1 << 51) + 1,
+    (1 << 53) + 1,
+    1_000_000_007,
+    -1_000_000_007,
+    3_037_000_499,
+    3_037_000_500,
+    i64::MIN,
+    i64::MIN + 1,
+    i64::MAX - 1,
+    i64::MAX,
+];
+
+fn decide_col(rng: &mut Rng, n: usize) -> Vec<i64> {
+    (0..n)
+        .map(|_| DECIDE_EDGES[rng.below(DECIDE_EDGES.len() as u64) as usize])
+        .collect()
+}
+
+#[test]
+fn arith_i64_equals_the_checked_element_function_around_the_decided_lane_limits() {
+    for t in tables() {
+        sweep(|rng, n, pa, pb, sel| {
+            let (av, bv) = (decide_col(rng, n), decide_col(rng, n));
+            let (sa, sb) = (
+                DECIDE_EDGES[rng.below(28) as usize],
+                DECIDE_EDGES[rng.below(28) as usize],
+            );
+            exercise_arith(
+                &|op, a, b, s, o| t.arith_i64(op, a, b, s, o),
+                &ref_i64,
+                &|x, y| x == y,
+                &av,
+                &bv,
+                (sa, sb),
+                pa,
+                pb,
+                sel,
+                &format!("{:?} i64 decided lanes", t.tier),
+            );
+        });
+    }
+}
+
+#[test]
+fn cmp_i64_equals_the_element_function_around_the_decided_lane_limits() {
+    for t in tables() {
+        sweep(|rng, n, pa, pb, sel| {
+            let (av, bv) = (decide_col(rng, n), decide_col(rng, n));
+            let (sa, sb) = (
+                DECIDE_EDGES[rng.below(28) as usize],
+                DECIDE_EDGES[rng.below(28) as usize],
+            );
+            exercise_cmp(
+                &|op, a, b, s, o| t.cmp_i64(op, a, b, s, o),
+                &|x, y, op| scalar::cmp_i64_op(x, y, op),
+                &av,
+                &bv,
+                (sa, sb),
+                pa,
+                pb,
+                sel,
+                &format!("{:?} i64 decided lanes", t.tier),
+            );
+        });
+    }
+}

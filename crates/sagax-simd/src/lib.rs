@@ -36,6 +36,8 @@ pub mod hash;
 ))]
 pub(crate) mod hash_drive;
 pub mod gate;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod lanes;
 pub mod prim;
 mod prim_call;
 pub mod scalar;

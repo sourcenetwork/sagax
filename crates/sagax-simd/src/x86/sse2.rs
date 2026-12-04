@@ -43,7 +43,7 @@ pub(crate) fn sse2_table() -> SimdTable {
         hash_bool: hash_bool_entry,
         hash_view: hash_view_entry,
         agg: crate::agg::SCALAR,
-        prims: crate::prim::scalar_prim_table(),
+        prims: crate::gate::pick(SimdTier::Sse2, prims::table()),
     }
 }
 
@@ -607,3 +607,174 @@ unsafe fn mum_xor_sse2(a: &mut [u64], b: &[u64]) {
         *x = sagax_core::hash::mum_xor(*x, y);
     }
 }
+
+/// The SSE2 lanes: two `i64` or `f64` per 128-bit register.
+///
+/// SAFETY of every method: reached only from the `#[target_feature]` entries of `prims`, which
+/// run only on a CPU that has SSE2 (the module invariant); pointers are valid per the trait.
+struct Sse2L;
+
+/// Lane `k` of the result is all ones where bit `k` of `m` is set.
+#[inline(always)]
+#[allow(unused_unsafe)]
+unsafe fn lane_mask(m: u32) -> __m128i {
+    // SAFETY: SSE2 is on x86_64.
+    unsafe { _mm_set_epi64x(-(((m >> 1) & 1) as i64), -((m & 1) as i64)) }
+}
+
+// SSE2 is part of the x86_64 baseline, so most of its intrinsics are safe to call here.
+#[allow(unused_unsafe)]
+impl crate::lanes::Lanes for Sse2L {
+    const N: usize = 2;
+    type I = __m128i;
+    type F = __m128d;
+
+    #[inline(always)]
+    unsafe fn load_i(p: *const i64) -> __m128i {
+        unsafe { _mm_loadu_si128(p.cast()) }
+    }
+    #[inline(always)]
+    unsafe fn store_i(p: *mut i64, v: __m128i) {
+        unsafe { _mm_storeu_si128(p.cast(), v) }
+    }
+    #[inline(always)]
+    unsafe fn load_f(p: *const f64) -> __m128d {
+        unsafe { _mm_loadu_pd(p) }
+    }
+    #[inline(always)]
+    unsafe fn store_f(p: *mut f64, v: __m128d) {
+        unsafe { _mm_storeu_pd(p, v) }
+    }
+    #[inline(always)]
+    unsafe fn splat_i(x: i64) -> __m128i {
+        unsafe { _mm_set1_epi64x(x) }
+    }
+    #[inline(always)]
+    unsafe fn splat_f(x: f64) -> __m128d {
+        unsafe { _mm_set1_pd(x) }
+    }
+    #[inline(always)]
+    unsafe fn add_i(a: __m128i, b: __m128i) -> __m128i {
+        unsafe { _mm_add_epi64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn sub_i(a: __m128i, b: __m128i) -> __m128i {
+        unsafe { _mm_sub_epi64(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn and_i(a: __m128i, b: __m128i) -> __m128i {
+        unsafe { _mm_and_si128(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn xor_i(a: __m128i, b: __m128i) -> __m128i {
+        unsafe { _mm_xor_si128(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn srl_i<const K: i32>(a: __m128i) -> __m128i {
+        unsafe { _mm_srli_epi64::<K>(a) }
+    }
+    // There is no 64-bit compare before SSE4.1 and SSE4.2: equality is both 32-bit halves equal,
+    // and `a > b` is the sign of `b - a` corrected for the overflow of the subtraction.
+    #[inline(always)]
+    unsafe fn gt_i(a: __m128i, b: __m128i) -> u32 {
+        unsafe {
+            let d = _mm_sub_epi64(b, a);
+            let r = _mm_xor_si128(d, _mm_and_si128(_mm_xor_si128(a, b), _mm_xor_si128(d, b)));
+            _mm_movemask_pd(_mm_castsi128_pd(r)) as u32
+        }
+    }
+    #[inline(always)]
+    unsafe fn eq_i(a: __m128i, b: __m128i) -> u32 {
+        unsafe {
+            let e = _mm_cmpeq_epi32(a, b);
+            let both = _mm_and_si128(e, _mm_shuffle_epi32::<0xB1>(e));
+            _mm_movemask_pd(_mm_castsi128_pd(both)) as u32
+        }
+    }
+    #[inline(always)]
+    unsafe fn sign_i(a: __m128i) -> u32 {
+        unsafe { _mm_movemask_pd(_mm_castsi128_pd(a)) as u32 }
+    }
+    #[inline(always)]
+    unsafe fn sel_i(m: u32, a: __m128i, b: __m128i) -> __m128i {
+        unsafe {
+            let mk = lane_mask(m);
+            _mm_or_si128(_mm_and_si128(mk, a), _mm_andnot_si128(mk, b))
+        }
+    }
+    #[inline(always)]
+    unsafe fn sel_f(m: u32, a: __m128d, b: __m128d) -> __m128d {
+        unsafe {
+            let mk = _mm_castsi128_pd(lane_mask(m));
+            _mm_or_pd(_mm_and_pd(mk, a), _mm_andnot_pd(mk, b))
+        }
+    }
+    #[inline(always)]
+    unsafe fn add_f(a: __m128d, b: __m128d) -> __m128d {
+        unsafe { _mm_add_pd(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn sub_f(a: __m128d, b: __m128d) -> __m128d {
+        unsafe { _mm_sub_pd(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn mul_f(a: __m128d, b: __m128d) -> __m128d {
+        unsafe { _mm_mul_pd(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn div_f(a: __m128d, b: __m128d) -> __m128d {
+        unsafe { _mm_div_pd(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn eq_f(a: __m128d, b: __m128d) -> u32 {
+        unsafe { _mm_movemask_pd(_mm_cmpeq_pd(a, b)) as u32 }
+    }
+    #[inline(always)]
+    unsafe fn lt_f(a: __m128d, b: __m128d) -> u32 {
+        unsafe { _mm_movemask_pd(_mm_cmplt_pd(a, b)) as u32 }
+    }
+    #[inline(always)]
+    unsafe fn nan_f(a: __m128d) -> u32 {
+        unsafe { _mm_movemask_pd(_mm_cmpunord_pd(a, a)) as u32 }
+    }
+    #[inline(always)]
+    unsafe fn i_as_f(a: __m128i) -> __m128d {
+        unsafe { _mm_castsi128_pd(a) }
+    }
+    #[inline(always)]
+    unsafe fn f_as_i(a: __m128d) -> __m128i {
+        unsafe { _mm_castpd_si128(a) }
+    }
+    // `_mm_mul_epu32` multiplies the low halves as unsigned; a negative operand is its low half
+    // minus 2^32, so the signed product is that one minus `2^32 * (other low half)` for each
+    // negative operand (the operands fit in `i32`, so the high halves are the sign).
+    #[inline(always)]
+    unsafe fn mul_lo32(a: __m128i, b: __m128i) -> __m128i {
+        unsafe {
+            let p = _mm_mul_epu32(a, b);
+            let an = _mm_shuffle_epi32::<0xF5>(_mm_srai_epi32::<31>(a));
+            let bn = _mm_shuffle_epi32::<0xF5>(_mm_srai_epi32::<31>(b));
+            let corr = _mm_add_epi64(
+                _mm_and_si128(an, _mm_slli_epi64::<32>(b)),
+                _mm_and_si128(bn, _mm_slli_epi64::<32>(a)),
+            );
+            _mm_sub_epi64(p, corr)
+        }
+    }
+    #[inline(always)]
+    unsafe fn idx_store(out: *mut u16, lut: *const u16, base: u16) {
+        unsafe {
+            let v = _mm_add_epi16(_mm_loadu_si128(lut.cast()), _mm_set1_epi16(base as i16));
+            _mm_storeu_si128(out.cast(), v);
+        }
+    }
+    #[inline(always)]
+    unsafe fn and128(a: *const u8, b: *const u8, out: *mut u8) {
+        unsafe {
+            let v = _mm_and_si128(_mm_loadu_si128(a.cast()), _mm_loadu_si128(b.cast()));
+            _mm_storeu_si128(out.cast(), v);
+        }
+    }
+}
+
+crate::lanes::tier_prims!(prims, "sse2", Sse2L);

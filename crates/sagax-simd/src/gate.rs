@@ -1,18 +1,24 @@
 //! The gate that decides which body serves each primitive on each CPU tier.
 //!
-//! One rule for every primitive: a SIMD body is on only where the per-primitive microbench
-//! (`benches/benches/primitives.rs`) measures it faster than the scalar body outside the spread,
-//! under both builds; elsewhere the entry keeps the scalar body, which is always there. A bitmap
-//! crossover is entered only where measured. An entry is added with the bench line and the
-//! decisions row that justify it, and the table below starts empty: nothing is measured yet, so
-//! every primitive runs its scalar body and no crossover is entered.
+//! One rule for every primitive: a SIMD body stays on only where the per-primitive microbench
+//! (`benches/benches/primitives.rs`) does not measure it slower than the scalar body outside the
+//! spread, under both builds; where it does, an entry with `simd_on: false` switches it off and
+//! the table keeps the scalar body, which is always there. A bitmap crossover is entered only
+//! where measured. An entry is added with the bench line and the decisions row that justify it.
+//! The table below starts empty: nothing is measured yet, so every tier body is on and no
+//! crossover is entered.
 
 use sagax_core::SimdTier;
 
+use crate::prim::PrimTable;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use crate::prim::scalar_prim_table;
+
 /// The tiers a CI machine runs against the scalar tier on every pull request: SSE2 and AVX2 on
-/// Linux x86_64, NEON on Linux aarch64 and macOS arm64 (`.github/workflows/pbt.yml`). A tier
-/// outside this list is never switched on, whatever its measurement says; AVX-512 stays out until
-/// a CI machine that always has it runs it, and `simd128` until a browser job does.
+/// Linux x86_64, NEON on Linux aarch64 and macOS arm64 (`.github/workflows/pbt.yml`). AVX-512
+/// stays out until a CI machine that always has it runs it, and `simd128` until a browser job
+/// does. Every tier body is on until a measured entry switches it off, so the entries of a tier
+/// outside this list are what keeps its slower bodies off.
 pub const CI_TESTED: &[SimdTier] = &[SimdTier::Sse2, SimdTier::Avx2, SimdTier::Neon];
 
 /// Whether `tier` is in [`CI_TESTED`].
@@ -65,7 +71,7 @@ pub struct GateEntry {
     pub decision: &'static str,
 }
 
-/// Every measured entry. Empty: nothing is measured yet.
+/// Every measured entry. Empty: nothing is measured yet, so every tier body is on.
 pub const ENTRIES: &[GateEntry] = &[];
 
 /// The entry for `prim` on `tier`, if one was measured.
@@ -73,9 +79,25 @@ pub fn entry(tier: SimdTier, prim: Prim) -> Option<&'static GateEntry> {
     ENTRIES.iter().find(|e| e.tier == tier && e.prim == prim)
 }
 
-/// Whether the SIMD body of `prim` is on for `tier`: false unless a measured entry says so.
+/// Whether the SIMD body of `prim` is on for `tier`: true unless a measured entry switches it off.
 pub fn simd_body_on(tier: SimdTier, prim: Prim) -> bool {
-    entry(tier, prim).is_some_and(|e| e.simd_on)
+    entry(tier, prim).is_none_or(|e| e.simd_on)
+}
+
+/// The table of `tier`: the entries of `simd` where the gate has the body on, the scalar entries
+/// where it does not.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn pick(tier: SimdTier, simd: PrimTable) -> PrimTable {
+    let scalar = scalar_prim_table();
+    let on = |prim| simd_body_on(tier, prim);
+    PrimTable {
+        cmp_i64: if on(Prim::CmpI64) { simd.cmp_i64 } else { scalar.cmp_i64 },
+        cmp_f64: if on(Prim::CmpF64) { simd.cmp_f64 } else { scalar.cmp_f64 },
+        arith_i64: if on(Prim::ArithI64) { simd.arith_i64 } else { scalar.arith_i64 },
+        arith_f64: if on(Prim::ArithF64) { simd.arith_f64 } else { scalar.arith_f64 },
+        mask_to_idx: if on(Prim::MaskToIdx) { simd.mask_to_idx } else { scalar.mask_to_idx },
+        validity_and: if on(Prim::ValidityAnd) { simd.validity_and } else { scalar.validity_and },
+    }
 }
 
 /// The measured bitmap crossover of `prim` on `tier`, `None` when none was entered.
@@ -95,7 +117,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_on_before_it_is_measured() {
+    fn every_tier_body_is_on_until_an_entry_switches_it_off() {
         for prim in [
             Prim::CmpI64,
             Prim::CmpF64,
@@ -104,7 +126,7 @@ mod tests {
             Prim::MaskToIdx,
             Prim::ValidityAnd,
         ] {
-            assert!(!simd_body_on(SimdTier::Avx2, prim));
+            assert!(simd_body_on(SimdTier::Avx2, prim));
             assert_eq!(bitmap_crossover(SimdTier::Avx2, prim), None);
         }
     }

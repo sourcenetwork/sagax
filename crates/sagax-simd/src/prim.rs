@@ -178,7 +178,7 @@ pub struct PrimTable {
     pub validity_and: unsafe extern "C" fn(BitsRef, BitsRef, u32, *mut u64) -> u32,
 }
 
-const fn kind_of(k: u8) -> CmpKind {
+pub(crate) const fn kind_of(k: u8) -> CmpKind {
     match k {
         1 => CmpKind::Ne,
         2 => CmpKind::Lt,
@@ -189,7 +189,7 @@ const fn kind_of(k: u8) -> CmpKind {
     }
 }
 
-const fn arith_of(k: u8) -> ArithKind {
+pub(crate) const fn arith_of(k: u8) -> ArithKind {
     match k {
         1 => ArithKind::Sub,
         2 => ArithKind::Mul,
@@ -257,11 +257,15 @@ pub const fn error_message(kind: PrimErrorKind) -> &'static str {
 
 /// An element type a compare primitive works on.
 pub(crate) trait CmpElem: Copy {
+    /// A filler for lanes a body does not read.
+    const ZERO: Self;
     /// The compare of one pair; the reference's `compare_scalar` for the type.
     fn test(a: Self, b: Self, op: CmpKind) -> bool;
 }
 
 impl CmpElem for i64 {
+    const ZERO: Self = 0;
+
     #[inline(always)]
     fn test(a: Self, b: Self, op: CmpKind) -> bool {
         scalar::cmp_i64_op(a, b, op)
@@ -269,6 +273,8 @@ impl CmpElem for i64 {
 }
 
 impl CmpElem for f64 {
+    const ZERO: Self = 0.0;
+
     #[inline(always)]
     fn test(a: Self, b: Self, op: CmpKind) -> bool {
         scalar::cmp_f64_op(a, b, op)
@@ -360,7 +366,7 @@ impl ArithElem for f64 {
 
 /// Bits `0..n` of word `w` of a bit vector, as a mask.
 #[inline(always)]
-fn range_mask(n: usize, w: usize) -> u64 {
+pub(crate) fn range_mask(n: usize, w: usize) -> u64 {
     let rem = n.saturating_sub(w * 64);
     if rem >= 64 {
         u64::MAX
@@ -388,7 +394,7 @@ unsafe fn sel_word(sel: &SelArg, w: usize) -> u64 {
 /// # Safety
 /// `r` must be below `b.len`, and a non-null `b.ptr` must be readable for the whole window.
 #[inline(always)]
-unsafe fn bit_of(b: BitsRef, r: usize) -> bool {
+pub(crate) unsafe fn bit_of(b: BitsRef, r: usize) -> bool {
     if b.ptr.is_null() {
         return true;
     }
@@ -450,12 +456,224 @@ unsafe fn zero_words(out: &OutArg, words: usize) {
     }
 }
 
+/// The 64-row compare body of a tier: the kept rows of one block, dense (no selection, no
+/// validity; the driver applies both).
+pub(crate) trait CmpBlock<T: CmpElem> {
+    /// Whether the body is a vector body; a vector body also runs an index selection, in blocks
+    /// of up to 64 selected rows gathered into stack buffers.
+    const VECTOR: bool;
+    /// Bit `k` is set when row `k` of the block passes, for `k < lanes` (`lanes <= 64`). `a` and
+    /// `b` point at the block's first value when `AC` and `BC` are true, else at the one value.
+    ///
+    /// # Safety
+    /// A column operand must be readable for `lanes` values; a tier body is called only on a CPU
+    /// that has its features.
+    unsafe fn block<const OP: u8, const AC: bool, const BC: bool>(
+        a: *const T,
+        b: *const T,
+        lanes: usize,
+    ) -> u64;
+}
+
+/// The 64-row arithmetic body of a tier.
+pub(crate) trait ArithBlock<T: ArithElem> {
+    /// As [`CmpBlock::VECTOR`].
+    const VECTOR: bool;
+    /// Compute rows `0..lanes` of one block into `out` (a row that is not in `active` gets
+    /// zero) and return the rows of `active` that fail. `active` has no bit at or above `lanes`.
+    ///
+    /// # Safety
+    /// As [`CmpBlock::block`], with `out` writable for `lanes` values.
+    unsafe fn block<const OP: u8, const AC: bool, const BC: bool>(
+        a: *const T,
+        b: *const T,
+        out: *mut T,
+        active: u64,
+        lanes: usize,
+    ) -> u64;
+}
+
+/// The scalar body of both traits: one element function per row.
+pub(crate) struct ScalarK;
+
+impl<T: CmpElem> CmpBlock<T> for ScalarK {
+    const VECTOR: bool = false;
+
+    #[inline(always)]
+    unsafe fn block<const OP: u8, const AC: bool, const BC: bool>(
+        a: *const T,
+        b: *const T,
+        lanes: usize,
+    ) -> u64 {
+        let op = kind_of(OP);
+        let mut pass = 0u64;
+        for k in 0..lanes {
+            // SAFETY: a column operand is readable for `lanes` values; an argument at index 0.
+            let (x, y) = unsafe { (*a.add(if AC { k } else { 0 }), *b.add(if BC { k } else { 0 })) };
+            pass |= u64::from(T::test(x, y, op)) << k;
+        }
+        pass
+    }
+}
+
+impl<T: ArithElem> ArithBlock<T> for ScalarK {
+    const VECTOR: bool = false;
+
+    #[inline(always)]
+    unsafe fn block<const OP: u8, const AC: bool, const BC: bool>(
+        a: *const T,
+        b: *const T,
+        out: *mut T,
+        active: u64,
+        lanes: usize,
+    ) -> u64 {
+        let op = arith_of(OP);
+        let mut fail = 0u64;
+        for k in 0..lanes {
+            let on = (active >> k) & 1 == 1;
+            // SAFETY: as for the compare body, and `out` is writable for `lanes` values.
+            unsafe {
+                let (x, y) = (*a.add(if AC { k } else { 0 }), *b.add(if BC { k } else { 0 }));
+                let (v, failed) = T::lane(op, x, y, on);
+                fail |= u64::from(failed) << k;
+                *out.add(k) = if on { v } else { T::ZERO };
+            }
+        }
+        fail & active
+    }
+}
+
+/// One compare block at row `base` of a chunk, with the operand forms picked from the strides.
+///
+/// # Safety
+/// As [`CmpBlock::block`] for the rows `base..base + lanes` of `a`.
+#[inline(always)]
+unsafe fn cmp_blk<T: CmpElem, K: CmpBlock<T>, const OP: u8>(
+    a: &CmpArgs<T>,
+    base: usize,
+    lanes: usize,
+) -> u64 {
+    // SAFETY: a stride of 0 keeps the pointer at the one value; of 1 it reaches row `base`.
+    unsafe {
+        let pa = a.a.vals.add(base * a.a.stride as usize);
+        let pb = a.b.vals.add(base * a.b.stride as usize);
+        match (a.a.stride == 1, a.b.stride == 1) {
+            (true, true) => K::block::<OP, true, true>(pa, pb, lanes),
+            (true, false) => K::block::<OP, true, false>(pa, pb, lanes),
+            (false, true) => K::block::<OP, false, true>(pa, pb, lanes),
+            (false, false) => K::block::<OP, false, false>(pa, pb, lanes),
+        }
+    }
+}
+
+/// One arithmetic block, as [`cmp_blk`].
+///
+/// # Safety
+/// As [`ArithBlock::block`] for the rows `base..base + lanes`; `out` points at row `base`.
+#[inline(always)]
+unsafe fn arith_blk<T: ArithElem, K: ArithBlock<T>, const OP: u8>(
+    a: &ArithArgs<T>,
+    base: usize,
+    out: *mut T,
+    active: u64,
+    lanes: usize,
+) -> u64 {
+    // SAFETY: as for `cmp_blk`.
+    unsafe {
+        let pa = a.a.vals.add(base * a.a.stride as usize);
+        let pb = a.b.vals.add(base * a.b.stride as usize);
+        match (a.a.stride == 1, a.b.stride == 1) {
+            (true, true) => K::block::<OP, true, true>(pa, pb, out, active, lanes),
+            (true, false) => K::block::<OP, true, false>(pa, pb, out, active, lanes),
+            (false, true) => K::block::<OP, false, true>(pa, pb, out, active, lanes),
+            (false, false) => K::block::<OP, false, false>(pa, pb, out, active, lanes),
+        }
+    }
+}
+
+/// Record row `r` of an indexed compare: `hit` says whether it passed; `count` is the passing
+/// rows before it.
+///
+/// # Safety
+/// `out` must hold the slots its `kind` states, with `r` and `count` inside them, and its bit
+/// words must be zeroed before the first row.
+#[inline(always)]
+unsafe fn emit_row(out: &OutArg, r: usize, hit: bool, count: usize) {
+    // SAFETY: per the caller's contract.
+    unsafe {
+        match out.kind {
+            OUT_IDX => {
+                if hit {
+                    *out.a.cast::<u16>().add(count) = r as u16;
+                }
+            }
+            OUT_BITS => *out.a.cast::<u64>().add(r / 64) |= u64::from(hit) << (r % 64),
+            _ => {
+                *out.a.cast::<u64>().add(r / 64) |= u64::from(hit) << (r % 64);
+                *out.b.add(r / 64) |= 1u64 << (r % 64);
+            }
+        }
+    }
+}
+
+/// The indexed compare of a vector body: selected rows with valid operands are gathered 64 at a
+/// time into stack buffers and compared as one dense block.
+///
+/// # Safety
+/// As [`cmp_run`].
+#[inline(always)]
+unsafe fn cmp_idx_blocks<T: CmpElem, K: CmpBlock<T>, const OP: u8>(
+    a: &CmpArgs<T>,
+    idx: &[u16],
+) -> u32 {
+    let rows = a.rows as usize;
+    let (sa, sb) = (a.a.stride as usize, a.b.stride as usize);
+    let mut count = 0usize;
+    let mut rowbuf = [0u16; 64];
+    let mut abuf = [T::ZERO; 64];
+    let mut bbuf = [T::ZERO; 64];
+    let mut i = 0;
+    while i < idx.len() {
+        let mut m = 0usize;
+        while i < idx.len() && m < 64 {
+            let r = idx[i] as usize;
+            i += 1;
+            if r >= rows {
+                return PRIM_BAD;
+            }
+            // SAFETY: `r < rows`: the operands and their validity are readable there.
+            unsafe {
+                if !(bit_of(a.a.valid, r) && bit_of(a.b.valid, r)) {
+                    continue;
+                }
+                rowbuf[m] = r as u16;
+                abuf[m] = *a.a.vals.add(r * sa);
+                bbuf[m] = *a.b.vals.add(r * sb);
+            }
+            m += 1;
+        }
+        if m == 0 {
+            continue;
+        }
+        // SAFETY: the buffers hold `m` values each.
+        let pass = unsafe { K::block::<OP, true, true>(abuf.as_ptr(), bbuf.as_ptr(), m) };
+        for (k, &r) in rowbuf[..m].iter().enumerate() {
+            let hit = (pass >> k) & 1 == 1;
+            // SAFETY: the output was sized to the chunk and zeroed by the caller.
+            unsafe { emit_row(&a.out, r as usize, hit, count) };
+            count += usize::from(hit);
+        }
+    }
+    count as u32
+}
+
 /// The compare body for one operator.
 ///
 /// # Safety
 /// Every pointer in `a` must satisfy the contracts of its type (see the wrappers on [`SimdTable`](crate::SimdTable),
 /// which establish them from slices).
-unsafe fn cmp_run<T: CmpElem, const OP: u8>(a: &CmpArgs<T>) -> u32 {
+#[inline(always)]
+pub(crate) unsafe fn cmp_run<T: CmpElem, K: CmpBlock<T>, const OP: u8>(a: &CmpArgs<T>) -> u32 {
     let op = kind_of(OP);
     let rows = a.rows as usize;
     let words = rows.div_ceil(64);
@@ -467,6 +685,9 @@ unsafe fn cmp_run<T: CmpElem, const OP: u8>(a: &CmpArgs<T>) -> u32 {
         if a.sel.kind == SEL_IDX {
             zero_words(&a.out, words);
             let idx = core::slice::from_raw_parts(a.sel.ptr.cast::<u16>(), a.sel.len as usize);
+            if K::VECTOR {
+                return cmp_idx_blocks::<T, K, OP>(a, idx);
+            }
             for &i in idx {
                 let r = i as usize;
                 if r >= rows {
@@ -476,20 +697,7 @@ unsafe fn cmp_run<T: CmpElem, const OP: u8>(a: &CmpArgs<T>) -> u32 {
                     continue;
                 }
                 let pass = T::test(*a.a.vals.add(r * sa), *a.b.vals.add(r * sb), op);
-                match a.out.kind {
-                    OUT_IDX => {
-                        if pass {
-                            *a.out.a.cast::<u16>().add(count) = i;
-                        }
-                    }
-                    OUT_BITS => {
-                        *a.out.a.cast::<u64>().add(r / 64) |= u64::from(pass) << (r % 64);
-                    }
-                    _ => {
-                        *a.out.a.cast::<u64>().add(r / 64) |= u64::from(pass) << (r % 64);
-                        *a.out.b.add(r / 64) |= 1u64 << (r % 64);
-                    }
-                }
+                emit_row(&a.out, r, pass, count);
                 count += usize::from(pass);
             }
             return count as u32;
@@ -505,12 +713,7 @@ unsafe fn cmp_run<T: CmpElem, const OP: u8>(a: &CmpArgs<T>) -> u32 {
             if mask != 0 {
                 let base = w * 64;
                 let lanes = (rows - base).min(64);
-                for k in 0..lanes {
-                    let r = base + k;
-                    let c = T::test(*a.a.vals.add(r * sa), *a.b.vals.add(r * sb), op);
-                    pass |= u64::from(c) << k;
-                }
-                pass &= mask;
+                pass = cmp_blk::<T, K, OP>(a, base, lanes) & mask;
             }
             emit_word(&a.out, w, pass, mask, count);
             count += pass.count_ones() as usize;
@@ -519,19 +722,41 @@ unsafe fn cmp_run<T: CmpElem, const OP: u8>(a: &CmpArgs<T>) -> u32 {
     count as u32
 }
 
-/// Dispatch a generic body on the operator byte of the arguments; an unknown byte is `PRIM_BAD`.
+/// Dispatch a body generic over the operator on the operator byte of the arguments; an unknown
+/// byte is `PRIM_BAD`. The call must be inside an `unsafe` block.
 macro_rules! by_op {
-    ($op:expr, $f:ident::<$t:ty>($arg:expr)) => {
+    ($op:expr, $f:ident, $arg:expr) => {
         match $op {
-            0 => $f::<$t, 0>($arg),
-            1 => $f::<$t, 1>($arg),
-            2 => $f::<$t, 2>($arg),
-            3 => $f::<$t, 3>($arg),
-            4 => $f::<$t, 4>($arg),
-            5 => $f::<$t, 5>($arg),
-            _ => PRIM_BAD,
+            0 => $f::<0>($arg),
+            1 => $f::<1>($arg),
+            2 => $f::<2>($arg),
+            3 => $f::<3>($arg),
+            4 => $f::<4>($arg),
+            5 => $f::<5>($arg),
+            _ => $crate::prim::PRIM_BAD,
         }
     };
+}
+pub(crate) use by_op;
+
+unsafe fn scalar_cmp_i64_op<const OP: u8>(a: &CmpArgs<i64>) -> u32 {
+    // SAFETY: the caller of the entry guarantees the arguments.
+    unsafe { cmp_run::<i64, ScalarK, OP>(a) }
+}
+
+unsafe fn scalar_cmp_f64_op<const OP: u8>(a: &CmpArgs<f64>) -> u32 {
+    // SAFETY: the caller of the entry guarantees the arguments.
+    unsafe { cmp_run::<f64, ScalarK, OP>(a) }
+}
+
+unsafe fn scalar_arith_i64_op<const OP: u8>(a: &ArithArgs<i64>) -> u32 {
+    // SAFETY: the caller of the entry guarantees the arguments.
+    unsafe { arith_run::<i64, ScalarK, OP>(a) }
+}
+
+unsafe fn scalar_arith_f64_op<const OP: u8>(a: &ArithArgs<f64>) -> u32 {
+    // SAFETY: the caller of the entry guarantees the arguments.
+    unsafe { arith_run::<f64, ScalarK, OP>(a) }
 }
 
 /// Scalar compare of two `i64` operands. See [`CmpArgs`].
@@ -542,7 +767,7 @@ pub unsafe extern "C" fn cmp_i64(args: *const CmpArgs<i64>) -> u32 {
     // SAFETY: the caller guarantees `args` and what it points at.
     unsafe {
         let a = &*args;
-        by_op!(a.op, cmp_run::<i64>(a))
+        by_op!(a.op, scalar_cmp_i64_op, a)
     }
 }
 
@@ -554,7 +779,7 @@ pub unsafe extern "C" fn cmp_f64(args: *const CmpArgs<f64>) -> u32 {
     // SAFETY: the caller guarantees `args` and what it points at.
     unsafe {
         let a = &*args;
-        by_op!(a.op, cmp_run::<f64>(a))
+        by_op!(a.op, scalar_cmp_f64_op, a)
     }
 }
 
@@ -579,11 +804,74 @@ unsafe fn fail_at<T: ArithElem>(a: &ArithArgs<T>, op: ArithKind, r: usize) -> u3
     PRIM_ERR
 }
 
+/// The indexed arithmetic of a vector body: as [`cmp_idx_blocks`], scattering the values back.
+///
+/// # Safety
+/// As [`arith_run`], with `out` and `out_valid` already cleared by the caller.
+#[inline(always)]
+unsafe fn arith_idx_blocks<T: ArithElem, K: ArithBlock<T>, const OP: u8>(
+    a: &ArithArgs<T>,
+    idx: &[u16],
+) -> u32 {
+    let rows = a.rows as usize;
+    let (sa, sb) = (a.a.stride as usize, a.b.stride as usize);
+    let mut rowbuf = [0u16; 64];
+    let mut abuf = [T::ZERO; 64];
+    let mut bbuf = [T::ZERO; 64];
+    let mut obuf = [T::ZERO; 64];
+    let mut i = 0;
+    while i < idx.len() {
+        let mut m = 0usize;
+        while i < idx.len() && m < 64 {
+            let r = idx[i] as usize;
+            i += 1;
+            if r >= rows {
+                return PRIM_BAD;
+            }
+            // SAFETY: `r < rows`: the operands and their validity are readable there.
+            unsafe {
+                if !(bit_of(a.a.valid, r) && bit_of(a.b.valid, r)) {
+                    continue;
+                }
+                rowbuf[m] = r as u16;
+                abuf[m] = *a.a.vals.add(r * sa);
+                bbuf[m] = *a.b.vals.add(r * sb);
+            }
+            m += 1;
+        }
+        if m == 0 {
+            continue;
+        }
+        let active = if m == 64 { u64::MAX } else { (1u64 << m) - 1 };
+        // SAFETY: the buffers hold `m` values each; the output slots are written below.
+        let fail = unsafe {
+            K::block::<OP, true, true>(abuf.as_ptr(), bbuf.as_ptr(), obuf.as_mut_ptr(), active, m)
+        };
+        if fail != 0 {
+            let r = rowbuf[fail.trailing_zeros() as usize] as usize;
+            // SAFETY: `r` is a selected row inside the chunk; `err` is writable by the contract.
+            return unsafe { fail_at(a, arith_of(OP), r) };
+        }
+        for (k, &r) in rowbuf[..m].iter().enumerate() {
+            let r = r as usize;
+            // SAFETY: `r < rows`; the outputs hold `rows` values and `words` validity words.
+            unsafe {
+                *a.out.add(r) = obuf[k];
+                *a.out_valid.add(r / 64) |= 1u64 << (r % 64);
+            }
+        }
+    }
+    PRIM_OK
+}
+
 /// The arithmetic body for one operator.
 ///
 /// # Safety
 /// As [`cmp_run`], with `out` holding `rows` values and `out_valid` the validity words.
-unsafe fn arith_run<T: ArithElem, const OP: u8>(a: &ArithArgs<T>) -> u32 {
+#[inline(always)]
+pub(crate) unsafe fn arith_run<T: ArithElem, K: ArithBlock<T>, const OP: u8>(
+    a: &ArithArgs<T>,
+) -> u32 {
     let op = arith_of(OP);
     let rows = a.rows as usize;
     let words = rows.div_ceil(64);
@@ -599,6 +887,9 @@ unsafe fn arith_run<T: ArithElem, const OP: u8>(a: &ArithArgs<T>) -> u32 {
             }
             core::ptr::write_bytes(a.out_valid, 0, words);
             let idx = core::slice::from_raw_parts(a.sel.ptr.cast::<u16>(), a.sel.len as usize);
+            if K::VECTOR {
+                return arith_idx_blocks::<T, K, OP>(a, idx);
+            }
             for &i in idx {
                 let r = i as usize;
                 if r >= rows {
@@ -632,16 +923,7 @@ unsafe fn arith_run<T: ArithElem, const OP: u8>(a: &ArithArgs<T>) -> u32 {
                 }
                 continue;
             }
-            let mut fail = 0u64;
-            for k in 0..lanes {
-                let r = base + k;
-                let active = (mask >> k) & 1 == 1;
-                let (v, failed) =
-                    T::lane(op, *a.a.vals.add(r * sa), *a.b.vals.add(r * sb), active);
-                fail |= u64::from(failed) << k;
-                *a.out.add(r) = if active { v } else { T::ZERO };
-            }
-            let bad = fail & mask;
+            let bad = arith_blk::<T, K, OP>(a, base, a.out.add(base), mask, lanes);
             if bad != 0 {
                 return fail_at(a, op, base + bad.trailing_zeros() as usize);
             }
@@ -658,7 +940,7 @@ pub unsafe extern "C" fn arith_i64(args: *const ArithArgs<i64>) -> u32 {
     // SAFETY: the caller guarantees `args` and what it points at.
     unsafe {
         let a = &*args;
-        by_op!(a.op, arith_run::<i64>(a))
+        by_op!(a.op, scalar_arith_i64_op, a)
     }
 }
 
@@ -670,7 +952,7 @@ pub unsafe extern "C" fn arith_f64(args: *const ArithArgs<f64>) -> u32 {
     // SAFETY: the caller guarantees `args` and what it points at.
     unsafe {
         let a = &*args;
-        by_op!(a.op, arith_run::<f64>(a))
+        by_op!(a.op, scalar_arith_f64_op, a)
     }
 }
 

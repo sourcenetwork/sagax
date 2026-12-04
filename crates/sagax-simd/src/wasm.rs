@@ -197,11 +197,7 @@ fn filter_i64_param_wasm(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Ve
         }
         i += 2;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        if scalar::cmp_i64_op(v, param, op) {
-            out_idx.push((i + off) as u16);
-        }
-    }
+    scalar::append_i64_param(&vals[..n], i, op, param, out_idx);
 }
 
 fn filter_i64_param_bitmap_wasm(vals: &[i64], op: CmpKind, param: i64, out_words: &mut [u64]) {
@@ -220,16 +216,7 @@ fn filter_i64_param_bitmap_wasm(vals: &[i64], op: CmpKind, param: i64, out_words
         out_words[i / 64] |= u64::from(mask) << (i % 64);
         i += 2;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        let idx = i + off;
-        let w = idx / 64;
-        if w >= out_words.len() {
-            break;
-        }
-        if scalar::cmp_i64_op(v, param, op) {
-            out_words[w] |= 1u64 << (idx % 64);
-        }
-    }
+    scalar::or_i64_param_bits(vals, i, op, param, out_words);
 }
 
 fn filter_i64_col_wasm(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>) {
@@ -250,11 +237,7 @@ fn filter_i64_col_wasm(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>
         }
         i += 2;
     }
-    for idx in i..n {
-        if scalar::cmp_i64_op(a[idx], b[idx], op) {
-            out_idx.push(idx as u16);
-        }
-    }
+    scalar::append_i64_col(&a[..n], &b[..n], i, op, out_idx);
 }
 
 fn filter_f64_param_wasm(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Vec<u16>) {
@@ -278,15 +261,13 @@ fn filter_f64_param_wasm(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Ve
             CmpKind::Ge => f64x2_ge(va, vp),
         });
         if nan_mask != 0 {
-            for lane in 0..2 {
-                if (nan_mask & (1 << lane)) != 0 {
-                    if scalar::cmp_f64_op(vals[i + lane], param, op) {
-                        mask |= 1 << lane;
-                    } else {
-                        mask &= !(1 << lane);
-                    }
-                }
-            }
+            mask = scalar::fix_f64_lanes(
+                u32::from(mask),
+                u32::from(nan_mask),
+                |l| vals[i + l],
+                |l| param,
+                op,
+            ) as u8;
         }
         if (mask & 1) != 0 {
             out_idx.push(i as u16);
@@ -296,11 +277,7 @@ fn filter_f64_param_wasm(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Ve
         }
         i += 2;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        if scalar::cmp_f64_op(v, param, op) {
-            out_idx.push((i + off) as u16);
-        }
-    }
+    scalar::append_f64_param(&vals[..n], i, op, param, out_idx);
 }
 
 fn filter_f64_param_bitmap_wasm(vals: &[f64], op: CmpKind, param: f64, out_words: &mut [u64]) {

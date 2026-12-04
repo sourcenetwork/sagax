@@ -313,16 +313,7 @@ unsafe fn filter_i64_param_bitmap_sse2(
         out_words[i / 64] |= mask << (i % 64);
         i += 2;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        let idx = i + off;
-        let w = idx / 64;
-        if w >= out_words.len() {
-            break;
-        }
-        if scalar::cmp_i64_op(v, param, op) {
-            out_words[w] |= 1u64 << (idx % 64);
-        }
-    }
+    scalar::or_i64_param_bits(vals, i, op, param, out_words);
 }
 
 #[target_feature(enable = "sse2")]
@@ -356,15 +347,7 @@ unsafe fn filter_f64_param_sse2(vals: &[f64], op: CmpKind, param: f64, out_idx: 
             cmp_mask2_f64_sse2(va, vp, op)
         };
         if unord != 0 {
-            for lane in 0..2 {
-                if (unord & (1 << lane)) != 0 {
-                    if scalar::cmp_f64_op(vals[i + lane], param, op) {
-                        mask |= 1 << lane;
-                    } else {
-                        mask &= !(1 << lane);
-                    }
-                }
-            }
+            mask = scalar::fix_f64_lanes(mask, unord, |l| vals[i + l], |_| param, op);
         }
         while mask != 0 {
             let lane = mask.trailing_zeros() as usize;
@@ -373,11 +356,7 @@ unsafe fn filter_f64_param_sse2(vals: &[f64], op: CmpKind, param: f64, out_idx: 
         }
         i += 2;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        if scalar::cmp_f64_op(v, param, op) {
-            out_idx.push((i + off) as u16);
-        }
-    }
+    scalar::append_f64_param(&vals[..n], i, op, param, out_idx);
 }
 
 #[target_feature(enable = "sse2")]
@@ -403,29 +382,12 @@ unsafe fn filter_f64_param_bitmap_sse2(
             cmp_mask2_f64_sse2(va, vp, op)
         };
         if unord != 0 {
-            for lane in 0..2 {
-                if (unord & (1 << lane)) != 0 {
-                    if scalar::cmp_f64_op(vals[i + lane], param, op) {
-                        mask |= 1 << lane;
-                    } else {
-                        mask &= !(1 << lane);
-                    }
-                }
-            }
+            mask = scalar::fix_f64_lanes(mask, unord, |l| vals[i + l], |_| param, op);
         }
         out_words[i / 64] |= u64::from(mask) << (i % 64);
         i += 2;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        let idx = i + off;
-        let w = idx / 64;
-        if w >= out_words.len() {
-            break;
-        }
-        if scalar::cmp_f64_op(v, param, op) {
-            out_words[w] |= 1u64 << (idx % 64);
-        }
-    }
+    scalar::or_f64_param_bits(vals, i, op, param, out_words);
 }
 
 #[target_feature(enable = "sse2")]
@@ -440,15 +402,7 @@ unsafe fn filter_f64_col_sse2(a: &[f64], op: CmpKind, b: &[f64], out_idx: &mut V
             cmp_mask2_f64_sse2(va, vb, op)
         };
         if unord != 0 {
-            for lane in 0..2 {
-                if (unord & (1 << lane)) != 0 {
-                    if scalar::cmp_f64_op(a[i + lane], b[i + lane], op) {
-                        mask |= 1 << lane;
-                    } else {
-                        mask &= !(1 << lane);
-                    }
-                }
-            }
+            mask = scalar::fix_f64_lanes(mask, unord, |l| a[i + l], |l| b[i + l], op);
         }
         while mask != 0 {
             let lane = mask.trailing_zeros() as usize;
@@ -457,11 +411,7 @@ unsafe fn filter_f64_col_sse2(a: &[f64], op: CmpKind, b: &[f64], out_idx: &mut V
         }
         i += 2;
     }
-    for idx in i..n {
-        if scalar::cmp_f64_op(a[idx], b[idx], op) {
-            out_idx.push(idx as u16);
-        }
-    }
+    scalar::append_f64_col(&a[..n], &b[..n], i, op, out_idx);
 }
 
 #[target_feature(enable = "sse2")]

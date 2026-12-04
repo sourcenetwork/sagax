@@ -143,11 +143,7 @@ fn filter_i64_param_neon(vals: &[i64], op: CmpKind, param: i64, out_idx: &mut Ve
         }
         i += 2;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        if scalar::cmp_i64_op(v, param, op) {
-            out_idx.push((i + off) as u16);
-        }
-    }
+    scalar::append_i64_param(&vals[..n], i, op, param, out_idx);
 }
 
 fn filter_i64_param_bitmap_neon(vals: &[i64], op: CmpKind, param: i64, out_words: &mut [u64]) {
@@ -162,16 +158,7 @@ fn filter_i64_param_bitmap_neon(vals: &[i64], op: CmpKind, param: i64, out_words
         out_words[i / 64] |= mask << (i % 64);
         i += 2;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        let idx = i + off;
-        let w = idx / 64;
-        if w >= out_words.len() {
-            break;
-        }
-        if scalar::cmp_i64_op(v, param, op) {
-            out_words[w] |= 1u64 << (idx % 64);
-        }
-    }
+    scalar::or_i64_param_bits(vals, i, op, param, out_words);
 }
 
 fn filter_i64_col_neon(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>) {
@@ -194,11 +181,7 @@ fn filter_i64_col_neon(a: &[i64], op: CmpKind, b: &[i64], out_idx: &mut Vec<u16>
         }
         i += 2;
     }
-    for idx in i..n {
-        if scalar::cmp_i64_op(a[idx], b[idx], op) {
-            out_idx.push(idx as u16);
-        }
-    }
+    scalar::append_i64_col(&a[..n], &b[..n], i, op, out_idx);
 }
 
 fn filter_f64_param_neon(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Vec<u16>) {
@@ -224,30 +207,21 @@ fn filter_f64_param_neon(vals: &[f64], op: CmpKind, param: f64, out_idx: &mut Ve
                 CmpKind::Ge => vcgeq_f64(va, vp),
             }
         };
+        let mut mask = unsafe {
+            u32::from(vgetq_lane_u64(cmp, 0) != 0) | (u32::from(vgetq_lane_u64(cmp, 1) != 0) << 1)
+        };
+        let nan = u32::from(vals[i].is_nan()) | (u32::from(vals[i + 1].is_nan()) << 1);
+        if nan != 0 {
+            mask = scalar::fix_f64_lanes(mask, nan, |l| vals[i + l], |_| param, op);
+        }
         for lane in 0..2 {
-            let v = vals[i + lane];
-            let hit = if v.is_nan() {
-                scalar::cmp_f64_op(v, param, op)
-            } else {
-                unsafe {
-                    if lane == 0 {
-                        vgetq_lane_u64(cmp, 0) != 0
-                    } else {
-                        vgetq_lane_u64(cmp, 1) != 0
-                    }
-                }
-            };
-            if hit {
+            if (mask & (1 << lane)) != 0 {
                 out_idx.push((i + lane) as u16);
             }
         }
         i += 2;
     }
-    for (off, &v) in vals[i..n].iter().enumerate() {
-        if scalar::cmp_f64_op(v, param, op) {
-            out_idx.push((i + off) as u16);
-        }
-    }
+    scalar::append_f64_param(&vals[..n], i, op, param, out_idx);
 }
 
 fn filter_f64_param_bitmap_neon(vals: &[f64], op: CmpKind, param: f64, out_words: &mut [u64]) {

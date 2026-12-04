@@ -54,11 +54,17 @@ tla:
         "${tlc[@]}" -workers auto -metadir "$(mktemp -d -p "$meta")" -config "$1" "$2.tla" >"$meta/out" 2>&1
     }
     fail=0
-    for m in CacheDiskLifecycle CacheFindOrAdd GroupTable PincDissemination KeptStore PipelineDriver RowViewLifetime SpillProtocol ZeroAllocExecution; do
+    for m in CacheDiskLifecycle CacheFindOrAdd GroupTable PincDissemination KeptStore PipelineDriver RowViewLifetime SpillProtocol ZeroAllocExecution HashJoin; do
         s=$SECONDS
-        run "$m.cfg" "$m"; code=$?
-        if [ $code -eq 0 ]; then echo "ok   $m.cfg ($((SECONDS-s))s)"
-        else echo "FAIL $m.cfg: expected exit 0, TLC exited $code" >&2; tail -n 20 "$meta/out" >&2; fail=1; fi
+        # `<model>.cfg` is the main config; `<model>_nospill.cfg` is a further passing config of the same model.
+        bases=("$m.cfg" "${m}_nospill.cfg")
+        [ -e "$m.cfg" ] || [ -e "${m}_nospill.cfg" ] || { echo "FAIL $m: no $m.cfg or ${m}_nospill.cfg found" >&2; fail=1; }
+        for b in "${bases[@]}"; do
+            [ -e "$b" ] || continue
+            run "$b" "$m"; code=$?
+            if [ $code -eq 0 ]; then echo "ok   $b ($((SECONDS-s))s)"
+            else echo "FAIL $b: expected exit 0, TLC exited $code" >&2; tail -n 20 "$meta/out" >&2; fail=1; fi
+        done
         # Every `<model>_red*.cfg` injects one bug; each must be caught.
         reds=("${m}"_red*.cfg)
         if [ ! -e "${reds[0]}" ]; then echo "FAIL $m: no ${m}_red*.cfg found" >&2; fail=1; fi

@@ -371,16 +371,17 @@ fn encode_canon_f64(v: f64) -> [u8; 8] {
     f64_order_word(v).to_be_bytes()
 }
 
-/// The `u64` whose numeric order is the order of `v`; its big-endian bytes are the body of the
-/// encoded key of an `Int64` or `Timestamp` (before the descending complement).
+/// The `u64` whose numeric order is the order of `v`. In the encoded key of an `Int64` or
+/// `Timestamp` its big-endian bytes follow the type tag (before the descending complement, and
+/// before `Int64`'s trailing `0x80` tail).
 #[inline(always)]
 pub fn i64_order_word(v: i64) -> u64 {
     (v as u64) ^ (1u64 << 63)
 }
 
-/// The `u64` whose numeric order is the order of `v` with every NaN canonical and `-0.0` equal
-/// to `0.0`; its big-endian bytes are the body of the encoded key of a `Float64` (before the
-/// descending complement).
+/// The `u64` that orders `Float64` values exactly as their encoded keys do: NaN above `+inf`
+/// and `-0.0` equal to `0.0`. The key itself uses the numeric form shared with `Int64`, so these
+/// bytes are not stored in it; the word is only a rank.
 #[inline(always)]
 pub fn f64_order_word(v: f64) -> u64 {
     let bits = crate::types::canon_f64_bits(v);

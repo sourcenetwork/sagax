@@ -205,6 +205,74 @@ the filter, groupby and one-thread join rows for some minutes, so those rows car
 their min to max spread shows. Allocations and bytes copied per run are not in the table yet. The
 run is repeated on an idle machine before any phase's gain is read against it.
 
+### Every bench target at 351cbc7
+
+The merge check for 351cbc7 (each filter part lowered once), base 5af86cb: the seven in-repo
+targets that build at base (114 lines, 5 interleaved rounds per side, both builds) and the
+comparison crate's filter, group and top-k rows.
+
+Faster under both builds, 14 lines (normal, aligned):
+
+| Line | Normal | Aligned |
+|---|---:|---:|
+| DefraDB row pages, 100k rows, 1%, 10%, 45% kept | 0.85 to 0.86 | 0.77 to 0.78 |
+| DefraDB row pages, every row kept, output decoded late | 0.88 | 0.82 |
+| e0_proxy_dfv_row_pages_100k_10pct, e5_dfv_generic_layout_decoder_3fids_100k | 0.82, 0.79 | 0.76, 0.74 |
+| 3 Int64 predicates, interpreter and native code | 0.91, 0.90 | 0.93, 0.92 |
+| Lent column batch, 1% and 45% kept; e0_proxy_lent_col_batch_100k_10pct | 0.98, 0.98, 0.97 | 0.98, 0.96, 0.98 |
+| Filter and project, 10k owned rows | 0.97 | 0.97 |
+| One-row request on a warm workspace | 0.87 | 0.89 |
+| filter_f64_param_64k_scalar (unchanged code) | 0.85 | 0.92 |
+
+Slower under both builds, 13 lines, each with its evidence:
+
+| Line | Normal | Aligned | Evidence |
+|---|---:|---:|---|
+| e5_tier_Scalar and e5_tier_Sse2, all chunk sizes (10 lines) | 1.26 to 1.27 | 1.33 to 1.35 | All 150 `sagax-simd` functions are byte-identical in base and tip under both builds; the lines call the kernels through the dispatch table and run no engine code. Root cause of the sensitivity, from the disassembly: the scalar kernels decide the comparison kind per row through an indirect jump, then branch on the result and push with a capacity test. The fix is in work (decision log) |
+| e5_sel_indices_01pct | 1.07 | 1.13 | Same kernels, called directly. Base rounds spread 0.024 to 0.032 ms; the line read 0.65 at 733a4f8, which touches no kernel either |
+| e5_ship_5pred_sel1pct_avx512_simd | 1.09 | 1.04 | Same kernels plus bench-local code. Tip rounds (0.040 to 0.046 ms) lie inside the spread of base (0.035 to 0.049 ms) |
+| sort_full_50k_rows_desc | 1.06 | 1.03 | Tip rounds (26.6 to 30.6 ms) overlap base (26.2 to 30.0 ms). The whole target executes 0.7% fewer instructions than base (6.189 against 6.233 billion, equal across three runs) in overlapping cycles (2.85 to 2.97 against 2.88 to 2.90 billion) |
+
+Not flagged: `lower_verify_encode_simple`, `_medium_3pred`, `_complex_agg_topk` read 0.97, 1.02,
+1.00 normal and 1.02, 1.04, 1.08 aligned on lines of 1 to 3 microseconds (1.07 to 1.11 before the
+fix). `hash_join_50k_orders_x_10k_customers` reads 1.07 normal and 1.02 aligned with base rounds
+spread over 12%. Group, join and top-k of `workload_e2e` read 0.97 to 0.98 normal and 0.99 to 1.01
+aligned.
+
+Comparison crate, 100M rows, base against tip, medians in seconds of each run. Filter rows: two
+runs of the three-query slice and four filter-only runs per side; group and top-k: the slice.
+
+| Query | Threads | Base | Tip | Reading |
+|---|---:|---|---|---|
+| filter, interpreter | 1 | 1.996, 2.001, 1.983, 1.992, 1.965, 1.964 | 1.932, 1.962, 1.924, 1.933, 1.955, 1.937 | 2 to 3% faster |
+| filter, interpreter | 36 | 0.141, 0.155, 0.145, 0.141, 0.148, 0.144 | 0.153, 0.141, 0.139, 0.140, 0.144, 0.154 | level |
+| filter, native code loaded | 1 | 2.452, 2.458, 2.456, 2.431, 2.426, 2.447 | 2.457, 2.413, 2.422, 2.415, 2.451, 2.504 | level |
+| filter, native code loaded | 36 | 0.158, 0.158, 0.160, 0.160, 0.160, 0.158 | 0.174, 0.188, 0.157, 0.155, 0.173, 0.174 | not settled, see below |
+| groupby | 1 | 5.690, 5.759 | 5.743, 5.821 | level |
+| groupby | 36 | 0.330, 0.326 | 0.354, 0.328 | level |
+| topk | 1 | 2.724, 2.562 | 2.699, 2.658 | inside the spread of base |
+| topk | 36 | 0.179, 0.188 | 0.205, 0.206 | 10 to 15% slower, the open top-k item above |
+
+The native filter row on 36 threads is not settled. Over nine runs the tip read 0.155 to 0.158
+four times and 0.170 to 0.188 five times (the six above and 0.157, 0.170, 0.158 with counters
+on); base read 0.158 to 0.160 in all six runs and 733a4f8 read 0.155 to 0.159 in eight. The
+earlier pair of slice runs at 733a4f8 read 0.158 and 0.165 for base and 0.167 and 0.161 for that
+tip. What is shown:
+
+- Code: between 733a4f8 and this tip the only `sagax` functions of the comparison binary whose
+  instructions differ are plan lowering (`lower_open`, one closure, `flatten_and_conjuncts`),
+  which runs once per prepare; 1,139 others are byte-identical. Eleven more are reported as
+  different (the cache open, a type checker helper, nine sort instances); the three inspected
+  differ only in trailing padding or in the label the disassembler prints for an unnamed constant.
+- Counters over whole runs (three of the tip, four of 733a4f8): the instruction count is equal
+  (582.3 billion in each). The tip's slow run has neither more user-mode cycles (383.2 billion
+  against 384.3 and 385.6 in its two fast runs) nor more loads blocked by a 4K alias (586 million
+  against 668 and 809).
+
+So the extra time is not work the engine does in user mode: a worker waits, in the kernel or off
+its core. Which of the two, and why this binary shows it more often, is not shown yet; page fault
+and kernel cycle counters are read with the next tip. The row is recorded as open, not as noise.
+
 ## Needs the operator: the plan neither specifies nor rejects these
 
 Not implemented until decided. Each is listed with its closest plan text in the audit, list 3.

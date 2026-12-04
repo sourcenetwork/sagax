@@ -40,6 +40,7 @@ pub const fn scalar_table() -> SimdTable {
         hash_bool,
         hash_view,
         agg: crate::agg::SCALAR,
+        prims: crate::prim::scalar_prim_table(),
     }
 }
 

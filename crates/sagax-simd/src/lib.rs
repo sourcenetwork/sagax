@@ -35,12 +35,21 @@ pub mod hash;
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 pub(crate) mod hash_drive;
+pub mod gate;
+pub mod prim;
+mod prim_call;
 pub mod scalar;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub mod wasm;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod x86;
 
+pub use prim::{
+    ArithArgs, ArithKind, ArithOut, CmpArgs, MAX_ROWS, NumArg, OUT_BITS, OUT_BOOL, OUT_IDX,
+    OutArg, PRIM_BAD, PRIM_ERR, PRIM_OK, PrimTable, RawErr, SEL_ALL, SEL_BITS, SEL_IDX, SelArg,
+    decode_kind, encode_kind, error_message,
+};
+pub use prim_call::into_error;
 use sagax_core::{Result, SimdTier};
 
 /// Comparison operator tag passed to SIMD filter primitives.
@@ -150,6 +159,10 @@ pub struct SimdTable {
     pub hash_view: hash::HashView,
     /// The aggregate primitives (Count, Sum, Avg, Min, Max; grouped and reduction forms).
     pub agg: agg::AggPrims,
+    /// The selection-aware primitives of this tier, as C-ABI entries (see [`prim`]). Call them
+    /// through the safe methods `cmp_i64`, `cmp_f64`, `arith_i64`, `arith_f64`, `mask_to_idx` and
+    /// `validity_and`.
+    pub prims: PrimTable,
 }
 
 impl SimdTable {

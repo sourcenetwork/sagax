@@ -394,3 +394,489 @@ fn prop_hash_primitives_equal_key_hash_on_every_tier() {
     })
     .assert_passed();
 }
+
+// ---------------------------------------------------------------------------------------------
+// Selection-aware primitives (compare and arithmetic): every body of every tier this machine has,
+// called directly (whether the gate has it on or off), against the element function mapped over
+// the selected rows. Tiers the machine lacks are printed as not run.
+
+mod prims {
+    use std::cmp::Ordering;
+
+    use ephyra::{Config, Source};
+    use sagax::{
+        ArithKind, ArithOut, BitsRef, CmpKind, CmpOut, NumIn, OverflowOp, PrimError,
+        PrimErrorKind, Sel, SelOut, SimdTable, SimdTier,
+    };
+    use sagax_pbt::check_source;
+
+    const TIERS: [SimdTier; 6] = [
+        SimdTier::Scalar,
+        SimdTier::Sse2,
+        SimdTier::Avx2,
+        SimdTier::Avx512,
+        SimdTier::Neon,
+        SimdTier::Simd128,
+    ];
+    const OPS: [CmpKind; 6] = [
+        CmpKind::Eq,
+        CmpKind::Ne,
+        CmpKind::Lt,
+        CmpKind::Le,
+        CmpKind::Gt,
+        CmpKind::Ge,
+    ];
+    const ARITH: [ArithKind; 6] = [
+        ArithKind::Add,
+        ArithKind::Sub,
+        ArithKind::Mul,
+        ArithKind::Div,
+        ArithKind::Rem,
+        ArithKind::Neg,
+    ];
+    const LENS: [usize; 8] = [0, 1, 63, 64, 65, 1023, 1024, 1025];
+    const I64_EDGES: [i64; 9] = [
+        i64::MIN,
+        -1,
+        0,
+        1,
+        (1 << 53) - 1,
+        1 << 53,
+        (1 << 53) + 1,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
+    const F64_EDGES: [f64; 10] = [
+        0.0,
+        -0.0,
+        f64::NAN,
+        -f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::MIN_POSITIVE / 2.0,
+        5e-324,
+        1.0,
+        -1.0,
+    ];
+
+    pub fn tables() -> Vec<SimdTable> {
+        TIERS.into_iter().filter_map(SimdTable::for_tier).collect()
+    }
+
+    /// Print the tiers this machine ran and those it could not.
+    pub fn report_tiers() -> Vec<SimdTier> {
+        let ran: Vec<SimdTier> = TIERS
+            .into_iter()
+            .filter(|&t| SimdTable::for_tier(t).is_some())
+            .collect();
+        let not_run: Vec<SimdTier> = TIERS.into_iter().filter(|t| !ran.contains(t)).collect();
+        eprintln!("primitive tiers run: {ran:?}; not run on this machine: {not_run:?}");
+        ran
+    }
+
+    struct Valid {
+        flags: Vec<bool>,
+        bytes: Vec<u8>,
+        off: u32,
+    }
+
+    impl Valid {
+        fn make(g: &mut Source, n: usize, all: bool) -> Self {
+            if all {
+                return Self {
+                    flags: vec![true; n],
+                    bytes: Vec::new(),
+                    off: 0,
+                };
+            }
+            let off = g.int(0u32..=7);
+            let p = *g.pick(&[0.05, 0.3, 0.9]);
+            let flags: Vec<bool> = (0..n).map(|_| !g.bool_with(p)).collect();
+            // Exact-length buffer; the bits below the offset are ones.
+            let mut bytes = vec![0u8; (off as usize + n).div_ceil(8)];
+            for i in 0..off as usize {
+                bytes[i / 8] |= 1 << (i % 8);
+            }
+            for (r, &f) in flags.iter().enumerate() {
+                if f {
+                    let q = off as usize + r;
+                    bytes[q / 8] |= 1 << (q % 8);
+                }
+            }
+            Self { flags, bytes, off }
+        }
+
+        fn bits(&self) -> BitsRef {
+            if self.bytes.is_empty() {
+                BitsRef::all_ones(self.flags.len() as u32)
+            } else {
+                BitsRef::from_bytes(&self.bytes, self.off, self.flags.len() as u32)
+                    .expect("exact-length window")
+            }
+        }
+    }
+
+    struct SelCase {
+        rows: Vec<u16>,
+        words: Vec<u64>,
+        n: usize,
+    }
+
+    impl SelCase {
+        fn make(g: &mut Source, n: usize) -> Self {
+            let p = *g.pick(&[0.0, 0.1, 0.5, 0.9, 1.0]);
+            let rows: Vec<u16> = (0..n as u16).filter(|_| g.bool_with(p)).collect();
+            let mut words = vec![0u64; n.div_ceil(64)];
+            for &r in &rows {
+                words[r as usize / 64] |= 1 << (r % 64);
+            }
+            Self { rows, words, n }
+        }
+
+        fn form(&self, which: u8) -> Sel<'_> {
+            match which {
+                0 if self.rows.len() == self.n => Sel::All(self.n as u32),
+                1 => Sel::Bits(&self.words, self.n as u32),
+                _ => Sel::Idx(&self.rows),
+            }
+        }
+    }
+
+    fn words_of(rows: &[usize], n: usize) -> Vec<u64> {
+        let mut w = vec![0u64; n.div_ceil(64)];
+        for &r in rows {
+            w[r / 64] |= 1 << (r % 64);
+        }
+        w
+    }
+
+    /// One random compare case over elements of type `T`.
+    #[allow(clippy::too_many_arguments)]
+    fn cmp_case<T: Copy + std::fmt::Debug>(
+        g: &mut Source,
+        tbl: &SimdTable,
+        call: &dyn Fn(
+            &SimdTable,
+            CmpKind,
+            NumIn<'_, T>,
+            NumIn<'_, T>,
+            Sel<'_>,
+            CmpOut<'_>,
+        ) -> sagax::Result<usize>,
+        test: &dyn Fn(T, T, CmpKind) -> bool,
+        draw: &dyn Fn(&mut Source) -> T,
+        n: usize,
+    ) -> Result<(), String> {
+        let av: Vec<T> = (0..n).map(|_| draw(g)).collect();
+        let bv: Vec<T> = (0..n).map(|_| draw(g)).collect();
+        let (sa, sb) = (draw(g), draw(g));
+        let (all_a, all_b) = (g.bool(), g.bool());
+        let pa = Valid::make(g, n, all_a);
+        let pb = Valid::make(g, n, all_b);
+        let sel = SelCase::make(g, n);
+        let op = *g.pick(&OPS);
+        let (a_col, b_col) = *g.pick(&[(true, true), (true, false), (false, true)]);
+        let a_in = if a_col {
+            NumIn::Col(&av[..], pa.bits())
+        } else {
+            NumIn::Scalar(sa)
+        };
+        let b_in = if b_col {
+            NumIn::Col(&bv[..], pb.bits())
+        } else {
+            NumIn::Scalar(sb)
+        };
+        let valid: Vec<usize> = sel
+            .rows
+            .iter()
+            .map(|&r| r as usize)
+            .filter(|&r| (!a_col || pa.flags[r]) && (!b_col || pb.flags[r]))
+            .collect();
+        let pass: Vec<usize> = valid
+            .iter()
+            .copied()
+            .filter(|&r| {
+                test(
+                    if a_col { av[r] } else { sa },
+                    if b_col { bv[r] } else { sb },
+                    op,
+                )
+            })
+            .collect();
+        let form = sel.form(g.int(0u8..=2));
+        let ctx = format!("{:?} {op:?} n {n} cols {a_col}{b_col}", tbl.tier);
+        let wc = n.div_ceil(64);
+        match g.int(0u8..=2) {
+            0 => {
+                let mut idx = vec![0u16; n];
+                let k = call(tbl, op, a_in, b_in, form, CmpOut::Filter(SelOut::Idx(&mut idx)))
+                    .map_err(|e| e.to_string())?;
+                let got: Vec<usize> = idx[..k].iter().map(|&r| r as usize).collect();
+                (got == pass).then_some(()).ok_or(format!("idx out, {ctx}"))
+            }
+            1 => {
+                let mut bits = vec![u64::MAX; wc];
+                call(tbl, op, a_in, b_in, form, CmpOut::Filter(SelOut::Bits(&mut bits)))
+                    .map_err(|e| e.to_string())?;
+                (bits == words_of(&pass, n)).then_some(()).ok_or(format!("bits out, {ctx}"))
+            }
+            _ => {
+                let mut vals = vec![u64::MAX; wc];
+                let mut vv = vec![u64::MAX; wc];
+                call(
+                    tbl,
+                    op,
+                    a_in,
+                    b_in,
+                    form,
+                    CmpOut::Bool {
+                        vals: &mut vals,
+                        valid: &mut vv,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                (vals == words_of(&pass, n) && vv == words_of(&valid, n))
+                    .then_some(())
+                    .ok_or(format!("bool out, {ctx}"))
+            }
+        }
+    }
+
+    fn cmp_f64_test(x: f64, y: f64, op: CmpKind) -> bool {
+        // -0.0 is 0.0 and every NaN is one value, above the infinities.
+        let canon = |v: f64| {
+            if v == 0.0 {
+                0.0
+            } else if v.is_nan() {
+                f64::NAN
+            } else {
+                v
+            }
+        };
+        let ord = canon(x).total_cmp(&canon(y));
+        match op {
+            CmpKind::Eq => ord == Ordering::Equal,
+            CmpKind::Ne => ord != Ordering::Equal,
+            CmpKind::Lt => ord == Ordering::Less,
+            CmpKind::Le => ord != Ordering::Greater,
+            CmpKind::Gt => ord == Ordering::Greater,
+            CmpKind::Ge => ord != Ordering::Less,
+        }
+    }
+
+    fn draw_i64(g: &mut Source) -> i64 {
+        if g.bool() {
+            *g.pick(&I64_EDGES)
+        } else {
+            g.int(-3i64..=3)
+        }
+    }
+
+    fn draw_f64(g: &mut Source) -> f64 {
+        if g.bool() {
+            *g.pick(&F64_EDGES)
+        } else {
+            f64::from(g.int(-3i32..=3))
+        }
+    }
+
+    fn pick_len(g: &mut Source) -> usize {
+        if g.bool() {
+            *g.pick(&LENS)
+        } else {
+            g.int(0usize..=4096)
+        }
+    }
+
+    #[test]
+    fn prop_cmp_primitives_equal_element_functions() {
+        report_tiers();
+        let tables = tables();
+        check_source(&Config::default().tests(150), |g: &mut Source| {
+            let n = pick_len(g);
+            for t in &tables {
+                if g.bool() {
+                    cmp_case(
+                        g,
+                        t,
+                        &|t, op, a, b, s, o| t.cmp_i64(op, a, b, s, o),
+                        &|x, y, op| sagax_simd_cmp_i64(x, y, op),
+                        &draw_i64,
+                        n,
+                    )?;
+                } else {
+                    cmp_case(
+                        g,
+                        t,
+                        &|t, op, a, b, s, o| t.cmp_f64(op, a, b, s, o),
+                        &cmp_f64_test,
+                        &draw_f64,
+                        n,
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .assert_passed();
+    }
+
+    fn sagax_simd_cmp_i64(x: i64, y: i64, op: CmpKind) -> bool {
+        match op {
+            CmpKind::Eq => x == y,
+            CmpKind::Ne => x != y,
+            CmpKind::Lt => x < y,
+            CmpKind::Le => x <= y,
+            CmpKind::Gt => x > y,
+            CmpKind::Ge => x >= y,
+        }
+    }
+
+    fn ref_i64(op: ArithKind, a: i64, b: i64) -> Result<i64, PrimErrorKind> {
+        match op {
+            ArithKind::Add => a.checked_add(b).ok_or(PrimErrorKind::Overflow(OverflowOp::Add)),
+            ArithKind::Sub => a.checked_sub(b).ok_or(PrimErrorKind::Overflow(OverflowOp::Sub)),
+            ArithKind::Mul => a.checked_mul(b).ok_or(PrimErrorKind::Overflow(OverflowOp::Mul)),
+            ArithKind::Div if b == 0 => Err(PrimErrorKind::DivZero),
+            ArithKind::Div => a.checked_div(b).ok_or(PrimErrorKind::Overflow(OverflowOp::Div)),
+            ArithKind::Rem if b == 0 => Err(PrimErrorKind::RemZero),
+            ArithKind::Rem => a.checked_rem(b).ok_or(PrimErrorKind::Overflow(OverflowOp::Rem)),
+            ArithKind::Neg => a.checked_neg().ok_or(PrimErrorKind::Overflow(OverflowOp::Neg)),
+        }
+    }
+
+    fn ref_f64(op: ArithKind, a: f64, b: f64) -> Result<f64, PrimErrorKind> {
+        Ok(match op {
+            ArithKind::Add => a + b,
+            ArithKind::Sub => a - b,
+            ArithKind::Mul => a * b,
+            ArithKind::Div => a / b,
+            ArithKind::Rem => a % b,
+            ArithKind::Neg => -a,
+        })
+    }
+
+    /// One random arithmetic case: errors equal in presence, row and kind; values equal on
+    /// active rows; inactive rows read zero.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn arith_case<T: Copy + Default + std::fmt::Debug>(
+        g: &mut Source,
+        tbl: &SimdTable,
+        call: &dyn Fn(
+            &SimdTable,
+            ArithKind,
+            NumIn<'_, T>,
+            NumIn<'_, T>,
+            Sel<'_>,
+            ArithOut<'_, T>,
+        ) -> sagax::Result<Option<PrimError>>,
+        elem: &dyn Fn(ArithKind, T, T) -> Result<T, PrimErrorKind>,
+        same: &dyn Fn(T, T) -> bool,
+        draw: &dyn Fn(&mut Source) -> T,
+        n: usize,
+    ) -> Result<(), String> {
+        let av: Vec<T> = (0..n).map(|_| draw(g)).collect();
+        let bv: Vec<T> = (0..n).map(|_| draw(g)).collect();
+        let (sa, sb) = (draw(g), draw(g));
+        let (all_a, all_b) = (g.bool(), g.bool());
+        let pa = Valid::make(g, n, all_a);
+        let pb = Valid::make(g, n, all_b);
+        let sel = SelCase::make(g, n);
+        let op = *g.pick(&ARITH);
+        let (a_col, b_col) = if op == ArithKind::Neg {
+            (true, false)
+        } else {
+            *g.pick(&[(true, true), (true, false), (false, true)])
+        };
+        let a_in = if a_col {
+            NumIn::Col(&av[..], pa.bits())
+        } else {
+            NumIn::Scalar(sa)
+        };
+        let b_in = if b_col {
+            NumIn::Col(&bv[..], pb.bits())
+        } else {
+            NumIn::Scalar(sb)
+        };
+        let mut want = vec![T::default(); n];
+        let mut first = None;
+        let mut active = Vec::new();
+        for &r in &sel.rows {
+            let r = r as usize;
+            if (a_col && !pa.flags[r]) || (b_col && !pb.flags[r]) {
+                continue;
+            }
+            active.push(r);
+            match elem(op, if a_col { av[r] } else { sa }, if b_col { bv[r] } else { sb }) {
+                Ok(v) => want[r] = v,
+                Err(kind) if first.is_none() => {
+                    first = Some(PrimError {
+                        row: r as u16,
+                        kind,
+                    })
+                }
+                Err(_) => {}
+            }
+        }
+        let ctx = format!("{:?} {op:?} n {n} cols {a_col}{b_col}", tbl.tier);
+        let mut vals = vec![T::default(); n];
+        let mut valid = vec![u64::MAX; n.div_ceil(64)];
+        let got = call(
+            tbl,
+            op,
+            a_in,
+            b_in,
+            sel.form(g.int(0u8..=2)),
+            ArithOut {
+                vals: &mut vals,
+                valid: &mut valid,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        if got != first {
+            return Err(format!("error {got:?} vs {first:?}, {ctx}"));
+        }
+        if first.is_none() {
+            if valid != words_of(&active, n) {
+                return Err(format!("validity, {ctx}"));
+            }
+            if let Some(r) = (0..n).find(|&r| !same(vals[r], want[r])) {
+                return Err(format!("row {r}: {:?} vs {:?}, {ctx}", vals[r], want[r]));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prop_arith_primitives_equal_element_functions() {
+        let tables = tables();
+        let same_f64 = |x: f64, y: f64| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan());
+        check_source(&Config::default().tests(150), |g: &mut Source| {
+            let n = pick_len(g);
+            for t in &tables {
+                if g.bool() {
+                    arith_case(
+                        g,
+                        t,
+                        &|t, op, a, b, s, o| t.arith_i64(op, a, b, s, o),
+                        &ref_i64,
+                        &|x, y| x == y,
+                        &draw_i64,
+                        n,
+                    )?;
+                } else {
+                    arith_case(
+                        g,
+                        t,
+                        &|t, op, a, b, s, o| t.arith_f64(op, a, b, s, o),
+                        &ref_f64,
+                        &same_f64,
+                        &draw_f64,
+                        n,
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .assert_passed();
+    }
+}

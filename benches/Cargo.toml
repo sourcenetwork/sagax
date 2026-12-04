@@ -47,6 +47,10 @@ name = "simd_kernels"
 harness = false
 
 [[bench]]
+name = "primitives"
+harness = false
+
+[[bench]]
 name = "analytics_ops"
 harness = false
 

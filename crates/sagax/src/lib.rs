@@ -85,9 +85,13 @@ pub use sagax_plan::{
     SortKeySpec, TimeUnit, TypeChecker, TypedPlanInfo, UnaryOp, UnnestMode, decode_plan,
     encode_plan,
 };
+pub use sagax_core::vector::{
+    BitsRef, CmpOut, NumIn, OverflowOp, PrimError, PrimErrorKind, Sel, SelOut, word_at,
+};
 pub use sagax_simd::agg::{AggPrims, ExtF64, ExtI64, SumF64, SumInt, SumMixed};
+pub use sagax_simd::gate as simd_gate;
 pub use sagax_simd::hash::{RawView, ValidBits};
-pub use sagax_simd::{CmpKind, SimdTable};
+pub use sagax_simd::{ArithKind, ArithOut, CmpKind, SimdTable, into_error as prim_error_into};
 pub use sagax_vm::{
     BytecodeProgram, BytecodeVerifier, DocIdSink, DriverEnv, DriverScratch, HostStepRequest,
     KeySink, KeysRequest, MemoryRowSink, PageRequest, PipelineDriver, PlanLowerer, ResumeInput,

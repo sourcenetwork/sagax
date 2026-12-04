@@ -1,0 +1,263 @@
+//! The safe wrappers over the C-ABI primitive table: they check every length once, build the
+//! entry's arguments from slices and turn its status into a result.
+//!
+//! Invariant: an entry called from here reads and writes only inside the slices it was given.
+
+use sagax_core::vector::{BitsRef, CmpOut, NumIn, PrimError, Sel, SelOut};
+use sagax_core::{Result, SagaxError};
+
+use crate::prim::{
+    ArithArgs, ArithKind, ArithOut, CmpArgs, MAX_ROWS, NumArg, OUT_BITS, OUT_BOOL, OUT_IDX,
+    OutArg, PRIM_BAD, PRIM_ERR, PRIM_OK, RawErr, SEL_ALL, SEL_BITS, SEL_IDX, SelArg, decode_kind,
+    error_message,
+};
+use crate::{CmpKind, SimdTable};
+
+fn bad_shape() -> SagaxError {
+    SagaxError::Execution("a vector operation received inputs of different lengths".to_owned())
+}
+
+/// A column operand as the entry reads it. `scalar` is the slot a scalar operand points at.
+fn num_arg<T: Copy>(n: &NumIn<'_, T>, rows: usize, scalar: &T) -> Result<NumArg<T>> {
+    match n {
+        NumIn::Col(vals, valid) => {
+            let fits = vals.len() == rows && valid.len as usize == rows;
+            fits.then_some(NumArg {
+                vals: vals.as_ptr(),
+                stride: 1,
+                valid: *valid,
+            })
+            .ok_or_else(bad_shape)
+        }
+        NumIn::Scalar(_) => Ok(NumArg {
+            vals: scalar,
+            stride: 0,
+            valid: BitsRef::all_ones(rows as u32),
+        }),
+    }
+}
+
+fn operand_len<T>(n: &NumIn<'_, T>) -> Option<usize> {
+    match n {
+        NumIn::Col(vals, _) => Some(vals.len()),
+        NumIn::Scalar(_) => None,
+    }
+}
+
+/// The chunk's row count: the column length, or for two arguments the selection's.
+fn domain_rows(a: Option<usize>, b: Option<usize>, sel: &Sel<'_>) -> Result<usize> {
+    let rows = match (a, b) {
+        (Some(x), Some(y)) if x == y => x,
+        (Some(_), Some(_)) => return Err(bad_shape()),
+        (Some(x), None) | (None, Some(x)) => x,
+        (None, None) => match sel {
+            Sel::All(n) | Sel::Bits(_, n) => *n as usize,
+            Sel::Idx(ix) => ix.last().map_or(0, |&l| l as usize + 1),
+        },
+    };
+    if rows > MAX_ROWS {
+        return Err(bad_shape());
+    }
+    Ok(rows)
+}
+
+fn sel_arg(sel: &Sel<'_>, rows: usize) -> Result<SelArg> {
+    let words = rows.div_ceil(64);
+    let arg = |kind, len, ptr| SelArg {
+        kind,
+        rows: rows as u32,
+        len,
+        ptr,
+    };
+    match sel {
+        Sel::All(n) if *n as usize <= rows => Ok(arg(SEL_ALL, *n, core::ptr::null())),
+        Sel::Idx(ix) if ix.len() <= rows => Ok(arg(SEL_IDX, ix.len() as u32, ix.as_ptr().cast())),
+        Sel::Bits(w, n) if *n as usize == rows && w.len() >= words => {
+            Ok(arg(SEL_BITS, 0, w.as_ptr().cast()))
+        }
+        _ => Err(bad_shape()),
+    }
+}
+
+/// The host-visible error of a failed row: the reference evaluator's message.
+pub fn into_error(e: PrimError) -> SagaxError {
+    SagaxError::Execution(error_message(e.kind).to_owned())
+}
+
+macro_rules! cmp_wrapper {
+    ($name:ident, $t:ty, $entry:ident, $doc:literal) => {
+        #[doc = $doc]
+        ///
+        /// Returns the rows kept (for a Bool output, the rows that are true). A row passes only
+        /// where it is selected and both operands are valid. An `Idx` selection must be
+        /// ascending and below the chunk.
+        pub fn $name(
+            &self,
+            op: CmpKind,
+            a: NumIn<'_, $t>,
+            b: NumIn<'_, $t>,
+            sel: Sel<'_>,
+            out: CmpOut<'_>,
+        ) -> Result<usize> {
+            let rows = domain_rows(operand_len(&a), operand_len(&b), &sel)?;
+            let words = rows.div_ceil(64);
+            let (sa, sb) = (a.scalar_slot(), b.scalar_slot());
+            let out_arg = match out {
+                CmpOut::Filter(SelOut::Idx(buf)) if buf.len() >= rows => OutArg {
+                    kind: OUT_IDX,
+                    cap: buf.len() as u32,
+                    a: buf.as_mut_ptr().cast(),
+                    b: core::ptr::null_mut(),
+                },
+                CmpOut::Filter(SelOut::Bits(buf)) if buf.len() >= words => OutArg {
+                    kind: OUT_BITS,
+                    cap: buf.len() as u32,
+                    a: buf.as_mut_ptr().cast(),
+                    b: core::ptr::null_mut(),
+                },
+                CmpOut::Bool { vals, valid } if vals.len() >= words && valid.len() >= words => {
+                    OutArg {
+                        kind: OUT_BOOL,
+                        cap: vals.len().min(valid.len()) as u32,
+                        a: vals.as_mut_ptr().cast(),
+                        b: valid.as_mut_ptr(),
+                    }
+                }
+                _ => return Err(bad_shape()),
+            };
+            let args = CmpArgs {
+                op: op as u8,
+                rows: rows as u32,
+                a: num_arg(&a, rows, &sa)?,
+                b: num_arg(&b, rows, &sb)?,
+                sel: sel_arg(&sel, rows)?,
+                out: out_arg,
+            };
+            // SAFETY: every length was checked above against `rows`, the pointers come from live
+            // slices that outlive the call, and `Idx` bounds are checked by the body.
+            let n = unsafe { (self.prims.$entry)(&args) };
+            if n == PRIM_BAD {
+                return Err(bad_shape());
+            }
+            Ok(n as usize)
+        }
+    };
+}
+
+macro_rules! arith_wrapper {
+    ($name:ident, $t:ty, $entry:ident, $doc:literal) => {
+        #[doc = $doc]
+        ///
+        /// A row takes part only where it is selected and both operands are valid. The lowest
+        /// such row that fails comes back as `Ok(Some(error))` (turn it into the reference's
+        /// error with [`into_error`]); a row that is not active holds zero, and after a failure
+        /// the output is unspecified. `Neg` reads only `a`. An `Idx` selection must be ascending
+        /// and below the chunk.
+        pub fn $name(
+            &self,
+            op: ArithKind,
+            a: NumIn<'_, $t>,
+            b: NumIn<'_, $t>,
+            sel: Sel<'_>,
+            out: ArithOut<'_, $t>,
+        ) -> Result<Option<PrimError>> {
+            // `Neg` is unary: the right operand and its validity play no part.
+            let b = if op == ArithKind::Neg {
+                NumIn::Scalar(<$t>::default())
+            } else {
+                b
+            };
+            let rows = domain_rows(operand_len(&a), operand_len(&b), &sel)?;
+            let words = rows.div_ceil(64);
+            if out.vals.len() < rows || out.valid.len() < words {
+                return Err(bad_shape());
+            }
+            let (sa, sb) = (a.scalar_slot(), b.scalar_slot());
+            let mut err = RawErr::default();
+            let args = ArithArgs {
+                op: op as u8,
+                rows: rows as u32,
+                a: num_arg(&a, rows, &sa)?,
+                b: num_arg(&b, rows, &sb)?,
+                sel: sel_arg(&sel, rows)?,
+                out: out.vals.as_mut_ptr(),
+                out_valid: out.valid.as_mut_ptr(),
+                err: &mut err,
+            };
+            // SAFETY: as for the compare wrappers; the output slices hold `rows` values and
+            // `words` words, and `err` outlives the call.
+            match unsafe { (self.prims.$entry)(&args) } {
+                PRIM_OK => Ok(None),
+                PRIM_ERR => match (decode_kind(err.kind), u16::try_from(err.row)) {
+                    (Some(kind), Ok(row)) => Ok(Some(PrimError { row, kind })),
+                    _ => Err(bad_shape()),
+                },
+                _ => Err(bad_shape()),
+            }
+        }
+    };
+}
+
+/// An operand's scalar value, or the type's default for a column (never read).
+trait ScalarSlot<T> {
+    fn scalar_slot(&self) -> T;
+}
+
+impl<T: Copy + Default> ScalarSlot<T> for NumIn<'_, T> {
+    fn scalar_slot(&self) -> T {
+        match self {
+            NumIn::Scalar(v) => *v,
+            NumIn::Col(..) => T::default(),
+        }
+    }
+}
+
+impl SimdTable {
+    cmp_wrapper!(
+        cmp_i64,
+        i64,
+        cmp_i64,
+        "Compare two Int64 or Timestamp operands under a selection."
+    );
+    cmp_wrapper!(
+        cmp_f64,
+        f64,
+        cmp_f64,
+        "Compare two Float64 operands in the canonical order under a selection."
+    );
+    arith_wrapper!(
+        arith_i64,
+        i64,
+        arith_i64,
+        "Checked Int64 arithmetic under a selection."
+    );
+    arith_wrapper!(
+        arith_f64,
+        f64,
+        arith_f64,
+        "IEEE Float64 arithmetic under a selection."
+    );
+
+    /// The set rows of `words` below `rows` as ascending indices in `out`; returns the count.
+    pub fn mask_to_idx(&self, words: &[u64], rows: usize, out: &mut [u16]) -> Result<usize> {
+        if rows > MAX_ROWS || words.len() < rows.div_ceil(64) || out.len() < rows {
+            return Err(bad_shape());
+        }
+        // SAFETY: `words` and `out` were checked against `rows`.
+        let n = unsafe { (self.prims.mask_to_idx)(words.as_ptr(), rows as u32, out.as_mut_ptr()) };
+        Ok(n as usize)
+    }
+
+    /// `out[w] = word_at(a, w) & word_at(b, w)` over the windows' rows; returns the set bits.
+    pub fn validity_and(&self, a: BitsRef, b: BitsRef, out: &mut [u64]) -> Result<usize> {
+        let rows = a.len as usize;
+        if b.len as usize != rows || rows > MAX_ROWS || out.len() < rows.div_ceil(64) {
+            return Err(bad_shape());
+        }
+        // SAFETY: the windows carry their own length contracts (`BitsRef`), `out` was checked.
+        let n = unsafe {
+            (self.prims.validity_and)(a, b, rows.div_ceil(64) as u32, out.as_mut_ptr())
+        };
+        Ok(n as usize)
+    }
+}

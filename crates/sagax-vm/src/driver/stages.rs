@@ -278,7 +278,8 @@ impl DriverCore {
                     self.scratch
                         .state
                         .record_op(*op_index, rows_in, out_rows.len());
-                    // vertexia: owned-row output; stages hand over columns once phase 4 lands.
+                    // vertexia: ceiling is one owned row vector per output row; upgrade is for the stage to
+                    // hand over columns of views instead of rows.
                     let out = self.scratch.pools.chunk(pipe_idx, Slot::Stage(idx));
                     fill_chunk_from_rows(out, &out_rows, &combined_schema)?;
                     cur = Slot::Stage(idx);
@@ -354,7 +355,8 @@ impl DriverCore {
                     self.scratch
                         .state
                         .record_op(*op_index, rows_in, out_rows.len());
-                    // vertexia: owned-row output; stages hand over columns once phase 4 lands.
+                    // vertexia: ceiling is one owned row vector per output row; upgrade is for the stage to
+                    // hand over columns of views instead of rows.
                     let out = self.scratch.pools.chunk(pipe_idx, Slot::Stage(idx));
                     fill_chunk_from_rows(out, &out_rows, &schema)?;
                     cur = Slot::Stage(idx);

@@ -146,7 +146,7 @@ fn first_run_then_full_run(stop: Stop) {
     let docs = docs(&rows);
     let all = entries(&docs);
     let params: [ParamValue<'static>; 0] = [];
-    let mut prep = eng.prepare(&mut ws, &bytes).unwrap();
+    let prep = eng.prepare(&mut ws, &bytes).unwrap();
     let base = ledger.used_bytes();
 
     {

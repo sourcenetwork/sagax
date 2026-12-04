@@ -364,3 +364,43 @@ fn in_rejects_a_validity_window_of_another_length() {
         .in_i64(&tbl, false, &vals, valid, Sel::All(3), CmpOut::Filter(SelOut::Idx(&mut idx)))
         .is_err());
 }
+
+#[test]
+fn cast_i64_f64_equals_the_reference_cast_under_every_form() {
+    // The reference cast is `i as f64` (`cast_value`, sagax-plan reference/expr.rs).
+    let pool = [i64::MIN, i64::MAX, 1 << 53, (1 << 53) + 1, (1 << 53) - 1, -(1 << 53) - 1, 0, -1, 1, 12345];
+    for t in tables() {
+        let mut rng = Rng(0x5eed_0020);
+        for n in [0usize, 1, 63, 64, 65, 130, 1025] {
+            let vals: Vec<i64> = (0..n).map(|_| pool[rng.below(pool.len() as u64) as usize]).collect();
+            for off in [0u32, 3] {
+                let valid = Valid::random(&mut rng, n, off, 15);
+                for sel in selections(&mut rng, n) {
+                    let on = |r: usize| sel.rows.contains(&(r as u16)) && valid.flags[r];
+                    for form in sel.forms() {
+                        let mut out = vec![f64::from_bits(u64::MAX); n];
+                        let mut ok = vec![u64::MAX; n.div_ceil(64)];
+                        let k = t.cast_i64_f64(&vals, valid.bits(), form, &mut out, &mut ok).unwrap();
+                        let want: Vec<f64> = (0..n).map(|r| if on(r) { vals[r] as f64 } else { 0.0 }).collect();
+                        assert_eq!(
+                            out.iter().map(|f| f.to_bits()).collect::<Vec<_>>(),
+                            want.iter().map(|f| f.to_bits()).collect::<Vec<_>>(),
+                            "{:?} n {n} off {off}",
+                            t.tier
+                        );
+                        assert_eq!(ok, word_bits((0..n).filter(|&r| on(r)), n));
+                        assert_eq!(k, (0..n).filter(|&r| on(r)).count());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cast_i64_f64_rejects_a_selection_index_past_the_rows() {
+    let t = &tables()[0];
+    let (mut out, mut ok) = ([0.0f64; 4], [0u64; 1]);
+    let ix = [9u16];
+    assert!(t.cast_i64_f64(&[1, 2, 3, 4], BitsRef::all_ones(4), Sel::Idx(&ix), &mut out, &mut ok).is_err());
+}

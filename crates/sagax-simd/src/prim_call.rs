@@ -378,6 +378,28 @@ impl SimdTable {
         Ok(n as usize)
     }
 
+    /// Cast an Int64 column to Float64 over the selected rows: `out[r] = vals[r] as f64` where the
+    /// row is selected and valid, `out_valid` carrying exactly those rows; every other row of
+    /// `out` is `0.0` with its bit clear. Returns the rows written.
+    pub fn cast_i64_f64(
+        &self,
+        vals: &[i64],
+        valid: BitsRef,
+        sel: Sel<'_>,
+        out: &mut [f64],
+        out_valid: &mut [u64],
+    ) -> Result<usize> {
+        let rows = vals.len();
+        if rows > MAX_ROWS || valid.len as usize != rows || out.len() < rows || out_valid.len() < rows.div_ceil(64) {
+            return Err(bad_shape());
+        }
+        sel_arg(&sel, rows)?;
+        if !crate::cast::cast_i64_f64(vals, valid, sel, out, out_valid) {
+            return Err(bad_shape());
+        }
+        Ok(out_valid[..rows.div_ceil(64)].iter().map(|w| w.count_ones() as usize).sum())
+    }
+
     /// The set rows of `words` below `rows` as ascending indices in `out`; returns the count.
     pub fn mask_to_idx(&self, words: &[u64], rows: usize, out: &mut [u16]) -> Result<usize> {
         if rows > MAX_ROWS || words.len() < rows.div_ceil(64) || out.len() < rows {

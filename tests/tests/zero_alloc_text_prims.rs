@@ -93,4 +93,13 @@ fn text_primitives_allocate_nothing_per_chunk() {
         });
         assert_eq!(n, 0, "IN probes, {label} selection");
     }
+
+    // The Int64 to Float64 cast into pooled outputs.
+    let (mut fout, mut fok) = (vec![0.0f64; ROWS], vec![0u64; ROWS / 64]);
+    for (label, sel) in [("flat", Sel::All(ROWS as u32)), ("bits", Sel::Bits(&bits, ROWS as u32))] {
+        let n = allocs(|| {
+            simd.cast_i64_f64(&ints, valid, sel, &mut fout, &mut fok).unwrap();
+        });
+        assert_eq!(n, 0, "Int64 to Float64 cast, {label} selection");
+    }
 }

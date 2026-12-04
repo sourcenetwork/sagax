@@ -482,6 +482,34 @@ pub(super) fn in_probe(
     Ok(true)
 }
 
+/// Cast an Int64 column to Float64 into `dst`, a row being NULL where it is not selected or the
+/// value is NULL. `Ok(false)` when `src` is not an Int64 column the primitive can read: `dst` is
+/// then untouched.
+pub(super) fn cast_int_to_float(
+    src: &ColumnVector,
+    rows: usize,
+    selection: &SelectionVector,
+    simd: &SimdTable,
+    bufs: &mut PrimBufs,
+    dst: &mut ColumnVector,
+) -> Result<bool> {
+    let (ColumnData::Int64(_), Some(Side::Int(NumIn::Col(vals, bits)))) = (&src.data, Side::of_col(src, rows))
+    else {
+        return Ok(false);
+    };
+    begin(dst, &DataType::Float64);
+    let ColumnData::Float64(out) = &mut dst.data else {
+        return Err(not_covered("Float64 result"));
+    };
+    let out = out.owned_mut();
+    out.clear();
+    out.resize(rows, 0.0);
+    let (_, valid) = bufs.sized(rows);
+    simd.cast_i64_f64(vals, bits, sel_of(selection, rows), out, valid)?;
+    dst.validity.set_from_words(&bufs.valid, rows);
+    Ok(true)
+}
+
 /// The rows of word `w` that lie below `rows`.
 #[inline]
 fn tail_mask(rows: usize, w: usize) -> u64 {

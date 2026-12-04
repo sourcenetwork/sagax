@@ -637,6 +637,11 @@ fn exec_inst(
             target,
         } => {
             let s = rf.col(*src);
+            if matches!(target, DataType::Float64)
+                && prims::cast_int_to_float(s, row_count, view.selection, simd, bufs, out_col)?
+            {
+                return Ok(());
+            }
             begin(out_col, target);
             let out = &mut *out_col;
             for row in 0..row_count {

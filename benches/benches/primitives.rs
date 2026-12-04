@@ -213,6 +213,10 @@ fn main() {
                                 },
                             );
                         }
+                        run_bench(name("cast_i64_f64", tier, n, pct, body, vname), items, 20, 60, 20, || {
+                            t.cast_i64_f64(&ai, valid, sel, &mut vf, &mut valid_words)
+                                .map_or(u64::MAX, |c| c as u64)
+                        });
                         for (k, ints, strs) in &in_tables {
                             run_bench(
                                 name(&format!("in_i64_{k}"), tier, n, pct, body, vname),

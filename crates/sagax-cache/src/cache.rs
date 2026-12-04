@@ -471,6 +471,8 @@ impl QueryCache {
         queued
     }
 
+    // The refused job comes back to the caller by value, as `ArrayQueue::push` returns it.
+    #[allow(clippy::result_large_err)]
     fn enqueue_job(&self, job: CacheJob) -> core::result::Result<(), CacheJob> {
         self.jobs.push(job)?;
         self.jobs_len.fetch_add(1, Ordering::Relaxed);

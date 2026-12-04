@@ -50,6 +50,35 @@ fn build_pure_i64_filter_plan() -> Vec<u8> {
     buf
 }
 
+/// `age >= $0` over the user rows, emitting only columns the filter does not read.
+fn build_full_pass_plan() -> Vec<u8> {
+    let mut buf = Vec::new();
+    let root = PlanNode::Project {
+        input: Box::new(PlanNode::Filter {
+            input: Box::new(PlanNode::Scan {
+                collection: CollectionId(1),
+                projection: vec![FieldId(0), FieldId(1), FieldId(2), FieldId(3), FieldId(6)],
+                reverse: false,
+                include_meta: false,
+            }),
+            predicates: vec![Expr::Binary {
+                op: BinaryOp::Ge,
+                left: Box::new(Expr::Column(1)),
+                right: Box::new(Expr::Param(0)),
+            }],
+        }),
+        exprs: vec![
+            Expr::Column(0),
+            Expr::Column(2),
+            Expr::Column(3),
+            Expr::Column(4),
+        ],
+    };
+    let pb = PlanBuilder::new(&mut buf, &[DataType::Int64]).expect("full pass plan init");
+    let _ = pb.finish_node(&root).expect("full pass plan finish");
+    buf
+}
+
 fn main() {
     println!("=== sagax 100k real-life scan + filter + project benchmarks ===");
     let n = 100_000usize;
@@ -190,6 +219,42 @@ fn main() {
         1,
         || {
             let mut run = jit_prep.start(&ws, &i64_params).expect("start jit");
+            let (cnt, chk) = drive_column_batch(&mut run, &col_refs, n);
+            cnt ^ chk
+        },
+    );
+
+    // Every row passes and every emitted column is decoded after the filter: what deferring
+    // the decode costs when it saves nothing.
+    let full_plan = build_full_pass_plan();
+    let _ = engine.prepare(&mut ws, &full_plan).expect("prepare full pass");
+    while engine.run_job() {}
+    let mut full_prep = engine
+        .prepare(&mut ws, &full_plan)
+        .expect("re-prepare full pass");
+    let full_params = [ParamValue::Int64(18)];
+
+    run_bench(
+        "dfv_row_pages_100k_sel_100pct_late_cols",
+        n as u64,
+        2,
+        10,
+        1,
+        || {
+            let mut run = full_prep.start(&ws, &full_params).expect("start full rows");
+            let (cnt, chk) = drive_dfv_pages(&mut run, &entries, 1024);
+            cnt ^ chk
+        },
+    );
+
+    run_bench(
+        "lent_col_batch_100k_sel_100pct_late_cols",
+        n as u64,
+        2,
+        10,
+        1,
+        || {
+            let mut run = full_prep.start(&ws, &full_params).expect("start full cols");
             let (cnt, chk) = drive_column_batch(&mut run, &col_refs, n);
             cnt ^ chk
         },

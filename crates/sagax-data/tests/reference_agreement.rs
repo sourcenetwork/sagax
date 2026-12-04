@@ -1134,11 +1134,27 @@ mod staged_random {
         assert!(!out.columns[1].validity.is_valid(0));
     }
 
+    /// A tagged row both programs frame and convert: tag 1 an Int64-sized part, tag 2 UTF-8 text.
+    fn second_stage_ok_row() -> Vec<u8> {
+        let mut b = b"TPL\x01".to_vec();
+        varint(2, &mut b);
+        for (tag, val) in [(1u64, vec![10u8]), (2, b"ab".to_vec())] {
+            varint(tag, &mut b);
+            b.push(0);
+            varint(1, &mut b);
+            varint(0, &mut b);
+            varint(val.len() as u64, &mut b);
+            b.extend_from_slice(&val);
+        }
+        b
+    }
+
     #[test]
     fn the_second_stage_refuses_a_table_another_program_or_page_filled() {
+        const REFUSED: &str = "the second decode stage needs the page and program of the first";
         let spec = layouts().remove(1);
-        let bad = second_stage_miss_row();
-        let blobs = [&bad, &bad];
+        let ok = second_stage_ok_row();
+        let blobs = [&ok, &ok];
         let entries = entries_of(&spec, &blobs);
         let a = DecodeProgram::build(&spec, &[FieldId(0), FieldId(1)], 1).unwrap();
         let b = DecodeProgram::build(&spec, &[FieldId(1), FieldId(0)], 1).unwrap();
@@ -1148,33 +1164,43 @@ mod staged_random {
             selection: &sel,
             row_count: 2,
         };
-        let mut out = chunk(&spec, &[FieldId(0), FieldId(1)], 2);
+        let mut out_a = chunk(&spec, &[FieldId(0), FieldId(1)], 2);
+        let mut out_b = chunk(&spec, &[FieldId(1), FieldId(0)], 2);
         let mut scratch = DecodeScratch::default();
         let mut table = SlotTable::default();
-        let mut stage =
-            |program: &DecodeProgram, stage, rows: &[RowEntry<'_>], table: &mut SlotTable| {
-                let target = if stage == Stage::First {
-                    DecodeTarget::All
-                } else {
-                    second
-                };
-                LayoutDecoder::decode_staged(
-                    program,
-                    rows,
-                    stage,
-                    target,
-                    &mut out.columns,
-                    &mut out.arena,
-                    None,
-                    table,
-                    &mut scratch,
-                )
+        let mut go = |program: &DecodeProgram,
+                      out: &mut DataChunk,
+                      stage,
+                      rows: &[RowEntry<'_>],
+                      table: &mut SlotTable| {
+            let target = if stage == Stage::First {
+                DecodeTarget::All
+            } else {
+                second
             };
-        // Never filled, then filled by another program, then by another page.
-        assert!(stage(&a, Stage::Second, &entries, &mut table).is_err());
-        let _ = stage(&b, Stage::First, &entries, &mut table);
-        assert!(stage(&a, Stage::Second, &entries, &mut table).is_err());
-        let _ = stage(&a, Stage::First, &entries[..1], &mut table);
-        assert!(stage(&a, Stage::Second, &entries, &mut table).is_err());
+            LayoutDecoder::decode_staged(
+                program,
+                rows,
+                stage,
+                target,
+                &mut out.columns,
+                &mut out.arena,
+                None,
+                table,
+                &mut scratch,
+            )
+        };
+        let refused = |r: sagax_core::Result<()>| r.unwrap_err().to_string();
+        // Never filled.
+        assert!(refused(go(&a, &mut out_a, Stage::Second, &entries, &mut table)).contains(REFUSED));
+        // Filled by another program: both stages of both programs frame and convert these rows.
+        go(&b, &mut out_b, Stage::First, &entries, &mut table).unwrap();
+        assert!(refused(go(&a, &mut out_a, Stage::Second, &entries, &mut table)).contains(REFUSED));
+        // Filled over another page length.
+        go(&a, &mut out_a, Stage::First, &entries[..1], &mut table).unwrap();
+        assert!(refused(go(&a, &mut out_a, Stage::Second, &entries, &mut table)).contains(REFUSED));
+        // The matching table is accepted.
+        go(&a, &mut out_a, Stage::First, &entries, &mut table).unwrap();
+        go(&a, &mut out_a, Stage::Second, &entries, &mut table).unwrap();
     }
 }

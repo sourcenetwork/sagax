@@ -15,7 +15,7 @@ use super::{
 };
 use crate::bytecode::{BytecodeProgram, PipelineSink, RegInst, StageOp};
 use crate::interpreter::{
-    eval_expr_chunk_in_arena, eval_expr_into, eval_filter_stage_with_scratch,
+    eval_expr_chunk_with_tables, eval_expr_into, eval_filter_stage_with_scratch,
 };
 
 impl DriverCore {
@@ -227,7 +227,7 @@ impl DriverCore {
                     let mut eval_arena = ChunkArena::default();
                     let mut eval_keys = Vec::with_capacity(left_keys.len());
                     for lk in left_keys {
-                        eval_keys.push(eval_expr_chunk_in_arena(
+                        eval_keys.push(eval_expr_chunk_with_tables(
                             lk,
                             chunk,
                             &self.scratch.params,
@@ -235,6 +235,7 @@ impl DriverCore {
                             &self.simd,
                             &mut eval_arena,
                             false,
+                            &mut self.scratch.param_tables,
                         )?);
                     }
                     let lrows = chunk_to_rows(chunk);
@@ -281,6 +282,7 @@ impl DriverCore {
                         &self.scratch.params,
                         &*self.dialect,
                         &self.simd,
+                        &mut self.scratch.param_tables,
                     )?;
                     self.scratch.state.record_probe(*op_index, hits, misses);
                     self.scratch

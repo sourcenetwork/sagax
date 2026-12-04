@@ -348,6 +348,7 @@ impl DriverCore {
                         &self.scratch.params,
                         &*self.dialect,
                         &self.simd,
+                        &mut self.scratch.param_tables,
                     )?;
                     if matches!(kind, JoinKind::Right | JoinKind::Full) {
                         out_rows.extend(local_tbl.unmatched_right_rows(left_width));

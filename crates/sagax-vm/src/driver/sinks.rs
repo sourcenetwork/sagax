@@ -14,7 +14,7 @@ use crate::blocking::{
     HashJoinTable, HashableKey, encode_composite_sort_key, encode_prefixed_sort_key,
 };
 use crate::bytecode::{ExprCode, PipelineCode, PipelineSink, RegInst, StageOp, unnest_output_type};
-use crate::interpreter::eval_expr_chunk_in_arena;
+use crate::interpreter::{PreparedParamTables, eval_expr_chunk_with_tables};
 
 enum ColRef<'a> {
     Borrowed(&'a ColumnVector),
@@ -39,14 +39,15 @@ fn borrow_or_eval_col<'a>(
     dialect: &dyn Dialect,
     simd: &SimdTable,
     arena: &mut ChunkArena,
+    tables: &mut PreparedParamTables,
 ) -> Result<ColRef<'a>> {
     if let [RegInst::LoadCol { dst, col }] = expr.insts.as_slice()
         && *dst == expr.result_reg
     {
         return Ok(ColRef::Borrowed(&chunk.columns[*col as usize]));
     }
-    Ok(ColRef::Owned(eval_expr_chunk_in_arena(
-        expr, chunk, params, dialect, simd, arena, false,
+    Ok(ColRef::Owned(eval_expr_chunk_with_tables(
+        expr, chunk, params, dialect, simd, arena, false, tables,
     )?))
 }
 
@@ -69,6 +70,7 @@ impl DriverCore {
                         &*self.dialect,
                         &self.simd,
                         &mut eval_arena,
+                        &mut self.scratch.param_tables,
                     )?);
                 }
                 let rows = chunk_to_rows(chunk);
@@ -113,6 +115,7 @@ impl DriverCore {
                         &*self.dialect,
                         &self.simd,
                         &mut eval_arena,
+                        &mut self.scratch.param_tables,
                     )?);
                 }
                 let (mut topk, mut unlimited) = (None, None);
@@ -212,6 +215,7 @@ impl DriverCore {
                         &*self.dialect,
                         &self.simd,
                         &mut eval_arena,
+                        &mut self.scratch.param_tables,
                     )?);
                 }
                 let mut acols = Vec::with_capacity(aggs.len());
@@ -227,6 +231,7 @@ impl DriverCore {
                                 &*self.dialect,
                                 &self.simd,
                                 &mut eval_arena,
+                                &mut self.scratch.param_tables,
                             )
                         })
                         .transpose()?;
@@ -241,6 +246,7 @@ impl DriverCore {
                                 &*self.dialect,
                                 &self.simd,
                                 &mut eval_arena,
+                                &mut self.scratch.param_tables,
                             )
                         })
                         .transpose()?;
@@ -311,7 +317,7 @@ impl DriverCore {
                 let mut eval_arena = ChunkArena::default();
                 let mut kcols = Vec::with_capacity(right_keys.len());
                 for rk in right_keys {
-                    kcols.push(eval_expr_chunk_in_arena(
+                    kcols.push(eval_expr_chunk_with_tables(
                         rk,
                         chunk,
                         &self.scratch.params,
@@ -319,6 +325,7 @@ impl DriverCore {
                         &self.simd,
                         &mut eval_arena,
                         false,
+                        &mut self.scratch.param_tables,
                     )?);
                 }
                 let rows = chunk_to_rows(chunk);
@@ -341,7 +348,7 @@ impl DriverCore {
                 ..
             } => {
                 let mut eval_arena = ChunkArena::default();
-                let kcol = eval_expr_chunk_in_arena(
+                let kcol = eval_expr_chunk_with_tables(
                     child_key,
                     chunk,
                     &self.scratch.params,
@@ -349,11 +356,12 @@ impl DriverCore {
                     &self.simd,
                     &mut eval_arena,
                     false,
+                    &mut self.scratch.param_tables,
                 )?;
                 let mut scols = Vec::with_capacity(child_sort.len());
                 for sk in child_sort {
                     scols.push((
-                        eval_expr_chunk_in_arena(
+                        eval_expr_chunk_with_tables(
                             &sk.expr,
                             chunk,
                             &self.scratch.params,
@@ -361,6 +369,7 @@ impl DriverCore {
                             &self.simd,
                             &mut eval_arena,
                             false,
+                            &mut self.scratch.param_tables,
                         )?,
                         sk.dir,
                         sk.nulls,
@@ -392,7 +401,7 @@ impl DriverCore {
                 parent_key,
             } => {
                 let mut eval_arena = ChunkArena::default();
-                let pcol = eval_expr_chunk_in_arena(
+                let pcol = eval_expr_chunk_with_tables(
                     parent_key,
                     chunk,
                     &self.scratch.params,
@@ -400,6 +409,7 @@ impl DriverCore {
                     &self.simd,
                     &mut eval_arena,
                     false,
+                    &mut self.scratch.param_tables,
                 )?;
                 let rows = chunk_to_rows(chunk);
                 let state = self.nest_states[*nest_id as usize]
@@ -473,6 +483,7 @@ pub(super) fn eval_hash_join_over_table(
     params: &[ScalarValue],
     dialect: &dyn Dialect,
     simd: &SimdTable,
+    tables: &mut PreparedParamTables,
 ) -> Result<(Vec<Vec<ScalarValue>>, usize, usize)> {
     let mut cand_pairs: Vec<(usize, usize, Vec<ScalarValue>)> = Vec::new();
     let mut pair_ranges: Vec<(usize, usize)> = Vec::with_capacity(probe_rows.len());
@@ -496,7 +507,7 @@ pub(super) fn eval_hash_join_over_table(
             cand_pairs.iter().map(|(_, _, c)| c.clone()).collect();
         let tmp_chunk = rows_to_chunk(&all_comb, &comb_schema)?;
         let mut eval_arena = ChunkArena::default();
-        let fv = eval_expr_chunk_in_arena(
+        let fv = eval_expr_chunk_with_tables(
             on,
             &tmp_chunk,
             params,
@@ -504,6 +515,7 @@ pub(super) fn eval_hash_join_over_table(
             simd,
             &mut eval_arena,
             false,
+            tables,
         )?;
         for (i, slot) in pair_passed.iter_mut().enumerate() {
             *slot = matches!(unsafe { fv.get_scalar(i) }, ScalarValue::Bool(true));

@@ -363,9 +363,9 @@ impl ColumnVector {
         match self.try_put_flat_scalar(at, val, arena) {
             Ok(()) => Ok(()),
             Err(FlatMiss::OutsideChunk) => Err(SagaxError::Layout(OUTSIDE_CHUNK.to_owned())),
-            Err(FlatMiss::TooLong) => Err(SagaxError::Layout(
-                "value is longer than 4 GiB".to_owned(),
-            )),
+            Err(FlatMiss::TooLong) => {
+                Err(SagaxError::Layout("value is longer than 4 GiB".to_owned()))
+            }
             Err(FlatMiss::Mismatch) => self.append_nested_scalar(val, arena),
         }
     }

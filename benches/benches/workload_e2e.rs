@@ -173,7 +173,7 @@ fn dfv_agg_plan(
         root: PlanNode::Aggregate {
             input: Box::new(PlanNode::Scan {
                 collection: CollectionId(1),
-                projection: projection.iter().map(|&f| FieldId(f)).collect(),
+                projection: projection.iter().map(|&f| FieldId(u32::from(f))).collect(),
                 reverse: false,
                 include_meta: false,
             }),

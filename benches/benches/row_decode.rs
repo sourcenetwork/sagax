@@ -7,7 +7,7 @@ use sagax::{
     LayoutSpec, RowEntry, SelectionVector,
 };
 use sagax_benches::FastRng;
-use sagax_benches::row_shapes::{Kind, row_values, PAGE, PAGES, PlaceholderFallback, field_type, make_rows, make_spec};
+use sagax_benches::row_shapes::{self, Kind, row_values, PAGE, PAGES, PlaceholderFallback, field_type, make_rows, make_spec};
 use sagax_benches::run_bench;
 use sagax_data::DecodeScratch;
 use sagax_data::DecodeTarget;

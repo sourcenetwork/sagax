@@ -1,6 +1,8 @@
 //! Shared statistical harness, zero-alloc output sink, and real-life document/analytical
 //! datasets for `sagax-benches`.
 
+pub mod row_shapes;
+
 use core::hint::black_box;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

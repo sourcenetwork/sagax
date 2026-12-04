@@ -149,18 +149,63 @@ impl<'p> DriverScratch<'p> {
     /// Reset every field typed by `'p`, dropping what a run left in them.
     pub(super) fn clear_run(&mut self) {
         self.release_lent();
-        self.active_sink = None;
-        self.wait = PipeStageWait::Idle;
-        self.cursor = None;
-        self.pending_hold = None;
-        self.spilled_join_open = None;
+        let Self {
+            chunk: _,
+            pools: _,
+            stage_schema: _,
+            pack_active: _,
+            batch_pred_chunk: _,
+            batch_out_chunk: _,
+            state: _,
+            decode_scratch: _,
+            filter_scratch: _,
+            param_tables: _,
+            param_cache: _,
+            join: _,
+            buffers: _,
+            emit_row_buf: _,
+            held_ident: _,
+            staged_pred_cols: _,
+            staged_out_cols: _,
+            pred_fids: _,
+            out_fids: _,
+            pred_fid_schema: _,
+            out_fid_schema: _,
+            native_decode_i64: _,
+            native_decode_valid: _,
+            proj_moved_from: _,
+            proj_forward: _,
+            sort_key_buf: _,
+            sort_tie_buf: _,
+            sort_pfx_buf: _,
+            sort_kvals: _,
+            agg_inputs: _,
+            last_program_ptr: _,
+            last_single_prog_ptr: _,
+            proj_arcs: _,
+            empty_proj: _,
+            scan_range: _,
+            scan_range_built: _,
+            simd: _,
+            active_sink,
+            wait,
+            cursor,
+            pending_hold,
+            spilled_join_open,
+        } = self;
+        *active_sink = None;
+        *wait = PipeStageWait::Idle;
+        *cursor = None;
+        *pending_hold = None;
+        *spilled_join_open = None;
     }
 
     /// End a run: clear its state and retype the box as idle.
     pub(super) fn into_idle(mut self: Box<Self>) -> Box<DriverScratch<'static>> {
         self.clear_run();
         // SAFETY: only the lifetime parameter changes, so the layout is identical; every field typed
-        // by `'p` was just cleared, so nothing in the box refers to data of `'p`.
+        // by `'p` was just cleared, so nothing in the box refers to data of `'p`. The exhaustive destructure
+        // in `clear_run` is what keeps the list of run fields complete.
         unsafe { Box::from_raw(Box::into_raw(self).cast()) }
     }
 
@@ -269,7 +314,12 @@ mod tests {
     use sagax_plan::UnnestMode;
 
     use super::*;
+    use crate::blocking::HashJoinTable;
     use crate::bytecode::StageOp;
+    use crate::driver::cursor::InputId;
+    use crate::driver::pools::Slot;
+    use crate::handle::Shared;
+    use sagax_core::UnlimitedLedger;
     use crate::driver::pools::tests::program;
 
     #[test]
@@ -314,8 +364,31 @@ mod tests {
             Vec::new(),
         ));
         scratch.wait = PipeStageWait::WaitingPage;
+        scratch.cursor = Some(InputCursor {
+            id: InputId::Page {
+                page_id: 1,
+                entries: 0,
+                len: 0,
+            },
+            end: 0,
+            next_row: 0,
+            held: None,
+        });
+        scratch.pending_hold = Some(PendingHold {
+            slot: Slot::Source,
+            emit_pos: 0,
+        });
+        let ledger: Arc<dyn sagax_core::Ledger> = Arc::new(UnlimitedLedger::default());
+        scratch.spilled_join_open = Some(SpilledPartition {
+            table: HashJoinTable::new(Shared::owned(ledger), 1),
+            probe: Vec::new(),
+            probed: 0,
+        });
         let idle = scratch.into_idle();
         assert!(idle.active_sink.is_none());
         assert!(matches!(idle.wait, PipeStageWait::Idle));
+        assert!(idle.cursor.is_none());
+        assert!(idle.pending_hold.is_none());
+        assert!(idle.spilled_join_open.is_none());
     }
 }

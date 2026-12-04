@@ -8,16 +8,18 @@ use sagax_data::{DataChunk, FallbackDecoder, RowEntry, RowPage};
 use sagax_vm::{ResumeInput, RowSink, SinkStatus, Step, eval_single_row_filter};
 
 use crate::engine::{EngineInner, Workspace, begin_run, run_record};
+use crate::settled::SetOnce;
 
 /// The body of `eval_single_doc` for the plan's engine and record.
 pub(crate) fn eval_single_doc<'a>(
     engine: &'a EngineInner,
     record: &'a Arc<PlanRecord>,
+    settled: &'a SetOnce<PlanRecord>,
     workspace: &mut Workspace,
     params: &'a [ParamValue<'a>],
     entry: &RowEntry<'_>,
 ) -> Result<bool> {
-    let record = run_record(engine, record);
+    let record = run_record(engine, record, settled);
 
     let fast_res = {
         let scratch = workspace.scratch.get_or_insert_with(Box::default);

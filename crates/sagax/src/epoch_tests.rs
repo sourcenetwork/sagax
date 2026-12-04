@@ -228,3 +228,68 @@ fn one_plan_handle_starts_two_runs_at_once() {
     first.recycle_into(&mut ws);
     second.recycle_into(&mut other);
 }
+
+/// A copy of `prep`'s record, not in the index, then an indexed record of the same key.
+fn plan_with_a_replaced_record<'e>(
+    engine: &'e Engine,
+    ws: &mut Workspace,
+    bytes: &[u8],
+) -> (crate::PreparedPlan<'e>, Arc<sagax_cache::PlanRecord>) {
+    let mut prep = engine.prepare(ws, bytes).unwrap();
+    let own = Arc::new(sagax_cache::PlanRecord::new(
+        prep.record.key.clone(),
+        prep.record.plan_bytes.clone(),
+        Arc::clone(&prep.record.program),
+        0,
+        sagax_cache::RecordPins {
+            dialect: engine.inner.dialect.load().clone(),
+            layouts: engine.inner.layouts.load().clone(),
+        },
+    ));
+    let indexed = Arc::clone(&prep.record);
+    assert!(indexed.in_index.load(std::sync::atomic::Ordering::Acquire));
+    prep.record = own;
+    (prep, indexed)
+}
+
+#[test]
+fn runs_of_a_plan_with_a_replaced_record_clone_no_handles() {
+    let engine = engine(1 << 20);
+    let mut ws = engine.workspace();
+    let bytes = plan(&mut ws, 0);
+    let (prep, indexed) = plan_with_a_replaced_record(&engine, &mut ws, &bytes);
+
+    // The first start settles on the indexed record and stores it in the handle.
+    prep.start_in_workspace(&mut ws, &[])
+        .unwrap()
+        .recycle_into(&mut ws);
+    let record_refs = Arc::strong_count(&indexed);
+    let program_refs = Arc::strong_count(&indexed.program);
+
+    let first = prep.start_in_workspace(&mut ws, &[]).unwrap();
+    let second = prep.start_in_workspace(&mut ws, &[]).unwrap();
+    assert_eq!(Arc::strong_count(&indexed), record_refs);
+    assert_eq!(Arc::strong_count(&indexed.program), program_refs);
+    first.recycle_into(&mut ws);
+    second.recycle_into(&mut ws);
+}
+
+#[test]
+fn shadow_sampling_counts_runs_per_workspace() {
+    use crate::engine::take_shadow_sample;
+    use std::cell::Cell;
+
+    let (a, b) = (Cell::new(0), Cell::new(0));
+    let picks = |c: &Cell<u64>| (0..7).map(|_| take_shadow_sample(c, 3)).collect::<Vec<_>>();
+    let expect = [true, false, false, true, false, false, true];
+    assert_eq!(picks(&a), expect);
+    assert_eq!(
+        picks(&b),
+        expect,
+        "another workspace counts from its own start"
+    );
+    assert!(
+        take_shadow_sample(&Cell::new(0), 1_000_000),
+        "a fresh workspace samples its first run"
+    );
+}

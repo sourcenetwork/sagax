@@ -22,7 +22,8 @@ use sagax_simd::SimdTable;
 use sagax_vm::state::{ExecutionKnobs, NativeHooks};
 use sagax_vm::{BytecodeProgram, DriverEnv, DriverScratch, PipelineDriver, PlanLowerer};
 
-use crate::run::{QueryRun, RunRecord, ShadowRecorder};
+use crate::run::{QueryRun, ShadowRecorder};
+use crate::settled::SetOnce;
 
 /// The methods a prepared and a kept plan share; each type supplies `parts` (its engine and
 /// record).
@@ -47,8 +48,15 @@ macro_rules! plan_handle_api {
             params: &'p [ParamValue<'p>],
         ) -> Result<QueryRun<'p>> {
             let scratch = workspace.scratch.take().unwrap_or_default();
-            let (engine, record) = self.parts();
-            start_run(engine, record, params, scratch, &workspace.shadow_seq)
+            let (engine, record, settled) = self.parts();
+            start_run(
+                engine,
+                record,
+                settled,
+                params,
+                scratch,
+                &workspace.shadow_seq,
+            )
         }
 
         /// Begin executing this plan with borrowed `params` (never copied); they must outlive the
@@ -58,10 +66,11 @@ macro_rules! plan_handle_api {
             workspace: &Workspace,
             params: &'p [ParamValue<'p>],
         ) -> Result<QueryRun<'p>> {
-            let (engine, record) = self.parts();
+            let (engine, record, settled) = self.parts();
             start_run(
                 engine,
                 record,
+                settled,
                 params,
                 Box::default(),
                 &workspace.shadow_seq,
@@ -80,8 +89,8 @@ macro_rules! plan_handle_api {
             params: &[ParamValue<'_>],
             entry: &sagax_data::RowEntry<'_>,
         ) -> Result<bool> {
-            let (engine, record) = self.parts();
-            crate::single_doc::eval_single_doc(engine, record, workspace, params, entry)
+            let (engine, record, settled) = self.parts();
+            crate::single_doc::eval_single_doc(engine, record, settled, workspace, params, entry)
         }
     };
 }
@@ -89,7 +98,9 @@ macro_rules! plan_handle_api {
 /// Optional production shadow mode sampling native outputs against the interpreter.
 #[derive(Clone, Copy, Debug)]
 pub struct ShadowConfig {
-    /// Sample 1 out of every `sample_every` native queries (`1` = check every query).
+    /// Sample 1 out of every `sample_every` native queries (`1` = check every query). Each
+    /// [`Workspace`] counts its own native runs, and a fresh workspace samples its first native
+    /// run, so a host that makes short-lived workspaces shadows more than 1 in `sample_every`.
     pub sample_every: u64,
 }
 
@@ -418,6 +429,7 @@ impl Engine {
             return Ok(PreparedPlan {
                 engine: self,
                 record: rec,
+                settled: SetOnce::new(),
             });
         }
 
@@ -455,6 +467,7 @@ impl Engine {
             return Ok(PreparedPlan {
                 engine: self,
                 record: rec,
+                settled: SetOnce::new(),
             });
         }
 
@@ -492,6 +505,7 @@ impl Engine {
         Ok(PreparedPlan {
             engine: self,
             record: rec,
+            settled: SetOnce::new(),
         })
     }
 
@@ -593,6 +607,8 @@ impl Default for Workspace {
 pub struct PreparedPlan<'e> {
     pub(super) engine: &'e Engine,
     pub(super) record: Arc<PlanRecord>,
+    /// The indexed record of an equal key that replaced `record`, set by the first start that finds one.
+    pub(super) settled: SetOnce<PlanRecord>,
 }
 
 /// A plan a host keeps, for example a subscription: it owns its engine handle, so it outlives the
@@ -601,6 +617,7 @@ pub struct PreparedPlan<'e> {
 pub struct KeptPlan {
     pub(super) engine: Engine,
     pub(super) record: Arc<PlanRecord>,
+    pub(super) settled: SetOnce<PlanRecord>,
 }
 
 impl<'e> PreparedPlan<'e> {
@@ -609,46 +626,46 @@ impl<'e> PreparedPlan<'e> {
         KeptPlan {
             engine: self.engine.clone(),
             record: self.record,
+            settled: self.settled,
         }
     }
 
     /// The engine and record to run against.
-    pub(super) fn parts(&self) -> (&EngineInner, &Arc<PlanRecord>) {
-        (&self.engine.inner, &self.record)
+    pub(super) fn parts(&self) -> (&EngineInner, &Arc<PlanRecord>, &SetOnce<PlanRecord>) {
+        (&self.engine.inner, &self.record, &self.settled)
     }
 
     plan_handle_api!();
 }
 
 impl KeptPlan {
-    pub(super) fn parts(&self) -> (&EngineInner, &Arc<PlanRecord>) {
-        (&self.engine.inner, &self.record)
+    pub(super) fn parts(&self) -> (&EngineInner, &Arc<PlanRecord>, &SetOnce<PlanRecord>) {
+        (&self.engine.inner, &self.record, &self.settled)
     }
 
     plan_handle_api!();
 }
 
-/// The indexed record that replaces `record` for a plan prepared before its record entered the
-/// index, or `None` when `record` stays: it is indexed, or it is queued for the index here.
-pub(crate) fn settle_record(
+/// The record a run reads: the plan's, or the indexed one that replaced it for a plan prepared
+/// before its record entered the index. The first start that finds the indexed record stores it
+/// in `settled`, and every later start borrows it; a record queued for the index stays the plan's.
+pub(crate) fn run_record<'p>(
     engine: &EngineInner,
-    record: &Arc<PlanRecord>,
-) -> Option<Arc<PlanRecord>> {
+    record: &'p Arc<PlanRecord>,
+    settled: &'p SetOnce<PlanRecord>,
+) -> &'p Arc<PlanRecord> {
     if record.in_index.load(Ordering::Acquire) {
-        return None;
+        return record;
     }
-    let shared = engine.cache.lookup(record.key.as_bytes());
-    if shared.is_none() {
-        engine.cache.submit_add(Arc::clone(record));
+    if let Some(indexed) = settled.get() {
+        return indexed;
     }
-    shared
-}
-
-/// The record a run reads: the plan's, or the indexed one that replaced it.
-pub(crate) fn run_record<'p>(engine: &EngineInner, record: &'p Arc<PlanRecord>) -> RunRecord<'p> {
-    match settle_record(engine, record) {
-        Some(indexed) => RunRecord::Settled(indexed),
-        None => RunRecord::Held(record),
+    match engine.cache.lookup(record.key.as_bytes()) {
+        Some(indexed) => settled.set(indexed),
+        None => {
+            engine.cache.submit_add(Arc::clone(record));
+            record
+        }
     }
 }
 
@@ -656,37 +673,44 @@ pub(crate) fn run_record<'p>(engine: &EngineInner, record: &'p Arc<PlanRecord>) 
 pub(crate) fn start_run<'p>(
     engine: &'p EngineInner,
     record: &'p Arc<PlanRecord>,
+    settled: &'p SetOnce<PlanRecord>,
     params: &'p [ParamValue<'p>],
     scratch: Box<DriverScratch<'static>>,
     shadow_seq: &Cell<u64>,
 ) -> Result<QueryRun<'p>> {
     begin_run(
         engine,
-        run_record(engine, record),
+        run_record(engine, record, settled),
         params,
         scratch,
         shadow_seq,
     )
 }
 
+/// Count one native run in `seq` and say whether it is sampled: runs 0, `every`, 2 * `every`, and
+/// so on of the counting [`Workspace`], so a fresh workspace samples its first native run.
+pub(crate) fn take_shadow_sample(seq: &Cell<u64>, every: u64) -> bool {
+    let n = seq.get();
+    seq.set(n.wrapping_add(1));
+    n.is_multiple_of(every)
+}
+
 /// A run's start on a settled record.
 pub(crate) fn begin_run<'p>(
     engine: &'p EngineInner,
-    record: RunRecord<'p>,
+    record: &'p Arc<PlanRecord>,
     params: &'p [ParamValue<'p>],
     scratch: Box<DriverScratch<'static>>,
     shadow_seq: &Cell<u64>,
 ) -> Result<QueryRun<'p>> {
-    let (native_hooks, held_kernel) = load_native_hooks(engine, &record);
+    let (native_hooks, held_kernel) = load_native_hooks(engine, record);
 
     let mut shadow_rec = None;
     if let Some(shadow) = engine.shadow
         && shadow.sample_every > 0
         && held_kernel.is_some()
     {
-        let seq = shadow_seq.get();
-        shadow_seq.set(seq.wrapping_add(1));
-        if seq.is_multiple_of(shadow.sample_every) {
+        if take_shadow_sample(shadow_seq, shadow.sample_every) {
             let owned_params: Vec<ScalarValue> = params.iter().map(|p| p.to_owned()).collect();
             shadow_rec = Some(ShadowRecorder {
                 params: owned_params,
@@ -698,13 +722,7 @@ pub(crate) fn begin_run<'p>(
         }
     }
 
-    let env = match &record {
-        RunRecord::Held(held) => run_env(engine, held),
-        // vertexia: the indexed record a plan settles on is owned by the run, so the driver owns
-        // its handles too (a few reference-count writes on this rare path); upgrade path: keep
-        // the indexed record in the plan handle behind an atom so later starts borrow it.
-        RunRecord::Settled(indexed) => owned_run_env(engine, indexed),
-    };
+    let env = run_env(engine, record);
     let driver = PipelineDriver::with_env(
         env,
         params,
@@ -723,20 +741,6 @@ pub(crate) fn begin_run<'p>(
         shadow: shadow_rec,
         finished: false,
     })
-}
-
-/// [`run_env`] with a handle of its own to every part, for a record the run itself owns.
-fn owned_run_env(engine: &EngineInner, record: &PlanRecord) -> DriverEnv<'static> {
-    let pins = record.pins();
-    DriverEnv::owned(
-        Arc::clone(&record.program),
-        Arc::clone(&pins.dialect),
-        Arc::clone(&pins.layouts),
-        engine.fallback.clone(),
-        engine.key_bounds.clone(),
-        Arc::clone(&engine.ledger),
-        Arc::clone(&engine.spill),
-    )
 }
 
 /// The program and plugs a run reads: the record's and the engine's own handles, not clones.

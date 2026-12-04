@@ -11,8 +11,10 @@
 //!   spill handles, and its blocking states borrow the ledger and spill too. The shared writes
 //!   that remain are the record's use counters and last-used epoch at the end of a run, the
 //!   record's reference count when a plan is prepared and dropped, the queue push for a record
-//!   not yet in the index, once per record the native flag and the compile or verify push, and
-//!   the mapping count of a native kernel a run executes. [`PreparedPlan::keep`] makes an owned
+//!   not yet in the index, once per record the native flag and the compile or verify push, the
+//!   mapping count of a native kernel a run executes, and, once per plan handle whose record is
+//!   not the indexed one, a cache lookup that stores the indexed record in the handle (one
+//!   allocation and one reference-count write, after which runs borrow it). [`PreparedPlan::keep`] makes an owned
 //!   [`KeptPlan`] for a plan a host holds beyond that borrow (a subscription), which may move
 //!   between threads.
 //! - Each [`Workspace`] counts its own plan lookups ([`Workspace::metrics`]); [`Engine::metrics`]
@@ -26,6 +28,7 @@ pub mod engine;
 #[cfg(test)]
 mod epoch_tests;
 mod run;
+mod settled;
 mod single_doc;
 
 pub use engine::{

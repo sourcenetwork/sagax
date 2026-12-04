@@ -77,30 +77,13 @@ impl RowSink for ShadowSinkProxy<'_> {
     }
 }
 
-/// The record a run reads: the plan's own, borrowed, or the indexed one that replaced it when the
-/// plan was prepared before its record entered the index.
-pub(crate) enum RunRecord<'p> {
-    Held(&'p Arc<PlanRecord>),
-    Settled(Arc<PlanRecord>),
-}
-
-impl core::ops::Deref for RunRecord<'_> {
-    type Target = Arc<PlanRecord>;
-
-    fn deref(&self) -> &Arc<PlanRecord> {
-        match self {
-            Self::Held(record) => record,
-            Self::Settled(record) => record,
-        }
-    }
-}
-
 /// Active query execution state machine driven by `resume`. It borrows the engine and the plan it
 /// runs, and `'p` also bounds the arguments, so starting a run clones no engine, program, dialect,
-/// layout, fallback or key-bound handle.
+/// layout, fallback or key-bound handle. A plan whose own record is not the indexed one stores the
+/// indexed record on its first start, and runs borrow that record from then on.
 pub struct QueryRun<'p> {
     pub(crate) engine: &'p EngineInner,
-    pub(crate) record: RunRecord<'p>,
+    pub(crate) record: &'p Arc<PlanRecord>,
     pub(crate) driver: PipelineDriver<'p>,
     pub(crate) _held_kernel: Option<LoadedKernel>,
     pub(crate) shadow: Option<ShadowRecorder>,

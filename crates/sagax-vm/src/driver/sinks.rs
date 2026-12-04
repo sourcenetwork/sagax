@@ -503,6 +503,8 @@ impl DriverCore<'_> {
 
 /// Buffers a hash join probe reuses from one chunk to the next, so a probe allocates only the
 /// rows it produces.
+// vertexia: the worker keeps the largest candidate pair count one chunk produced, uncharged to
+// the ledger; charge the pair scratch to the ledger when the join moves onto the partitioned table.
 #[derive(Debug, Default)]
 pub(super) struct JoinScratch {
     cand_pairs: Vec<(usize, usize, Vec<ScalarValue>)>,
@@ -543,6 +545,7 @@ pub(super) fn eval_hash_join_over_table(
     cand_pairs.clear();
     pair_ranges.clear();
     out_rows.clear();
+    arena.reset();
     for (p_idx, (key, lrow)) in probe_rows.iter().enumerate() {
         let start = cand_pairs.len();
         for (r_idx, rrow) in table.probe_indices(key) {
@@ -770,5 +773,136 @@ fn fill_agg_inputs(
         } else {
             out.push(Some(ScalarValue::Int64(1)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bytecode::RegId;
+    use crate::handle::Shared;
+    use crate::interpreter::ParamCache;
+    use sagax_core::{CostClass, FuncId, FuncMeta, StandardDialect, UnlimitedLedger};
+    use std::sync::Arc;
+
+    const LONG: u32 = 1;
+    const TRUTH: u32 = 2;
+
+    /// `StandardDialect` plus a function that returns a string longer than the inline view and
+    /// one that accepts it.
+    struct LongStrings(StandardDialect, Vec<FuncMeta>);
+
+    impl Dialect for LongStrings {
+        fn digest(&self) -> sagax_core::Digest32 {
+            sagax_core::Digest32([9; 32])
+        }
+        fn function_meta(&self, id: sagax_core::FuncId) -> Option<&FuncMeta> {
+            self.1.iter().find(|m| m.id == id)
+        }
+        fn eval_scalar(
+            &self,
+            id: sagax_core::FuncId,
+            _args: &[ScalarValue],
+        ) -> Result<ScalarValue> {
+            Ok(match id.0 {
+                LONG => ScalarValue::String("x".repeat(4096)),
+                _ => ScalarValue::Bool(true),
+            })
+        }
+        fn equals(&self, a: &ScalarValue, b: &ScalarValue, coerce: bool) -> Option<bool> {
+            self.0.equals(a, b, coerce)
+        }
+    }
+
+    fn meta(id: u32, ret: DataType) -> FuncMeta {
+        FuncMeta {
+            id: FuncId(id),
+            name: format!("f{id}"),
+            arg_types: vec![DataType::Int64],
+            return_type: ret,
+            cost: CostClass::Cheap,
+            fallible: false,
+            strict_null: false,
+        }
+    }
+
+    /// The probe scratch arena does not grow with the number of probe chunks.
+    #[test]
+    fn join_probe_arena_does_not_grow_with_chunks() -> Result<()> {
+        let dialect = LongStrings(
+            StandardDialect::new(),
+            vec![meta(LONG, DataType::String), meta(TRUTH, DataType::Bool)],
+        );
+        let ledger: Arc<dyn sagax_core::Ledger> = Arc::new(UnlimitedLedger::default());
+        let mut table = HashJoinTable::new(Shared::owned(ledger), 1);
+        for k in 0..4 {
+            table.push_build_row(vec![ScalarValue::Int64(k)], vec![ScalarValue::Int64(k)])?;
+        }
+        table.seal()?;
+        let on = ExprCode {
+            num_regs: 3,
+            reg_types: vec![DataType::Int64, DataType::String, DataType::Bool],
+            insts: vec![
+                RegInst::LoadCol {
+                    dst: RegId(0),
+                    col: 0,
+                },
+                RegInst::CallDialect {
+                    dst: RegId(1),
+                    func: FuncId(LONG),
+                    args: vec![RegId(0)],
+                    ret_type: DataType::String,
+                    fallible: false,
+                },
+                RegInst::CallDialect {
+                    dst: RegId(2),
+                    func: FuncId(TRUTH),
+                    args: vec![RegId(1)],
+                    ret_type: DataType::Bool,
+                    fallible: false,
+                },
+            ],
+            result_reg: RegId(2),
+            result_type: DataType::Bool,
+            cost: CostClass::Cheap,
+            fallible: false,
+        };
+        let probe: Vec<_> = (0..64)
+            .map(|i| {
+                (
+                    vec![ScalarValue::Int64(i % 4)],
+                    vec![ScalarValue::Int64(i % 4)],
+                )
+            })
+            .collect();
+        let schema = [DataType::Int64];
+        let simd = SimdTable::scalar();
+        let mut tables = PreparedParamTables::default();
+        let mut cache = ParamCache::default();
+        cache.reset(0);
+        let mut js = JoinScratch::default();
+        let mut caps = Vec::new();
+        for _ in 0..40 {
+            eval_hash_join_over_table(
+                &mut table,
+                &probe,
+                Some(&on),
+                JoinKind::Inner,
+                &schema,
+                &schema,
+                cache.args(&[]),
+                &dialect,
+                &simd,
+                &mut tables,
+                &mut js,
+            )?;
+            caps.push(js.arena.capacity_bytes());
+        }
+        assert!(caps[0] > 0, "the ON filter must allocate in the arena");
+        assert!(
+            caps.iter().all(|c| *c == caps[0]),
+            "arena capacity grew across chunks: {caps:?}"
+        );
+        Ok(())
     }
 }

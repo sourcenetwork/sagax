@@ -683,10 +683,10 @@ mod tests {
         for _ in 0..chunks {
             let mut arena = mem.lend_arena().unwrap();
             for _ in 0..rows {
-                crate::StringView::from_arena(LONG, &mut arena).unwrap();
+                arena.view(LONG).unwrap();
             }
             for _ in 0..3 {
-                crate::StringView::from_arena(&BIG, &mut arena).unwrap();
+                arena.view(&BIG).unwrap();
             }
             mem.reclaim_arena(arena).unwrap();
         }
@@ -839,7 +839,7 @@ mod tests {
         let mut mem = bound(&c);
         let held = mem.take_exact(2 << 20).unwrap();
         let mut arena = mem.lend_arena().unwrap();
-        crate::StringView::from_arena(LONG, &mut arena).unwrap();
+        arena.view(LONG).unwrap();
         assert!(c.used_bytes() > 0);
         drop(arena);
         assert_eq!(c.used_bytes(), 0);
@@ -849,7 +849,7 @@ mod tests {
         assert_eq!(c.used_bytes(), 0);
         mem.bind(&as_ledger(&c)).unwrap();
         let mut arena = mem.lend_arena().unwrap();
-        crate::StringView::from_arena(LONG, &mut arena).unwrap();
+        arena.view(LONG).unwrap();
         mem.reclaim_arena(arena).unwrap();
         mem.end_run(usize::MAX);
         assert!(c.used_bytes() > 0);
@@ -935,9 +935,9 @@ mod tests {
     #[test]
     fn an_earlier_view_stays_readable_after_later_writes_to_its_block() {
         let mut arena = ChunkArena::default();
-        let first = crate::StringView::from_arena(LONG, &mut arena).unwrap();
+        let first = arena.view(LONG).unwrap();
         for _ in 0..100 {
-            crate::StringView::from_arena(&BIG[..100], &mut arena).unwrap();
+            arena.view(&BIG[..100]).unwrap();
         }
         // SAFETY: the arena is alive and not reset.
         assert_eq!(unsafe { first.as_bytes() }, LONG);

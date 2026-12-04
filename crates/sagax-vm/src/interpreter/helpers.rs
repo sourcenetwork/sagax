@@ -132,7 +132,7 @@ fn copy_views(views: &[StringView], arena: &mut ChunkArena) -> Result<Vec<String
             if v.is_inline() {
                 Ok(*v)
             } else {
-                StringView::from_arena(unsafe { v.as_bytes() }, arena)
+                arena.view(unsafe { v.as_bytes() })
             }
         })
         .collect()
@@ -811,7 +811,7 @@ pub(super) fn copy_column_into(
                         *v
                     } else {
                         // SAFETY: the source chunk's backing memory is live during the copy.
-                        StringView::from_arena(unsafe { v.as_bytes() }, arena)?
+                        arena.view(unsafe { v.as_bytes() })?
                     });
                 }
             }

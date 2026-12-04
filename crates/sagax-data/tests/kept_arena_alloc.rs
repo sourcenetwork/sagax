@@ -38,10 +38,10 @@ fn chunks(mem: &mut RunMemory, n: usize) {
     for _ in 0..n {
         let mut arena = mem.lend_arena().unwrap();
         for _ in 0..500 {
-            StringView::from_arena(LONG, &mut arena).unwrap();
+            arena.view(LONG).unwrap();
         }
         for _ in 0..3 {
-            StringView::from_arena(&BIG, &mut arena).unwrap();
+            arena.view(&BIG).unwrap();
         }
         mem.reclaim_arena(arena).unwrap();
     }

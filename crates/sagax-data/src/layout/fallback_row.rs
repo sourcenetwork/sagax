@@ -154,7 +154,7 @@ impl<'a, 'p> FallbackRow<'a, 'p> {
                 dst,
                 &mut col.validity,
                 at,
-                StringView::from_arena(v.as_bytes(), arena)?,
+                arena.view(v.as_bytes())?,
             )
         })
     }
@@ -170,7 +170,7 @@ impl<'a, 'p> FallbackRow<'a, 'p> {
                 dst,
                 &mut col.validity,
                 at,
-                StringView::from_arena(v, arena)?,
+                arena.view(v)?,
             )
         })
     }

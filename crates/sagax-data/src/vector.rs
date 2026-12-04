@@ -74,7 +74,7 @@ pub(crate) enum FlatMiss {
 }
 
 impl FlatMiss {
-    /// The miss for an error from [`StringView::from_arena`]: a ledger refusal, else a value
+    /// The miss for an error from [`ChunkArena::view`]: a ledger refusal, else a value
     /// longer than a view holds.
     fn arena(e: SagaxError) -> Self {
         match e {
@@ -373,7 +373,7 @@ impl ColumnVector {
                     v,
                     validity,
                     at,
-                    StringView::from_arena(s.as_bytes(), arena).map_err(FlatMiss::arena)?,
+                    arena.view(s.as_bytes()).map_err(FlatMiss::arena)?,
                 ))
             }
             (ColumnData::Bytes(v), ScalarValue::Bytes(b)) => {
@@ -384,7 +384,7 @@ impl ColumnVector {
                     v,
                     validity,
                     at,
-                    StringView::from_arena(b, arena).map_err(FlatMiss::arena)?,
+                    arena.view(b).map_err(FlatMiss::arena)?,
                 ))
             }
             _ => Err(FlatMiss::Mismatch),
@@ -528,7 +528,7 @@ impl ColumnVector {
                     if let Some(arena) = arena_opt {
                         // SAFETY: `src` backing page/arena is live during compaction.
                         let bytes = unsafe { view.as_bytes() };
-                        StringView::from_arena(bytes, arena)?
+                        arena.view(bytes)?
                     } else {
                         view
                     }

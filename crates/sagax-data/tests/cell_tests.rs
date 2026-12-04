@@ -175,8 +175,8 @@ fn inline_long_page_and_arena_strings() {
     let views = [
         // SAFETY: `page` outlives every read below.
         unsafe { StringView::from_borrowed(&page) },
-        StringView::from_arena(LONG.as_bytes(), &mut arena).unwrap(),
-        StringView::from_arena(b"tiny", &mut arena).unwrap(),
+        arena.view(LONG.as_bytes()).unwrap(),
+        arena.view(b"tiny").unwrap(),
     ];
     for v in views {
         for col in &mut c.columns {

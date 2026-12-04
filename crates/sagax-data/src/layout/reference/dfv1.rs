@@ -4,9 +4,9 @@
 use sagax_core::{Result, SagaxError};
 
 use super::ReferenceScratch;
+use crate::ChunkArena;
 use crate::layout::LayoutSpec;
 use crate::vector::{ColumnData, ColumnVector, put_at};
-use crate::{ChunkArena, StringView};
 
 const MAGIC: &[u8; 4] = b"DFV\x01";
 const KIND_LWW: u8 = 0;
@@ -165,7 +165,7 @@ pub(super) fn decode_cbor_scalar_into(
                 dst,
                 &mut col.validity,
                 at,
-                StringView::from_arena(slice, arena)?,
+                arena.view(slice)?,
             )?;
         }
         3 => {
@@ -192,7 +192,7 @@ pub(super) fn decode_cbor_scalar_into(
                 dst,
                 &mut col.validity,
                 at,
-                StringView::from_arena(slice, arena)?,
+                arena.view(slice)?,
             )?;
         }
         7 => match info {

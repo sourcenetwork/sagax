@@ -12,12 +12,12 @@ fn string_view_size_inline_and_pointer_semantics() {
     assert_eq!(core::mem::size_of::<StringView>(), 16);
 
     let mut arena = ChunkArena::default();
-    let short = StringView::from_arena(b"hello_123456", &mut arena).unwrap();
+    let short = arena.view(b"hello_123456").unwrap();
     assert!(short.is_inline());
     assert_eq!(unsafe { short.as_bytes() }, b"hello_123456");
 
-    let long_a = StringView::from_arena(b"abcdefghijklmnop", &mut arena).unwrap();
-    let long_b = StringView::from_arena(b"abcdefghijklmnoq", &mut arena).unwrap();
+    let long_a = arena.view(b"abcdefghijklmnop").unwrap();
+    let long_b = arena.view(b"abcdefghijklmnoq").unwrap();
     assert!(!long_a.is_inline());
     assert!(!long_b.is_inline());
     assert_eq!(unsafe { long_a.cmp_bytes(&long_b) }, Ordering::Less);

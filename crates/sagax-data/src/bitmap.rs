@@ -1,5 +1,7 @@
 //! Arrow-compatible LSB-first validity bitmaps and chunk selection vectors.
 
+use sagax_core::vector::{BitsRef, word_at};
+
 /// Host validity bytes a bitmap reads in place: bit `bit_offset + i` of `bytes` is row `i`.
 #[derive(Clone, Copy, Debug)]
 struct LentBits {
@@ -60,37 +62,20 @@ fn tail_mask(len: usize, w: usize) -> u64 {
     }
 }
 
-/// Row-bit word `w` of lent bytes: two unaligned little-endian loads shifted by the bit offset,
-/// bytes past the end read as zero.
+/// Row-bit word `w` of lent bytes, through the one 64-row reader. The window is the whole byte
+/// run, so bits past `len` (up to the end of the bytes) read as stored and bytes past the end
+/// read as zero.
 #[inline]
 fn word_of(l: &LentBits, w: usize) -> u64 {
-    let Some(b0) = w.checked_mul(8).filter(|&b| b < l.nbytes) else {
-        return 0;
+    let span = (l.nbytes * 8).saturating_sub(usize::from(l.bit_offset));
+    let bits = BitsRef {
+        ptr: l.bytes,
+        bit_offset: u32::from(l.bit_offset),
+        len: u32::try_from(span).unwrap_or(u32::MAX),
     };
-    let avail = l.nbytes - b0;
-    let (lo, hi) = if avail >= 9 {
-        // SAFETY: `b0 + 9 <= nbytes`, so the 8-byte load and the next byte are in bounds.
-        unsafe {
-            (
-                u64::from_le(l.bytes.add(b0).cast::<u64>().read_unaligned()),
-                u64::from(*l.bytes.add(b0 + 8)),
-            )
-        }
-    } else {
-        let mut buf = [0u8; 9];
-        // SAFETY: `b0 < nbytes` and `avail = nbytes - b0 < 9`, so `avail` bytes from `bytes + b0`
-        // are in bounds and the pointer offset stays inside the bytes.
-        unsafe { core::ptr::copy_nonoverlapping(l.bytes.add(b0), buf.as_mut_ptr(), avail) };
-        let mut lo = [0u8; 8];
-        lo.copy_from_slice(&buf[..8]);
-        (u64::from_le_bytes(lo), u64::from(buf[8]))
-    };
-    let s = u32::from(l.bit_offset);
-    if s == 0 {
-        lo
-    } else {
-        (lo >> s) | (hi << (64 - s))
-    }
+    // SAFETY: the window `bit_offset + span` bits is exactly the `nbytes` lent bytes (clamped
+    // only downward), which `lend` keeps readable while the bitmap is read.
+    unsafe { word_at(bits, w) }
 }
 
 impl ValidityBitmap {

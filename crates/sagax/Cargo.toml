@@ -29,3 +29,8 @@ rapidhash.workspace = true
 
 [dev-dependencies]
 kovan-queue.workspace = true
+
+# The release's one tag (see release.toml at the workspace root).
+[package.metadata.release]
+tag = true
+tag-name = "v{{version}}"

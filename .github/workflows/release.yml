@@ -1,0 +1,39 @@
+name: Release
+
+# The tag `cargo release --execute` pushes once every crate is on crates.io (`v<version>`, see
+# release.toml) makes its GitHub release: named after the tag, with the version's CHANGELOG.md
+# section and every commit since the previous version tag as its notes. release.sh says what is
+# checked before the release is made.
+
+on:
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: write
+
+# Two runs for one tag never make the release at the same time, and a run is never cut short.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    name: GitHub release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Every tag and commit: the notes list the commits since the last version tag.
+          fetch-depth: 0
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Make the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/workflows/release.sh "${{ github.ref_name }}"

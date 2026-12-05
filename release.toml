@@ -1,0 +1,23 @@
+# cargo-release configuration for the workspace.
+#
+#   cargo release --workspace                    dry run of the current version
+#   cargo release <level> --workspace --execute  bump, publish, tag and push
+#
+# A release is one version of [workspace.package], one commit, and one tag `v<version>`. The tag
+# belongs to the `sagax` crate (crates/sagax/Cargo.toml), which depends on every other crate and
+# is published last, so the tag exists only after all eight crates are on crates.io. Pushing it
+# starts the Release workflow, which makes the GitHub release.
+#
+# crates.io accepts 5 new crates at once and then 1 more every 10 minutes, so the first release
+# is staged: the five crates below first, then `sagax-jit`, `sagax-cache` and `sagax` one by one
+# 10 minutes apart. Only the last one makes the tag.
+#   cargo release -p sagax-core -p sagax-plan -p sagax-data -p sagax-simd -p sagax-vm --execute
+
+# Every crate releases with the one version of [workspace.package].
+shared-version = true
+consolidate-commits = true
+pre-release-commit-message = "chore: release {{version}}"
+# No tag per crate: `sagax` alone makes the release's tag.
+tag = false
+# A release without its CHANGELOG.md section stops here, before anything is published.
+pre-release-hook = ["bash", "-c", "bash \"$WORKSPACE_ROOT/.github/workflows/release.sh\" \"v$NEW_VERSION\" --check"]

@@ -523,7 +523,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "sagax"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "kovan",
  "rapidhash",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-cache"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "kovan",
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "kovan",
@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-data"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "rapidhash",
@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-jit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "cranelift-codegen",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-pbt"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ephyra",
  "sagax",
@@ -597,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-plan"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "rapidhash",
@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-simd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rapidhash",
  "sagax-core",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-vm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "rapidhash",

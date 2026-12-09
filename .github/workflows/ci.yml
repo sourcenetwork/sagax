@@ -91,6 +91,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: just aarch64
 
+  no-jit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: extractions/setup-just@v4
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: just no-jit
+
 
   package:
     runs-on: ubuntu-latest

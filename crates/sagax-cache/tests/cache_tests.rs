@@ -128,6 +128,7 @@ fn cache_config_requires_bounds_and_four_segments() {
     );
 }
 
+#[cfg(feature = "jit")]
 #[test]
 fn sgax_persistence_restart_recovery_and_eviction() {
     let dir = std::env::temp_dir().join(format!("sagax_cache_e2e_{}", std::process::id()));

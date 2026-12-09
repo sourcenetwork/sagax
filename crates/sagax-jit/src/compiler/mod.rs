@@ -10,6 +10,7 @@ mod key_loop;
 mod layout_walk;
 #[cfg(feature = "jit")]
 mod place;
+#[cfg(feature = "jit")]
 mod selection;
 
 use sagax_core::{Result, SagaxError};

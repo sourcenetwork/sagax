@@ -25,6 +25,18 @@ wasm:
     cargo check --target wasm32-unknown-unknown -p sagax --no-default-features
     RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_DIR=target/wasm-simd cargo clippy -p sagax-simd --all-targets --target wasm32-unknown-unknown -- -D warnings
 
+no-jit:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo clippy -p sagax -p sagax-cache -p sagax-jit --no-default-features --all-targets -- -D warnings
+    cargo test -p sagax -p sagax-cache -p sagax-jit --no-default-features
+    for target in "" "--target wasm32-unknown-unknown"; do
+        if cargo tree -p sagax --no-default-features -e normal $target -i cranelift-codegen >/dev/null 2>&1; then
+            echo "error: Cranelift is in the dependency graph of sagax without the jit feature ($target)" >&2
+            exit 1
+        fi
+    done
+
 aarch64:
     # blake3's build script compiles C for NEON and no aarch64 C cross compiler is installed; the variable skips it.
     CARGO_FEATURE_NO_NEON=1 CARGO_TARGET_DIR=target/aarch64 cargo clippy -p sagax --target aarch64-unknown-linux-gnu -- -D warnings
@@ -116,4 +128,4 @@ no-arrow:
         exit 1
     fi
 
-gate: fmt clippy doc test wasm aarch64 no-arrow
+gate: fmt clippy doc test wasm no-jit aarch64 no-arrow

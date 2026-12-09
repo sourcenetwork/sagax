@@ -2319,7 +2319,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sagax"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "kovan",
  "rapidhash",
@@ -2334,7 +2334,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-cache"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "kovan",
@@ -2351,7 +2351,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "kovan",
@@ -2361,7 +2361,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-data"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "rapidhash",
@@ -2370,7 +2370,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-jit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "cranelift-codegen",
@@ -2384,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-plan"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "rapidhash",
@@ -2393,7 +2393,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-simd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rapidhash",
  "sagax-core",
@@ -2401,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-vm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "rapidhash",
@@ -2413,7 +2413,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-vs-datafusion"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "datafusion",
  "futures",

@@ -2,10 +2,9 @@ use std::ffi::c_void;
 
 use sagax_data::{ChunkArena, StringView, ValidityBitmap};
 use sagax_jit::compiler::{NativeFilterTerm, NativeTermKind, TaggedDecodeSpec};
-use sagax_jit::{
-    CodeTag, ExecutableMapping, HelperTable, JitCompiler, KernelClass, LoadMode,
-    SegmentReservation, probe_load_mode, probe_load_mode_with_reason,
-};
+use sagax_jit::{CodeTag, ExecutableMapping, HelperTable, JitCompiler, KernelClass};
+#[cfg(feature = "jit")]
+use sagax_jit::{LoadMode, SegmentReservation, probe_load_mode, probe_load_mode_with_reason};
 use sagax_plan::BinaryOp;
 
 #[test]
@@ -206,6 +205,7 @@ fn code_tag_roundtrips_and_rejects_any_field_mismatch() {
     assert!(!decoded.matches(&diff_page));
 }
 
+#[cfg(feature = "jit")]
 #[test]
 fn load_mode_probe_and_file_backed_execution() {
     let tmp = std::env::temp_dir().join(format!("sagax_jit_probe_{}", std::process::id()));

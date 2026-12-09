@@ -14,7 +14,7 @@ members = [
 exclude = ["pbt", "benches"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -38,10 +38,10 @@ cranelift-codegen = "0.138.0"
 cranelift-frontend = "0.138.0"
 cranelift-native = "0.138.0"
 
-sagax-core = { path = "crates/sagax-core", version = "0.1.0" }
-sagax-plan = { path = "crates/sagax-plan", version = "0.1.0" }
-sagax-data = { path = "crates/sagax-data", version = "0.1.0" }
-sagax-simd = { path = "crates/sagax-simd", version = "0.1.0" }
-sagax-vm = { path = "crates/sagax-vm", version = "0.1.0" }
-sagax-jit = { path = "crates/sagax-jit", version = "0.1.0" }
-sagax-cache = { path = "crates/sagax-cache", version = "0.1.0" }
+sagax-core = { path = "crates/sagax-core", version = "0.1.1" }
+sagax-plan = { path = "crates/sagax-plan", version = "0.1.1" }
+sagax-data = { path = "crates/sagax-data", version = "0.1.1" }
+sagax-simd = { path = "crates/sagax-simd", version = "0.1.1" }
+sagax-vm = { path = "crates/sagax-vm", version = "0.1.1" }
+sagax-jit = { path = "crates/sagax-jit", version = "0.1.1", default-features = false }
+sagax-cache = { path = "crates/sagax-cache", version = "0.1.1", default-features = false }

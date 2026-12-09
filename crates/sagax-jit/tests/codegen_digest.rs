@@ -339,6 +339,7 @@ fn codegen_ir_digest_matches_the_recorded_one() {
     );
 }
 
+#[cfg(feature = "jit")]
 #[test]
 fn ir_digest_is_stable_scoped_to_the_call_and_needs_a_compile() {
     let compiler = JitCompiler::new().unwrap();

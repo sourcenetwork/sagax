@@ -34,14 +34,14 @@ mod dissemination;
 pub mod engine;
 #[cfg(test)]
 mod epoch_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "jit"))]
 mod refused_stage_tests;
 mod run;
 #[cfg(test)]
 mod run_count_tests;
 mod settled;
 mod single_doc;
-#[cfg(test)]
+#[cfg(all(test, feature = "jit"))]
 mod tier_switch_tests;
 
 pub use engine::{

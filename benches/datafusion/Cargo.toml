@@ -2,7 +2,7 @@
 
 [package]
 name = "sagax-vs-datafusion"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 publish = false
 description = "SAGAX: like-for-like benchmark against Apache DataFusion at 100 million rows"

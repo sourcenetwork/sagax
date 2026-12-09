@@ -322,6 +322,7 @@ fn multi_worker_concurrent_prepare_and_job_execution() {
 }
 
 /// `SELECT age WHERE age > $0` over a nullable `Int64` column, native filter forced.
+#[cfg(feature = "jit")]
 fn filter_engine(dir: &std::path::Path) -> Engine {
     let mut cat = MemoryCatalog::new(1);
     cat.insert_collection(CollectionSchema {
@@ -353,6 +354,7 @@ fn filter_engine(dir: &std::path::Path) -> Engine {
 
 /// Run the filter plan over one column and return the rows it emits, and whether the prepared
 /// plan had native code when it started.
+#[cfg(feature = "jit")]
 fn filter_rows(engine: &Engine, values: &[i64], validity: &[u8]) -> (Vec<Vec<ScalarValue>>, bool) {
     let mut ws = engine.workspace();
     let node = PlanNode::Filter {
@@ -406,6 +408,7 @@ fn filter_rows(engine: &Engine, values: &[i64], validity: &[u8]) -> (Vec<Vec<Sca
     (sink.rows, native)
 }
 
+#[cfg(feature = "jit")]
 #[test]
 fn a_placed_filter_kernel_stored_and_loaded_again_matches_the_interpreter() {
     let dir = std::env::temp_dir().join(format!("sagax_e2e_placed_{}", std::process::id()));

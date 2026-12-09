@@ -155,6 +155,7 @@ fn a_single_document_request_adds_one_run_and_its_row_to_the_record() {
     }
 }
 
+#[cfg(feature = "jit")]
 #[test]
 fn a_one_row_run_earns_a_request_at_its_first_run_end() {
     // No class has been compiled in this process and none has a seed, so the plan's expected
@@ -297,6 +298,7 @@ fn measure_native_selects_a_walk_stage_with_the_gate_empty() {
     );
 }
 
+#[cfg(feature = "jit")]
 #[test]
 fn first_run_asks_at_the_end_of_the_first_run_and_not_before() {
     let (engine, bytes, raw) = setup_with(false, crate::CompilePolicy::FirstRun, &[]);
@@ -334,6 +336,7 @@ fn first_run_asks_at_the_end_of_the_first_run_and_not_before() {
     assert!(prep.record.compile_requested.load(Ordering::Acquire));
 }
 
+#[cfg(feature = "jit")]
 #[test]
 fn a_single_document_call_that_holds_native_code_is_not_counted_as_an_interpreted_call() {
     let walk = [crate::KernelClass::LayoutWalk];
@@ -356,6 +359,7 @@ fn a_single_document_call_that_holds_native_code_is_not_counted_as_an_interprete
     assert_eq!(counts.sampled_calls.load(Ordering::Relaxed), sampled);
 }
 
+#[cfg(feature = "jit")]
 #[test]
 fn a_single_document_request_of_a_plan_with_code_makes_native_calls() {
     let walk = [crate::KernelClass::LayoutWalk];

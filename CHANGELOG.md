@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.1
+
+### Fixed
+
+- **A build without the `jit` feature has no Cranelift in it.** `sagax` and `sagax-cache` took
+  `sagax-jit` with its default features, so `default-features = false` on `sagax` still compiled
+  the code generator, on wasm too. They now take it without, and `jit` alone turns it on.
+- **`sagax-jit` compiles without its `jit` feature.** One module of the compiler was not behind
+  the feature.
+
+### Changed
+
+- Tests that need machine code run only with the `jit` feature, so the test suite passes without
+  it. `just no-jit` (in `just gate` and in CI) builds and tests that configuration and fails if
+  Cranelift is in its dependency graph.
+
 ## 0.1.0
 
 The first release. SAGAX compiles query plans once, runs them vector-at-a-time on your own

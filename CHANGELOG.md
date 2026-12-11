@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.2
+
+### Added
+
+- **`Engine::close` and `QueryCache::close` release the cache directory.** A `.sgax` directory is
+  held by an advisory `flock` on `<dir>/.sgax.lock` for as long as its cache lives, so a host that
+  closed a database could not reopen its own directory in the same process: the second open failed
+  with `cache directory is locked by another process`. `close` hands the segment store out of the
+  cache under the same single-holder hand-off every other store access uses and drops it, so the
+  directory is free the moment `close` returns, and the cache's mappings are unmapped then too.
+  `is_closed` says whether it ran; `close` is idempotent.
+- **A closed engine refuses further work with `SagaxError::CacheClosed`.** `prepare`,
+  `prepare_workspace`, `run_job`, `eval_single_doc` and starting a `KeptPlan` that outlived its
+  engine with a typed error rather than a panic, so a host that closes while a plan is still held
+  gets an error, never undefined behaviour.
+
 ## 0.1.1
 
 ### Fixed

@@ -66,6 +66,10 @@ pub enum SagaxError {
     #[error("cache directory is locked by another process: {0}")]
     DirectoryLocked(String),
 
+    /// The engine or its cache was closed: its directory lock is released and it runs nothing.
+    #[error("the query cache is closed")]
+    CacheClosed,
+
     /// Cache file I/O or mapping error.
     #[error("cache I/O error: {0}")]
     CacheIo(String),

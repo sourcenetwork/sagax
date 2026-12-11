@@ -461,6 +461,7 @@ impl Engine {
     /// Prepare the canonical plan currently stored inside `workspace.plan_bytes()` with zero
     /// temporary heap allocations on warm cache hits. The handle borrows this engine.
     pub fn prepare_workspace(&self, workspace: &mut Workspace) -> Result<PreparedPlan<'_>> {
+        self.inner.cache.ensure_open()?;
         let cat = self.inner.catalog.load();
         let lay = self.inner.layouts.load();
         let dia = self.inner.dialect.load();
@@ -499,6 +500,7 @@ impl Engine {
         workspace: &mut Workspace,
         plan_bytes: &[u8],
     ) -> Result<PreparedPlan<'_>> {
+        self.inner.cache.ensure_open()?;
         let cat = self.inner.catalog.load();
         let lay = self.inner.layouts.load();
         let dia = self.inner.dialect.load();
@@ -532,6 +534,7 @@ impl Engine {
         dialect: &Arc<dyn Dialect>,
         layouts: &Arc<LayoutRegistry>,
     ) -> Result<PreparedPlan<'_>> {
+        self.inner.cache.ensure_open()?;
         let spec: PlanSpec = decode_plan(plan_bytes)?;
         let _typed = TypeChecker::check(&spec, cat, &**dialect)?;
         let prog = Arc::new(PlanLowerer::lower(&spec, cat, &**dialect)?);
@@ -561,6 +564,9 @@ impl Engine {
     /// Execute one bounded background job (index add, compile, disk write/verify, unmap release).
     /// Returns `true` if a job ran.
     pub fn run_job(&self) -> bool {
+        if self.inner.cache.is_closed() {
+            return false;
+        }
         let cat_ver = self.inner.catalog.load().version();
         let lay = self.inner.layouts.load();
         let dia = self.inner.dialect.load();
@@ -578,6 +584,20 @@ impl Engine {
             shadow_mismatches: self.inner.shadow_mismatches.load(Ordering::Relaxed),
             jobs: self.inner.cache.job_status(),
         }
+    }
+
+    /// Close the engine's cache: release the `.sgax` directory lock so another engine may open the
+    /// same directory in this process, and drop the cache's mappings. Awaited by a host at
+    /// shutdown; after it returns the lock is free. Idempotent, and every later [`prepare`](Self::prepare),
+    /// [`run_job`](Self::run_job) or run of a plan kept from this engine fails with
+    /// [`SagaxError::CacheClosed`].
+    pub fn close(&self) -> Result<()> {
+        self.inner.cache.close()
+    }
+
+    /// Whether [`close`](Self::close) has run.
+    pub fn is_closed(&self) -> bool {
+        self.inner.cache.is_closed()
     }
 
     /// The cache's queue lengths, the jobs run and the requests dropped, as read-only loads. A host
@@ -779,6 +799,9 @@ pub(crate) fn begin_run<'p>(
     mut scratch: Box<DriverScratch<'static>>,
     shadow_seq: &Cell<u64>,
 ) -> Result<QueryRun<'p>> {
+    // A plan a host kept may outlive the close of its engine: starting it is refused rather than
+    // run against a cache whose store and directory are gone.
+    engine.cache.ensure_open()?;
     scratch.set_retained_bytes(engine.workspace_retained_bytes);
     // The slot is read under a guard held to the end of the start: the run keeps the generation
     // its stage table was filled from, never the kernel.

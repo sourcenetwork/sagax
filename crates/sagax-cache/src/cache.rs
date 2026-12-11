@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use kovan_map::HopscotchMap;
 use kovan_queue::array_queue::ArrayQueue;
-use sagax_core::{Dialect, JobNotifier, Ledger, Result, SimdTier, counter_hz, cycles};
+use sagax_core::{Dialect, JobNotifier, Ledger, Result, SagaxError, SimdTier, counter_hz, cycles};
 use sagax_data::LayoutRegistry;
 use sagax_jit::{
     ExecutableMapping, JitCompiler, KernelClass, LoadMode, StageShape, probe_load_mode_with_reason,
@@ -174,6 +174,8 @@ pub struct QueryCache {
     notifier: Arc<dyn JobNotifier>,
     ledger: Arc<dyn Ledger>,
     store_busy: AtomicBool,
+    /// Set by [`QueryCache::close`]: the store is taken and the directory lock released.
+    closed: AtomicBool,
     store: UnsafeCell<Option<SegmentStore>>,
     load_mode: LoadMode,
     load_mode_reason: &'static str,
@@ -276,6 +278,7 @@ impl QueryCache {
             notifier,
             ledger,
             store_busy: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             store: UnsafeCell::new(store),
             load_mode: resolved_mode,
             load_mode_reason,
@@ -1284,10 +1287,59 @@ impl QueryCache {
     }
 }
 
-impl Drop for QueryCache {
-    fn drop(&mut self) {
+impl QueryCache {
+    /// Close the cache: release the `.sgax` directory lock and drop every mapping this cache still
+    /// holds. After it returns the directory is unlocked, so another cache may open it in this
+    /// process, and every later job, `prepare` or disk access on this cache is refused or does
+    /// nothing. Closing again does nothing and succeeds.
+    ///
+    /// The store is taken under the same single-holder hand-off every other store access uses, so a
+    /// job that holds it finishes first; the lock is an advisory `flock` on
+    /// `<dir>/.sgax.lock`, released when the [`SegmentStore`]'s file closes, which happens here,
+    /// synchronously.
+    pub fn close(&self) -> Result<()> {
+        self.store_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| {
+                SagaxError::Protocol(
+                    "cache is busy: a background job holds the segment store; retry the close"
+                        .to_owned(),
+                )
+            })?;
+        // SAFETY: this exchange is what proves this thread alone reaches the store: every other
+        // access happens only while it holds `store_busy`, which we hold until the store is gone.
+        let store = unsafe { (&mut *self.store.get()).take() };
+        self.closed.store(true, Ordering::Release);
         self.index.clear();
+        // Dropping the store releases its `DirLock`, and with it the directory: after this line the
+        // lock is free for the next open, before `close` returns.
+        drop(store);
+        // The store is gone, so the queue's notifications reach nothing; the unmaps and ledger
+        // releases are still owed and are made here rather than only at the engine's drop.
+        self.drain_releases();
         kovan::flush_pending();
+        self.store_busy.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Whether [`close`](Self::close) has run: the directory lock is released and the cache is
+    /// empty.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Refuse work on a closed cache with [`SagaxError::CacheClosed`], so a host or a kept plan
+    /// that outlived the close gets a typed error rather than a run against a released directory.
+    pub fn ensure_open(&self) -> Result<()> {
+        if self.is_closed() {
+            return Err(SagaxError::CacheClosed);
+        }
+        Ok(())
+    }
+
+    /// Release every mapping and ledger byte the release queue still holds, notifying the store of
+    /// each mapping as `SegmentStore::notify_mapping_released` asks.
+    fn drain_releases(&self) {
         while let Some(rel) = self.release_queue.pop() {
             if rel.ptr != 0 && rel.mapped_len > 0 {
                 unsafe { ExecutableMapping::unmap_raw(rel.ptr as *mut u8, rel.mapped_len) };
@@ -1299,13 +1351,27 @@ impl Drop for QueryCache {
                 self.disk_allocated
                     .fetch_sub(rel.disk_bytes_to_release, Ordering::AcqRel);
             }
-            if rel.segment_id > 0 {
+            if rel.segment_id > 0
+                && self
+                    .store_busy
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
                 let store_opt = unsafe { &mut *self.store.get() };
                 if let Some(st) = store_opt.as_mut() {
                     st.notify_mapping_released(rel.segment_id);
                 }
+                self.store_busy.store(false, Ordering::Release);
             }
         }
+    }
+}
+
+impl Drop for QueryCache {
+    fn drop(&mut self) {
+        self.index.clear();
+        kovan::flush_pending();
+        self.drain_releases();
     }
 }
 
@@ -1349,6 +1415,86 @@ mod tests {
                 layouts: Arc::new(LayoutRegistry::new()),
             },
         ))
+    }
+
+    /// A directory cache over a fresh path, and the path.
+    fn dir_cache(tag: &str) -> (QueryCache, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "sagax_cache_close_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let seg = 32 * 1024;
+        let cache = QueryCache::open(
+            CacheConfig::dir(&dir)
+                .max_bytes(4 * seg as u64)
+                .max_memory(1024 * 1024)
+                .segment_size(seg)
+                .build()
+                .unwrap(),
+            Arc::new(CappedLedger::new(1024 * 1024)),
+            Arc::new(NoopNotifier),
+            None,
+        )
+        .unwrap();
+        (cache, dir)
+    }
+
+    #[test]
+    fn close_releases_the_directory_lock_before_it_returns() {
+        let (cache, dir) = dir_cache("lock");
+        // While it is open the directory is locked: a second cache over it is refused.
+        assert!(matches!(
+            QueryCache::open(
+                CacheConfig::dir(&dir)
+                    .max_bytes(4 * 32 * 1024)
+                    .max_memory(1024 * 1024)
+                    .segment_size(32 * 1024)
+                    .build()
+                    .unwrap(),
+                Arc::new(CappedLedger::new(1024 * 1024)),
+                Arc::new(NoopNotifier),
+                None,
+            ),
+            Err(SagaxError::DirectoryLocked(_))
+        ));
+        cache.close().unwrap();
+        assert!(cache.is_closed());
+        // No sleep, no retry: the next open, with the closed cache still alive, succeeds.
+        let (again, _) = dir_cache("lock_again");
+        again.close().unwrap();
+        drop(cache);
+        // And the closed cache released the directory it held, not the other one.
+        let reopened = QueryCache::open(
+            CacheConfig::dir(&dir)
+                .max_bytes(4 * 32 * 1024)
+                .max_memory(1024 * 1024)
+                .segment_size(32 * 1024)
+                .build()
+                .unwrap(),
+            Arc::new(CappedLedger::new(1024 * 1024)),
+            Arc::new(NoopNotifier),
+            None,
+        );
+        assert!(reopened.is_ok(), "the directory stayed locked after close");
+        reopened.unwrap().close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_is_idempotent_and_refuses_later_work() {
+        let (cache, dir) = dir_cache("idem");
+        cache.close().unwrap();
+        cache.close().unwrap();
+        assert!(cache.is_closed());
+        assert!(matches!(cache.ensure_open(), Err(SagaxError::CacheClosed)));
+        let dialect: Arc<dyn Dialect> = Arc::new(StandardDialect::default());
+        assert!(!cache.run_job(None, 1, &dialect, &Arc::new(LayoutRegistry::new())));
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -29,14 +29,21 @@
 (* going to the operator in order, before the call returns, whatever the  *)
 (* step (a yield, a host step, a need or done), since the host may release *)
 (* or replace its input once the call returns; a pack of fixed values and  *)
-(* inline views carries across calls and pages.                            *)
+(* inline views carries across calls and pages. The operator takes at most *)
+(* PackCap rows at once, so a pack that the next chunk would take past     *)
+(* that is handed on before the chunk goes in.                             *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
-CONSTANTS Rows, PageSize, Cap, Budget, Bug
+\* Cap: rows a chunk is admitted with. PackCap: rows a blocking operator takes at once. The code uses
+\* one number for both and packs only the few rows of a chunk that passed its filters; here every row
+\* passes, so PackCap is the larger one, or no pack would ever hold two chunks.
+CONSTANTS Rows, PageSize, Cap, PackCap, Budget, Bug
+
+ASSUME PackCap >= Cap
 
 ASSUME Bug \in {"None", "EmitAfterDone", "DropRest", "RepeatRest", "KeepLent", "SkipCheck", "NoRebind",
-                 "PackAcrossInput", "NativeRestart"}
+                 "PackAcrossInput", "NativeRestart", "PackOverflow"}
 
 NPages == (Rows + PageSize - 1) \div PageSize
 Min(a, b) == IF a < b THEN a ELSE b
@@ -131,6 +138,9 @@ NoViewPastInput == packPage # 0 => packPage = hostPage
 
 \* The pack holds a view into the input only inside a call: every return hands it on first.
 PackViewsOnlyInCall == packPage # 0 => inCall
+
+\* The operator never gets more rows at once than it takes.
+PackFits == PackCnt <= PackCap
 
 \* The page is read only inside a call, and only the page that call carries.
 DerefOnlyInCall == deref # 0 => (inCall /\ stage = "Run" /\ deref = hostPage)
@@ -274,6 +284,7 @@ Pack ==
     /\ held # <<>> /\ ~full /\ held[3] = held[1]
     /\ lent = 0 \/ kind = "Page" \/ bound \/ Bug = "NoRebind"
     /\ (packed = <<>> \/ (packed # <<>> /\ packed[2] = held[1]))
+    /\ PackCnt + (held[2] - held[1]) <= PackCap \/ Bug = "PackOverflow"
     /\ \E long \in BOOLEAN :
          /\ packPage' = IF long THEN page ELSE packPage
          /\ (~long \/ packPage = 0 \/ packPage = page)

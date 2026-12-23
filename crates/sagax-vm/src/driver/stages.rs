@@ -456,6 +456,13 @@ impl DriverCore<'_> {
         let cap = self.scratch.state.knobs.chunk_cap.max(1);
         let density = active as f64 / chunk.row_count.max(1) as f64;
         if density < self.scratch.state.knobs.compact_threshold {
+            // A blocking sink takes at most `cap` rows at once, so a pack this chunk would take past
+            // it goes on first.
+            if self.scratch.pack_active
+                && self.scratch.pools.chunk(pipe_idx, Slot::Pack).row_count + active > cap
+            {
+                self.flush_packed_blocking_chunk(prog)?;
+            }
             let arenas_hold_bytes = self.scratch.pools.arenas_hold_bytes(pipe_idx);
             let (src, pack) = self.scratch.pools.pair(pipe_idx, cur, Slot::Pack)?;
             if !self.scratch.pack_active {

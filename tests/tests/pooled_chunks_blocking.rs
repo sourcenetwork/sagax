@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use sagax::ExecutionKnobs;
 use sagax::{
-    BinaryOp, CacheConfig, CollectionId, CollectionSchema, DataType, Engine, Expr, FieldEncoding,
-    FieldId, FieldSchema, JoinKind, LayoutEncoder, LayoutEncoding, LayoutField, LayoutId,
-    LayoutRegistry, LayoutSpec, MemoryCatalog, MemoryRowSink, NullOrder, ParamValue, PlanNode,
-    PlanSpec, ReferenceEvaluator, ResumeInput, RowEntry, RowPage, ScalarValue, SortDir,
-    SortKeySpec, StandardDialect, Step, UnnestMode,
+    AggSpec, AggregateKind, BinaryOp, CacheConfig, CollectionId, CollectionSchema, DataType,
+    Engine, Expr, FieldEncoding, FieldId, FieldSchema, JoinKind, LayoutEncoder, LayoutEncoding,
+    LayoutField, LayoutId, LayoutRegistry, LayoutSpec, MemoryCatalog, MemoryRowSink, NullOrder,
+    ParamValue, PlanNode, PlanSpec, ReferenceEvaluator, ResumeInput, RowEntry, RowPage,
+    ScalarValue, SortDir, SortKeySpec, StandardDialect, Step, UnnestMode,
 };
 use sagax_data::ColumnBufferRef;
 
@@ -601,6 +601,51 @@ fn a_pack_is_handed_on_before_a_yield_in_the_middle_of_an_input() {
                 assert_eq!(run_on(&eng, &spec, &p, &feeds, budget, true), expected);
                 assert_eq!(run_batch(&eng, &spec, &cols, n, &p, budget), expected);
             }
+        }
+    }
+}
+
+/// A filter that keeps one row in five fills a pack 50 rows a page, so the pack steps over the
+/// chunk cap (1,000 rows, then 1,050) instead of landing on it. The group table refuses a larger
+/// chunk than the cap, so the pack goes on before the page that would take it over.
+#[test]
+fn a_pack_never_hands_a_blocking_sink_more_rows_than_the_cap() {
+    let data: Rows = (0..7_500).map(|i| vec![int(i % 5), int(i)]).collect();
+    let docs = encode(PAIRS, DataType::Int64, &data);
+    let agg = |kind, column: Option<u16>| AggSpec {
+        kind,
+        expr: column.map(col),
+        filter: None,
+    };
+    let filtered = below(scan(PAIRS), 0);
+    let grouped = |group_by| PlanNode::Aggregate {
+        input: Box::new(filtered.clone()),
+        group_by,
+        aggs: vec![
+            agg(AggregateKind::Count, None),
+            agg(AggregateKind::Sum, Some(1)),
+        ],
+        keep_group_members: false,
+    };
+    for root in [
+        grouped(vec![]),
+        grouped(vec![col(0)]),
+        sort(filtered.clone(), &[1]),
+    ] {
+        let spec = spec(root);
+        let p = params(1);
+        let expected = reference(&spec, &p, &[(PAIRS, &data)]);
+        for chunk_cap in [7, 60, ExecutionKnobs::default().chunk_cap] {
+            let eng = engine_with(ExecutionKnobs {
+                chunk_cap,
+                ..ExecutionKnobs::default()
+            });
+            let feeds = [(PAIRS, Feed::Pages(docs.clone()))];
+            assert_eq!(
+                run_on(&eng, &spec, &p, &feeds, 256, true),
+                expected,
+                "chunk cap {chunk_cap}"
+            );
         }
     }
 }

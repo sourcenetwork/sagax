@@ -277,6 +277,7 @@ fn drive_pages(
                     host.host_step(h.step_id, &h.rows)?,
                 ));
             }
+            Step::NeedAccessMask(_) => unreachable!(),
             Step::Yield => {}
             Step::Done => return Ok(()),
         }
@@ -318,6 +319,7 @@ fn drive_batches(
                     host.host_step(h.step_id, &h.rows)?,
                 ));
             }
+            Step::NeedAccessMask(_) => unreachable!(),
             Step::Yield => {}
             Step::Done => return Ok(()),
         }

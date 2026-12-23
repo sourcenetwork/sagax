@@ -16,7 +16,7 @@ use crate::bytecode::BytecodeProgram;
 
 /// Where the rows currently moving through a pipeline's stages live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Slot {
+pub(crate) enum Slot {
     /// The pipeline's source chunk (decoded page, loaded batch or owned rows).
     Source,
     /// The output chunk of stage `n` (a projection, a compaction or an owned-row stage).

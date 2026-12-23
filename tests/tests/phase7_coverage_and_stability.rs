@@ -380,6 +380,7 @@ impl CoverageHarness {
                     let cols = host.host_step(hreq.step_id, &hreq.rows).unwrap();
                     inp = Some(ResumeInput::HostColumns(cols));
                 }
+                Step::NeedAccessMask(_) => unreachable!(),
                 Step::Yield => {}
                 Step::Done => {
                     assert_eq!(

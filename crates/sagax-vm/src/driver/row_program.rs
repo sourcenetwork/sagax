@@ -175,12 +175,14 @@ impl PipeProgram {
         }
     }
 
-    /// Run the predicate stage over every row of `entries`.
+    /// Run the predicate stage over every row of `entries`, or only the rows currently in
+    /// `chunk.selection` when `selected` is `true` (e.g. a pre-masked page).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn first_stage(
         &self,
         entries: &[RowEntry<'_>],
         chunk: &mut DataChunk,
+        selected: bool,
         fallback: Option<&dyn FallbackDecoder>,
         table: &mut SlotTable,
         scratch: &mut DecodeScratch,
@@ -195,7 +197,7 @@ impl PipeProgram {
             program,
             order,
             Stage::First,
-            false,
+            selected,
             entries,
             chunk,
             fallback,

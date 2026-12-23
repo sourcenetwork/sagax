@@ -96,6 +96,10 @@ pub struct DriverScratch<'p> {
     pub(super) cursor: Option<InputCursor>,
     /// The emit position a sink stop asks the held chunk to resume at.
     pub(super) pending_hold: Option<PendingHold>,
+    /// Reusable candidate row-ID buffer for zero-alloc [`super::Step::NeedAccessMask`].
+    pub(super) access_ids: Vec<u64>,
+    /// Reusable shifted bitmask words for [`super::ResumeInput::MaskedPage`] chunks.
+    pub(super) pre_mask_words: Vec<u64>,
 }
 
 impl DriverScratch<'_> {
@@ -156,6 +160,8 @@ impl Default for DriverScratch<'_> {
             wait: PipeStageWait::Idle,
             cursor: None,
             pending_hold: None,
+            access_ids: Vec::new(),
+            pre_mask_words: Vec::new(),
         }
     }
 }
@@ -245,11 +251,15 @@ impl<'p> DriverScratch<'p> {
             wait,
             cursor,
             pending_hold,
+            access_ids,
+            pre_mask_words,
         } = self;
         *active_sink = None;
         *wait = PipeStageWait::Idle;
         *cursor = None;
         *pending_hold = None;
+        access_ids.clear();
+        pre_mask_words.clear();
         join.reset();
     }
 
@@ -432,6 +442,7 @@ mod tests {
                 page_id: 1,
                 entries: 0,
                 len: 0,
+                mask: None,
             },
             end: 0,
             next_row: 0,

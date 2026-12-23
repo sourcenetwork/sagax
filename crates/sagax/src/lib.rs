@@ -98,9 +98,10 @@ pub use sagax_simd::mixed::{IntCmp, rewrite_int_col};
 pub use sagax_simd::text::{InTable, LikeShape};
 pub use sagax_simd::{ArithKind, ArithOut, CmpKind, SimdTable, into_error as prim_error_into};
 pub use sagax_vm::{
-    BytecodeProgram, BytecodeVerifier, DocIdSink, DriverEnv, DriverScratch, HostStepRequest,
-    KeySink, KeysRequest, MemoryRowSink, PageRequest, PipelineDriver, PlanLowerer, ResumeInput,
-    RowSink, SinkStatus, Step, state::ExecutionKnobs, state::NativeHooks,
+    AccessGateMode, AccessMaskRequest, BytecodeProgram, BytecodeVerifier, DocIdSink, DriverEnv,
+    DriverScratch, HostStepRequest, KeySink, KeysRequest, MemoryRowSink, PageRequest,
+    PipelineDriver, PlanLowerer, ResumeInput, RowSink, SinkStatus, Step, state::ExecutionKnobs,
+    state::NativeHooks,
 };
 
 /// Re-exports the crate's entire public surface for a single glob import.

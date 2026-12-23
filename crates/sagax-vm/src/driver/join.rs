@@ -374,8 +374,14 @@ impl<'p> DriverCore<'p> {
                 // The downstream takes owned rows when it stops (see the module comment), and a
                 // probe in it reads a chunk that holds views of this one's input.
                 let outer = core::mem::replace(&mut self.scratch.join.bound, input_bound);
-                let ran =
-                    self.run_chunk_through_stages(prog, Slot::Stage(idx), idx + 1, false, sink);
+                let ran = self.run_chunk_through_stages(
+                    prog,
+                    Slot::Stage(idx),
+                    idx + 1,
+                    false,
+                    false,
+                    sink,
+                );
                 self.scratch.join.bound = outer;
                 step = ran?;
             }
@@ -697,6 +703,7 @@ impl<'p> DriverCore<'p> {
                             prog,
                             Slot::Stage(idx),
                             idx + 1,
+                            false,
                             false,
                             sink,
                         )? {

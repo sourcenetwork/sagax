@@ -518,6 +518,15 @@ pub enum PlanNode {
         /// Schema of columns added/replaced by the host step.
         output_cols: Vec<DataType>,
     },
+    /// Zero-copy bitmask access control gate over a row-identifier column (`Int64`, e.g. `_version` / short ID).
+    ///
+    /// Carries no identity or policy parameters so one compiled plan is shared across all callers.
+    AccessGate {
+        /// Upstream plan node.
+        input: Box<PlanNode>,
+        /// Column index in `input` holding the `Int64` row identifier passed to the host mask evaluator.
+        id_col: u16,
+    },
     /// Explicit terminal sink node.
     Sink {
         /// Upstream plan node.

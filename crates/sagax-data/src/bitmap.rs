@@ -775,6 +775,101 @@ impl SelectionVector {
         }
     }
 
+    /// Intersect this selection with an LSB-first bitmask over `0..domain_len`.
+    /// Rows with bit `0` (or at or beyond `domain_len`) are dropped.
+    pub fn and_bitmap(&mut self, words: &[u64], domain_len: usize) {
+        if self.is_flat {
+            let bound = self.domain_len.min(domain_len);
+            let n = self.len.min(bound);
+            self.set_from_bitmap(words, n);
+            return;
+        }
+        if self.mode == SelectionMode::Bitmap {
+            let bound = self.domain_len.min(domain_len);
+            let wc = bound.div_ceil(64);
+            self.bitmap.truncate(wc);
+            let mut len = 0usize;
+            for (wi, dst) in self.bitmap.iter_mut().enumerate() {
+                let mut w = *dst & words.get(wi).copied().unwrap_or(0);
+                if wi + 1 == wc {
+                    let rem = bound % 64;
+                    if rem > 0 {
+                        w &= (1u64 << rem) - 1;
+                    }
+                }
+                *dst = w;
+                len += w.count_ones() as usize;
+            }
+            self.domain_len = bound;
+            self.len = len;
+        } else {
+            // Explicit index selections may come from `SelectionVector::default()` +
+            // `set_indices` where `self.domain_len` was never set; bound against the
+            // mask's `domain_len` directly.
+            let bound = domain_len;
+            let mut write = 0usize;
+            for read in 0..self.indices.len() {
+                let row = self.indices[read];
+                let r = row as usize;
+                let keep =
+                    r < bound && ((words.get(r / 64).copied().unwrap_or(0) >> (r % 64)) & 1) != 0;
+                if keep {
+                    self.indices[write] = row;
+                    write += 1;
+                }
+            }
+            self.indices.truncate(write);
+            self.domain_len = bound;
+            self.len = write;
+        }
+    }
+
+    /// Intersect this selection with an LSB-first bitmask indexed by **active row position**
+    /// `0..self.len()`: bit `k` decides whether the `k`-th currently selected row survives.
+    pub fn filter_active_bitmap(&mut self, active_mask: &[u64]) {
+        if self.is_empty() {
+            return;
+        }
+        if self.is_flat {
+            let n = self.len;
+            self.set_from_bitmap(active_mask, n);
+            return;
+        }
+        if self.mode == SelectionMode::Bitmap {
+            let mut pos = 0usize;
+            let mut len = 0usize;
+            for word in &mut self.bitmap {
+                let mut rest = *word;
+                let mut keep = *word;
+                while rest != 0 {
+                    let b = rest.trailing_zeros() as usize;
+                    let allowed =
+                        ((active_mask.get(pos / 64).copied().unwrap_or(0) >> (pos % 64)) & 1) != 0;
+                    if !allowed {
+                        keep &= !(1u64 << b);
+                    }
+                    pos += 1;
+                    rest &= rest - 1;
+                }
+                *word = keep;
+                len += keep.count_ones() as usize;
+            }
+            self.len = len;
+        } else {
+            let mut write = 0usize;
+            for read in 0..self.indices.len() {
+                let allowed =
+                    ((active_mask.get(read / 64).copied().unwrap_or(0) >> (read % 64)) & 1) != 0;
+                if allowed {
+                    self.indices[write] = self.indices[read];
+                    write += 1;
+                }
+            }
+            self.indices.truncate(write);
+            self.len = write;
+        }
+    }
+
     /// Retain only selected positions for which `pred(row_idx)` returns `true`.
     pub fn filter_in_place<F>(&mut self, mut pred: F)
     where

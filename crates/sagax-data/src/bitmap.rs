@@ -806,8 +806,8 @@ impl SelectionVector {
             for read in 0..self.indices.len() {
                 let row = self.indices[read];
                 let r = row as usize;
-                let keep = r < bound
-                    && ((words.get(r / 64).copied().unwrap_or(0) >> (r % 64)) & 1) != 0;
+                let keep =
+                    r < bound && ((words.get(r / 64).copied().unwrap_or(0) >> (r % 64)) & 1) != 0;
                 if keep {
                     self.indices[write] = row;
                     write += 1;

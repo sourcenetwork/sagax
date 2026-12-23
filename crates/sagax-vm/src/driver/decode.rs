@@ -70,11 +70,16 @@ impl DriverCore<'_> {
 
         match input {
             ResumeInput::Page(page) => {
-                self.process_page(prog, page, None, fresh, stop_after, budget_left, sink)
+                self.process_page(prog, (page, None), fresh, stop_after, budget_left, sink)
             }
-            ResumeInput::MaskedPage { page, mask } => {
-                self.process_page(prog, page, Some(mask), fresh, stop_after, budget_left, sink)
-            }
+            ResumeInput::MaskedPage { page, mask } => self.process_page(
+                prog,
+                (page, Some(mask)),
+                fresh,
+                stop_after,
+                budget_left,
+                sink,
+            ),
             ResumeInput::Batch(batch) => {
                 self.process_batch(prog, (batch, false), fresh, stop_after, budget_left, sink)
             }
@@ -254,8 +259,7 @@ impl DriverCore<'_> {
     fn process_page(
         &mut self,
         prog: &BytecodeProgram,
-        page: RowPage<'_>,
-        pre_mask: Option<&[u64]>,
+        (page, pre_mask): (RowPage<'_>, Option<&[u64]>),
         fresh: bool,
         stop_after: Option<usize>,
         budget_left: &mut usize,

@@ -391,7 +391,8 @@ impl DriverCore<'_> {
                     // slot before pausing. Fully owned chunks (e.g. COUNT(*), fixed-width
                     // columns, inline strings) pause in place with zero copying.
                     let wait_slot = if self.scratch.pools.chunk(pipe_idx, cur).has_lent_data() {
-                        let (src, dst) = self.scratch.pools.pair(pipe_idx, cur, Slot::Stage(idx))?;
+                        let (src, dst) =
+                            self.scratch.pools.pair(pipe_idx, cur, Slot::Stage(idx))?;
                         dst.reset_for_schema(
                             &self.scratch.stage_schema[pipe_idx][idx],
                             src.active_len(),

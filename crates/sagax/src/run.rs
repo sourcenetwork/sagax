@@ -267,10 +267,7 @@ impl QueryRun<'_> {
         if let Some(rec) = &mut self.shadow {
             rec.expect_new = matches!(
                 res,
-                Ok(Step::NeedPage(_)
-                    | Step::NeedKeys(_)
-                    | Step::Host(_)
-                    | Step::NeedAccessMask(_))
+                Ok(Step::NeedPage(_) | Step::NeedKeys(_) | Step::Host(_) | Step::NeedAccessMask(_))
             );
         }
 
@@ -324,7 +321,7 @@ impl QueryRun<'_> {
         let mut idx = 0usize;
         let mut guard_steps = 0usize;
         // The page the replay holds: passed again on every call until the next one arrives.
-        let mut held: Option<(u64, Vec<RowEntry<'_>>, Option<&[u64]>)> = None;
+        let mut held: Option<HeldShadowPage<'_>> = None;
         while guard_steps < rec.inputs.len().saturating_add(16) {
             guard_steps += 1;
             let (next_inp, b) = match rec.inputs.get(idx) {
@@ -464,10 +461,12 @@ impl QueryRun<'_> {
     }
 }
 
+type HeldShadowPage<'a> = (u64, Vec<RowEntry<'a>>, Option<&'a [u64]>);
+
 /// One replay call passing the held page again, or nothing when the replay holds none.
 fn replay_held(
     drv: &mut PipelineDriver<'_>,
-    held: &Option<(u64, Vec<RowEntry<'_>>, Option<&[u64]>)>,
+    held: &Option<HeldShadowPage<'_>>,
     budget: usize,
     sink: &mut MemoryRowSink,
 ) -> Result<Step> {

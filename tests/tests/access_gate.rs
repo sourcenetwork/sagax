@@ -83,6 +83,7 @@ fn encode_docs(spec: &LayoutSpec, count: usize) -> Vec<Vec<u8>> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drive_access_query<F>(
     engine: &Engine,
     ws: &mut Workspace,
@@ -182,7 +183,11 @@ where
                     }
                 }
                 step = run
-                    .resume(Some(ResumeInput::AccessMask(&mask_buf)), 1_000_000, &mut sink)
+                    .resume(
+                        Some(ResumeInput::AccessMask(&mask_buf)),
+                        1_000_000,
+                        &mut sink,
+                    )
                     .unwrap();
             }
             other => panic!("unexpected step: {other:?}"),
@@ -208,7 +213,7 @@ fn selection_vector_bitmap_intersections_across_all_modes() {
     // Indices -> and_bitmap + filter_active_bitmap
     let mut idx_sel = SelectionVector::new_flat(10);
     idx_sel.set_indices(&[1, 3, 5, 7, 9]);
-    idx_sel.and_bitmap(&[0b0010_1010_10], 10); // keeps 1, 3, 5, 7 (bits 1,3,5,7 -> 0b10101010)
+    idx_sel.and_bitmap(&[0b00_1010_1010], 10); // keeps 1, 3, 5, 7 (bits 1,3,5,7 -> 0b10101010)
     assert_eq!(idx_sel.indices(), Some(&[1u16, 3, 5, 7][..]));
     idx_sel.filter_active_bitmap(&[0b1001]); // keeps active positions 0 and 3 -> rows 1 and 7
     assert_eq!(idx_sel.indices(), Some(&[1u16, 7][..]));
@@ -260,7 +265,11 @@ fn access_gate_post_filter_limit_offset_and_shared_plan() {
     let mut plan_bytes = Vec::new();
     encode_plan(&plan, &mut plan_bytes).unwrap();
     let mut ws = engine.workspace();
-    let params = [ParamValue::Int64(100), ParamValue::Int64(5), ParamValue::Int64(2)];
+    let params = [
+        ParamValue::Int64(100),
+        ParamValue::Int64(5),
+        ParamValue::Int64(2),
+    ];
 
     // 1. Filter mode: allow only even short_ids (score = short_id - 1 is odd).
     // Filter drops scores < 100 BEFORE AccessGate, so AccessGate only inspects surviving rows!
@@ -284,7 +293,10 @@ fn access_gate_post_filter_limit_offset_and_shared_plan() {
         })
         .collect();
     assert_eq!(scores, vec![105, 107, 109, 111, 113]);
-    assert!(checked <= 100, "AccessGate must run after Filter (checked {checked})");
+    assert!(
+        checked <= 100,
+        "AccessGate must run after Filter (checked {checked})"
+    );
 
     // 2. Same plan bytes with AllowAll (bypass): 0 access checks!
     let (rows_all, checked_all) = drive_access_query(
@@ -333,7 +345,10 @@ fn access_gate_post_filter_limit_offset_and_shared_plan() {
         true,
     );
     assert_eq!(rows_pre, rows);
-    assert_eq!(checked_pre, 0, "pre-masked pages must bypass AccessGate prompt");
+    assert_eq!(
+        checked_pre, 0,
+        "pre-masked pages must bypass AccessGate prompt"
+    );
 }
 
 #[test]
@@ -396,7 +411,10 @@ fn access_gate_aggregates_and_topk_respect_hidden_rows() {
         |sid| sid <= 10,
         false,
     );
-    assert_eq!(rows, vec![vec![ScalarValue::Int64(10), ScalarValue::Int64(45)]]);
+    assert_eq!(
+        rows,
+        vec![vec![ScalarValue::Int64(10), ScalarValue::Int64(45)]]
+    );
 
     // DenyAll must still finalize the empty aggregate: COUNT=0, SUM=Null!
     let (rows_deny, _) = drive_access_query(
@@ -409,7 +427,10 @@ fn access_gate_aggregates_and_topk_respect_hidden_rows() {
         |_| true,
         false,
     );
-    assert_eq!(rows_deny, vec![vec![ScalarValue::Int64(0), ScalarValue::Null]]);
+    assert_eq!(
+        rows_deny,
+        vec![vec![ScalarValue::Int64(0), ScalarValue::Null]]
+    );
 
     // TopK descending over AccessGate: allow only scores divisible by 10.
     let topk_plan = PlanSpec {
@@ -592,7 +613,9 @@ fn access_gate_contract_p_drop_page_multi_chunk_and_yield_backpressure() {
                 };
                 // Drive all chunks of this page while `entries` stays alive for Yield,
                 // EXCEPT prove AccessMask works even if a temporary scratch buffer is wiped!
-                step = run.resume(Some(ResumeInput::Page(page)), 2, &mut sink).unwrap();
+                step = run
+                    .resume(Some(ResumeInput::Page(page)), 2, &mut sink)
+                    .unwrap();
                 loop {
                     match step {
                         Step::Yield => {
@@ -600,7 +623,9 @@ fn access_gate_contract_p_drop_page_multi_chunk_and_yield_backpressure() {
                                 page_id,
                                 entries: &entries,
                             };
-                            step = run.resume(Some(ResumeInput::Page(page)), 2, &mut sink).unwrap();
+                            step = run
+                                .resume(Some(ResumeInput::Page(page)), 2, &mut sink)
+                                .unwrap();
                         }
                         Step::NeedAccessMask(req) => {
                             let ids = run.pending_access_ids();

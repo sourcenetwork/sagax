@@ -60,8 +60,9 @@ pub trait ReferenceHost {
     ) -> Result<Vec<Vec<ScalarValue>>>;
 
     /// Access decision for a single row identifier in [`PlanNode::AccessGate`].
+    /// Fails closed by default (matching the VM's `AccessGateMode::Filter`).
     fn access_allow(&self, _row_id: i64) -> Result<bool> {
-        Ok(true)
+        Ok(false)
     }
 }
 

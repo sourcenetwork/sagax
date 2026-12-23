@@ -778,13 +778,14 @@ impl SelectionVector {
     /// Intersect this selection with an LSB-first bitmask over `0..domain_len`.
     /// Rows with bit `0` (or at or beyond `domain_len`) are dropped.
     pub fn and_bitmap(&mut self, words: &[u64], domain_len: usize) {
-        let bound = self.domain_len.min(domain_len);
         if self.is_flat {
+            let bound = self.domain_len.min(domain_len);
             let n = self.len.min(bound);
             self.set_from_bitmap(words, n);
             return;
         }
         if self.mode == SelectionMode::Bitmap {
+            let bound = self.domain_len.min(domain_len);
             let wc = bound.div_ceil(64);
             self.bitmap.truncate(wc);
             let mut len = 0usize;
@@ -802,6 +803,10 @@ impl SelectionVector {
             self.domain_len = bound;
             self.len = len;
         } else {
+            // Explicit index selections may come from `SelectionVector::default()` +
+            // `set_indices` where `self.domain_len` was never set; bound against the
+            // mask's `domain_len` directly.
+            let bound = domain_len;
             let mut write = 0usize;
             for read in 0..self.indices.len() {
                 let row = self.indices[read];

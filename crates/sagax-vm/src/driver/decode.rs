@@ -387,10 +387,14 @@ impl DriverCore<'_> {
                 pre_masked,
                 sink,
             )? {
-                if !matches!(step, Step::NeedAccessMask(_)) {
-                    self.hold_stopped_chunk(start, end, stages, HeldSource::Page(slice));
-                }
+                self.hold_stopped_chunk(start, end, stages, HeldSource::Page(slice));
                 return Ok(Some(step));
+            }
+            if self.source_eof {
+                if let Some(c) = self.scratch.cursor.as_mut() {
+                    c.next_row = c.end;
+                }
+                break;
             }
         }
         Ok(self.yield_if_open())
@@ -465,9 +469,7 @@ impl DriverCore<'_> {
             if let Some(step) =
                 self.run_chunk_through_stages(prog, Slot::Source, 0, true, false, sink)?
             {
-                if !matches!(step, Step::NeedAccessMask(_)) {
-                    self.hold_stopped_chunk(start, end, stages, HeldSource::Batch(&batch));
-                }
+                self.hold_stopped_chunk(start, end, stages, HeldSource::Batch(&batch));
                 return Ok(Some(step));
             }
         }
@@ -699,9 +701,7 @@ impl DriverCore<'_> {
             if let Some(step) =
                 self.run_chunk_through_stages(prog, Slot::Source, 1, true, false, sink)?
             {
-                if !matches!(step, Step::NeedAccessMask(_)) {
-                    self.hold_stopped_chunk(start, end, stages, HeldSource::Batch(&batch));
-                }
+                self.hold_stopped_chunk(start, end, stages, HeldSource::Batch(&batch));
                 return Ok(Some(step));
             }
         }

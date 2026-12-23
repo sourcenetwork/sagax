@@ -883,6 +883,9 @@ impl DriverCore<'_> {
                     .iter()
                     .any(|s| matches!(s, crate::bytecode::StageOp::AccessGate { .. }))
             {
+                // Discard any directly supplied initial input so the next pipeline (e.g.
+                // the second arm of a union) requests its own page instead of consuming it.
+                let _ = input.take();
                 self.source_eof = true;
                 if let Some(step) = self.finish_current_pipeline(prog, &mut budget_left, sink)? {
                     return Ok(step);

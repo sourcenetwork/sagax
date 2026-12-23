@@ -217,6 +217,12 @@ fn selection_vector_bitmap_intersections_across_all_modes() {
     assert_eq!(idx_sel.indices(), Some(&[1u16, 3, 5, 7][..]));
     idx_sel.filter_active_bitmap(&[0b1001]); // keeps active positions 0 and 3 -> rows 1 and 7
     assert_eq!(idx_sel.indices(), Some(&[1u16, 7][..]));
+
+    // Default (domain_len == 0) + set_indices -> and_bitmap uses supplied domain_len.
+    let mut default_idx = SelectionVector::default();
+    default_idx.set_indices(&[1, 3]);
+    default_idx.and_bitmap(&[0b1010], 4);
+    assert_eq!(default_idx.indices(), Some(&[1u16, 3][..]));
 }
 
 #[test]

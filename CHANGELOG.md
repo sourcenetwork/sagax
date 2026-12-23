@@ -37,6 +37,13 @@
     finish before releasing the directory lock, and `run_job` after `close` runs no normal jobs
     while still draining any late deferred mapping releases.
 
+### Fixed
+
+- **A filtered aggregate no longer fails with `a chunk has more rows than the group table takes`.**
+  A filter that keeps few rows packs its survivors before a blocking operator, and the pack was
+  handed on only after it had passed the chunk cap. It now goes on before the chunk that would
+  take it past the cap.
+
 ## 0.1.1
 
 ### Fixed

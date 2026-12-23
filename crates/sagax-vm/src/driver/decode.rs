@@ -16,6 +16,38 @@ use crate::interpreter::eval_filter_stage_with_scratch;
 use crate::state::TaggedDecodeFn;
 use sagax_data::native::KernelClass;
 
+/// Extract `len` LSB-first bits starting at `bit_start` from `src` into `dst`.
+/// Returns `true` if at least one extracted bit is set.
+fn extract_bit_range(src: &[u64], bit_start: usize, len: usize, dst: &mut Vec<u64>) -> bool {
+    let wc = len.div_ceil(64);
+    dst.clear();
+    dst.resize(wc, 0);
+    if len == 0 {
+        return false;
+    }
+    let word_off = bit_start / 64;
+    let bit_off = bit_start % 64;
+    let mut any = 0u64;
+    for (i, out_w) in dst.iter_mut().enumerate() {
+        let lo = src.get(word_off + i).copied().unwrap_or(0);
+        let mut w = if bit_off == 0 {
+            lo
+        } else {
+            let hi = src.get(word_off + i + 1).copied().unwrap_or(0);
+            (lo >> bit_off) | (hi << (64 - bit_off))
+        };
+        if i + 1 == wc {
+            let rem = len % 64;
+            if rem > 0 {
+                w &= (1u64 << rem) - 1;
+            }
+        }
+        *out_w = w;
+        any |= w;
+    }
+    any != 0
+}
+
 /// Size a pooled source chunk for `rows` rows of `schema`, every row selected.
 fn reset_source_chunk(chunk: &mut DataChunk, schema: &[DataType], rows: usize) {
     chunk.reset_for_schema(schema, rows);
@@ -38,7 +70,10 @@ impl DriverCore<'_> {
 
         match input {
             ResumeInput::Page(page) => {
-                self.process_page(prog, page, fresh, stop_after, budget_left, sink)
+                self.process_page(prog, page, None, fresh, stop_after, budget_left, sink)
+            }
+            ResumeInput::MaskedPage { page, mask } => {
+                self.process_page(prog, page, Some(mask), fresh, stop_after, budget_left, sink)
             }
             ResumeInput::Batch(batch) => {
                 self.process_batch(prog, (batch, false), fresh, stop_after, budget_left, sink)
@@ -102,6 +137,9 @@ impl DriverCore<'_> {
             ResumeInput::HostColumns(_) => Err(SagaxError::Protocol(
                 "unexpected HostColumns for source input".to_owned(),
             )),
+            ResumeInput::AccessMask(_) => Err(SagaxError::Protocol(
+                "unexpected AccessMask for source input".to_owned(),
+            )),
         }
     }
 
@@ -132,7 +170,9 @@ impl DriverCore<'_> {
                 &schema,
             )?;
             start = end;
-            if let Some(step) = self.run_chunk_through_stages(prog, Slot::Source, 0, false, sink)? {
+            if let Some(step) =
+                self.run_chunk_through_stages(prog, Slot::Source, 0, false, false, sink)?
+            {
                 stopped = Some(step);
                 break;
             }
@@ -215,6 +255,7 @@ impl DriverCore<'_> {
         &mut self,
         prog: &BytecodeProgram,
         page: RowPage<'_>,
+        pre_mask: Option<&[u64]>,
         fresh: bool,
         stop_after: Option<usize>,
         budget_left: &mut usize,
@@ -224,8 +265,23 @@ impl DriverCore<'_> {
         let source = &prog.pipelines[pipe_idx].source;
         let stages = prog.pipelines[pipe_idx].stages.len();
         let cap = self.scratch.state.knobs.chunk_cap.max(1);
+        if let Some(mask) = pre_mask {
+            let need_words = page.entries.len().div_ceil(64);
+            if mask.len() < need_words {
+                return Err(SagaxError::Protocol(format!(
+                    "MaskedPage bitmask too short: got {} words for {} entries",
+                    mask.len(),
+                    page.entries.len()
+                )));
+            }
+        }
+        let effective_stop_after = if pre_mask.is_some() { None } else { stop_after };
         if fresh {
-            self.open_cursor(InputId::page(&page), page.entries.len(), stop_after);
+            self.open_cursor(
+                InputId::page(&page, pre_mask),
+                page.entries.len(),
+                effective_stop_after,
+            );
         }
         self.scratch.pending_hold = None;
         if let Some(step) = self.emit_held(prog, sink)? {
@@ -244,11 +300,34 @@ impl DriverCore<'_> {
         } = source
         {
             // The documents are fetched for the whole page at once: it is one chunk.
-            let Some((start, end)) = self.admit_chunk(usize::MAX, stop_after, budget_left) else {
+            let Some((start, end)) =
+                self.admit_chunk(usize::MAX, effective_stop_after, budget_left)
+            else {
                 return Ok(self.yield_if_open());
             };
             let entries = page.entries.get(start..end).ok_or_else(mismatch)?;
-            let rows = self.decode_page_as_rows(prog, source, entries)?;
+            let pre_masked = if let Some(mask) = pre_mask {
+                let any_allowed =
+                    extract_bit_range(mask, start, end - start, &mut self.scratch.pre_mask_words);
+                if !any_allowed {
+                    return Ok(self.yield_if_open());
+                }
+                true
+            } else {
+                false
+            };
+            let _ = self.decode_row_chunk_into_scratch(prog, source, entries, pre_masked)?;
+            let chunk = self.scratch.pools.chunk(pipe_idx, Slot::Source);
+            if pre_masked {
+                chunk
+                    .selection
+                    .and_bitmap(&self.scratch.pre_mask_words, entries.len());
+            }
+            if chunk.selection.is_empty() {
+                chunk.reset();
+                return Ok(self.yield_if_open());
+            }
+            let rows = chunk_to_rows(chunk);
             let keys: Vec<ScalarValue> = rows
                 .iter()
                 .map(|r| r.first().cloned().unwrap_or(ScalarValue::Null))
@@ -264,13 +343,49 @@ impl DriverCore<'_> {
             })));
         }
 
-        while let Some((start, end)) = self.admit_chunk(cap, stop_after, budget_left) {
+        while let Some((start, end)) = self.admit_chunk(cap, effective_stop_after, budget_left) {
             let slice = page.entries.get(start..end).ok_or_else(mismatch)?;
-            let next_stage_idx = self.decode_row_chunk_into_scratch(prog, source, slice)?;
-            if let Some(step) =
-                self.run_chunk_through_stages(prog, Slot::Source, next_stage_idx, true, sink)?
+            let pre_masked = if let Some(mask) = pre_mask {
+                let any_allowed =
+                    extract_bit_range(mask, start, end - start, &mut self.scratch.pre_mask_words);
+                if !any_allowed {
+                    continue;
+                }
+                true
+            } else {
+                false
+            };
+            let next_stage_idx =
+                self.decode_row_chunk_into_scratch(prog, source, slice, pre_masked)?;
+            if pre_masked {
+                // Defense-in-depth: intersect the pre-mask again after decoding so no
+                // decode branch or shortcut can ever resurrect a denied row.
+                let chunk = self.scratch.pools.chunk(pipe_idx, Slot::Source);
+                chunk
+                    .selection
+                    .and_bitmap(&self.scratch.pre_mask_words, slice.len());
+            }
+            if self
+                .scratch
+                .pools
+                .chunk(pipe_idx, Slot::Source)
+                .selection
+                .is_empty()
             {
-                self.hold_stopped_chunk(start, end, stages, HeldSource::Page(slice));
+                self.scratch.pools.chunk(pipe_idx, Slot::Source).reset();
+                continue;
+            }
+            if let Some(step) = self.run_chunk_through_stages(
+                prog,
+                Slot::Source,
+                next_stage_idx,
+                true,
+                pre_masked,
+                sink,
+            )? {
+                if !matches!(step, Step::NeedAccessMask(_)) {
+                    self.hold_stopped_chunk(start, end, stages, HeldSource::Page(slice));
+                }
                 return Ok(Some(step));
             }
         }
@@ -343,8 +458,12 @@ impl DriverCore<'_> {
             // SAFETY: `check_columns` passed for this batch when it was opened, and the
             // cursor's input check (L1) keeps every later call on the same buffers.
             unsafe { batch.bind_range(projection, start, end, source_chunk)? };
-            if let Some(step) = self.run_chunk_through_stages(prog, Slot::Source, 0, true, sink)? {
-                self.hold_stopped_chunk(start, end, stages, HeldSource::Batch(&batch));
+            if let Some(step) =
+                self.run_chunk_through_stages(prog, Slot::Source, 0, true, false, sink)?
+            {
+                if !matches!(step, Step::NeedAccessMask(_)) {
+                    self.hold_stopped_chunk(start, end, stages, HeldSource::Batch(&batch));
+                }
                 return Ok(Some(step));
             }
         }
@@ -573,8 +692,12 @@ impl DriverCore<'_> {
             if !chunk.selection.is_empty() {
                 self.bind_staged_out(prog, &batch, start, end)?;
             }
-            if let Some(step) = self.run_chunk_through_stages(prog, Slot::Source, 1, true, sink)? {
-                self.hold_stopped_chunk(start, end, stages, HeldSource::Batch(&batch));
+            if let Some(step) =
+                self.run_chunk_through_stages(prog, Slot::Source, 1, true, false, sink)?
+            {
+                if !matches!(step, Step::NeedAccessMask(_)) {
+                    self.hold_stopped_chunk(start, end, stages, HeldSource::Batch(&batch));
+                }
                 return Ok(Some(step));
             }
         }
@@ -585,27 +708,16 @@ impl DriverCore<'_> {
         Ok(open)
     }
 
-    fn decode_page_as_rows(
-        &mut self,
-        prog: &BytecodeProgram,
-        source: &PipelineSource,
-        entries: &[RowEntry<'_>],
-    ) -> Result<Vec<Vec<ScalarValue>>> {
-        let _ = self.decode_row_chunk_into_scratch(prog, source, entries)?;
-        let pipe_idx = self.scratch.state.pipeline_idx;
-        Ok(chunk_to_rows(
-            self.scratch.pools.chunk(pipe_idx, Slot::Source),
-        ))
-    }
-
     /// Decode a chunk of a row page straight into the pooled source chunk through the pipeline's
     /// decode program, and return the stage index the chunk continues from: `1` when the leading
-    /// filter already ran, `0` otherwise.
+    /// filter already ran, `0` otherwise. When `pre_masked` is `true`, `self.scratch.pre_mask_words`
+    /// is applied to the chunk selection before decoding so denied rows are never decoded or filtered.
     pub(super) fn decode_row_chunk_into_scratch(
         &mut self,
         prog: &BytecodeProgram,
         source: &PipelineSource,
         entries: &[RowEntry<'_>],
+        pre_masked: bool,
     ) -> Result<usize> {
         let pipe_idx = self.scratch.state.pipeline_idx;
         let has_leading_filter = matches!(
@@ -643,6 +755,13 @@ impl DriverCore<'_> {
                     schema,
                     entries.len(),
                 );
+                if pre_masked {
+                    let chunk = self.scratch.pools.chunk(pipe_idx, Slot::Source);
+                    chunk
+                        .selection
+                        .set_from_bitmap(&self.scratch.pre_mask_words, entries.len());
+                    chunk.selection.ensure_indices();
+                }
 
                 let pred_has_meta = pred_cols.iter().any(|&c| (c as usize) >= projection.len());
                 let out_has_fields = out_cols.iter().any(|&c| (c as usize) < projection.len());
@@ -681,6 +800,7 @@ impl DriverCore<'_> {
                         program.first_stage(
                             entries,
                             chunk,
+                            pre_masked,
                             Some(fb),
                             &mut s.row_table,
                             &mut s.decode_scratch,
@@ -751,7 +871,8 @@ impl DriverCore<'_> {
                         .state
                         .native
                         .tagged_decode(decode_op, form, projection.len());
-                let can_native = tagged.is_some()
+                let can_native = !pre_masked
+                    && tagged.is_some()
                     && matches!(spec.encoding, LayoutEncoding::TaggedPartList(_))
                     && !projection.is_empty()
                     && schema[..projection.len()]
@@ -789,6 +910,7 @@ impl DriverCore<'_> {
                     program.first_stage(
                         entries,
                         s.pools.chunk(pipe_idx, Slot::Source),
+                        pre_masked,
                         Some(fb),
                         &mut s.row_table,
                         &mut s.decode_scratch,
@@ -823,6 +945,13 @@ impl DriverCore<'_> {
                     schema,
                     entries.len(),
                 );
+                if pre_masked {
+                    let chunk = self.scratch.pools.chunk(pipe_idx, Slot::Source);
+                    chunk
+                        .selection
+                        .set_from_bitmap(&self.scratch.pre_mask_words, entries.len());
+                    chunk.selection.ensure_indices();
+                }
                 let fb: &dyn FallbackDecoder =
                     self.fallback.as_deref().unwrap_or(&NoFallbackDecoder);
                 let fb_before = self.scratch.decode_scratch.fallback_rows();
@@ -838,6 +967,7 @@ impl DriverCore<'_> {
                     program.first_stage(
                         entries,
                         s.pools.chunk(pipe_idx, Slot::Source),
+                        pre_masked,
                         Some(fb),
                         &mut s.row_table,
                         &mut s.decode_scratch,

@@ -224,6 +224,16 @@ fn drive_row_host(
                 let extra = host.host_step(hreq.step_id, &hreq.rows)?;
                 answer = Some(ResumeInput::HostColumns(extra));
             }
+            Step::NeedAccessMask(areq) => {
+                let mask = vec![u64::MAX; areq.row_count.div_ceil(64)];
+                // Re-answer directly with an all-allow mask in generic test harness.
+                match driver.resume(Some(ResumeInput::AccessMask(&mask)), budget, sink)? {
+                    Step::Done => return Ok(()),
+                    Step::Yield => {}
+                    Step::NeedPage(_) => current = None,
+                    other => panic!("unexpected step after AccessMask: {other:?}"),
+                }
+            }
             Step::Yield => {}
             Step::Done => return Ok(()),
         }

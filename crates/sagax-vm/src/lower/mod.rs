@@ -800,6 +800,15 @@ impl<'a> LowerCtx<'a> {
                 });
                 Ok(open)
             }
+            PlanNode::AccessGate { input, id_col } => {
+                let mut open = self.lower_open(input)?;
+                let op_index = self.next_op();
+                open.stages.push(StageOp::AccessGate {
+                    op_index,
+                    id_col: *id_col,
+                });
+                Ok(open)
+            }
             PlanNode::Sink { input, .. } => self.lower_open(input),
         }
     }

@@ -538,6 +538,7 @@ enum PendingStep {
     Decoded(Vec<Vec<ScalarValue>>, bool),
     Keys(Vec<(ScalarValue, Vec<ScalarValue>)>),
     HostCols(Vec<Vec<ScalarValue>>),
+    AccessMask(Vec<u64>),
 }
 
 /// Drive an `Engine` with `TestFixture` data (using DFV\x01 blobs for Collection(1)).
@@ -589,6 +590,9 @@ pub fn drive_run(
                 .unwrap(),
             PendingStep::HostCols(cols) => run
                 .resume(Some(ResumeInput::HostColumns(cols)), 256, &mut sink)
+                .unwrap(),
+            PendingStep::AccessMask(mask) => run
+                .resume(Some(ResumeInput::AccessMask(&mask)), 256, &mut sink)
                 .unwrap(),
         };
         match step {
@@ -654,6 +658,16 @@ pub fn drive_run(
             Step::Host(hreq) => {
                 let extra = host.host_step(hreq.step_id, &hreq.rows).unwrap();
                 pending = PendingStep::HostCols(extra);
+            }
+            Step::NeedAccessMask(areq) => {
+                let ids = run.pending_access_ids();
+                let mut mask = vec![0u64; areq.row_count.div_ceil(64)];
+                for (i, &id) in ids.iter().enumerate() {
+                    if host.access_allow(id as i64).unwrap() {
+                        mask[i / 64] |= 1u64 << (i % 64);
+                    }
+                }
+                pending = PendingStep::AccessMask(mask);
             }
             Step::Yield => {}
             Step::Done => {

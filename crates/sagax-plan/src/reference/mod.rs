@@ -58,6 +58,11 @@ pub trait ReferenceHost {
         step_id: HostStepId,
         rows: &[Vec<ScalarValue>],
     ) -> Result<Vec<Vec<ScalarValue>>>;
+
+    /// Access decision for a single row identifier in [`PlanNode::AccessGate`].
+    fn access_allow(&self, _row_id: i64) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 /// Simple, unoptimized row-at-a-time evaluator acting as the executable specification.
@@ -672,6 +677,20 @@ impl<'a> ReferenceEvaluator<'a> {
                     })
                     .collect())
             }
+            PlanNode::AccessGate { input, id_col } => {
+                let rows = self.eval_node(input, params, kept_rows)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let id = match row.get(*id_col as usize) {
+                        Some(ScalarValue::Int64(v)) => *v,
+                        _ => continue,
+                    };
+                    if self.host.access_allow(id)? {
+                        out.push(row);
+                    }
+                }
+                Ok(out)
+            }
             PlanNode::Sink { input, mode } => {
                 let rows = self.eval_node(input, params, kept_rows)?;
                 match mode {
@@ -832,6 +851,7 @@ fn node_output_width(node: &PlanNode) -> Option<usize> {
         PlanNode::HostStep {
             input, output_cols, ..
         } => node_output_width(input).map(|w| w + output_cols.len()),
+        PlanNode::AccessGate { input, .. } => node_output_width(input),
     }
 }
 

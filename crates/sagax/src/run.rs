@@ -10,15 +10,31 @@ use sagax_data::native::NativePlan;
 use sagax_data::{RowEntry, RowPage};
 use sagax_jit::LoadMode;
 use sagax_vm::state::NativeHooks;
-use sagax_vm::{MemoryRowSink, PipelineDriver, ResumeInput, RowSink, SinkStatus, Step};
+use sagax_vm::{
+    AccessGateMode, MemoryRowSink, PipelineDriver, ResumeInput, RowSink, SinkStatus, Step,
+};
 
 use crate::engine::{CompilePolicy, EngineInner, Workspace, load_kernel, run_env_of};
+
+#[derive(Clone)]
+pub(crate) struct OwnedShadowEntry {
+    pub(crate) key: Vec<u8>,
+    pub(crate) value: Vec<u8>,
+    pub(crate) doc_id: Option<Vec<u8>>,
+    pub(crate) deleted: bool,
+    pub(crate) version: u64,
+}
 
 #[derive(Clone)]
 pub(crate) enum OwnedShadowInput {
     Page {
         page_id: u64,
-        entries: Vec<(Vec<u8>, Vec<u8>)>,
+        entries: Vec<OwnedShadowEntry>,
+    },
+    MaskedPage {
+        page_id: u64,
+        entries: Vec<OwnedShadowEntry>,
+        mask: Vec<u64>,
     },
     DecodedRows {
         rows: Vec<Vec<ScalarValue>>,
@@ -26,6 +42,7 @@ pub(crate) enum OwnedShadowInput {
     },
     Keys(Vec<(ScalarValue, Vec<ScalarValue>)>),
     HostColumns(Vec<Vec<ScalarValue>>),
+    AccessMask(Vec<u64>),
     /// The page or batch of the previous call, passed again: replay passes the same owned page.
     Same,
 }
@@ -46,7 +63,9 @@ pub(crate) type InputIdent = (u8, usize, usize, u64);
 
 fn input_ident(inp: &ResumeInput<'_>) -> Option<InputIdent> {
     match inp {
-        ResumeInput::Page(p) => Some((0, p.entries.as_ptr() as usize, p.entries.len(), p.page_id)),
+        ResumeInput::Page(p) | ResumeInput::MaskedPage { page: p, .. } => {
+            Some((0, p.entries.as_ptr() as usize, p.entries.len(), p.page_id))
+        }
         other => other.lent_batch().map(|(b, _)| {
             (
                 1,
@@ -248,7 +267,10 @@ impl QueryRun<'_> {
         if let Some(rec) = &mut self.shadow {
             rec.expect_new = matches!(
                 res,
-                Ok(Step::NeedPage(_) | Step::NeedKeys(_) | Step::Host(_))
+                Ok(Step::NeedPage(_)
+                    | Step::NeedKeys(_)
+                    | Step::Host(_)
+                    | Step::NeedAccessMask(_))
             );
         }
 
@@ -295,13 +317,14 @@ impl QueryRun<'_> {
         ) else {
             return;
         };
+        shadow_drv.set_access_mode(self.driver.access_mode());
 
         let mut shadow_sink = MemoryRowSink::default();
         let mut shadow_errored = false;
         let mut idx = 0usize;
         let mut guard_steps = 0usize;
         // The page the replay holds: passed again on every call until the next one arrives.
-        let mut held: Option<(u64, Vec<RowEntry<'_>>)> = None;
+        let mut held: Option<(u64, Vec<RowEntry<'_>>, Option<&[u64]>)> = None;
         while guard_steps < rec.inputs.len().saturating_add(16) {
             guard_steps += 1;
             let (next_inp, b) = match rec.inputs.get(idx) {
@@ -316,14 +339,36 @@ impl QueryRun<'_> {
                         *page_id,
                         entries
                             .iter()
-                            .map(|(k, v)| RowEntry {
-                                key: k.as_slice(),
-                                value: v.as_slice(),
-                                doc_id: Some(k.as_slice()),
-                                deleted: false,
-                                version: 1,
+                            .map(|e| RowEntry {
+                                key: e.key.as_slice(),
+                                value: e.value.as_slice(),
+                                doc_id: e.doc_id.as_deref(),
+                                deleted: e.deleted,
+                                version: e.version,
                             })
                             .collect(),
+                        None,
+                    ));
+                    replay_held(&mut shadow_drv, &held, b, &mut shadow_sink)
+                }
+                Some(OwnedShadowInput::MaskedPage {
+                    page_id,
+                    entries,
+                    mask,
+                }) => {
+                    held = Some((
+                        *page_id,
+                        entries
+                            .iter()
+                            .map(|e| RowEntry {
+                                key: e.key.as_slice(),
+                                value: e.value.as_slice(),
+                                doc_id: e.doc_id.as_deref(),
+                                deleted: e.deleted,
+                                version: e.version,
+                            })
+                            .collect(),
+                        Some(mask.as_slice()),
                     ));
                     replay_held(&mut shadow_drv, &held, b, &mut shadow_sink)
                 }
@@ -351,6 +396,11 @@ impl QueryRun<'_> {
                     b,
                     &mut shadow_sink,
                 ),
+                Some(OwnedShadowInput::AccessMask(mask)) => shadow_drv.resume(
+                    Some(ResumeInput::AccessMask(mask.as_slice())),
+                    b,
+                    &mut shadow_sink,
+                ),
             };
             match res {
                 Ok(Step::Done) => break,
@@ -366,6 +416,21 @@ impl QueryRun<'_> {
         {
             self.report_shadow_mismatch();
         }
+    }
+
+    /// Configure how [`sagax_plan::PlanNode::AccessGate`] behaves for this run.
+    pub fn set_access_mode(&mut self, mode: AccessGateMode) {
+        self.driver.set_access_mode(mode);
+    }
+
+    /// Current [`AccessGateMode`] of this run.
+    pub fn access_mode(&self) -> AccessGateMode {
+        self.driver.access_mode()
+    }
+
+    /// Borrow the active candidate row IDs awaiting a bitmask after [`Step::NeedAccessMask`].
+    pub fn pending_access_ids(&self) -> &[u64] {
+        self.driver.pending_access_ids()
     }
 
     /// Return this run's internal [`sagax_vm::DriverScratch`] into `workspace` for zero-alloc reuse on the
@@ -402,15 +467,19 @@ impl QueryRun<'_> {
 /// One replay call passing the held page again, or nothing when the replay holds none.
 fn replay_held(
     drv: &mut PipelineDriver<'_>,
-    held: &Option<(u64, Vec<RowEntry<'_>>)>,
+    held: &Option<(u64, Vec<RowEntry<'_>>, Option<&[u64]>)>,
     budget: usize,
     sink: &mut MemoryRowSink,
 ) -> Result<Step> {
-    let input = held.as_ref().map(|(page_id, entries)| {
-        ResumeInput::Page(RowPage {
+    let input = held.as_ref().map(|(page_id, entries, mask)| {
+        let page = RowPage {
             page_id: *page_id,
             entries,
-        })
+        };
+        match mask {
+            Some(mask) => ResumeInput::MaskedPage { page, mask },
+            None => ResumeInput::Page(page),
+        }
     });
     drv.resume(input, budget, sink)
 }
@@ -422,8 +491,29 @@ fn snapshot_resume_input(inp: &ResumeInput<'_>) -> OwnedShadowInput {
             entries: p
                 .entries
                 .iter()
-                .map(|e| (e.key.to_vec(), e.value.to_vec()))
+                .map(|e| OwnedShadowEntry {
+                    key: e.key.to_vec(),
+                    value: e.value.to_vec(),
+                    doc_id: e.doc_id.map(|d| d.to_vec()),
+                    deleted: e.deleted,
+                    version: e.version,
+                })
                 .collect(),
+        },
+        ResumeInput::MaskedPage { page: p, mask } => OwnedShadowInput::MaskedPage {
+            page_id: p.page_id,
+            entries: p
+                .entries
+                .iter()
+                .map(|e| OwnedShadowEntry {
+                    key: e.key.to_vec(),
+                    value: e.value.to_vec(),
+                    doc_id: e.doc_id.map(|d| d.to_vec()),
+                    deleted: e.deleted,
+                    version: e.version,
+                })
+                .collect(),
+            mask: mask.to_vec(),
         },
         ResumeInput::Batch(b) => snapshot_batch(b),
         ResumeInput::CheckedBatch(c) => snapshot_batch(c.batch()),
@@ -433,6 +523,7 @@ fn snapshot_resume_input(inp: &ResumeInput<'_>) -> OwnedShadowInput {
         },
         ResumeInput::Keys(k) => OwnedShadowInput::Keys(k.clone()),
         ResumeInput::HostColumns(hc) => OwnedShadowInput::HostColumns(hc.clone()),
+        ResumeInput::AccessMask(mask) => OwnedShadowInput::AccessMask(mask.to_vec()),
     }
 }
 

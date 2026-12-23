@@ -513,6 +513,7 @@ pub(super) fn visit_stage_output<'a>(
             prev.iter().all(|t| visit(Cow::Borrowed(t)))
                 && output_cols.iter().all(|t| visit(Cow::Borrowed(t)))
         }
+        StageOp::AccessGate { .. } => prev.iter().all(|t| visit(Cow::Borrowed(t))),
     }
 }
 

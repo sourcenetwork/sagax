@@ -361,7 +361,7 @@ proptest! {
                     }
                     Step::Yield => {}
                     Step::Done => break,
-                    Step::NeedKeys(_) | Step::Host(_) => unreachable!(),
+                    Step::NeedKeys(_) | Step::Host(_) | Step::NeedAccessMask(_) => unreachable!(),
                 }
             }
             run.recycle_into(&mut ws);
@@ -387,7 +387,7 @@ proptest! {
                     }
                     Step::Yield => {}
                     Step::Done => break,
-                    Step::NeedKeys(_) | Step::Host(_) => unreachable!(),
+                    Step::NeedKeys(_) | Step::Host(_) | Step::NeedAccessMask(_) => unreachable!(),
                 }
             }
             run_fb.recycle_into(&mut ws);

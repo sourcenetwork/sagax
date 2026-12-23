@@ -201,6 +201,35 @@ pub struct KeysRequest {
     pub projection: Vec<FieldId>,
 }
 
+/// Per-run mode controlling [`sagax_plan::PlanNode::AccessGate`] execution.
+///
+/// The compiled plan itself is identity-agnostic; the host chooses the mode once per [`crate::PipelineDriver`] run.
+/// Defaults to [`Self::Filter`] (fail-closed) so a host that forgets to call `set_access_mode`
+/// never bypasses an `AccessGate`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AccessGateMode {
+    /// No-op: every row passes through `AccessGate` without pausing (e.g. bypass or wildcard grant).
+    AllowAll,
+    /// Short-circuit: source yields zero rows immediately so empty aggregates and empty row sets complete without scanning.
+    DenyAll,
+    /// Active (default, fail-closed): `AccessGate` yields [`Step::NeedAccessMask`] for candidate rows
+    /// not already pre-masked by [`ResumeInput::MaskedPage`].
+    #[default]
+    Filter,
+}
+
+/// Request asking the host to evaluate read access for active candidate rows.
+///
+/// Borrow the candidate row identifiers with [`crate::PipelineDriver::pending_access_ids`]
+/// (zero-copy slice of length `row_count`) and resume with [`ResumeInput::AccessMask`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccessMaskRequest {
+    /// Pipeline index awaiting the access bitmask.
+    pub pipeline_idx: usize,
+    /// Number of active candidate rows in `pending_access_ids()`.
+    pub row_count: usize,
+}
+
 /// Request asking the host to run a host step (ACP, lens migration, tokenizer) over rows.
 #[derive(Clone, Debug)]
 pub struct HostStepRequest {
@@ -221,6 +250,11 @@ pub enum Step {
     NeedKeys(KeysRequest),
     /// Pipeline needs a host step executed over the attached chunk rows.
     Host(HostStepRequest),
+    /// Pipeline needs an LSB-first access allow bitmask for the active candidate IDs
+    /// exposed by `pending_access_ids()`.
+    ///
+    /// Contract P still applies: the host keeps any open [`RowPage`] alive until [`Step::NeedPage`] or [`Step::Done`].
+    NeedAccessMask(AccessMaskRequest),
     /// Work budget or sink capacity reached; the host flushes its sink and calls `resume` again,
     /// passing the page or batch it holds again (see [`ResumeInput`]).
     Yield,
@@ -240,6 +274,15 @@ pub enum Step {
 pub enum ResumeInput<'a> {
     /// Row-store page bytes decoded via declared [`sagax_data::LayoutRegistry`].
     Page(RowPage<'a>),
+    /// Row-store page paired with an LSB-first allow bitmask over `0..page.entries.len()`.
+    /// Entries with bit `0` are skipped before field decoding, and downstream `AccessGate` stages
+    /// skip re-checking rows from this page.
+    MaskedPage {
+        /// Borrowed row page.
+        page: RowPage<'a>,
+        /// Packed LSB-first `u64` words with bit `i == 1` allowing `page.entries[i]`.
+        mask: &'a [u64],
+    },
     /// Column-store lent Arrow-compatible batch.
     Batch(sagax_data::ColumnBatch<'a>),
     /// A batch the host checked once with [`sagax_data::ColumnBatch::checked`]: the driver makes
@@ -256,6 +299,8 @@ pub enum ResumeInput<'a> {
     Keys(Vec<(ScalarValue, Vec<ScalarValue>)>),
     /// Appended columns returned from [`Step::Host`].
     HostColumns(Vec<Vec<ScalarValue>>),
+    /// LSB-first allow bitmask answering [`Step::NeedAccessMask`] (bit `k == 1` keeps candidate `k`).
+    AccessMask(&'a [u64]),
 }
 
 pub(super) fn emit_one_slice(

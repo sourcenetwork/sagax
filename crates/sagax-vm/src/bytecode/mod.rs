@@ -451,6 +451,13 @@ pub enum StageOp {
         /// Appended output column types.
         output_cols: Vec<DataType>,
     },
+    /// Zero-copy bitmask access control gate over an `Int64` row-identifier column.
+    AccessGate {
+        /// Operator counter index.
+        op_index: u16,
+        /// Column index holding the `Int64` row identifier.
+        id_col: u16,
+    },
 }
 
 impl StageOp {
@@ -463,7 +470,8 @@ impl StageOp {
             | Self::LookupJoin { op_index, .. }
             | Self::HashJoinProbe { op_index, .. }
             | Self::Unnest { op_index, .. }
-            | Self::HostStep { op_index, .. } => *op_index,
+            | Self::HostStep { op_index, .. }
+            | Self::AccessGate { op_index, .. } => *op_index,
         }
     }
 }

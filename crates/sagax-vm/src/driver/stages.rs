@@ -9,8 +9,8 @@ use super::sinks::{
     chunk_to_rows, chunk_to_rows_range, collect_leaves, fill_chunk_from_rows, unnest_col_type,
 };
 use super::{
-    DriverCore, HostStepRequest, KeysRequest, PipeStageWait, RowSink, SinkStatus, Step,
-    emit_one_slice,
+    AccessGateMode, AccessMaskRequest, DriverCore, HostStepRequest, KeysRequest, PipeStageWait,
+    RowSink, SinkStatus, Step, emit_one_slice,
 };
 use crate::bytecode::{BytecodeProgram, PipelineCode, PipelineSink, RegInst, StageOp};
 use crate::interpreter::{eval_expr_into, eval_filter_stage_with_scratch};
@@ -44,6 +44,7 @@ impl DriverCore<'_> {
         mut cur: Slot,
         start_stage: usize,
         hold: bool,
+        pre_masked: bool,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
         // Resolved once per chunk: a `Shared` deref branches on its variant.
@@ -335,6 +336,82 @@ impl DriverCore<'_> {
                         rows,
                     })));
                 }
+                StageOp::AccessGate { op_index, id_col } => {
+                    if self.access_mode == AccessGateMode::DenyAll {
+                        let chunk = self.scratch.pools.chunk(pipe_idx, cur);
+                        let rows_in = chunk.selection.len();
+                        self.scratch.state.record_op(*op_index, rows_in, 0);
+                        chunk.reset();
+                        return Ok(None);
+                    }
+                    if self.access_mode == AccessGateMode::AllowAll || pre_masked {
+                        idx += 1;
+                        continue;
+                    }
+                    let chunk = self.scratch.pools.chunk(pipe_idx, cur);
+                    chunk.selection.ensure_indices();
+                    let rows_in = chunk.selection.len();
+                    if rows_in == 0 {
+                        chunk.reset();
+                        return Ok(None);
+                    }
+                    let col = chunk.columns.get(*id_col as usize).ok_or_else(|| {
+                        SagaxError::Execution(format!("AccessGate id_col {id_col} out of range"))
+                    })?;
+                    let sagax_data::ColumnData::Int64(vals) = &col.data else {
+                        return Err(SagaxError::Execution(format!(
+                            "AccessGate id_col {id_col} is not Int64"
+                        )));
+                    };
+                    self.scratch.access_ids.clear();
+                    self.scratch.access_ids.reserve(rows_in);
+                    self.scratch.filter_scratch.indices.clear();
+                    let mut dropped_null = false;
+                    for pos in 0..rows_in {
+                        let r = chunk.selection.get(pos) as usize;
+                        if col.validity.is_valid(r) {
+                            self.scratch.access_ids.push(vals[r] as u64);
+                            self.scratch.filter_scratch.indices.push(r as u16);
+                        } else {
+                            dropped_null = true;
+                        }
+                    }
+                    if dropped_null {
+                        chunk
+                            .selection
+                            .set_indices(&self.scratch.filter_scratch.indices);
+                    }
+                    if self.scratch.access_ids.is_empty() {
+                        self.scratch.state.record_op(*op_index, rows_in, 0);
+                        chunk.reset();
+                        return Ok(None);
+                    }
+                    // Contract P: if the chunk holds any lent buffers or non-inline views
+                    // into the host's page/batch, compact active rows into an owned stage
+                    // slot before pausing. Fully owned chunks (e.g. COUNT(*), fixed-width
+                    // columns, inline strings) pause in place with zero copying.
+                    let wait_slot = if self.scratch.pools.chunk(pipe_idx, cur).has_lent_data() {
+                        let (src, dst) = self.scratch.pools.pair(pipe_idx, cur, Slot::Stage(idx))?;
+                        dst.reset_for_schema(
+                            &self.scratch.stage_schema[pipe_idx][idx],
+                            src.active_len(),
+                        );
+                        src.compact_into(dst, true)?;
+                        Slot::Stage(idx)
+                    } else {
+                        cur
+                    };
+                    self.scratch.wait = PipeStageWait::WaitingAccessMask {
+                        op_index: *op_index,
+                        slot: wait_slot,
+                        stage_idx: idx,
+                    };
+                    self.scratch.state.stats.steps_requested += 1;
+                    return Ok(Some(Step::NeedAccessMask(AccessMaskRequest {
+                        pipeline_idx: pipe_idx,
+                        row_count: self.scratch.access_ids.len(),
+                    })));
+                }
             }
             idx += 1;
         }
@@ -361,7 +438,7 @@ impl DriverCore<'_> {
             rows,
             &self.scratch.stage_schema[pipe_idx][start_stage],
         )?;
-        self.run_chunk_through_stages(prog, slot, start_stage, false, sink)
+        self.run_chunk_through_stages(prog, slot, start_stage, false, false, sink)
     }
 
     /// Feed the pooled chunk in `slot` to the blocking sink of pipeline `pipe_idx`. The sink

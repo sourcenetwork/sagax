@@ -37,8 +37,8 @@ pub use shared::DriverEnv;
 pub use single_row::{eval_single_row_filter, eval_single_row_filter_with};
 use types::emit_one_slice;
 pub use types::{
-    DocIdSink, HostStepRequest, KeySink, KeysRequest, MemoryRowSink, PageRequest, ResumeInput,
-    RowSink, SinkStatus, Step,
+    AccessGateMode, AccessMaskRequest, DocIdSink, HostStepRequest, KeySink, KeysRequest,
+    MemoryRowSink, PageRequest, ResumeInput, RowSink, SinkStatus, Step,
 };
 
 use crate::blocking::{
@@ -63,6 +63,11 @@ pub(super) enum PipeStageWait<'p> {
     WaitingHostStep {
         op_index: u16,
         base_rows: Vec<Vec<ScalarValue>>,
+        stage_idx: usize,
+    },
+    WaitingAccessMask {
+        op_index: u16,
+        slot: Slot,
         stage_idx: usize,
     },
     DrainingEmit {
@@ -144,6 +149,7 @@ pub(super) struct DriverCore<'p> {
     pub(super) limit_seen: usize,
     pub(super) limit_emitted: usize,
     pub(super) soft_spill_budget: usize,
+    pub(super) access_mode: AccessGateMode,
 }
 
 impl core::fmt::Debug for PipeStageWait<'_> {
@@ -155,6 +161,10 @@ impl core::fmt::Debug for PipeStageWait<'_> {
             Self::WaitingKeysLookup { .. } => f.write_str("WaitingKeysLookup"),
             Self::WaitingHostStep { op_index, .. } => f
                 .debug_struct("WaitingHostStep")
+                .field("op_index", op_index)
+                .finish(),
+            Self::WaitingAccessMask { op_index, .. } => f
+                .debug_struct("WaitingAccessMask")
                 .field("op_index", op_index)
                 .finish(),
             Self::DrainingEmit { offset, .. } => f
@@ -329,6 +339,22 @@ impl<'p> PipelineDriver<'p> {
         &self.core.scratch.state.filter_last_selectivity
     }
 
+    /// Configure how [`sagax_plan::PlanNode::AccessGate`] behaves for this run.
+    pub fn set_access_mode(&mut self, mode: AccessGateMode) {
+        self.core.access_mode = mode;
+    }
+
+    /// Current [`AccessGateMode`] of this run.
+    pub fn access_mode(&self) -> AccessGateMode {
+        self.core.access_mode
+    }
+
+    /// Borrow the active candidate row IDs awaiting a bitmask after [`Step::NeedAccessMask`].
+    /// Empty when no access mask step is pending.
+    pub fn pending_access_ids(&self) -> &[u64] {
+        &self.core.scratch.access_ids
+    }
+
     /// Run one bounded step of the query, returning the next [`Step`] for the host to fulfil.
     /// The page or batch is passed again on every call until `NeedPage` (see [`ResumeInput`]).
     pub fn resume(
@@ -372,7 +398,7 @@ impl DriverCore<'_> {
             filled?;
             *budget_left = budget_left.saturating_sub(n);
             if let Some(step) =
-                self.run_chunk_through_stages(prog, Slot::Source, start_stage, false, sink)?
+                self.run_chunk_through_stages(prog, Slot::Source, start_stage, false, false, sink)?
             {
                 return Ok(Some(step));
             }
@@ -712,6 +738,72 @@ impl DriverCore<'_> {
                         continue;
                     }
                 }
+                PipeStageWait::WaitingAccessMask {
+                    op_index,
+                    slot,
+                    stage_idx,
+                } => {
+                    let rows_in = self.scratch.access_ids.len();
+                    let Some(ResumeInput::AccessMask(mask)) = input.take() else {
+                        self.scratch.wait = PipeStageWait::WaitingAccessMask {
+                            op_index,
+                            slot,
+                            stage_idx,
+                        };
+                        return Err(SagaxError::Protocol(
+                            "expected ResumeInput::AccessMask after Step::NeedAccessMask"
+                                .to_owned(),
+                        ));
+                    };
+                    let need_words = rows_in.div_ceil(64);
+                    if mask.len() < need_words {
+                        self.scratch.wait = PipeStageWait::WaitingAccessMask {
+                            op_index,
+                            slot,
+                            stage_idx,
+                        };
+                        return Err(SagaxError::Protocol(format!(
+                            "AccessMask too short: got {} words for {} candidate rows",
+                            mask.len(),
+                            rows_in
+                        )));
+                    }
+                    let pipe_idx = self.scratch.state.pipeline_idx;
+                    self.scratch.access_ids.clear();
+                    let rows_out = {
+                        let chunk = self.scratch.pools.chunk(pipe_idx, slot);
+                        chunk.selection.filter_active_bitmap(mask);
+                        let out = chunk.selection.len();
+                        if out == 0 {
+                            chunk.reset();
+                        }
+                        out
+                    };
+                    self.scratch.state.record_op(op_index, rows_in, rows_out);
+                    if rows_out > 0
+                        && let Some(step) = self.run_chunk_through_stages(
+                            prog,
+                            slot,
+                            stage_idx + 1,
+                            false,
+                            false,
+                            sink,
+                        )?
+                    {
+                        return Ok(step);
+                    }
+                    if self.input_open() {
+                        return Ok(Step::Yield);
+                    }
+                    if self.can_finish() {
+                        if let Some(step) =
+                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                        {
+                            return Ok(step);
+                        }
+                        continue;
+                    }
+                }
                 PipeStageWait::WaitingPage => {
                     let Some(inp) = input.take() else {
                         return Err(SagaxError::Protocol(
@@ -776,6 +868,27 @@ impl DriverCore<'_> {
 
             // 2. Initialize pipeline sink state if starting a fresh pipeline.
             self.ensure_sink_initialized(prog)?;
+
+            // Short-circuit immediately when access control denies the entire collection,
+            // only on pipelines that actually contain an `AccessGate`, while still finalizing
+            // blocking sinks (e.g. `COUNT(*)` -> `0`, `SUM` -> `NULL`).
+            if self.access_mode == AccessGateMode::DenyAll
+                && !self.source_eof
+                && !matches!(
+                    prog.pipelines[self.scratch.state.pipeline_idx].source,
+                    PipelineSource::BlockingBuffer { .. }
+                )
+                && prog.pipelines[self.scratch.state.pipeline_idx]
+                    .stages
+                    .iter()
+                    .any(|s| matches!(s, crate::bytecode::StageOp::AccessGate { .. }))
+            {
+                self.source_eof = true;
+                if let Some(step) = self.finish_current_pipeline(prog, &mut budget_left, sink)? {
+                    return Ok(step);
+                }
+                continue;
+            }
 
             // 3. Check pipeline source to emit next NeedPage or consume BlockingBuffer.
             let pipe_idx = self.scratch.state.pipeline_idx;

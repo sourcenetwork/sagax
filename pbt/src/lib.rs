@@ -508,6 +508,7 @@ pub fn drive_row_pages(
                 let extra = host.host_step(hreq.step_id, &hreq.rows)?;
                 answer = Some(sagax::ResumeInput::HostColumns(extra));
             }
+            sagax::Step::NeedAccessMask(_) => unreachable!(),
             sagax::Step::Yield => {}
             sagax::Step::Done => return Ok(()),
         }

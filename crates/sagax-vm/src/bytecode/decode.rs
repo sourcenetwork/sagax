@@ -600,6 +600,10 @@ fn decode_pipeline(r: &mut BcReader<'_>) -> Result<PipelineCode> {
                 step_id: HostStepId(r.read_u32()?),
                 output_cols: read_types(r, 0)?,
             },
+            7 => StageOp::AccessGate {
+                op_index: r.read_u16()?,
+                id_col: r.read_u16()?,
+            },
             t => return Err(SagaxError::BytecodeVerify(format!("bad StageOp {t}"))),
         };
         stages.push(stage);

@@ -215,6 +215,7 @@ pub fn eval_single_row_filter_with(
         scratch.single_program.first_stage(
             std::slice::from_ref(entry),
             &mut scratch.chunk,
+            false,
             fallback,
             &mut scratch.row_table,
             &mut scratch.decode_scratch,

@@ -548,6 +548,11 @@ fn encode_pipeline(out: &mut Vec<u8>, p: &PipelineCode) -> Result<()> {
                 write_u32(out, step_id.0);
                 write_types(out, output_cols)?;
             }
+            StageOp::AccessGate { op_index, id_col } => {
+                out.push(7);
+                write_u16(out, *op_index);
+                write_u16(out, *id_col);
+            }
         }
     }
 

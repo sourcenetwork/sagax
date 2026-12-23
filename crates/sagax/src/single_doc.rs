@@ -123,9 +123,10 @@ pub(crate) fn eval_single_doc<'a>(
                 }
                 Step::Yield => {}
                 Step::Done => break,
-                Step::NeedKeys(_) | Step::Host(_) => {
+                Step::NeedKeys(_) | Step::Host(_) | Step::NeedAccessMask(_) => {
                     return Err(sagax_core::SagaxError::Protocol(
-                        "unexpected NeedKeys/Host step in single-doc evaluation".to_owned(),
+                        "unexpected NeedKeys/Host/NeedAccessMask step in single-doc evaluation"
+                            .to_owned(),
                     ));
                 }
             }

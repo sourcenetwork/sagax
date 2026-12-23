@@ -137,6 +137,7 @@ impl<'p> PipelineDriver<'p> {
             limit_seen: 0,
             limit_emitted: 0,
             soft_spill_budget,
+            access_mode: super::AccessGateMode::default(),
         };
         Ok(Self { program, core })
     }

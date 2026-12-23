@@ -631,6 +631,21 @@ impl ColumnVector {
         }
     }
 
+    /// Whether this column holds any lent host buffer or non-inline string/bytes view
+    /// pointing outside owned chunk memory.
+    pub fn has_lent_data(&self) -> bool {
+        if self.validity.is_lent() {
+            return true;
+        }
+        match &self.data {
+            ColumnData::Int64(b) | ColumnData::Timestamp(b) => b.is_lent(),
+            ColumnData::Float64(b) => b.is_lent(),
+            ColumnData::String(v) | ColumnData::Bytes(v) => v.iter().any(|s| !s.is_inline()),
+            ColumnData::List { child, .. } => child.has_lent_data(),
+            _ => false,
+        }
+    }
+
     /// Append a contiguous physical row range `start..end` from `src` into `self`.
     pub fn append_range(
         &mut self,
@@ -762,6 +777,11 @@ impl DataChunk {
     #[inline]
     pub fn active_len(&self) -> usize {
         self.selection.len()
+    }
+
+    /// Whether any column holds lent buffers or non-inline views into host memory.
+    pub fn has_lent_data(&self) -> bool {
+        self.columns.iter().any(ColumnVector::has_lent_data)
     }
 
     /// Compact selected rows from `self` into `dst`, moving 16-byte string views without copying

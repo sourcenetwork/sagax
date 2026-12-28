@@ -678,6 +678,7 @@ impl<'p> DriverCore<'p> {
                     table.release(&mut self.scratch.mem, &*self.spill)?;
                     self.scratch.join.end_stage = idx + 1;
                     self.scratch.join.end_phase = EndPhase::Start;
+                    self.scratch.join.drain = DrainCursor::default();
                 }
                 phase @ (EndPhase::Probe | EndPhase::Drain) => {
                     if *budget_left == 0 {

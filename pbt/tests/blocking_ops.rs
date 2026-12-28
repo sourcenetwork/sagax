@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use ephyra::{Config, Source};
 use sagax::{
-    AggSpec, AggregateKind, BinaryOp, CappedLedger, CollectionId, DEFAULT_CHUNK_CAP, DataType,
-    ExecutionKnobs, Expr, FieldId, JoinKind, Ledger, MemoryRowSink, MemorySpillStore, NativeHooks,
-    NullOrder, ParamValue, PipelineDriver, PlanLowerer, PlanNode, PlanSpec, ReferenceEvaluator,
-    RunStats, ScalarValue, SetOpKind, SimdTable, SortDir, SortKeySpec, StandardDialect,
+    AggSpec, AggregateKind, BinaryOp, CappedLedger, CollectionId, DataType, ExecutionKnobs, Expr,
+    FieldId, JoinKind, Ledger, MemoryRowSink, MemorySpillStore, NativeHooks, NullOrder, ParamValue,
+    PipelineDriver, PlanLowerer, PlanNode, PlanSpec, ReferenceEvaluator, RunStats, ScalarValue,
+    SetOpKind, SimdTable, SortDir, SortKeySpec, StandardDialect,
 };
 use sagax_pbt::{SampleHost, check_source, drive_row_pages, gen_rows, sample_catalog};
 
@@ -349,8 +349,6 @@ fn prop_sparse_pack_blocking_ops_match_reference() {
     let dialect = Arc::new(StandardDialect::new());
 
     check_source(&Config::default().tests(80), |g: &mut Source| {
-        let rows = gen_pack_rows(g, 240);
-        let host = SampleHost::new(rows);
         let chunk_cap = *g.pick(&[1usize, 3, 7, 9, 16, 31, 60, 64, 256, 1024, 2048]);
         let compact_threshold = *g.pick(&[0.0f64, 0.15, 0.25, 0.4, 0.6, 0.9, 1.0]);
         let knobs = ExecutionKnobs {
@@ -358,9 +356,23 @@ fn prop_sparse_pack_blocking_ops_match_reference() {
             compact_threshold,
             ..ExecutionKnobs::default()
         };
-        let page_size = g.int(1usize..=120);
-        let row_budget = g.int(1usize..=256);
-        let soft_budget = *g.pick(&[512usize, 2048, 8192, 64 * 1024]);
+        // Exercise >1,024 rows on large-cap trials so the 1,024 clamp and cap-crossing packs fire.
+        let max_rows = if chunk_cap >= 1024 && g.bool_with(0.35) {
+            1_200
+        } else {
+            240
+        };
+        let rows = gen_pack_rows(g, max_rows);
+        let host = SampleHost::new(rows);
+        let page_size = g.int(1usize..=250);
+        let row_budget = *g.pick(&[1usize, 7, 32, 128, 256, 4096]);
+        let op_kind = g.index(6);
+        let soft_budget = if op_kind >= 2 {
+            // Spilled hash joins require enough memory for at least two partition pages.
+            *g.pick(&[256 * 1024usize, 512 * 1024, 1024 * 1024])
+        } else {
+            *g.pick(&[512usize, 2048, 8192, 64 * 1024])
+        };
         let selectivity = g.int(0i64..=100);
         let eff_cap = knobs.effective_chunk_cap() as u64;
 
@@ -378,8 +390,6 @@ fn prop_sparse_pack_blocking_ops_match_reference() {
                 right: Box::new(Expr::Param(param)),
             }],
         };
-
-        let op_kind = g.index(5);
         match op_kind {
             0 => {
                 // Sparse Filter -> Sort
@@ -535,16 +545,17 @@ fn prop_sparse_pack_blocking_ops_match_reference() {
                         "FilteredBuild HashJoin({jkind:?}) mismatch (cap={chunk_cap}, thr={compact_threshold}, sel={selectivity})"
                     ));
                 }
-                if stats.max_blocking_chunk_rows > DEFAULT_CHUNK_CAP as u64 {
+                if stats.max_blocking_chunk_rows > eff_cap {
                     return Err(format!(
-                        "FilteredBuild blocking chunk {} > {DEFAULT_CHUNK_CAP}",
+                        "FilteredBuild blocking chunk {} > effective cap {eff_cap}",
                         stats.max_blocking_chunk_rows
                     ));
                 }
             }
-            _ => {
+            3 | 4 => {
                 // Right or Full outer join with sparse probe side (so many build rows are
-                // unmatched and drained by `finish_joins`) -> sparse Filter -> Sort or Count.
+                // unmatched and drained by `finish_joins`) -> sparse Filter -> Sort (including
+                // expression key) or Count.
                 let jkind = if g.bool() {
                     JoinKind::Right
                 } else {
@@ -588,9 +599,19 @@ fn prop_sparse_pack_blocking_ops_match_reference() {
                         keep_group_members: false,
                     }
                 } else {
+                    let mut keys = vec![SortKeySpec {
+                        expr: Expr::Binary {
+                            op: BinaryOp::Add,
+                            left: Box::new(Expr::Column(3)),
+                            right: Box::new(Expr::Param(1)),
+                        },
+                        dir: SortDir::Asc,
+                        nulls: NullOrder::NullsFirst,
+                    }];
+                    keys.extend(asc_keys(&[2, 0, 1]));
                     PlanNode::Sort {
                         input: Box::new(filtered),
-                        keys: asc_keys(&[2, 3, 0, 1]),
+                        keys,
                         prefix_sorted_len: 0,
                     }
                 };
@@ -618,9 +639,87 @@ fn prop_sparse_pack_blocking_ops_match_reference() {
                         "JoinEnd({jkind:?}, count={use_count}) mismatch (cap={chunk_cap}, thr={compact_threshold}, probe_cut={probe_cut}, sel={selectivity})"
                     ));
                 }
-                if stats.max_blocking_chunk_rows > DEFAULT_CHUNK_CAP as u64 {
+                if stats.max_blocking_chunk_rows > eff_cap {
                     return Err(format!(
-                        "JoinEnd blocking chunk {} > {DEFAULT_CHUNK_CAP}",
+                        "JoinEnd blocking chunk {} > effective cap {eff_cap}",
+                        stats.max_blocking_chunk_rows
+                    ));
+                }
+            }
+            _ => {
+                // Chained Right/Full -> Right joins in one pipeline -> sparse Filter -> Sort.
+                let first_kind = if g.bool() {
+                    JoinKind::Right
+                } else {
+                    JoinKind::Full
+                };
+                let probe_cut = g.int(0i64..=15);
+                let j1 = PlanNode::HashJoin {
+                    left: Box::new(filter_col(
+                        PlanNode::Scan {
+                            collection: CollectionId(1),
+                            projection: vec![FieldId(0), FieldId(1)],
+                            reverse: false,
+                            include_meta: false,
+                        },
+                        1,
+                        0,
+                    )),
+                    right: Box::new(PlanNode::Scan {
+                        collection: CollectionId(1),
+                        projection: vec![FieldId(0), FieldId(1)],
+                        reverse: false,
+                        include_meta: false,
+                    }),
+                    left_keys: vec![Expr::Column(0)],
+                    right_keys: vec![Expr::Column(0)],
+                    on_filter: None,
+                    kind: first_kind,
+                };
+                let j2 = PlanNode::HashJoin {
+                    left: Box::new(j1),
+                    right: Box::new(PlanNode::Scan {
+                        collection: CollectionId(1),
+                        projection: vec![FieldId(0), FieldId(1)],
+                        reverse: false,
+                        include_meta: false,
+                    }),
+                    left_keys: vec![Expr::Column(2)],
+                    right_keys: vec![Expr::Column(0)],
+                    on_filter: None,
+                    kind: JoinKind::Right,
+                };
+                let plan = PlanSpec {
+                    param_types: vec![DataType::Int64, DataType::Int64],
+                    root: PlanNode::Sort {
+                        input: Box::new(filter_col(j2, 5, 1)),
+                        keys: asc_keys(&[4, 5, 2, 3, 0, 1]),
+                        prefix_sorted_len: 0,
+                    },
+                };
+                let params = [ParamValue::Int64(probe_cut), ParamValue::Int64(selectivity)];
+                let exp = ReferenceEvaluator::new(&*dialect, &host)
+                    .eval(&plan, &params, None)
+                    .map_err(|e| e.to_string())?;
+                let (got, stats) = run_driver_with_knobs(
+                    &plan,
+                    &params,
+                    &host,
+                    &cat,
+                    &dialect,
+                    knobs,
+                    soft_budget,
+                    page_size,
+                    row_budget,
+                )?;
+                if got != exp {
+                    return Err(format!(
+                        "ChainedJoin({first_kind:?}->Right) mismatch (cap={chunk_cap}, thr={compact_threshold}, probe_cut={probe_cut}, sel={selectivity})"
+                    ));
+                }
+                if stats.max_blocking_chunk_rows > eff_cap {
+                    return Err(format!(
+                        "ChainedJoin blocking chunk {} > effective cap {eff_cap}",
                         stats.max_blocking_chunk_rows
                     ));
                 }

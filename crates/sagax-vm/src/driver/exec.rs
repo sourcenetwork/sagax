@@ -1,9 +1,12 @@
 //! Pipeline sink initialization and boundary finalization.
 
-use sagax_core::{NullOrder, ParamValue, Result, SagaxError, SortDir};
+use std::sync::Arc;
+
+use sagax_core::{IndexId, NullOrder, ParamValue, Result, SagaxError, ScanRange, SortDir};
 
 use super::agg_sink::{GroupSink, roomy_ledger};
 use super::pools::Slot;
+use super::sinks;
 use super::{BlockingSinkState, DriverCore, PipeStageWait, RowSink, Step};
 use crate::blocking::{
     BoundedTopK, DistinctState, ExternalHashGroupBy, ExternalSort, NestJoinState,
@@ -11,6 +14,44 @@ use crate::blocking::{
 use crate::bytecode::{BytecodeProgram, PipelineSink, PipelineSource, StageOp};
 
 impl DriverCore<'_> {
+    /// Admit the pending rows a chunk at a time while budget is left, charging each chunk once.
+    /// Returns the step when the sink stops inside a chunk.
+    pub(super) fn drain_pending_chunks(
+        &mut self,
+        prog: &BytecodeProgram,
+        budget_left: &mut usize,
+        sink: &mut dyn RowSink,
+    ) -> Result<Option<Step>> {
+        let cap = self.effective_chunk_cap();
+        while *budget_left > 0
+            && let Some((rows, start_stage)) = self.pending_chunks.front_mut()
+        {
+            let start_stage = *start_stage;
+            let n = cap.min(rows.len());
+            let taken = rows.as_slice();
+            // The chunk is filled from the front of the remaining rows, which are then dropped.
+            let filled = sinks::fill_chunk_from_rows(
+                self.scratch
+                    .pools
+                    .chunk(self.scratch.state.pipeline_idx, Slot::Source),
+                &taken[..n],
+                &self.scratch.stage_schema[self.scratch.state.pipeline_idx][start_stage],
+            );
+            rows.by_ref().take(n).for_each(drop);
+            if rows.len() == 0 {
+                self.pending_chunks.pop_front();
+            }
+            filled?;
+            *budget_left = budget_left.saturating_sub(n);
+            if let Some(step) =
+                self.run_chunk_through_stages(prog, Slot::Source, start_stage, false, sink)?
+            {
+                return Ok(Some(step));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn advance_pipeline(&mut self) {
         let finished = self.scratch.state.pipeline_idx;
         self.scratch.pools.chunk(finished, Slot::Pack).reset();
@@ -184,9 +225,10 @@ impl DriverCore<'_> {
             return Ok(Some(step));
         }
 
-        // 2b. Flush any sparse packed batch buffered by join-end rows before finalizing the sink.
-        self.flush_packed_blocking_chunk(prog)?;
+        // `finish_joins` flushes the pack in `EndPhase::Done` before releasing each join table;
+        // assert that in debug builds and flush defensively before finalizing the sink.
         debug_assert!(!self.scratch.pack_active);
+        self.flush_packed_blocking_chunk(prog)?;
 
         // 3. Finalize blocking sink state (Sort/Aggregate use incremental cursors yielding on budget).
         let sink_desc = prog.pipelines[self.scratch.state.pipeline_idx].sink.clone();
@@ -318,5 +360,102 @@ impl DriverCore<'_> {
             _ => 0,
         };
         Some(limit.saturating_add(offset))
+    }
+
+    /// The range of this pipeline's scan, built at its first page request and shared by
+    /// `Arc::clone` afterwards. Refills in place when the host dropped its old request.
+    pub(super) fn page_range(
+        &mut self,
+        index: Option<IndexId>,
+        bound_params: Option<(u16, u16)>,
+        reverse: bool,
+    ) -> Result<Arc<ScanRange>> {
+        if !self.scratch.scan_range_built {
+            let params = self.params;
+            let key_bounds = self.key_bounds.as_deref();
+            let build = |out: &mut ScanRange| -> Result<()> {
+                out.reverse = reverse;
+                let (Some(index), Some((lo_p, hi_p))) = (index, bound_params) else {
+                    out.lower = sagax_core::ScanBound::Unbounded;
+                    out.upper = sagax_core::ScanBound::Unbounded;
+                    return Ok(());
+                };
+                let lo_val = params[lo_p as usize];
+                let hi_val = params[hi_p as usize];
+                if let Some(kb) = key_bounds {
+                    let lo_param = (!matches!(lo_val, ParamValue::Null)).then_some([lo_val]);
+                    let hi_param = (!matches!(hi_val, ParamValue::Null)).then_some([hi_val]);
+                    return kb.build_composite_bounds_into(
+                        index,
+                        lo_param.as_ref().map(|a| a.as_slice()),
+                        true,
+                        hi_param.as_ref().map(|a| a.as_slice()),
+                        true,
+                        reverse,
+                        out,
+                    );
+                }
+                refill_included(&mut out.lower, lo_val);
+                refill_included(&mut out.upper, hi_val);
+                Ok(())
+            };
+            match Arc::get_mut(&mut self.scratch.scan_range) {
+                Some(out) => build(out)?,
+                None => {
+                    let mut fresh = ScanRange::default();
+                    build(&mut fresh)?;
+                    self.scratch.scan_range = Arc::new(fresh);
+                }
+            }
+            self.scratch.scan_range_built = true;
+        }
+        Ok(Arc::clone(&self.scratch.scan_range))
+    }
+}
+
+/// Sets `bound` to the raw bytes of `value`, reusing the buffer it already holds.
+fn refill_included(bound: &mut sagax_core::ScanBound, value: ParamValue<'_>) {
+    use sagax_core::ScanBound;
+    let ParamValue::Bytes(b) = value else {
+        *bound = ScanBound::Unbounded;
+        return;
+    };
+    let mut buf = match core::mem::replace(bound, ScanBound::Unbounded) {
+        ScanBound::Included(v) | ScanBound::Excluded(v) => v,
+        ScanBound::Unbounded => Vec::new(),
+    };
+    buf.clear();
+    buf.extend_from_slice(b);
+    *bound = ScanBound::Included(buf);
+}
+
+impl core::fmt::Debug for PipeStageWait<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Idle => f.write_str("Idle"),
+            Self::WaitingPage => f.write_str("WaitingPage"),
+            Self::WaitingIndexDocs { .. } => f.write_str("WaitingIndexDocs"),
+            Self::WaitingKeysLookup { .. } => f.write_str("WaitingKeysLookup"),
+            Self::WaitingHostStep { op_index, .. } => f
+                .debug_struct("WaitingHostStep")
+                .field("op_index", op_index)
+                .finish(),
+            Self::DrainingEmit { offset, .. } => f
+                .debug_struct("DrainingEmit")
+                .field("offset", offset)
+                .finish(),
+            Self::DrainingBufferEmit { buf_id, offset, .. } => f
+                .debug_struct("DrainingBufferEmit")
+                .field("buf_id", buf_id)
+                .field("offset", offset)
+                .finish(),
+            _ => f.write_str("PipeStageWait"),
+        }
+    }
+}
+
+impl core::fmt::Debug for BlockingSinkState<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("BlockingSinkState")
     }
 }

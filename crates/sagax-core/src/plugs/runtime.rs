@@ -622,6 +622,7 @@ pub struct OpCounters {
 }
 
 /// Aggregated execution statistics collected for a single query run.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunStats {
     /// Counters indexed by operator slot.

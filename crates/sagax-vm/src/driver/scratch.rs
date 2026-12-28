@@ -196,6 +196,7 @@ impl<'p> DriverScratch<'p> {
 
     pub(super) fn clear_run(&mut self) {
         self.release_lent();
+        self.pools.reset_packs();
         let Self {
             mem: _,
             group_mem: _,
@@ -203,8 +204,8 @@ impl<'p> DriverScratch<'p> {
             chunk: _,
             pools: _,
             stage_schema: _,
-            pack_active: _,
-            pack_input_views: _,
+            pack_active,
+            pack_input_views,
             batch_pred_chunk: _,
             batch_out_chunk: _,
             state: _,
@@ -246,6 +247,8 @@ impl<'p> DriverScratch<'p> {
             cursor,
             pending_hold,
         } = self;
+        *pack_active = false;
+        *pack_input_views = false;
         *active_sink = None;
         *wait = PipeStageWait::Idle;
         *cursor = None;

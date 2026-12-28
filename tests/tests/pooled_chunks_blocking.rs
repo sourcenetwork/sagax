@@ -22,6 +22,8 @@ const STRINGS: CollectionId = CollectionId(20);
 const LISTS: CollectionId = CollectionId(21);
 const RIGHT: CollectionId = CollectionId(22);
 const PAIRS: CollectionId = CollectionId(23);
+const RIGHT2: CollectionId = CollectionId(24);
+const STR_LISTS: CollectionId = CollectionId(25);
 const FIELDS: [FieldId; 2] = [FieldId(1), FieldId(2)];
 const PAGE: usize = 250;
 
@@ -71,6 +73,12 @@ fn engine_with_spill(knobs: ExecutionKnobs, soft_spill_budget: Option<usize>) ->
     ));
     catalog.insert_collection(schema(RIGHT, "right", DataType::Int64));
     catalog.insert_collection(schema(PAIRS, "pairs", DataType::Int64));
+    catalog.insert_collection(schema(RIGHT2, "right2", DataType::Int64));
+    catalog.insert_collection(schema(
+        STR_LISTS,
+        "str_lists",
+        DataType::List(Box::new(DataType::String)),
+    ));
     let mut layouts = LayoutRegistry::new();
     layouts.register(layout(STRINGS, DataType::String));
     layouts.register(layout(PAIRS, DataType::Int64));
@@ -122,6 +130,17 @@ fn below(input: PlanNode, c: u16) -> PlanNode {
     PlanNode::Filter {
         input: Box::new(input),
         predicates: vec![bin(BinaryOp::Lt, col(c), Expr::Param(0))],
+    }
+}
+
+fn hash_join(left: PlanNode, right: PlanNode, lk: u16, rk: u16, kind: JoinKind) -> PlanNode {
+    PlanNode::HashJoin {
+        left: Box::new(left),
+        right: Box::new(right),
+        left_keys: vec![col(lk)],
+        right_keys: vec![col(rk)],
+        on_filter: None,
+        kind,
     }
 }
 
@@ -712,14 +731,7 @@ fn right_and_full_join_end_rows_survive_sparse_filter_before_blocking_sink() {
             .map(|i| vec![int(i), int(i % 25)])
             .collect();
         for kind in [JoinKind::Right, JoinKind::Full] {
-            let join = PlanNode::HashJoin {
-                left: Box::new(scan(PAIRS)),
-                right: Box::new(scan(RIGHT)),
-                left_keys: vec![col(0)],
-                right_keys: vec![col(0)],
-                on_filter: None,
-                kind,
-            };
+            let join = hash_join(scan(PAIRS), scan(RIGHT), 0, 0, kind);
             // Keeps 6 of every 25 build rows (density 0.24 < compact_threshold 0.25).
             let sparse = below(join, 3);
             let p = params(6);
@@ -731,7 +743,8 @@ fn right_and_full_join_end_rows_survive_sparse_filter_before_blocking_sink() {
             let sort_spec = spec(sort(sparse.clone(), &[2]));
             let expected_sort = reference(&sort_spec, &p, &[(PAIRS, &left), (RIGHT, &right)]);
             assert_eq!(expected_sort.len(), expected_survivors);
-            for budget in [256, 64] {
+            // Large budget (1 << 20) forces multi-batch drain within a single resume call.
+            for budget in [1 << 20, 256, 64] {
                 let got = run_with(&sort_spec, &p, &feeds, budget, true);
                 assert_eq!(
                     got, expected_sort,
@@ -743,47 +756,171 @@ fn right_and_full_join_end_rows_survive_sparse_filter_before_blocking_sink() {
             let expected_count = reference(&count_spec, &p, &[(PAIRS, &left), (RIGHT, &right)]);
             assert_eq!(expected_count, vec![vec![int(expected_survivors as i64)]]);
             for chunk_cap in [DEFAULT_CHUNK_CAP, 60] {
-                let eng = engine_with(ExecutionKnobs {
+                let knobs = ExecutionKnobs {
                     chunk_cap,
                     ..ExecutionKnobs::default()
-                });
-                let got = run_on(&eng, &count_spec, &p, &feeds, 256, true);
+                };
+                let eng = engine_with(knobs);
+                let (got, stats) = run_on_with_stats(&eng, &count_spec, &p, &feeds, 1 << 20, true);
                 assert_eq!(
                     got, expected_count,
                     "{kind:?} Count build={build_rows} cap={chunk_cap}"
+                );
+                let eff_cap = knobs.effective_chunk_cap() as u64;
+                assert!(
+                    stats.max_blocking_chunk_rows > 0 && stats.max_blocking_chunk_rows <= eff_cap,
+                    "{kind:?} Count build={build_rows} cap={chunk_cap}: blocking sink got {} rows",
+                    stats.max_blocking_chunk_rows
                 );
             }
         }
     }
 
-    // Long strings on the build side of Right/Full outer joins (both in-memory and spilled): views
-    // into build/reader pages must be handed on before the next finish_once call or table release.
+    // Long strings (including >256 KiB out-of-line exact buffers) on the build side of Right/Full
+    // outer joins, both in-memory and spilled, with an expression-key Sort that allocates while
+    // consuming the final join-end chunk.
     let right_strings = string_rows(12_000);
     let right_docs = encode(STRINGS, DataType::String, &right_strings);
     let spilled_eng = engine_with_spill(ExecutionKnobs::default(), Some(512 * 1024));
     for kind in [JoinKind::Right, JoinKind::Full] {
-        let join = PlanNode::HashJoin {
-            left: Box::new(scan(PAIRS)),
-            right: Box::new(scan(STRINGS)),
-            left_keys: vec![col(0)],
-            right_keys: vec![col(0)],
-            on_filter: None,
-            kind,
-        };
+        let join = hash_join(scan(PAIRS), scan(STRINGS), 0, 0, kind);
         let sparse = below(join, 2);
         let p = params(1_200);
-        let sort_spec = spec(sort(sparse.clone(), &[2]));
+        // Expression key (`col(2) + 1`) exercises arena-lending expression eval during Sort feed.
+        let expr_sort = PlanNode::Sort {
+            input: Box::new(sparse),
+            keys: vec![SortKeySpec {
+                expr: bin(BinaryOp::Add, col(2), Expr::Param(2)),
+                dir: SortDir::Asc,
+                nulls: NullOrder::NullsLast,
+            }],
+            prefix_sorted_len: 0,
+        };
+        let sort_spec = spec(expr_sort);
         let expected = reference(&sort_spec, &p, &[(PAIRS, &left), (STRINGS, &right_strings)]);
         assert_eq!(expected.len(), 1_200);
         let feeds = [
             (PAIRS, Feed::Decoded(&left)),
             (STRINGS, Feed::Pages(right_docs.clone())),
         ];
-        assert_eq!(run_with(&sort_spec, &p, &feeds, 128, true), expected);
+        assert_eq!(run_with(&sort_spec, &p, &feeds, 1 << 20, true), expected);
         let (got_spilled, stats) =
             run_on_with_stats(&spilled_eng, &sort_spec, &p, &feeds, 128, true);
         assert_eq!(got_spilled, expected, "{kind:?} spilled long strings");
         assert!(stats.spill_bytes > 0, "{kind:?} expected spill");
+    }
+
+    // >256 KiB out-of-line strings on a spilled Right/Full join with an expression-key Sort.
+    let big_right: Rows = (0..12i64)
+        .map(|i| {
+            let ch = (b'a' + (i as u8 % 26)) as char;
+            vec![
+                int(i),
+                ScalarValue::String(ch.to_string().repeat(300 * 1024)),
+            ]
+        })
+        .collect();
+    let big_spilled = engine_with_spill(ExecutionKnobs::default(), Some(1 << 20));
+    for kind in [JoinKind::Right, JoinKind::Full] {
+        let join = hash_join(scan(PAIRS), scan(STRINGS), 0, 0, kind);
+        let expr_sort = PlanNode::Sort {
+            input: Box::new(join),
+            keys: vec![SortKeySpec {
+                expr: bin(BinaryOp::Add, col(2), Expr::Param(2)),
+                dir: SortDir::Asc,
+                nulls: NullOrder::NullsLast,
+            }],
+            prefix_sorted_len: 0,
+        };
+        let sort_spec = spec(expr_sort);
+        let p = params(100);
+        let expected = reference(&sort_spec, &p, &[(PAIRS, &left), (STRINGS, &big_right)]);
+        let feeds = [
+            (PAIRS, Feed::Decoded(&left)),
+            (STRINGS, Feed::Decoded(&big_right)),
+        ];
+        let (got, stats) = run_on_with_stats(&big_spilled, &sort_spec, &p, &feeds, 1 << 20, true);
+        assert_eq!(got, expected, "{kind:?} spilled >256KiB strings");
+        assert!(stats.spill_bytes > 0, "{kind:?} big strings expected spill");
+    }
+}
+
+/// Chained `Right -> Right` and `Full -> Right` outer joins in one pipeline reset `DrainCursor`
+/// between stages and flush packed join-end rows for both stages (small and >1,024 rows,
+/// in-memory and spilled).
+#[test]
+fn chained_right_and_full_joins_keep_all_unmatched_rows() {
+    let left: Rows = vec![vec![int(0), int(0)], vec![int(5), int(5)]];
+    let spilled_eng = engine_with_spill(ExecutionKnobs::default(), Some(512 * 1024));
+    for n in [120usize, 1_500] {
+        let right1: Rows = (0..n as i64).map(|i| vec![int(i), int(i % 25)]).collect();
+        let right2: Rows = (0..n as i64)
+            .map(|i| vec![int(i * 2), int(i % 25)])
+            .collect();
+        for first_kind in [JoinKind::Right, JoinKind::Full] {
+            let j1 = hash_join(scan(PAIRS), scan(RIGHT), 0, 0, first_kind);
+            let j2 = hash_join(j1, scan(RIGHT2), 2, 0, JoinKind::Right);
+            // Filter on second build side's col(5) = `i % 25 < 6` (sparse density 0.24 < 0.25).
+            let sparse = below(j2, 5);
+            let sort_spec = spec(sort(sparse, &[4, 2, 0]));
+            let p = params(6);
+            let expected = reference(
+                &sort_spec,
+                &p,
+                &[(PAIRS, &left), (RIGHT, &right1), (RIGHT2, &right2)],
+            );
+            assert!(!expected.is_empty());
+            let feeds = [
+                (PAIRS, Feed::Decoded(&left)),
+                (RIGHT, Feed::Decoded(&right1)),
+                (RIGHT2, Feed::Decoded(&right2)),
+            ];
+            assert_eq!(
+                run_with(&sort_spec, &p, &feeds, 1 << 20, true),
+                expected,
+                "chained {first_kind:?}->Right in-memory n={n}"
+            );
+            assert_eq!(
+                run_on(&spilled_eng, &sort_spec, &p, &feeds, 128, true),
+                expected,
+                "chained {first_kind:?}->Right tight-budget n={n}"
+            );
+        }
+    }
+}
+
+/// Long strings nested inside a `List<String>` build column are detected by `has_long_view_from`
+/// so the sparse pack does not retain views into an arena reset by the next drain chunk.
+#[test]
+fn right_and_full_join_list_of_long_strings_survive_sparse_pack() {
+    let left: Rows = vec![vec![int(-1), int(-1)]];
+    let right: Rows = (0..2_200i64)
+        .map(|i| {
+            vec![
+                int(i),
+                ScalarValue::List(vec![
+                    ScalarValue::String(format!("list-long-string-alpha-{i:06}")),
+                    ScalarValue::String(format!("list-long-string-beta-{i:06}")),
+                ]),
+            ]
+        })
+        .collect();
+    for kind in [JoinKind::Right, JoinKind::Full] {
+        let join = hash_join(scan(PAIRS), scan(STR_LISTS), 0, 0, kind);
+        let sparse = below(join, 2);
+        let sort_spec = spec(sort(sparse, &[2]));
+        let p = params(400);
+        let expected = reference(&sort_spec, &p, &[(PAIRS, &left), (STR_LISTS, &right)]);
+        assert_eq!(expected.len(), 400);
+        let feeds = [
+            (PAIRS, Feed::Decoded(&left)),
+            (STR_LISTS, Feed::Decoded(&right)),
+        ];
+        assert_eq!(
+            run_with(&sort_spec, &p, &feeds, 1 << 20, true),
+            expected,
+            "{kind:?} List<String> build column"
+        );
     }
 }
 
@@ -811,14 +948,7 @@ fn hash_join_build_side_through_sparse_filter_around_chunk_cap() {
                 .step_by(7)
                 .map(|k| vec![int(k), int(k * 3)])
                 .collect();
-            let join = PlanNode::HashJoin {
-                left: Box::new(scan(PAIRS)),
-                right: Box::new(below(scan(RIGHT), 1)),
-                left_keys: vec![col(0)],
-                right_keys: vec![col(0)],
-                on_filter: None,
-                kind: JoinKind::Inner,
-            };
+            let join = hash_join(scan(PAIRS), below(scan(RIGHT), 1), 0, 0, JoinKind::Inner);
             let plan = spec(sort(join, &[0]));
             let p = params(1);
             let expected = reference(&plan, &p, &[(PAIRS, &left), (RIGHT, &right)]);

@@ -494,24 +494,11 @@ impl PipelineState {
             })
             .collect();
         let n = num_ops as usize;
+        let mut stats = RunStats::default();
+        stats.operators = operators;
         Self {
             pipeline_idx: 0,
-            stats: RunStats {
-                operators,
-                total_rows_in: 0,
-                total_rows_out: 0,
-                steps_requested: 0,
-                spill_bytes: 0,
-                peak_memory_bytes: 0,
-                kernel_calls: 0,
-                sampled_calls: 0,
-                sampled_cycles: 0,
-                native_calls: 0,
-                fallback_decodes: 0,
-                batches_checked: 0,
-                max_blocking_chunk_rows: 0,
-                filter_stats: Vec::new(),
-            },
+            stats,
             filter_orders: vec![Vec::new(); n],
             filter_drops: vec![Vec::new(); n],
             filter_evals: vec![Vec::new(); n],

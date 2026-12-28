@@ -36,17 +36,22 @@
   - `QueryCache::close` and `Engine::close` now wait for any in-flight background store job to
     finish before releasing the directory lock, and `run_job` after `close` runs no normal jobs
     while still draining any late deferred mapping releases.
+- **`RunStats` is `#[non_exhaustive]` and records `max_blocking_chunk_rows`.**
 
 ### Fixed
 
-- **A filtered blocking pipeline no longer overflows the chunk cap or drops join-end packed rows.**
+- **A filtered blocking pipeline no longer overflows the chunk cap, drops join-end packed rows,
+  or releases spilled join reader pages under a live final chunk.**
   A filter that keeps few rows packs its survivors before a blocking operator, and the pack was
   handed on only after it had passed the chunk cap; it now goes on before the chunk that would
-  take it past the cap, and `ExecutionKnobs::chunk_cap` is clamped to `1..=DEFAULT_CHUNK_CAP`
-  (1,024) so blocking tables never see an oversized chunk. Rows emitted during `finish_joins`
-  (spilled join passes and unmatched build rows of Right and Full outer joins) are now also
+  take it past the cap, oversized chunks reaching a blocking sink are sliced to
+  `ExecutionKnobs::effective_chunk_cap()` (`1..=DEFAULT_CHUNK_CAP`, 1,024), and
+  `ColumnVector::has_long_view_from` now inspects nested `List` columns too. Rows emitted during
+  `finish_joins` (spilled join passes and unmatched build rows of Right and Full outer joins) are
   flushed from the sparse pack before releasing each join table and before finalizing the
-  blocking sink, instead of being silently dropped on pipeline advance.
+  blocking sink; `DrainCursor` is reset between chained joins; and spilled join finalization keeps
+  its reader pages and large buffers live across the final non-empty chunk until the next call
+  releases them.
 
 ## 0.1.1
 

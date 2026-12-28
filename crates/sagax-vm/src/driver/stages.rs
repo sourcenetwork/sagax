@@ -373,7 +373,14 @@ impl DriverCore<'_> {
         slot: Slot,
         pipe_sink: &PipelineSink,
     ) -> Result<()> {
+        let cap = self.effective_chunk_cap();
         let mut chunk = core::mem::take(self.scratch.pools.chunk(pipe_idx, slot));
+        debug_assert!(
+            chunk.row_count <= cap && chunk.active_len() <= cap,
+            "blocking sink chunk exceeded effective_chunk_cap ({cap}): row_count={}, active={}",
+            chunk.row_count,
+            chunk.active_len()
+        );
         let rows = chunk.row_count.max(chunk.active_len()) as u64;
         if rows > self.scratch.state.stats.max_blocking_chunk_rows {
             self.scratch.state.stats.max_blocking_chunk_rows = rows;
@@ -385,6 +392,17 @@ impl DriverCore<'_> {
         };
         *self.scratch.pools.chunk(pipe_idx, slot) = chunk;
         res
+    }
+
+    /// Discard any buffered pack state without feeding it, ensuring borrowed input views from a
+    /// failed call cannot outlive that call.
+    pub(super) fn clear_pack(&mut self) {
+        let pipe_idx = self.scratch.state.pipeline_idx;
+        self.scratch.pack_active = false;
+        self.scratch.pack_input_views = false;
+        if pipe_idx < self.scratch.stage_schema.len() {
+            self.scratch.pools.chunk(pipe_idx, Slot::Pack).reset();
+        }
     }
 
     /// Hand the pack to its operator when one of its views points into the input the host
@@ -457,9 +475,10 @@ impl DriverCore<'_> {
         if active == 0 {
             return Ok(None);
         }
-        let cap = self.scratch.state.knobs.effective_chunk_cap();
-        let density = active as f64 / chunk.row_count.max(1) as f64;
-        if density < self.scratch.state.knobs.compact_threshold {
+        let row_count = chunk.row_count;
+        let cap = self.effective_chunk_cap();
+        let density = active as f64 / row_count.max(1) as f64;
+        if density < self.scratch.state.knobs.compact_threshold && active <= cap {
             // A blocking sink takes at most `cap` rows at once, so a pack this chunk would take past
             // it goes on first.
             if self.scratch.pack_active
@@ -468,16 +487,20 @@ impl DriverCore<'_> {
                 self.flush_packed_blocking_chunk(prog)?;
             }
             let arenas_hold_bytes = self.scratch.pools.arenas_hold_bytes(pipe_idx);
+            let sink_schema =
+                &self.scratch.stage_schema[pipe_idx][prog.pipelines[pipe_idx].stages.len()];
             let (src, pack) = self.scratch.pools.pair(pipe_idx, cur, Slot::Pack)?;
             if !self.scratch.pack_active {
-                pack.reset_for_schema(
-                    &self.scratch.stage_schema[pipe_idx][prog.pipelines[pipe_idx].stages.len()],
-                    cap,
-                );
+                pack.reset_for_schema(sink_schema, cap);
                 self.scratch.pack_active = true;
             }
             let rows_before = pack.row_count;
-            src.compact_into(pack, false)?;
+            if let Err(err) = src.compact_into(pack, false) {
+                pack.reset();
+                self.scratch.pack_active = false;
+                self.scratch.pack_input_views = false;
+                return Err(err);
+            }
             let long_view = pack
                 .columns
                 .iter()
@@ -495,6 +518,29 @@ impl DriverCore<'_> {
         }
         if self.scratch.pack_active {
             self.flush_packed_blocking_chunk(prog)?;
+        }
+        // Slice any oversized chunk (e.g., from a join probe/drain, Unnest, or LookupJoin)
+        // through `Slot::Pack` so blocking sinks never see more than `effective_chunk_cap()` rows.
+        if row_count > cap {
+            let stage_len = prog.pipelines[pipe_idx].stages.len();
+            let mut pos = 0;
+            while pos < active {
+                let end = (pos + cap).min(active);
+                {
+                    let sink_schema = &self.scratch.stage_schema[pipe_idx][stage_len];
+                    let (src, pack) = self.scratch.pools.pair(pipe_idx, cur, Slot::Pack)?;
+                    pack.reset_for_schema(sink_schema, end - pos);
+                    if let Err(err) = src.compact_range_into(pack, pos, end, false) {
+                        pack.reset();
+                        return Err(err);
+                    }
+                }
+                let res = self.feed_slot_to_blocking_sink(pipe_idx, Slot::Pack, pipe_sink);
+                self.scratch.pools.chunk(pipe_idx, Slot::Pack).reset();
+                res?;
+                pos = end;
+            }
+            return Ok(None);
         }
         self.feed_slot_to_blocking_sink(pipe_idx, cur, pipe_sink)
             .map(|()| None)

@@ -1,7 +1,7 @@
 //! Background job execution, compilation, disk recovery, and segment persistence for [`QueryCache`].
 
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, TryLockError};
 use std::time::Instant;
 
 use sagax_core::{Dialect, Ledger, Result, cycles};
@@ -66,7 +66,7 @@ impl QueryCache {
         layouts: &Arc<LayoutRegistry>,
     ) -> bool {
         if self.is_closed() {
-            return false;
+            return self.drain_closed_releases();
         }
         // Time is read here, in jobs, never on a worker's path.
         let (t0, c0) = (self.started.elapsed(), cycles());
@@ -284,8 +284,10 @@ impl QueryCache {
     /// The next record recovery has to hand over, reading one segment when the last is used up.
     /// None when nothing remains or another job holds the store, which a later job retries.
     fn next_recovered(&self) -> Option<RecoveredRecord> {
-        let Ok(mut guard) = self.store.try_lock() else {
-            return None;
+        let mut guard = match self.store.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
         };
         guard.as_mut().and_then(SegmentStore::next_recovered)
     }
@@ -327,10 +329,18 @@ impl QueryCache {
                 layouts: Arc::clone(layouts),
             },
         ));
-        if let Ok(mut guard) = self.store.try_lock()
-            && let Some(st) = guard.as_mut()
-        {
-            st.register_recovered_record(seg_id, Arc::clone(&rec));
+        match self.store.try_lock() {
+            Ok(mut guard) => {
+                if let Some(st) = guard.as_mut() {
+                    st.register_recovered_record(seg_id, Arc::clone(&rec));
+                }
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Poisoned(p)) => {
+                if let Some(st) = p.into_inner().as_mut() {
+                    st.register_recovered_record(seg_id, Arc::clone(&rec));
+                }
+            }
         }
 
         self.insert_with_memory_bound(Arc::clone(&rec));
@@ -379,14 +389,23 @@ impl QueryCache {
         }
     }
 
-    /// Push `job`, or when the queue is full drop it, count the drop and release the claim the job
-    /// carried, so the plan or check it stood for is asked again by a later run instead of never.
+    /// Push `job`, or when closed/full release the claim the job carried (counting drops when full),
+    /// so the plan or check it stood for is asked again by a later run instead of never.
     /// Every push into the job queue goes through here. Returns whether the job was queued.
     pub(super) fn push_job(&self, job: CacheJob) -> bool {
+        if self.is_closed() {
+            Self::release_dropped_job_claim(job);
+            return false;
+        }
         let Err(dropped) = self.enqueue_job(job) else {
             return true;
         };
         self.dropped_jobs.fetch_add(1, Ordering::Relaxed);
+        Self::release_dropped_job_claim(dropped);
+        false
+    }
+
+    fn release_dropped_job_claim(dropped: CacheJob) {
         match dropped {
             CacheJob::VerifyDiskCode(record) => {
                 record.verify_requested.store(false, Ordering::Release);
@@ -396,7 +415,6 @@ impl QueryCache {
             }
             CacheJob::AddRecord(_) | CacheJob::EvictStalePins => {}
         }
-        false
     }
 
     pub(super) fn handle_verify_disk(
@@ -432,16 +450,23 @@ impl QueryCache {
             self.drop_unusable_code(&record, compiler);
             return;
         }
-        let Ok(mut guard) = self.store.try_lock() else {
-            self.push_job(CacheJob::VerifyDiskCode(record));
-            return;
+        let mut guard = match self.store.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::WouldBlock) => {
+                self.push_job(CacheJob::VerifyDiskCode(record));
+                return;
+            }
+            Err(TryLockError::Poisoned(_)) => {
+                record.verify_requested.store(false, Ordering::Release);
+                return;
+            }
         };
         if self.is_closed() {
             return;
         }
         let res = guard
             .as_mut()
-            .map(|st| st.load_from_disk(&loc, &*self.ledger));
+            .map(|st| st.load_from_disk(&loc, &self.ledger));
         let verified = match res {
             Some(Ok(loaded)) => {
                 self.disk_verifications.fetch_add(1, Ordering::Relaxed);
@@ -573,6 +598,7 @@ impl QueryCache {
                     map,
                     0,
                     aligned,
+                    Arc::clone(&self.ledger),
                     Arc::clone(&self.release_queue),
                 ));
                 let loaded =
@@ -600,11 +626,21 @@ impl QueryCache {
         if batch.is_empty() || self.is_closed() {
             return;
         }
-        let Ok(mut guard) = self.store.try_lock() else {
-            for (record, kernel) in batch.drain(..) {
-                self.push_job(CacheJob::PersistAndLoad { record, kernel });
+        let mut guard = match self.store.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::WouldBlock) => {
+                for (record, kernel) in batch.drain(..) {
+                    self.push_job(CacheJob::PersistAndLoad { record, kernel });
+                }
+                return;
             }
-            return;
+            Err(TryLockError::Poisoned(_)) => {
+                self.write_failures.fetch_add(1, Ordering::Relaxed);
+                for (record, _) in batch.drain(..) {
+                    record.release_compile_claim();
+                }
+                return;
+            }
         };
         if self.is_closed() {
             return;
@@ -612,7 +648,7 @@ impl QueryCache {
         let (res, evicted_now, carried_now) = match guard.as_mut() {
             Some(st) => {
                 let live_fn = |k: &[u8]| self.index.contains_key(k);
-                let r = st.write_batch(&batch, &*self.ledger, &live_fn);
+                let r = st.write_batch(&batch, &self.ledger, &live_fn);
                 (Some(r), st.evicted_segments(), st.carried_over_records())
             }
             None => (None, 0, 0),

@@ -244,6 +244,12 @@ fn load_mode_probe_and_file_backed_execution() {
         let mapping = resv
             .map_readonly_file_at(&ro, 0, 0, kernel.code.len(), false)
             .unwrap();
+        // Overlapping MAP_FIXED into an already-mapped range must be rejected rather than
+        // overwriting a live executable slice.
+        assert!(
+            resv.map_readonly_file_at(&ro, 0, 0, kernel.code.len(), false)
+                .is_err()
+        );
         // Dropping the store's reservation handle while a slice mapping is still live must keep
         // the virtual address range mapped until the mapping itself drops.
         drop(resv);

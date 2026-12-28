@@ -2,6 +2,8 @@
 //! single-VMA segment reservations, startup probing, optional `mlock`, and
 //! cross-core instruction-cache coherence on `aarch64`.
 
+#[cfg(all(feature = "jit", target_os = "linux"))]
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::fs::File;
 #[cfg(all(feature = "jit", target_os = "linux"))]
 use std::fs::OpenOptions;
@@ -9,6 +11,8 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
 
 use sagax_core::{Result, SagaxError};
 
@@ -44,6 +48,10 @@ pub struct SegmentReservation {
     #[cfg(unix)]
     ptr: *mut u8,
     len: usize,
+    /// Non-overlapping `[start, end)` offsets inside this reservation already mapped via
+    /// `MAP_FIXED`, preventing a duplicate load from overwriting a live executable slice.
+    #[cfg(unix)]
+    occupied: Mutex<Vec<(usize, usize)>>,
 }
 
 // SAFETY: Virtual address reservation owns `[ptr..ptr+len)` exclusively until dropped.
@@ -74,6 +82,7 @@ impl SegmentReservation {
         Ok(Self {
             ptr: ptr.cast::<u8>(),
             len: aligned_len,
+            occupied: Mutex::new(Vec::new()),
         })
     }
 
@@ -130,6 +139,18 @@ impl SegmentReservation {
                 "mapping exceeds segment virtual reservation".to_owned(),
             ));
         }
+        let mut occupied = self
+            .occupied
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if occupied
+            .iter()
+            .any(|&(start, stop)| reserve_offset < stop && start < end)
+        {
+            return Err(SagaxError::JitLoad(
+                "segment reservation range is already mapped".to_owned(),
+            ));
+        }
         let target = unsafe { self.ptr.add(reserve_offset) };
         let ptr = unsafe {
             libc::mmap(
@@ -150,18 +171,24 @@ impl SegmentReservation {
         if lock_memory && unsafe { libc::mlock(ptr, aligned_len) } != 0 {
             let err = std::io::Error::last_os_error();
             // Restore PROT_NONE instead of munmap so no hole is punched in the reservation.
-            unsafe {
-                let _ = libc::mmap(
+            let restored = unsafe {
+                libc::mmap(
                     ptr,
                     aligned_len,
                     libc::PROT_NONE,
                     libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
                     -1,
                     0,
-                );
+                )
+            };
+            if restored == libc::MAP_FAILED {
+                // Keep the range marked occupied so no future MAP_FIXED can collide with it.
+                occupied.push((reserve_offset, end));
             }
             return Err(SagaxError::JitLoad(format!("mlock failed: {err}")));
         }
+        occupied.push((reserve_offset, end));
+        drop(occupied);
         // SAFETY: `ptr` is the live mapping of at least `aligned_len >= code_len` bytes made above.
         unsafe { synchronize_icache(ptr.cast::<u8>(), code_len) };
         Ok(ExecutableMapping {
@@ -532,15 +559,16 @@ fn probe_return_42_stub() -> Option<&'static [u8]> {
 
 #[cfg(all(feature = "jit", target_os = "linux"))]
 fn try_probe_from_file(dir: &Path, stub: &[u8]) -> Result<()> {
-    let path = dir.join(".sgax_probe.tmp");
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!(".sgax_probe.{}.{seq}.tmp", std::process::id()));
     let page = os_page_size() as usize;
     let mut padded = vec![0u8; page];
     padded[..stub.len()].copy_from_slice(stub);
     {
         let mut f = OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
             .open(&path)
             .map_err(|e| SagaxError::CacheIo(e.to_string()))?;
         f.write_all(&padded)

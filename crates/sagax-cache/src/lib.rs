@@ -25,7 +25,7 @@ pub use gate::{
 };
 pub use record::{
     DiskCodeLoc, EntryRef, LoadedKernel, MappingRelease, PlanCode, PlanRecord, RecordPins,
-    RunCounts, SegmentMapping, entries_match_plan,
+    ReleaseQueue, RunCounts, SegmentDiskRetirement, SegmentMapping, entries_match_plan,
 };
 pub use sgax_file::{
     FileOps, OsFileOps, SegmentHeader, SegmentRecord, parse_segment_filename, segment_filename,

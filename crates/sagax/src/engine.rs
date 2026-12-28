@@ -483,11 +483,15 @@ impl Engine {
             });
         }
 
+        // Drop kovan guards before slow lowering/encoding/registration on the miss path.
+        let cat = Arc::clone(&*cat);
+        let lay = Arc::clone(&*lay);
+        let dia = Arc::clone(&*dia);
         workspace.misses += 1;
         self.prepare_miss(
             &workspace.plan_scratch,
             &workspace.key_scratch,
-            &**cat,
+            &*cat,
             &dia,
             &lay,
         )
@@ -522,8 +526,12 @@ impl Engine {
             });
         }
 
+        // Drop kovan guards before slow lowering/encoding/registration on the miss path.
+        let cat = Arc::clone(&*cat);
+        let lay = Arc::clone(&*lay);
+        let dia = Arc::clone(&*dia);
         workspace.misses += 1;
-        self.prepare_miss(plan_bytes, &workspace.key_scratch, &**cat, &dia, &lay)
+        self.prepare_miss(plan_bytes, &workspace.key_scratch, &*cat, &dia, &lay)
     }
 
     pub(crate) fn prepare_miss(
@@ -553,6 +561,7 @@ impl Engine {
             },
         ));
         let rec = self.inner.cache.register_or_get(rec);
+        self.inner.cache.ensure_open()?;
 
         Ok(PreparedPlan {
             engine: self,
@@ -562,10 +571,11 @@ impl Engine {
     }
 
     /// Execute one bounded background job (index add, compile, disk write/verify, unmap release).
-    /// Returns `true` if a job ran.
+    /// Returns `true` if a job ran. After [`close`](Self::close), runs no normal jobs but still
+    /// drains any late deferred mapping releases.
     pub fn run_job(&self) -> bool {
         if self.inner.cache.is_closed() {
-            return false;
+            return self.inner.cache.drain_closed_releases();
         }
         let cat_ver = self.inner.catalog.load().version();
         // Clone the Arcs and drop the kovan guards before running background compile/disk I/O so

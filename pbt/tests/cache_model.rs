@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use ephyra::{Config, Source};
 use sagax::{
-    BinaryOp, CacheConfig, CollectionId, CompilePolicy, DataType, Engine, Expr, FieldId, KeptPlan,
-    MemoryRowSink, ParamValue, PlanNode, PlanSpec, QueryRun, ReferenceEvaluator, ResumeInput,
-    RowEntry, RowPage, SagaxError, ScalarValue, StandardDialect, Step, Workspace, encode_plan,
+    BinaryOp, CacheConfig, CappedLedger, CollectionId, CompilePolicy, DataType, Engine, Expr,
+    FieldId, KeptPlan, Ledger, MemoryRowSink, ParamValue, PlanNode, PlanSpec, QueryRun,
+    ReferenceEvaluator, ResumeInput, RowEntry, RowPage, SagaxError, ScalarValue, StandardDialect,
+    Step, Workspace, encode_plan,
 };
 use sagax_pbt::{
     SampleHost, borrow_params, check_source, gen_filter_plan, gen_rows, sample_catalog,
@@ -173,11 +174,13 @@ fn open_dir_engine(
     dia: &Arc<StandardDialect>,
     layouts: &Arc<sagax::LayoutRegistry>,
     cfg: &CacheConfig,
+    ledger: &Arc<CappedLedger>,
 ) -> std::result::Result<Engine, String> {
     Engine::builder()
         .catalog(Arc::clone(cat) as Arc<dyn sagax::Catalog>)
         .dialect(Arc::clone(dia) as Arc<dyn sagax::Dialect>)
         .layouts(Arc::clone(layouts))
+        .ledger(Arc::clone(ledger) as Arc<dyn Ledger>)
         .cache(cfg.clone())
         .compile_policy(CompilePolicy::FirstRun)
         .force_jit_multi_filter(true)
@@ -229,7 +232,9 @@ fn prop_cache_close_reopen_and_in_flight_interleavings() {
             });
         }
 
-        let mut active: Option<Engine> = Some(open_dir_engine(&cat, &dia, &layouts, &cfg)?);
+        let ledger = Arc::new(CappedLedger::new(32 * 1024 * 1024));
+        let mut active: Option<Engine> =
+            Some(open_dir_engine(&cat, &dia, &layouts, &cfg, &ledger)?);
         let mut closed_engines: Vec<Engine> = Vec::new();
         // (kept plan, case index, belongs_to_closed_engine)
         let mut kept_plans: Vec<(KeptPlan, usize, bool)> = Vec::new();
@@ -307,7 +312,7 @@ fn prop_cache_close_reopen_and_in_flight_interleavings() {
                 // 3: Reopen same directory while closed engine handles are still alive.
                 3 => {
                     if active.is_none() {
-                        let eng = open_dir_engine(&cat, &dia, &layouts, &cfg)?;
+                        let eng = open_dir_engine(&cat, &dia, &layouts, &cfg, &ledger)?;
                         if g.bool() {
                             while eng.run_job() {}
                         }
@@ -424,7 +429,7 @@ fn prop_cache_close_reopen_and_in_flight_interleavings() {
 
                     // Optionally reopen directory immediately while `run` is still paused.
                     let reopened = if g.bool() {
-                        let b = open_dir_engine(&cat, &dia, &layouts, &cfg)?;
+                        let b = open_dir_engine(&cat, &dia, &layouts, &cfg, &ledger)?;
                         while b.run_job() {}
                         Some(b)
                     } else {
@@ -546,9 +551,16 @@ fn prop_cache_close_reopen_and_in_flight_interleavings() {
             }
         }
 
+        drop(ws);
         drop(kept_plans);
         drop(active);
         drop(closed_engines);
+        if ledger.used_bytes() != 0 {
+            return Err(format!(
+                "ledger leaked {} bytes after all engines and handles dropped",
+                ledger.used_bytes()
+            ));
+        }
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     })

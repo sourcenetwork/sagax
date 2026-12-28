@@ -2,15 +2,15 @@
 //!
 //! `SegmentMapping`'s destructor NEVER performs a `munmap` syscall because kovan
 //! may reclaim values on a worker thread. Instead, dropping `SegmentMapping` moves
-//! its owned `ExecutableMapping` onto a lock-free `ArrayQueue`, and a background job
-//! (or `close` / cache drop) drops it and returns any ledger and disk cap bytes.
+//! its owned `ExecutableMapping` onto a lossless [`ReleaseQueue`], and a background
+//! job (or `close` / cache drop) drops it and returns any ledger and disk cap bytes.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use kovan::AtomOption;
 use kovan_queue::array_queue::ArrayQueue;
-use sagax_core::{Dialect, Digest32, SampleCounts};
+use sagax_core::{Dialect, Digest32, Ledger, SampleCounts};
 use sagax_data::LayoutRegistry;
 use sagax_data::native::{InputForm, NativePlan};
 use sagax_jit::{CodeTag, CompiledPlan, ExecutableMapping, KernelClass};
@@ -19,68 +19,210 @@ use sagax_vm::BytecodeProgram;
 
 use crate::gate::infer_multi_filter_terms;
 
+/// Lossless deferred release queue: fast lock-free `ArrayQueue` backed by an unbounded mutex spill
+/// so dropping more than `cap` mappings (for example during `close()`) never drops or forgets an
+/// executable mapping, reservation, or ledger charge.
+pub struct ReleaseQueue {
+    fast: ArrayQueue<MappingRelease>,
+    overflow: Mutex<Vec<MappingRelease>>,
+}
+
+impl core::fmt::Debug for ReleaseQueue {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReleaseQueue").finish_non_exhaustive()
+    }
+}
+
+impl ReleaseQueue {
+    /// Construct a queue with lock-free fast-path capacity `fast_cap` and lossless overflow spill.
+    pub fn new(fast_cap: usize) -> Self {
+        Self {
+            fast: ArrayQueue::new(fast_cap.max(1)),
+            overflow: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Push `rel` without performing any OS `munmap` syscall.
+    pub fn push(&self, rel: MappingRelease) {
+        if let Err(rel) = self.fast.push(rel) {
+            self.overflow
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(rel);
+        }
+    }
+
+    /// Pop one queued release from either the fast ring or the overflow spill.
+    pub fn pop(&self) -> Option<MappingRelease> {
+        if let Some(rel) = self.fast.pop() {
+            return Some(rel);
+        }
+        self.overflow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+    }
+}
+
+/// Shared per-segment retirement tracker attached to a segment and all of its file-backed
+/// mappings. Once the segment is unlinked during eviction, its size is recorded here and
+/// subtracted from `allocated_bytes` exactly once when the very last mapping (and segment) drops.
+#[derive(Debug)]
+pub struct SegmentDiskRetirement {
+    allocated_bytes: Arc<AtomicU64>,
+    unlinked_bytes: AtomicU64,
+}
+
+impl SegmentDiskRetirement {
+    /// Create a retirement tracker attached to `allocated_bytes`.
+    pub fn new(allocated_bytes: Arc<AtomicU64>) -> Self {
+        Self {
+            allocated_bytes,
+            unlinked_bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// Record the byte size of an unlinked segment to subtract when the last reference drops.
+    pub fn mark_unlinked(&self, bytes: u64) {
+        self.unlinked_bytes.store(bytes, Ordering::Release);
+    }
+}
+
+impl Drop for SegmentDiskRetirement {
+    fn drop(&mut self) {
+        let bytes = self.unlinked_bytes.swap(0, Ordering::AcqRel);
+        if bytes > 0 {
+            let _ = self
+                .allocated_bytes
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(bytes))
+                });
+        }
+    }
+}
+
+/// RAII ledger release for copied executable bytes so reservations are returned even if a
+/// [`MappingRelease`] drops after its owning [`crate::QueryCache`].
+struct CopiedLedgerRelease {
+    ledger: Arc<dyn Ledger>,
+    bytes: usize,
+}
+
+impl core::fmt::Debug for CopiedLedgerRelease {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CopiedLedgerRelease")
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for CopiedLedgerRelease {
+    fn drop(&mut self) {
+        let bytes = core::mem::replace(&mut self.bytes, 0);
+        if bytes > 0 {
+            self.ledger.release(bytes);
+        }
+    }
+}
+
 /// Deferred unmap descriptor queued when the last reference to a [`SegmentMapping`] drops.
+///
+/// Dropping a [`MappingRelease`] unmaps its [`ExecutableMapping`], returns any copied-code ledger
+/// bytes, releases any shared [`SegmentDiskRetirement`] reference, and only then flips its
+/// internal `drained` completion flag.
 #[derive(Debug)]
 pub struct MappingRelease {
     /// Owned executable mapping dropped by a background job, `close`, or cache drop — never on a
     /// worker thread.
     pub mapping: Option<ExecutableMapping>,
-    /// Segment id (for disk accounting; `0` for anonymous copied mappings).
+    /// Segment id (for diagnostics; `0` for anonymous copied mappings).
     pub segment_id: u64,
-    /// Anonymous copied bytes reserved on the cache ledger (`0` for file-backed mappings).
-    pub copied_reserved_bytes: usize,
-    /// Allocated file bytes released back to the disk cap once unmapped (`0` for copied memory).
-    pub disk_bytes_to_release: u64,
-    /// Set to `true` after `drain_releases` has unmapped `mapping` and returned its ledger bytes.
+    copied_ledger: Option<CopiedLedgerRelease>,
+    disk_retirement: Option<Arc<SegmentDiskRetirement>>,
     pub(crate) drained: Arc<AtomicBool>,
+}
+
+impl Drop for MappingRelease {
+    fn drop(&mut self) {
+        // Discharge the OS mapping, ledger reservation, and disk retirement BEFORE setting
+        // `drained = true` so `close()` observes completion only after all cleanup has run.
+        drop(self.mapping.take());
+        drop(self.copied_ledger.take());
+        drop(self.disk_retirement.take());
+        self.drained.store(true, Ordering::Release);
+    }
 }
 
 /// Shared executable mapping owner keeping mapped segment pages alive while any
 /// [`LoadedKernel`] or kovan guard references them.
 pub struct SegmentMapping {
     base_ptr: usize,
+    mapped_len: usize,
     mapping: Option<ExecutableMapping>,
     segment_id: u64,
-    copied_reserved_bytes: usize,
-    disk_bytes: AtomicU64,
+    copied_ledger: Option<CopiedLedgerRelease>,
+    disk_retirement: Option<Arc<SegmentDiskRetirement>>,
     drained: Arc<AtomicBool>,
-    release_queue: Arc<ArrayQueue<MappingRelease>>,
+    release_queue: Arc<ReleaseQueue>,
 }
 
 impl core::fmt::Debug for SegmentMapping {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SegmentMapping")
             .field("base_ptr", &self.base_ptr)
+            .field("mapped_len", &self.mapped_len)
             .field("segment_id", &self.segment_id)
-            .field("copied_reserved_bytes", &self.copied_reserved_bytes)
             .finish_non_exhaustive()
     }
 }
 
 impl SegmentMapping {
-    /// Wrap an owned [`ExecutableMapping`] whose deferred drop is handled by `release_queue`.
+    /// Wrap an owned file-backed [`ExecutableMapping`] whose deferred drop is handled by
+    /// `release_queue`, retaining `disk_retirement` so evicted disk bytes are returned once the
+    /// last mapping of that segment drops.
     pub fn new(
         mapping: ExecutableMapping,
         segment_id: u64,
-        release_queue: Arc<ArrayQueue<MappingRelease>>,
+        disk_retirement: Option<Arc<SegmentDiskRetirement>>,
+        release_queue: Arc<ReleaseQueue>,
     ) -> Self {
-        Self::new_with_copied(mapping, segment_id, 0, release_queue)
+        let base_ptr = mapping.as_ptr() as usize;
+        let mapped_len = mapping.mapped_len();
+        Self {
+            base_ptr,
+            mapped_len,
+            mapping: Some(mapping),
+            segment_id,
+            copied_ledger: None,
+            disk_retirement,
+            drained: Arc::new(AtomicBool::new(false)),
+            release_queue,
+        }
     }
 
-    /// Wrap an owned [`ExecutableMapping`], tracking exact ledger-reserved bytes for `Copied` mappings.
+    /// Wrap an owned `Copied` [`ExecutableMapping`], attaching an RAII ledger release for
+    /// `copied_reserved_bytes` so the reservation is always returned even if the mapping outlives
+    /// the cache.
     pub fn new_with_copied(
         mapping: ExecutableMapping,
         segment_id: u64,
         copied_reserved_bytes: usize,
-        release_queue: Arc<ArrayQueue<MappingRelease>>,
+        ledger: Arc<dyn Ledger>,
+        release_queue: Arc<ReleaseQueue>,
     ) -> Self {
         let base_ptr = mapping.as_ptr() as usize;
+        let mapped_len = mapping.mapped_len();
+        let copied_ledger = (copied_reserved_bytes > 0).then_some(CopiedLedgerRelease {
+            ledger,
+            bytes: copied_reserved_bytes,
+        });
         Self {
             base_ptr,
+            mapped_len,
             mapping: Some(mapping),
             segment_id,
-            copied_reserved_bytes,
-            disk_bytes: AtomicU64::new(0),
+            copied_ledger,
+            disk_retirement: None,
             drained: Arc::new(AtomicBool::new(false)),
             release_queue,
         }
@@ -96,10 +238,10 @@ impl SegmentMapping {
         self.segment_id
     }
 
-    /// Record how many allocated segment file bytes should be freed once this mapping drops
-    /// (called when the segment is unlinked during eviction).
-    pub fn mark_unlinked_disk_bytes(&self, bytes: u64) {
-        self.disk_bytes.store(bytes, Ordering::Release);
+    /// Mapped byte length of the underlying executable region.
+    #[inline]
+    pub fn mapped_len(&self) -> usize {
+        self.mapped_len
     }
 
     /// Base address of this mapping.
@@ -114,16 +256,11 @@ impl Drop for SegmentMapping {
         let release = MappingRelease {
             mapping: self.mapping.take(),
             segment_id: self.segment_id,
-            copied_reserved_bytes: self.copied_reserved_bytes,
-            disk_bytes_to_release: self.disk_bytes.load(Ordering::Acquire),
+            copied_ledger: self.copied_ledger.take(),
+            disk_retirement: self.disk_retirement.take(),
             drained: Arc::clone(&self.drained),
         };
-        if let Err(dropped) = self.release_queue.push(release) {
-            // If the bounded release queue is full (extremely rare), never invoke `munmap` on a
-            // worker thread; keep the mapping alive rather than performing a syscall here.
-            core::mem::forget(dropped.mapping);
-            dropped.drained.store(true, Ordering::Release);
-        }
+        self.release_queue.push(release);
     }
 }
 
@@ -256,11 +393,21 @@ impl LoadedKernel {
     }
 
     /// The executable function pointer of `entry`, one of this kernel's [`Self::entries`].
+    ///
+    /// # Panics
+    /// Panics if `entry.offset` is outside `self.code_len` or `self.mapping.mapped_len()`.
     #[inline]
     pub fn entry_ptr(&self, entry: &EntryRef) -> *const u8 {
-        // SAFETY: an entry's offset lies inside the blob (checked when the table is decoded or
-        // compiled), and the mapping holds the whole blob for as long as `self` lives.
-        unsafe { self.mapping.base_ptr().add(entry.offset as usize) }
+        let offset = entry.offset as usize;
+        assert!(
+            offset < self.code_len && offset < self.mapping.mapped_len(),
+            "entry offset {offset} out of bounds for code_len={} mapped_len={}",
+            self.code_len,
+            self.mapping.mapped_len()
+        );
+        // SAFETY: `offset < self.mapping.mapped_len()`, and `self.mapping` holds the whole blob
+        // live for at least as long as `self` lives.
+        unsafe { self.mapping.base_ptr().add(offset) }
     }
 }
 

@@ -2,19 +2,19 @@
 //! single-VMA virtual reservations, crash-safe backward recovery, and carry-over eviction.
 
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use kovan_queue::array_queue::ArrayQueue;
 use sagax_core::{Digest32, Ledger, Result, SGAX_FORMAT_VERSION, SagaxError};
 use sagax_jit::loader::os_page_size;
 use sagax_jit::{ExecutableMapping, LoadMode, SegmentReservation};
 
 use crate::config::CacheConfig;
 use crate::record::{
-    DiskCodeLoc, LoadedKernel, MappingRelease, PlanCode, PlanRecord, SegmentMapping,
+    DiskCodeLoc, LoadedKernel, PlanCode, PlanRecord, ReleaseQueue, SegmentDiskRetirement,
+    SegmentMapping,
 };
 use crate::sgax_file::{
     DirLock, FileOps, RECORD_TRAILER_BYTES, SegmentHeader, SegmentRecord, compute_digest,
@@ -29,8 +29,10 @@ struct ActiveSegment {
     code_cursor: u64,
     record_cursor: u64,
     mappings: Vec<Arc<SegmentMapping>>,
+    mapped_by_offset: HashMap<(u64, usize), Weak<SegmentMapping>>,
     records_written: Vec<Arc<PlanRecord>>,
     reservation: Option<Arc<SegmentReservation>>,
+    disk_retirement: Arc<SegmentDiskRetirement>,
 }
 
 /// Sealed read-only `.sgax` segment awaiting eviction when disk cap is reached.
@@ -42,8 +44,10 @@ struct SealedSegment {
     format_version: u32,
     size: u64,
     mappings: Vec<Arc<SegmentMapping>>,
+    mapped_by_offset: HashMap<(u64, usize), Weak<SegmentMapping>>,
     records: Vec<Arc<PlanRecord>>,
     reservation: Option<Arc<SegmentReservation>>,
+    disk_retirement: Arc<SegmentDiskRetirement>,
 }
 
 /// Recovered record read from disk during startup scan.
@@ -68,7 +72,7 @@ pub struct SegmentStore {
     config: CacheConfig,
     file_ops: Arc<dyn FileOps>,
     load_mode: LoadMode,
-    release_queue: Arc<ArrayQueue<MappingRelease>>,
+    release_queue: Arc<ReleaseQueue>,
     allocated_bytes: Arc<AtomicU64>,
     active: Option<ActiveSegment>,
     sealed: Vec<SealedSegment>,
@@ -147,7 +151,7 @@ impl SegmentStore {
         config: CacheConfig,
         file_ops: Arc<dyn FileOps>,
         load_mode: LoadMode,
-        release_queue: Arc<ArrayQueue<MappingRelease>>,
+        release_queue: Arc<ReleaseQueue>,
         allocated_bytes: Arc<AtomicU64>,
     ) -> Result<Self> {
         let dir = config
@@ -166,7 +170,7 @@ impl SegmentStore {
             let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if fname == ".sgax.lock" || fname == ".sgax_probe.tmp" {
+            if fname == ".sgax.lock" || fname.starts_with(".sgax_probe.") {
                 continue;
             }
             if let Some(seg_id) = parse_segment_filename(fname) {
@@ -219,8 +223,10 @@ impl SegmentStore {
                 format_version: hdr.format_version,
                 size: len,
                 mappings: Vec::new(),
+                mapped_by_offset: HashMap::new(),
                 records: Vec::new(),
                 reservation,
+                disk_retirement: Arc::new(SegmentDiskRetirement::new(Arc::clone(&allocated_bytes))),
             });
         }
 
@@ -305,10 +311,12 @@ impl SegmentStore {
     }
 
     /// Load and verify a kernel from `loc` on disk, mapping or copying it into executable memory.
+    /// Reuses any live mapping already created for `(loc.segment_id, loc.code_offset, loc.code_len)`
+    /// so duplicate verification never issues overlapping `MAP_FIXED` over live executable pages.
     pub fn load_from_disk(
         &mut self,
         loc: &DiskCodeLoc,
-        ledger: &dyn Ledger,
+        ledger: &Arc<dyn Ledger>,
     ) -> Result<LoadedKernel> {
         let path = self.dir.join(segment_filename(loc.segment_id));
         self.file_ops.sync_file(&path)?;
@@ -322,33 +330,56 @@ impl SegmentStore {
             ));
         }
 
-        let reservation = self
+        let offset_key = (loc.code_offset, loc.code_len);
+        let existing = self
             .sealed
             .iter()
             .find(|s| s.id == loc.segment_id)
-            .and_then(|s| s.reservation.as_ref())
+            .and_then(|s| s.mapped_by_offset.get(&offset_key).and_then(Weak::upgrade))
             .or_else(|| {
                 self.active
                     .as_ref()
                     .filter(|a| a.id == loc.segment_id)
-                    .and_then(|a| a.reservation.as_ref())
+                    .and_then(|a| a.mapped_by_offset.get(&offset_key).and_then(Weak::upgrade))
             });
-        let mapping = self.map_or_copy_code(
-            &path,
-            loc.segment_id,
-            loc.code_offset,
-            &code_bytes,
-            reservation,
-            ledger,
-        )?;
+        let mapping = if let Some(reused) = existing {
+            reused
+        } else {
+            let (reservation, disk_retirement) = self
+                .sealed
+                .iter()
+                .find(|s| s.id == loc.segment_id)
+                .map(|s| (s.reservation.as_ref(), Some(Arc::clone(&s.disk_retirement))))
+                .or_else(|| {
+                    self.active
+                        .as_ref()
+                        .filter(|a| a.id == loc.segment_id)
+                        .map(|a| (a.reservation.as_ref(), Some(Arc::clone(&a.disk_retirement))))
+                })
+                .unwrap_or((None, None));
+            let created = self.map_or_copy_code(
+                &path,
+                loc.segment_id,
+                loc.code_offset,
+                &code_bytes,
+                reservation,
+                disk_retirement,
+                ledger,
+            )?;
 
-        if let Some(seg) = self.sealed.iter_mut().find(|s| s.id == loc.segment_id) {
-            seg.mappings.push(Arc::clone(&mapping));
-        } else if let Some(act) = &mut self.active
-            && act.id == loc.segment_id
-        {
-            act.mappings.push(Arc::clone(&mapping));
-        }
+            if let Some(seg) = self.sealed.iter_mut().find(|s| s.id == loc.segment_id) {
+                seg.mappings.push(Arc::clone(&created));
+                seg.mapped_by_offset
+                    .insert(offset_key, Arc::downgrade(&created));
+            } else if let Some(act) = &mut self.active
+                && act.id == loc.segment_id
+            {
+                act.mappings.push(Arc::clone(&created));
+                act.mapped_by_offset
+                    .insert(offset_key, Arc::downgrade(&created));
+            }
+            created
+        };
 
         Ok(LoadedKernel::new(
             mapping,
@@ -363,7 +394,7 @@ impl SegmentStore {
     pub fn write_batch(
         &mut self,
         batch: &[(Arc<PlanRecord>, PlanCode)],
-        ledger: &dyn Ledger,
+        ledger: &Arc<dyn Ledger>,
         live_keys: &dyn Fn(&[u8]) -> bool,
     ) -> Result<Vec<(Arc<PlanRecord>, LoadedKernel)>> {
         if batch.is_empty() {
@@ -386,7 +417,7 @@ impl SegmentStore {
         &mut self,
         rec: &Arc<PlanRecord>,
         kernel: &PlanCode,
-        ledger: &dyn Ledger,
+        ledger: &Arc<dyn Ledger>,
         live_keys: &dyn Fn(&[u8]) -> bool,
     ) -> Result<(PathBuf, LoadedKernel)> {
         let mut bc_bytes = Vec::new();
@@ -429,7 +460,7 @@ impl SegmentStore {
         &mut self,
         rec: &Arc<PlanRecord>,
         kernel: &PlanCode,
-        ledger: &dyn Ledger,
+        ledger: &Arc<dyn Ledger>,
     ) -> Result<(PathBuf, LoadedKernel)> {
         let mut bc_bytes = Vec::new();
         rec.program.encode(&mut bc_bytes)?;
@@ -494,16 +525,20 @@ impl SegmentStore {
         };
         rec.disk_loc.store_some(loc);
 
+        let disk_retirement = self.active.as_ref().map(|a| Arc::clone(&a.disk_retirement));
         let mapping = self.map_or_copy_code(
             &path,
             seg_id,
             code_offset,
             &kernel.code,
             self.active.as_ref().and_then(|a| a.reservation.as_ref()),
+            disk_retirement,
             ledger,
         )?;
         if let Some(a) = &mut self.active {
             a.mappings.push(Arc::clone(&mapping));
+            a.mapped_by_offset
+                .insert((code_offset, kernel.code.len()), Arc::downgrade(&mapping));
         }
 
         Ok((
@@ -517,6 +552,7 @@ impl SegmentStore {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn map_or_copy_code(
         &self,
         path: &PathBuf,
@@ -524,7 +560,8 @@ impl SegmentStore {
         code_offset: u64,
         code_bytes: &[u8],
         reservation: Option<&Arc<SegmentReservation>>,
-        ledger: &dyn Ledger,
+        disk_retirement: Option<Arc<SegmentDiskRetirement>>,
+        ledger: &Arc<dyn Ledger>,
     ) -> Result<Arc<SegmentMapping>> {
         match self.load_mode {
             LoadMode::FromFile => {
@@ -558,6 +595,7 @@ impl SegmentStore {
                 Ok(Arc::new(SegmentMapping::new(
                     map,
                     seg_id,
+                    disk_retirement,
                     Arc::clone(&self.release_queue),
                 )))
             }
@@ -578,6 +616,7 @@ impl SegmentStore {
                     map,
                     0,
                     aligned,
+                    Arc::clone(ledger),
                     Arc::clone(&self.release_queue),
                 )))
             }
@@ -607,8 +646,10 @@ impl SegmentStore {
                 format_version: SGAX_FORMAT_VERSION,
                 size: self.config.segment_size as u64,
                 mappings: old_act.mappings,
+                mapped_by_offset: old_act.mapped_by_offset,
                 records: old_act.records_written,
                 reservation: old_act.reservation,
+                disk_retirement: old_act.disk_retirement,
             });
         }
 
@@ -648,8 +689,12 @@ impl SegmentStore {
             code_cursor: self.page_size,
             record_cursor: seg_size,
             mappings: Vec::new(),
+            mapped_by_offset: HashMap::new(),
             records_written: Vec::new(),
             reservation,
+            disk_retirement: Arc::new(SegmentDiskRetirement::new(Arc::clone(
+                &self.allocated_bytes,
+            ))),
         });
         Ok(carried)
     }
@@ -724,15 +769,11 @@ impl SegmentStore {
             }
         }
         let _ = self.file_ops.remove_file(&oldest.path);
-        // Each reservation-backed `ExecutableMapping` owns an `Arc<SegmentReservation>`, so
-        // dropping `oldest` releases the store's reference while keeping the virtual reservation
-        // mapped until the last live mapping drops and drains.
-        if let Some(last_map) = oldest.mappings.last() {
-            last_map.mark_unlinked_disk_bytes(oldest.size);
-        } else {
-            self.allocated_bytes
-                .fetch_sub(oldest.size, Ordering::AcqRel);
-        }
+        // Every file-backed mapping of `oldest` shares `oldest.disk_retirement` (and its
+        // `Arc<SegmentReservation>`). Marking the segment unlinked here subtracts `oldest.size`
+        // from `allocated_bytes` exactly once when the very last mapping (and `oldest` itself)
+        // drops — regardless of drop order or whether `QueryCache` was already closed/dropped.
+        oldest.disk_retirement.mark_unlinked(oldest.size);
         self.evicted_segments += 1;
         Ok(carried)
     }

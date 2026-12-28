@@ -22,7 +22,7 @@ use crate::dissemination::{
     emit_imported_event, emit_record_event,
 };
 use crate::gate::{COMPILE_NS_SEED, Gate, NativeEntry, select_native};
-use crate::record::{MappingRelease, PlanCode, PlanRecord};
+use crate::record::{PlanCode, PlanRecord, ReleaseQueue};
 use crate::sgax_file::{FileOps, OsFileOps};
 use crate::store::SegmentStore;
 
@@ -128,7 +128,7 @@ pub struct QueryCache {
     compile_requests: ArrayQueue<Arc<PlanRecord>>,
     /// Jobs run since start; its parity is the turn that picks which queue a job tries first.
     jobs_run: AtomicU64,
-    release_queue: Arc<ArrayQueue<MappingRelease>>,
+    release_queue: Arc<ReleaseQueue>,
     notifier: Arc<dyn JobNotifier>,
     ledger: Arc<dyn Ledger>,
     /// Set by [`QueryCache::close`]: the store is taken and the directory lock released.
@@ -198,7 +198,7 @@ impl QueryCache {
             Some(m) => (m, "explicitly overridden by CacheConfig"),
             None => (probed_mode, probed_reason),
         };
-        let release_queue = Arc::new(ArrayQueue::new(1024));
+        let release_queue = Arc::new(ReleaseQueue::new(1024));
         let disk_allocated = Arc::new(AtomicU64::new(0));
         let jobs = ArrayQueue::new(config.job_queue_cap);
 
@@ -294,7 +294,7 @@ impl QueryCache {
     /// Give `rec` its native plan, once, before any job or worker reserves the record's memory:
     /// the one place the gate is read, so every reservation and release of a record counts the
     /// same bytes.
-    pub(self) fn select_native_plan(&self, rec: &PlanRecord) {
+    fn select_native_plan(&self, rec: &PlanRecord) {
         if rec.native_plan().is_none() {
             let gate = match self.gate_entries {
                 Some(entries) => Gate {
@@ -364,7 +364,7 @@ impl QueryCache {
         );
     }
 
-    pub(self) fn emit_dissemination(&self, rec: &PlanRecord, kind: PlanEventKind, compile_ns: u64) {
+    fn emit_dissemination(&self, rec: &PlanRecord, kind: PlanEventKind, compile_ns: u64) {
         emit_record_event(
             &self.dissemination,
             rec,
@@ -473,7 +473,7 @@ impl QueryCache {
 
     // The refused job comes back to the caller by value, as `ArrayQueue::push` returns it.
     #[allow(clippy::result_large_err)]
-    pub(self) fn enqueue_job(&self, job: CacheJob) -> core::result::Result<(), CacheJob> {
+    fn enqueue_job(&self, job: CacheJob) -> core::result::Result<(), CacheJob> {
         // The count is added before the push and taken back on a refusal, so it never falls
         // below the queue's length however a pop interleaves with a push.
         self.jobs_len.fetch_add(1, Ordering::Relaxed);
@@ -482,13 +482,13 @@ impl QueryCache {
         })
     }
 
-    pub(self) fn dequeue_job(&self) -> Option<CacheJob> {
+    fn dequeue_job(&self) -> Option<CacheJob> {
         let job = self.jobs.pop()?;
         self.jobs_len.fetch_sub(1, Ordering::Relaxed);
         Some(job)
     }
 
-    pub(self) fn enqueue_compile(
+    fn enqueue_compile(
         &self,
         record: Arc<PlanRecord>,
     ) -> core::result::Result<(), Arc<PlanRecord>> {
@@ -499,15 +499,22 @@ impl QueryCache {
         })
     }
 
-    pub(self) fn dequeue_compile(&self) -> Option<Arc<PlanRecord>> {
+    fn dequeue_compile(&self) -> Option<Arc<PlanRecord>> {
         let record = self.compile_requests.pop()?;
         self.compiles_len.fetch_sub(1, Ordering::Relaxed);
         Some(record)
     }
 
-    /// Push a compile request, or when the queue is full count the drop and release the claim, so
-    /// a later run of the plan asks again. Every push into the compile queue goes through here.
-    pub(self) fn push_compile_request(&self, record: Arc<PlanRecord>) -> bool {
+    /// Push a compile request, or when closed/full count the drop (if full) and release the claim,
+    /// so a later run of the plan asks again. Every push into the compile queue goes through here.
+    fn push_compile_request(&self, record: Arc<PlanRecord>) -> bool {
+        if self.is_closed() {
+            if let Some(plan) = record.native_plan() {
+                self.release_seeding(plan);
+            }
+            record.release_compile_claim();
+            return false;
+        }
         let Err(dropped) = self.enqueue_compile(record) else {
             return true;
         };
@@ -688,36 +695,47 @@ impl QueryCache {
     /// run already executing native code keeps its `Arc<SegmentReservation>` safely mapped until
     /// it finishes. Closing again does nothing and succeeds.
     pub fn close(&self) -> Result<()> {
-        let mut guard = self
-            .store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.closed.load(Ordering::Acquire) {
-            kovan::flush_pending();
-            self.drain_releases();
-            return Ok(());
+        // 1. Publish closed with SeqCst FIRST so every concurrent inserter/job observes closed
+        //    before we snapshot and clear the index.
+        self.closed.store(true, Ordering::SeqCst);
+
+        // 2. Acquire `store` ONLY long enough to wait for any in-flight store job to finish,
+        //    take the store, and drop it (releasing DirLock immediately without calling any user
+        //    `Ledger` or `FileOps` callbacks while holding the mutex). Releasing `guard` BEFORE
+        //    `clear_index()` and `drain_releases()` ensures a reentrant `close()` from inside
+        //    `Ledger::release()` never deadlocks, and keeps the mutex off any wait loop.
+        {
+            let mut guard = self
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let store = guard.take();
+            drop(store);
         }
-        self.closed.store(true, Ordering::Release);
-        let store = guard.take();
-        let detached = self.clear_index();
+
+        // 3. Drain queued work and remove every indexed record with full ledger/memory accounting.
         while self.dequeue_job().is_some() {}
         while self.dequeue_compile().is_some() {}
-        // Dropping the store releases its `DirLock` immediately (unlocking the directory before
-        // `close` returns) and drops the store's own references to mappings and reservations; any
-        // reservation still referenced by a live external reader remains mapped until it drops.
-        drop(store);
-        // Flush retired `LoadedKernel`s from kovan FIRST so their `SegmentMapping`s enqueue
-        // `MappingRelease`s before we drain them here.
+        let detached = self.clear_index();
+
+        // 4. Flush retired `LoadedKernel`s from kovan FIRST so their `SegmentMapping`s push onto
+        //    the lossless `ReleaseQueue`, then drain every release.
         kovan::flush_pending();
         self.drain_releases();
-        // If another thread in the process momentarily held a kovan guard (for example on another
-        // engine), `kovan::flush_pending` may have attached a detached kernel to that thread's
-        // slot. Give transient guards a short bounded window to finish and push their releases so
-        // unheld mappings and ledger bytes are reclaimed before `close` returns.
+
+        // 5. If another thread momentarily held a transient kovan guard, wait briefly using short
+        //    parked steps (outside `store.lock()` and without spinning a core) so unheld mappings
+        //    and ledger bytes are reclaimed before `close` returns.
         if detached.iter().any(|f| !f.load(Ordering::Acquire)) {
             let deadline = Instant::now() + Duration::from_millis(50);
+            let mut step = 0u32;
             while detached.iter().any(|f| !f.load(Ordering::Acquire)) && Instant::now() < deadline {
-                std::thread::yield_now();
+                if step < 4 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::park_timeout(Duration::from_micros(200));
+                }
+                step = step.saturating_add(1);
                 kovan::flush();
                 self.drain_releases();
             }
@@ -730,7 +748,7 @@ impl QueryCache {
     /// empty.
     #[inline]
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.closed.load(Ordering::SeqCst)
     }
 
     /// Refuse work on a closed cache with [`SagaxError::CacheClosed`], so a host or a kept plan
@@ -743,39 +761,39 @@ impl QueryCache {
         Ok(())
     }
 
+    /// Flush kovan and drain any deferred mapping releases that arrived after [`close`](Self::close).
+    /// Returns `true` if at least one release was drained.
+    pub fn drain_closed_releases(&self) -> bool {
+        kovan::flush_pending();
+        self.drain_releases()
+    }
+
     /// Remove every record from `index`, clearing its native slot and returning its accounted
-    /// memory bytes to both `memory_used` and `ledger`. Returns the drained-flags of any native
-    /// mappings detached by this pass.
-    pub(self) fn clear_index(&self) -> Vec<Arc<AtomicBool>> {
-        let keys: Vec<PlanKey> = self.index.iter().map(|(k, _)| k.clone()).collect();
+    /// memory bytes to both `memory_used` and `ledger`. Loops until empty so no concurrent
+    /// insertion is ever dropped without ledger accounting.
+    fn clear_index(&self) -> Vec<Arc<AtomicBool>> {
         let mut detached = Vec::new();
-        for key in &keys {
-            if let Some(flag) = self.remove_indexed_returning_flag(key) {
-                detached.push(flag);
+        loop {
+            let keys: Vec<PlanKey> = self.index.iter().map(|(k, _)| k.clone()).collect();
+            if keys.is_empty() {
+                break;
+            }
+            for key in &keys {
+                if let Some(flag) = self.remove_indexed_returning_flag(key) {
+                    detached.push(flag);
+                }
             }
         }
-        self.index.clear();
         detached
     }
 
     /// Release every mapping, ledger byte, and unlinked disk byte the release queue still holds.
     /// Returns `true` if at least one release was processed.
-    pub(self) fn drain_releases(&self) -> bool {
+    fn drain_releases(&self) -> bool {
         let mut drained = false;
         while let Some(rel) = self.release_queue.pop() {
             drained = true;
-            drop(rel.mapping);
-            if rel.copied_reserved_bytes > 0 {
-                self.ledger.release(rel.copied_reserved_bytes);
-            }
-            if rel.disk_bytes_to_release > 0 {
-                let _ =
-                    self.disk_allocated
-                        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                            Some(cur.saturating_sub(rel.disk_bytes_to_release))
-                        });
-            }
-            rel.drained.store(true, Ordering::Release);
+            drop(rel);
         }
         drained
     }
@@ -783,14 +801,15 @@ impl QueryCache {
 
 impl Drop for QueryCache {
     fn drop(&mut self) {
-        self.clear_index();
-        while self.dequeue_job().is_some() {}
-        while self.dequeue_compile().is_some() {}
+        self.closed.store(true, Ordering::SeqCst);
         let _ = self
             .store
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        while self.dequeue_job().is_some() {}
+        while self.dequeue_compile().is_some() {}
+        self.clear_index();
         kovan::flush_pending();
         self.drain_releases();
     }

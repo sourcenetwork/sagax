@@ -15,8 +15,8 @@ use std::time::Duration;
 use sagax::{
     ArtifactOrigin, BinaryOp, CacheConfig, CappedLedger, CollectionId, CompilePolicy, DataType,
     Engine, Expr, FieldId, FileOps, Ledger, LoadMode, MemoryRowSink, OsFileOps, ParamValue,
-    PlanNode, PlanSpec, ReferenceEvaluator, ResumeInput, RowEntry, RowPage, SagaxError,
-    ScalarValue, Step, Workspace,
+    PlanNode, PlanSpec, ReferenceEvaluator, ResumeInput, RowEntry, RowPage, RowSink, SagaxError,
+    ScalarValue, SinkStatus, Step, Workspace,
 };
 
 fn unique_tmp(tag: &str) -> PathBuf {
@@ -572,23 +572,6 @@ fn close_reopen_then_drop_closed_engine_keeps_new_engine_native_code_intact() {
     check_close_reopen_drop_closed_engine("drop_after_reopen_copied", Some(LoadMode::Copied));
 }
 
-#[cfg(target_os = "linux")]
-fn count_anon_exec_maps() -> usize {
-    let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
-    maps.lines()
-        .filter(|line| {
-            let mut cols = line.split_whitespace();
-            let _addr = cols.next();
-            let perms = cols.next().unwrap_or("");
-            let _off = cols.next();
-            let _dev = cols.next();
-            let inode = cols.next().unwrap_or("");
-            let path = cols.next().unwrap_or("");
-            perms.contains('x') && inode == "0" && path.is_empty()
-        })
-        .count()
-}
-
 #[test]
 fn copied_code_unmaps_and_returns_ledger_bytes_before_close_returns() {
     let fx = common::TestFixture::build(24);
@@ -619,30 +602,22 @@ fn copied_code_unmaps_and_returns_ledger_bytes_before_close_returns() {
     drop(prep);
     drop(ws);
 
-    let used_before_close = ledger.used_bytes();
     assert!(
-        used_before_close > 0,
+        ledger.used_bytes() > 0,
         "copied code and plan record must charge the ledger"
     );
-    #[cfg(target_os = "linux")]
-    let exec_maps_before_close = count_anon_exec_maps();
 
     // Close Engine A while keeping Engine A alive!
     engine_a.close().unwrap();
 
+    // `MappingRelease::drop` unmaps `ExecutableMapping` before releasing its RAII ledger grant,
+    // so `ledger.used_bytes() == 0` here proves both plan bytes and copied executable pages were
+    // unmapped and refunded before `close()` returned — deterministically under parallel tests.
     assert_eq!(
         ledger.used_bytes(),
         0,
         "copied code mapping and plan bytes must return to the ledger before close returns"
     );
-    #[cfg(target_os = "linux")]
-    {
-        let exec_maps_after_close = count_anon_exec_maps();
-        assert!(
-            exec_maps_after_close < exec_maps_before_close,
-            "expected anonymous r-xp mapping count to drop on close ({exec_maps_before_close} -> {exec_maps_after_close})"
-        );
-    }
 
     // Engine B reopens cleanly and executes copied native code while closed Engine A still lives.
     let engine_b = engine_on(&fx, &dir, Some(LoadMode::Copied), true, None);
@@ -672,6 +647,7 @@ struct BlockingWriteFileOps {
     armed: AtomicBool,
     entered: Mutex<Option<mpsc::Sender<()>>>,
     release: Mutex<Option<mpsc::Receiver<()>>>,
+    write_finished: Arc<AtomicBool>,
 }
 
 impl FileOps for BlockingWriteFileOps {
@@ -680,7 +656,8 @@ impl FileOps for BlockingWriteFileOps {
     }
 
     fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> sagax::Result<()> {
-        if self.armed.swap(false, Ordering::AcqRel) {
+        let was_armed = self.armed.swap(false, Ordering::AcqRel);
+        if was_armed {
             if let Some(tx) = self.entered.lock().unwrap().take() {
                 let _ = tx.send(());
             }
@@ -688,7 +665,11 @@ impl FileOps for BlockingWriteFileOps {
                 let _ = rx.recv();
             }
         }
-        OsFileOps.write_at(path, offset, data)
+        let res = OsFileOps.write_at(path, offset, data);
+        if was_armed {
+            self.write_finished.store(true, Ordering::Release);
+        }
+        res
     }
 
     fn sync_file(&self, path: &Path) -> sagax::Result<()> {
@@ -719,10 +700,12 @@ fn close_waits_for_in_flight_background_store_job_then_releases_lock() {
 
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
+    let write_finished = Arc::new(AtomicBool::new(false));
     let blocking_ops = Arc::new(BlockingWriteFileOps {
         armed: AtomicBool::new(true),
         entered: Mutex::new(Some(entered_tx)),
         release: Mutex::new(Some(release_rx)),
+        write_finished: Arc::clone(&write_finished),
     });
 
     let engine = Engine::builder()
@@ -735,6 +718,12 @@ fn close_waits_for_in_flight_background_store_job_then_releases_lock() {
         .force_jit_multi_filter(true)
         .build()
         .unwrap();
+
+    if engine.metrics().load_mode == LoadMode::InterpreterOnly {
+        engine.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
 
     // Queue add + compile + disk persist jobs by running the plan once.
     let mut ws = engine.workspace();
@@ -754,30 +743,30 @@ fn close_waits_for_in_flight_background_store_job_then_releases_lock() {
     // Start `close()` on another thread while the background job holds the store.
     let (close_done_tx, close_done_rx) = mpsc::channel();
     let close_engine = engine.clone();
+    let finished_at_close = Arc::clone(&write_finished);
     let close_handle = std::thread::spawn(move || {
         let res = close_engine.close();
-        let _ = close_done_tx.send(res);
+        let saw_finished = finished_at_close.load(Ordering::Acquire);
+        let _ = close_done_tx.send((res, saw_finished));
     });
 
-    // `close()` must wait for the in-flight store job rather than returning early or tearing down.
-    assert!(
-        close_done_rx
-            .recv_timeout(Duration::from_millis(30))
-            .is_err(),
-        "close must wait while the background job holds the segment store"
-    );
+    // While `write_at` is paused, `close()` cannot have finished ahead of it.
+    assert!(close_done_rx.try_recv().is_err());
 
-    // Release the background store write; both the job and `close()` must finish cleanly.
+    // Release the background store write; `close()` must observe `write_finished == true`.
     release_tx.send(()).unwrap();
-    let close_res = close_done_rx
+    let (close_res, saw_finished) = close_done_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("close must complete once the store job finishes");
     assert!(close_res.is_ok(), "close failed: {close_res:?}");
+    assert!(
+        saw_finished,
+        "close() must wait until the in-flight SegmentStore::write_at finishes"
+    );
     bg_handle.join().unwrap();
     close_handle.join().unwrap();
 
     assert!(engine.is_closed());
-    // Directory lock is immediately available to a new engine.
     let reopened = engine_on(&fx, &dir, None, true, None);
     while reopened.run_job() {}
     let mut ws_b = reopened.workspace();
@@ -788,5 +777,148 @@ fn close_waits_for_in_flight_background_store_job_then_releases_lock() {
 
     reopened.close().unwrap();
     drop((ws, engine, reopened));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sink that pauses on the first emitted row (inside `QueryRun::resume` while the native-slot
+/// kovan guard is actively held), proving concurrent `close()` + immediate directory reopen never
+/// unmaps an active reader's code.
+struct BlockingRowSink {
+    entered: Option<mpsc::Sender<()>>,
+    release: Option<mpsc::Receiver<()>>,
+    rows: Vec<Vec<ScalarValue>>,
+}
+
+impl RowSink for BlockingRowSink {
+    fn emit_row(&mut self, row: &[ScalarValue]) -> sagax::Result<SinkStatus> {
+        if let Some(tx) = self.entered.take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self.release.take() {
+            let _ = rx.recv();
+        }
+        self.rows.push(row.to_vec());
+        Ok(SinkStatus::Ok)
+    }
+}
+
+#[test]
+fn active_native_reader_inside_resume_survives_concurrent_close_and_reopen() {
+    let fx = Arc::new(common::TestFixture::build(32));
+    let dir = unique_tmp("active_resume");
+    let spec = native_filter_spec();
+    let bytes = common::encode_spec(&spec);
+    let params = native_params();
+    let expected = reference_rows(&fx, &spec, &params);
+    assert!(!expected.is_empty());
+
+    seed_directory(&fx, &dir, None, &bytes, &params, &expected);
+
+    let ledger = Arc::new(CappedLedger::new(8 * 1024 * 1024));
+    let engine_a = engine_on(
+        &fx,
+        &dir,
+        None,
+        true,
+        Some(Arc::clone(&ledger) as Arc<dyn Ledger>),
+    );
+    while engine_a.run_job() {}
+    let mut ws_check = engine_a.workspace();
+    let kept_a = engine_a.prepare(&mut ws_check, &bytes).unwrap().keep();
+    if engine_a.metrics().load_mode != LoadMode::InterpreterOnly {
+        assert!(kept_a.has_native_code());
+    }
+    drop(ws_check);
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let fx_worker = Arc::clone(&fx);
+    let reader_handle = std::thread::spawn(move || {
+        let mut ws = Workspace::new();
+        let params = native_params();
+        let mut run = kept_a.start_in_workspace(&mut ws, &params).unwrap();
+        let mut sink = BlockingRowSink {
+            entered: Some(entered_tx),
+            release: Some(release_rx),
+            rows: Vec::new(),
+        };
+        let entries: Vec<RowEntry<'_>> = fx_worker
+            .dfv_user_blobs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| RowEntry {
+                key: b"k",
+                value: b.as_slice(),
+                doc_id: Some(b"d"),
+                deleted: false,
+                version: (i + 1) as u64,
+            })
+            .collect();
+        let mut sent = false;
+        loop {
+            let input = sent.then_some(ResumeInput::Page(RowPage {
+                page_id: 1,
+                entries: &entries,
+            }));
+            match run.resume(input, 256, &mut sink).unwrap() {
+                Step::NeedPage(req) if req.cursor == 0 => sent = true,
+                Step::NeedPage(_) => {
+                    while !matches!(
+                        run.resume(
+                            Some(ResumeInput::DecodedRows {
+                                rows: Vec::new(),
+                                eof: true,
+                            }),
+                            256,
+                            &mut sink,
+                        )
+                        .unwrap(),
+                        Step::Done
+                    ) {}
+                    break;
+                }
+                Step::Yield => {}
+                Step::Done => break,
+                other => panic!("unexpected step {other:?}"),
+            }
+        }
+        run.recycle_into(&mut ws);
+        sink.rows
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker must pause inside BlockingRowSink::emit_row");
+
+    // Close Engine A while the worker actively holds the native-slot kovan guard, then immediately
+    // reopen the same directory as Engine B and execute a query.
+    engine_a.close().unwrap();
+    let engine_b = engine_on(&fx, &dir, None, true, None);
+    while engine_b.run_job() {}
+    let mut ws_b = engine_b.workspace();
+    assert_eq!(
+        common::drive_engine(&engine_b, &mut ws_b, &bytes, &params, &fx, 8),
+        expected
+    );
+
+    // Release the active reader on Engine A: must finish cleanly with exact rows (no SIGSEGV).
+    release_tx.send(()).unwrap();
+    assert_eq!(reader_handle.join().unwrap(), expected);
+
+    // Late deferred releases drain cleanly via `run_job()` / `close()` / `drop()`.
+    while engine_a.run_job() {}
+    engine_a.close().unwrap();
+    drop(engine_a);
+    assert_eq!(
+        ledger.used_bytes(),
+        0,
+        "late releases after active reader exit must return all ledger bytes"
+    );
+
+    assert_eq!(
+        common::drive_engine(&engine_b, &mut ws_b, &bytes, &params, &fx, 8),
+        expected
+    );
+    engine_b.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

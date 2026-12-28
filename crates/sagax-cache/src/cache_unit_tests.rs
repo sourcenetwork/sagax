@@ -143,6 +143,143 @@ fn close_returns_indexed_plan_ledger_bytes_before_returning() {
 }
 
 #[test]
+fn reentrant_close_from_ledger_release_does_not_deadlock() {
+    use std::sync::Mutex;
+
+    struct ReentrantLedger {
+        inner: CappedLedger,
+        cache: Mutex<Option<Arc<QueryCache>>>,
+        reentered: AtomicBool,
+    }
+
+    impl Ledger for ReentrantLedger {
+        fn try_reserve(&self, bytes: usize) -> Result<()> {
+            self.inner.try_reserve(bytes)
+        }
+
+        fn release(&self, bytes: usize) {
+            self.inner.release(bytes);
+            if !self.reentered.swap(true, Ordering::AcqRel)
+                && let Some(c) = self.cache.lock().unwrap().as_ref().cloned()
+            {
+                c.close().expect("reentrant close must succeed");
+            }
+        }
+
+        fn used_bytes(&self) -> usize {
+            self.inner.used_bytes()
+        }
+
+        fn limit_bytes(&self) -> Option<usize> {
+            self.inner.limit_bytes()
+        }
+    }
+
+    let ledger = Arc::new(ReentrantLedger {
+        inner: CappedLedger::new(1024 * 1024),
+        cache: Mutex::new(None),
+        reentered: AtomicBool::new(false),
+    });
+    let cache = Arc::new(
+        QueryCache::open(
+            CacheConfig::memory()
+                .max_memory(1024 * 1024)
+                .build()
+                .unwrap(),
+            Arc::clone(&ledger) as Arc<dyn Ledger>,
+            Arc::new(NoopNotifier),
+            None,
+        )
+        .unwrap(),
+    );
+    *ledger.cache.lock().unwrap() = Some(Arc::clone(&cache));
+
+    let _rec = cache.register_or_get(record(b"reentrant_plan"));
+    assert!(ledger.used_bytes() > 0);
+    cache.close().unwrap();
+    assert!(ledger.reentered.load(Ordering::Acquire));
+    assert_eq!(ledger.used_bytes(), 0);
+    *ledger.cache.lock().unwrap() = None;
+}
+
+#[cfg(unix)]
+#[test]
+fn close_with_more_than_1024_copied_mappings_leaks_zero_ledger_bytes() {
+    use crate::record::{LoadedKernel, SegmentMapping};
+    use sagax_jit::ExecutableMapping;
+
+    let ledger = Arc::new(CappedLedger::new(256 * 1024 * 1024));
+    let cache = QueryCache::open(
+        CacheConfig::memory()
+            .max_memory(64 * 1024 * 1024)
+            .load_mode(LoadMode::Copied)
+            .build()
+            .unwrap(),
+        Arc::clone(&ledger) as Arc<dyn Ledger>,
+        Arc::new(NoopNotifier),
+        None,
+    )
+    .unwrap();
+
+    // Minimal valid stub bytes (never executed here, only mapped/unmapped to exercise >1024
+    // mappings overflowing the fast ring of `ReleaseQueue` during `close`).
+    let stub = [0xC3u8; 16];
+    let page = sagax_jit::loader::os_page_size() as usize;
+    let count = 1100usize;
+    for i in 0..count {
+        let key = format!("overflow_plan_{i:04}");
+        let rec = cache.register_or_get(record(key.as_bytes()));
+        ledger.try_reserve(page).unwrap();
+        let map = ExecutableMapping::from_copied_bytes(&stub).unwrap();
+        let seg_map = Arc::new(SegmentMapping::new_with_copied(
+            map,
+            0,
+            page,
+            Arc::clone(&ledger) as Arc<dyn Ledger>,
+            Arc::clone(&cache.release_queue),
+        ));
+        rec.publish_kernel(LoadedKernel::new(
+            seg_map,
+            stub.len(),
+            CodeTag::current("", "", ""),
+            Box::new([]),
+        ));
+    }
+    assert!(ledger.used_bytes() >= count * page);
+    cache.close().unwrap();
+    assert_eq!(
+        ledger.used_bytes(),
+        0,
+        "all >1024 mappings and plan records must be drained and refunded on close"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn loaded_kernel_entry_ptr_panics_on_out_of_bounds_offset() {
+    use crate::record::{EntryRef, LoadedKernel, ReleaseQueue, SegmentMapping};
+    use sagax_data::native::InputForm;
+    use sagax_jit::ExecutableMapping;
+
+    let map = ExecutableMapping::from_copied_bytes(&[0xC3u8; 8]).unwrap();
+    let seg_map = Arc::new(SegmentMapping::new(
+        map,
+        0,
+        None,
+        Arc::new(ReleaseQueue::new(4)),
+    ));
+    let kernel = LoadedKernel::new(seg_map, 8, CodeTag::current("", "", ""), Box::new([]));
+    let bad_entry = EntryRef {
+        op_index: 0,
+        class: KernelClass::MultiFilter,
+        form: InputForm::LentBatch,
+        offset: 8,
+    };
+    let _ = kernel.entry_ptr(&bad_entry);
+}
+
+#[test]
 fn a_dropped_verify_requeue_lets_a_later_run_ask_again() {
     let cache = QueryCache::open(
         CacheConfig::memory()
@@ -169,8 +306,7 @@ fn a_dropped_verify_requeue_lets_a_later_run_ask_again() {
     // Another job holds the store and the queue is full: the deferral cannot be queued.
     let _held = cache.store.lock().unwrap();
     while cache
-        .jobs
-        .push(CacheJob::AddRecord(record(b"filler")))
+        .enqueue_job(CacheJob::AddRecord(record(b"filler")))
         .is_ok()
     {}
     cache.handle_verify_disk(Arc::clone(&rec), None);

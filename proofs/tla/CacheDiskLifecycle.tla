@@ -3,26 +3,32 @@ EXTENDS Naturals, FiniteSets
 
 CONSTANTS SegIds, RecIds, InjectBug, UpgradeBug, CloseBug, DropBug
 
+InstIds == {1, 2}
+
 VARIABLES
     segState,      \* [SegIds -> {"Unused", "Active", "Sealed", "Evicted"}]
     codeWritten,   \* [RecIds -> SegIds \cup {0}]
     recWritten,    \* [RecIds -> BOOLEAN]
     synced,        \* [RecIds -> BOOLEAN]
     unlinked,      \* [SegIds -> BOOLEAN]
-    readers,       \* [SegIds -> 0..2] live reader mapping refcount
     recovered,     \* SUBSET RecIds resurrected after a simulated crash
     segVersion,    \* [SegIds -> 1..2] .sgax format a segment was opened under
     buildVersion,  \* 1..2 format the running build writes (2 after Upgrade)
     codeKept,      \* [RecIds -> BOOLEAN] stored native code is still trusted
-    closed,        \* BOOLEAN: directory lock released and cache closed
-    mapped,        \* [SegIds -> BOOLEAN] reservation/mapping currently mapped in VM
+    activeInst,    \* 0 (directory unlocked/closed) or 1..2 (open engine holding DirLock)
+    storeHolds,    \* [InstIds -> [SegIds -> BOOLEAN]] SegmentStore holds reservation ref
+    readers,       \* [InstIds -> [SegIds -> 0..1]] live external readers executing from inst i
+    queuedRelease, \* [InstIds -> [SegIds -> BOOLEAN]] MappingRelease queued in inst i's ReleaseQueue
+    unmapped,      \* [InstIds -> [SegIds -> BOOLEAN]] inst i's reservation was munmapped
+    dropped,       \* [InstIds -> BOOLEAN] inst i has been dropped
     staleUnmap     \* SUBSET SegIds: stale raw unmaps left queued across Close under DropBug
 
 upg == <<segVersion, buildVersion, codeKept>>
-closeVars == <<closed, mapped, staleUnmap>>
+instVars == <<activeInst, storeHolds, readers, queuedRelease, unmapped, dropped, staleUnmap>>
 
-vars == <<segState, codeWritten, recWritten, synced, unlinked, readers, recovered,
-          segVersion, buildVersion, codeKept, closed, mapped, staleUnmap>>
+vars == <<segState, codeWritten, recWritten, synced, unlinked, recovered,
+          segVersion, buildVersion, codeKept,
+          activeInst, storeHolds, readers, queuedRelease, unmapped, dropped, staleUnmap>>
 
 TypeOK ==
     /\ segState \in [SegIds -> {"Unused", "Active", "Sealed", "Evicted"}]
@@ -30,18 +36,23 @@ TypeOK ==
     /\ recWritten \in [RecIds -> BOOLEAN]
     /\ synced \in [RecIds -> BOOLEAN]
     /\ unlinked \in [SegIds -> BOOLEAN]
-    /\ readers \in [SegIds -> 0..2]
     /\ recovered \subseteq RecIds
     /\ segVersion \in [SegIds -> 1..2]
     /\ buildVersion \in 1..2
     /\ codeKept \in [RecIds -> BOOLEAN]
-    /\ closed \in BOOLEAN
-    /\ mapped \in [SegIds -> BOOLEAN]
+    /\ activeInst \in (InstIds \cup {0})
+    /\ storeHolds \in [InstIds -> [SegIds -> BOOLEAN]]
+    /\ readers \in [InstIds -> [SegIds -> 0..1]]
+    /\ queuedRelease \in [InstIds -> [SegIds -> BOOLEAN]]
+    /\ unmapped \in [InstIds -> [SegIds -> BOOLEAN]]
+    /\ dropped \in [InstIds -> BOOLEAN]
     /\ staleUnmap \subseteq SegIds
 
+\* No instance's reservation is ever unmapped while any reader executes from it, and no segment is
+\* marked Evicted while any reader still holds a mapping.
 UnmapSafety ==
-    /\ \A s \in SegIds : segState[s] = "Evicted" => readers[s] = 0
-    /\ \A s \in SegIds : ~mapped[s] => readers[s] = 0
+    /\ \A i \in InstIds, s \in SegIds : unmapped[i][s] => readers[i][s] = 0
+    /\ \A s \in SegIds : segState[s] = "Evicted" => \A i \in InstIds : readers[i][s] = 0
 
 CrashPrefixSoundness ==
     \A r \in recovered : synced[r] = TRUE
@@ -62,131 +73,170 @@ Init ==
     /\ recWritten = [r \in RecIds |-> FALSE]
     /\ synced = [r \in RecIds |-> FALSE]
     /\ unlinked = [s \in SegIds |-> FALSE]
-    /\ readers = [s \in SegIds |-> 0]
     /\ recovered = {}
     /\ segVersion = [s \in SegIds |-> 1]
     /\ buildVersion = 1
     /\ codeKept = [r \in RecIds |-> FALSE]
-    /\ closed = FALSE
-    /\ mapped = [s \in SegIds |-> FALSE]
+    /\ activeInst = 1
+    /\ storeHolds = [i \in InstIds |-> [s \in SegIds |-> FALSE]]
+    /\ readers = [i \in InstIds |-> [s \in SegIds |-> 0]]
+    /\ queuedRelease = [i \in InstIds |-> [s \in SegIds |-> FALSE]]
+    /\ unmapped = [i \in InstIds |-> [s \in SegIds |-> FALSE]]
+    /\ dropped = [i \in InstIds |-> FALSE]
     /\ staleUnmap = {}
 
 OpenSegment(s) ==
-    /\ ~closed
+    /\ activeInst # 0
     /\ segState[s] = "Unused"
     /\ \A other \in SegIds : segState[other] # "Active"
     /\ segState' = [segState EXCEPT ![s] = "Active"]
     /\ segVersion' = [segVersion EXCEPT ![s] = buildVersion]
-    /\ mapped' = [mapped EXCEPT ![s] = TRUE]
-    /\ UNCHANGED <<buildVersion, codeKept, codeWritten, recWritten, synced, unlinked, readers, recovered, closed, staleUnmap>>
+    /\ storeHolds' = [storeHolds EXCEPT ![activeInst][s] = TRUE]
+    /\ unmapped' = [unmapped EXCEPT ![activeInst][s] = FALSE]
+    /\ UNCHANGED <<buildVersion, codeKept, codeWritten, recWritten, synced, unlinked, recovered,
+                   activeInst, readers, queuedRelease, dropped, staleUnmap>>
 
 WriteCode(r, s) ==
-    /\ ~closed
+    /\ activeInst # 0
     /\ segState[s] = "Active"
     /\ codeWritten[r] = 0
     /\ codeWritten' = [codeWritten EXCEPT ![r] = s]
     /\ codeKept' = [codeKept EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<segVersion, buildVersion, segState, recWritten, synced, unlinked, readers, recovered, closeVars>>
+    /\ UNCHANGED <<segVersion, buildVersion, segState, recWritten, synced, unlinked, recovered, instVars>>
 
 WriteRecord(r) ==
-    /\ ~closed
+    /\ activeInst # 0
     /\ codeWritten[r] # 0
     /\ segState[codeWritten[r]] = "Active"
     /\ ~recWritten[r]
     /\ recWritten' = [recWritten EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<upg, segState, codeWritten, synced, unlinked, readers, recovered, closeVars>>
+    /\ UNCHANGED <<upg, segState, codeWritten, synced, unlinked, recovered, instVars>>
 
 SyncRecord(r) ==
-    /\ ~closed
+    /\ activeInst # 0
     /\ recWritten[r]
     /\ ~synced[r]
     /\ synced' = [synced EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, unlinked, readers, recovered, closeVars>>
+    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, unlinked, recovered, instVars>>
 
 SealSegment(s) ==
-    /\ ~closed
+    /\ activeInst # 0
     /\ segState[s] = "Active"
     /\ segState' = [segState EXCEPT ![s] = "Sealed"]
-    /\ UNCHANGED <<upg, codeWritten, recWritten, synced, unlinked, readers, recovered, closeVars>>
+    /\ UNCHANGED <<upg, codeWritten, recWritten, synced, unlinked, recovered, instVars>>
 
 AcquireMapping(s) ==
-    /\ ~closed
+    /\ activeInst # 0
     /\ segState[s] \in {"Active", "Sealed"}
     /\ ~unlinked[s]
-    /\ mapped[s]
-    /\ readers[s] < 2
-    /\ readers' = [readers EXCEPT ![s] = @ + 1]
-    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, unlinked, recovered, closeVars>>
+    /\ storeHolds[activeInst][s]
+    /\ ~unmapped[activeInst][s]
+    /\ readers[activeInst][s] < 1
+    /\ readers' = [readers EXCEPT ![activeInst][s] = @ + 1]
+    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, unlinked, recovered,
+                   activeInst, storeHolds, queuedRelease, unmapped, dropped, staleUnmap>>
 
-\* A live reader may finish and drop its mapping even after Close; when the last reader on a
-\* closed cache drops, its Arc<SegmentReservation> unmaps the segment cleanly.
-ReleaseMapping(s) ==
-    /\ readers[s] > 0
-    /\ readers' = [readers EXCEPT ![s] = @ - 1]
-    /\ mapped' = IF closed /\ readers[s] = 1
-                 THEN [mapped EXCEPT ![s] = FALSE]
-                 ELSE mapped
-    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, unlinked, recovered, closed, staleUnmap>>
+\* A live reader finishes (even after Close) and moves its owned ExecutableMapping onto the
+\* lossless deferred ReleaseQueue without calling munmap on the worker thread.
+ReleaseMapping(i, s) ==
+    /\ readers[i][s] > 0
+    /\ readers' = [readers EXCEPT ![i][s] = @ - 1]
+    /\ queuedRelease' = [queuedRelease EXCEPT ![i][s] = TRUE]
+    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, unlinked, recovered,
+                   activeInst, storeHolds, unmapped, dropped, staleUnmap>>
+
+\* A background job (or close / drop) drains a queued MappingRelease. Its Arc<SegmentReservation>
+\* unmaps the reservation if and only if neither the store nor any live reader still references it.
+DrainRelease(i, s) ==
+    /\ queuedRelease[i][s]
+    /\ queuedRelease' = [queuedRelease EXCEPT ![i][s] = FALSE]
+    /\ unmapped' = IF ~storeHolds[i][s] /\ readers[i][s] = 0
+                   THEN [unmapped EXCEPT ![i][s] = TRUE]
+                   ELSE unmapped
+    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, unlinked, recovered,
+                   activeInst, storeHolds, readers, dropped, staleUnmap>>
 
 UnlinkSegment(s) ==
-    /\ ~closed
+    /\ activeInst # 0
     /\ segState[s] = "Sealed"
     /\ ~unlinked[s]
     /\ unlinked' = [unlinked EXCEPT ![s] = TRUE]
-    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, readers, recovered, closeVars>>
+    /\ storeHolds' = [storeHolds EXCEPT ![activeInst][s] = FALSE]
+    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, recovered,
+                   activeInst, readers, queuedRelease, unmapped, dropped, staleUnmap>>
 
-\* Background release job only marks Evicted/unmapped after unlinked AND readers = 0 (unless InjectBug).
+\* Evicted once unlinked and no instance still has live readers or queued releases (unless InjectBug).
 ReclaimSegment(s) ==
-    /\ ~closed
+    /\ activeInst # 0
     /\ segState[s] = "Sealed"
     /\ unlinked[s]
-    /\ (InjectBug \/ readers[s] = 0)
+    /\ (InjectBug \/ (\A i \in InstIds : readers[i][s] = 0 /\ ~queuedRelease[i][s]))
     /\ segState' = [segState EXCEPT ![s] = "Evicted"]
-    /\ mapped' = [mapped EXCEPT ![s] = FALSE]
-    /\ UNCHANGED <<upg, codeWritten, recWritten, synced, unlinked, readers, recovered, closed, staleUnmap>>
+    /\ unmapped' = [i \in InstIds |-> [unmapped[i] EXCEPT ![s] = TRUE]]
+    /\ UNCHANGED <<upg, codeWritten, recWritten, synced, unlinked, recovered,
+                   activeInst, storeHolds, readers, queuedRelease, dropped, staleUnmap>>
 
-\* Close releases the directory lock immediately and drops SegmentStore's own reservation refs.
-\* Under CloseBug, SegmentStore::drop unmaps every reservation immediately even with live readers.
-\* Under DropBug, draining releases before flushing leaves stale raw unmaps queued until Drop.
+\* Close releases DirLock immediately (activeInst' = 0), drops SegmentStore's own reservation refs,
+\* flushes retired kernels, and drains queued releases.
+\* - Under CloseBug: SegmentStore::drop unmaps every reservation held by the store even with readers.
+\* - Under DropBug: draining before flushing leaves raw unmaps in staleUnmap until DropClosed.
 Close ==
-    /\ ~closed
-    /\ closed' = TRUE
-    /\ segState' = [s \in SegIds |-> IF segState[s] = "Active" THEN "Sealed" ELSE segState[s]]
-    /\ mapped' = IF CloseBug
-                 THEN [s \in SegIds |-> FALSE]
-                 ELSE [s \in SegIds |-> mapped[s] /\ readers[s] > 0]
-    /\ staleUnmap' = IF DropBug
-                     THEN staleUnmap \cup {s \in SegIds : mapped[s]}
-                     ELSE {}
-    /\ UNCHANGED <<upg, codeWritten, recWritten, synced, unlinked, readers, recovered>>
+    /\ activeInst # 0
+    /\ LET i == activeInst
+       IN /\ activeInst' = 0
+          /\ segState' = [s \in SegIds |-> IF segState[s] = "Active" THEN "Sealed" ELSE segState[s]]
+          /\ storeHolds' = [storeHolds EXCEPT ![i] = [s \in SegIds |-> FALSE]]
+          /\ queuedRelease' = [queuedRelease EXCEPT ![i] = [s \in SegIds |-> FALSE]]
+          /\ unmapped' = IF CloseBug
+                         THEN [unmapped EXCEPT ![i] = [s \in SegIds |-> unmapped[i][s] \/ storeHolds[i][s]]]
+                         ELSE [unmapped EXCEPT ![i] = [s \in SegIds |-> unmapped[i][s] \/ (storeHolds[i][s] /\ readers[i][s] = 0)]]
+          /\ staleUnmap' = IF DropBug
+                           THEN staleUnmap \cup {s \in SegIds : storeHolds[i][s]}
+                           ELSE {}
+    /\ UNCHANGED <<upg, codeWritten, recWritten, synced, unlinked, recovered, readers, dropped>>
 
-\* A newer engine reopens the unlocked directory while an earlier closed engine handle may still exist.
+\* Engine 2 reopens the unlocked directory while closed Engine 1 may still be alive and undropped,
+\* acquiring its own fresh reservations for every sealed non-unlinked segment.
 Reopen ==
-    /\ closed
-    /\ closed' = FALSE
-    /\ mapped' = [s \in SegIds |-> mapped[s] \/ (segState[s] = "Sealed" /\ ~unlinked[s])]
-    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, unlinked, readers, recovered, staleUnmap>>
+    /\ activeInst = 0
+    /\ ~dropped[2]
+    /\ activeInst' = 2
+    /\ storeHolds' = [storeHolds EXCEPT ![2] = [s \in SegIds |-> segState[s] = "Sealed" /\ ~unlinked[s]]]
+    /\ unmapped' = [unmapped EXCEPT ![2] = [s \in SegIds |-> FALSE]]
+    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, unlinked, recovered,
+                   readers, queuedRelease, dropped, staleUnmap>>
 
-\* Dropping an earlier closed engine drains any stale raw unmap queue (only non-empty under DropBug).
-DropClosed ==
-    /\ ~closed
-    /\ staleUnmap # {}
-    /\ mapped' = [s \in SegIds |-> IF s \in staleUnmap THEN FALSE ELSE mapped[s]]
-    /\ staleUnmap' = {}
-    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, unlinked, readers, recovered, closed>>
+\* Dropping a closed engine drains its own remaining releases cleanly (reachable in green config!).
+\* Under DropBug, stale raw unmaps from Engine 1 also clobber the active reopened Engine 2's code.
+DropClosed(i) ==
+    /\ i # activeInst
+    /\ ~dropped[i]
+    /\ \A s \in SegIds : ~storeHolds[i][s]
+    /\ dropped' = [dropped EXCEPT ![i] = TRUE]
+    /\ queuedRelease' = [queuedRelease EXCEPT ![i] = [s \in SegIds |-> FALSE]]
+    /\ unmapped' = [j \in InstIds |->
+                       [s \in SegIds |->
+                           IF j = i /\ readers[i][s] = 0 /\ queuedRelease[i][s]
+                           THEN TRUE
+                           ELSE IF DropBug /\ j = activeInst /\ s \in staleUnmap
+                           THEN TRUE
+                           ELSE unmapped[j][s]]]
+    /\ staleUnmap' = IF i = 1 THEN {} ELSE staleUnmap
+    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, unlinked, recovered,
+                   activeInst, storeHolds, readers>>
 
 \* Crash recovery walks backward and accepts only synced intact records (unless InjectBug).
 Recover ==
-    /\ ~closed
+    /\ activeInst # 0
     /\ IF InjectBug
        THEN recovered' = {r \in RecIds : recWritten[r]}
        ELSE recovered' = {r \in RecIds : synced[r] /\ codeWritten[r] # 0 /\ ~unlinked[codeWritten[r]]}
-    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, unlinked, readers, closeVars>>
+    /\ UNCHANGED <<upg, segState, codeWritten, recWritten, synced, unlinked, instVars>>
 
 \* Restart under a newer build: older-format segments are read, their records keep bytecode and lose code
 \* (UpgradeBug deletes them instead). A restart seals the active segment, so no write continues in an older format.
 Upgrade ==
-    /\ ~closed
+    /\ activeInst # 0
     /\ buildVersion = 1
     /\ buildVersion' = 2
     /\ codeKept' = [r \in RecIds |-> codeKept[r] /\ codeWritten[r] # 0 /\ segVersion[codeWritten[r]] = 2]
@@ -194,17 +244,26 @@ Upgrade ==
                    THEN [s \in SegIds |-> unlinked[s] \/ segVersion[s] = 1]
                    ELSE unlinked
     /\ segState' = [s \in SegIds |-> IF segState[s] = "Active" THEN "Sealed" ELSE segState[s]]
-    /\ UNCHANGED <<codeWritten, recWritten, synced, readers, recovered, segVersion, closeVars>>
+    /\ UNCHANGED <<codeWritten, recWritten, synced, recovered, segVersion, instVars>>
+
+\* Terminal stuttering once both engines have closed, drained all readers, and dropped.
+Done ==
+    /\ activeInst = 0
+    /\ dropped[1] /\ dropped[2]
+    /\ \A i \in InstIds, s \in SegIds : readers[i][s] = 0 /\ ~queuedRelease[i][s]
+    /\ UNCHANGED vars
 
 Next ==
-    \/ \E s \in SegIds : OpenSegment(s) \/ SealSegment(s) \/ AcquireMapping(s) \/ ReleaseMapping(s) \/ UnlinkSegment(s) \/ ReclaimSegment(s)
+    \/ \E s \in SegIds : OpenSegment(s) \/ SealSegment(s) \/ AcquireMapping(s) \/ UnlinkSegment(s) \/ ReclaimSegment(s)
+    \/ \E i \in InstIds, s \in SegIds : ReleaseMapping(i, s) \/ DrainRelease(i, s)
+    \/ \E i \in InstIds : DropClosed(i)
     \/ \E r \in RecIds, s \in SegIds : WriteCode(r, s)
     \/ \E r \in RecIds : WriteRecord(r) \/ SyncRecord(r)
     \/ Close
     \/ Reopen
-    \/ DropClosed
     \/ Recover
     \/ Upgrade
+    \/ Done
 
 Spec == Init /\ [][Next]_vars
 

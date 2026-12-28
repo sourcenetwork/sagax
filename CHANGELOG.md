@@ -21,10 +21,21 @@
 
 - **`SagaxError` is now `#[non_exhaustive]`.** Adding future error variants will no longer break
   exhaustive matches in downstream crates.
-- **File-backed `ExecutableMapping` slices retain `Arc<SegmentReservation>`.**
-  `SegmentReservation::map_readonly_file_at` now takes `&Arc<Self>` so the underlying virtual
-  address reservation stays mapped until the last live mapping drops and cannot be double-unmapped
-  after `close` and reopen.
+- **Owned executable mappings and shared `Arc<SegmentReservation>` lifetimes (`sagax-jit`,
+  `sagax-cache`).**
+  - `SegmentReservation::map_readonly_file_at` now takes `&Arc<Self>` and rejects overlapping
+    `MAP_FIXED` ranges so reservations stay mapped until the last live mapping drops and cannot be
+    overwritten or double-unmapped.
+  - Removed raw pointer helpers `ExecutableMapping::into_raw` and `ExecutableMapping::unmap_raw`,
+    and removed `SegmentStore::notify_mapping_released`.
+  - Replaced `ArrayQueue<MappingRelease>` with the lossless `ReleaseQueue` (fast ring plus
+    unbounded overflow spill) and updated `SegmentMapping::new`, `SegmentMapping::new_with_copied`,
+    `SegmentStore::open`, `SegmentStore::load_from_disk`, `SegmentStore::write_batch`, and
+    `MappingRelease` to carry owned `ExecutableMapping` handles and RAII ledger /
+    `SegmentDiskRetirement` accounting.
+  - `QueryCache::close` and `Engine::close` now wait for any in-flight background store job to
+    finish before releasing the directory lock, and `run_job` after `close` runs no normal jobs
+    while still draining any late deferred mapping releases.
 
 ## 0.1.1
 

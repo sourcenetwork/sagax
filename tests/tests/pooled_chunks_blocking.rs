@@ -7,11 +7,12 @@ use std::sync::Arc;
 
 use sagax::ExecutionKnobs;
 use sagax::{
-    AggSpec, AggregateKind, BinaryOp, CacheConfig, CollectionId, CollectionSchema, DataType,
-    Engine, Expr, FieldEncoding, FieldId, FieldSchema, JoinKind, LayoutEncoder, LayoutEncoding,
-    LayoutField, LayoutId, LayoutRegistry, LayoutSpec, MemoryCatalog, MemoryRowSink, NullOrder,
-    ParamValue, PlanNode, PlanSpec, ReferenceEvaluator, ResumeInput, RowEntry, RowPage,
-    ScalarValue, SortDir, SortKeySpec, StandardDialect, Step, UnnestMode,
+    AggSpec, AggregateKind, BinaryOp, CacheConfig, CollectionId, CollectionSchema,
+    DEFAULT_CHUNK_CAP, DataType, Engine, Expr, FieldEncoding, FieldId, FieldSchema, JoinKind,
+    LayoutEncoder, LayoutEncoding, LayoutField, LayoutId, LayoutRegistry, LayoutSpec,
+    MemoryCatalog, MemoryRowSink, NullOrder, ParamValue, PlanNode, PlanSpec, ReferenceEvaluator,
+    ResumeInput, RowEntry, RowPage, RunStats, ScalarValue, SortDir, SortKeySpec, StandardDialect,
+    Step, UnnestMode,
 };
 use sagax_data::ColumnBufferRef;
 
@@ -57,6 +58,10 @@ fn engine() -> Engine {
 }
 
 fn engine_with(knobs: ExecutionKnobs) -> Engine {
+    engine_with_spill(knobs, None)
+}
+
+fn engine_with_spill(knobs: ExecutionKnobs, soft_spill_budget: Option<usize>) -> Engine {
     let mut catalog = MemoryCatalog::new(1);
     catalog.insert_collection(schema(STRINGS, "strings", DataType::String));
     catalog.insert_collection(schema(
@@ -69,7 +74,7 @@ fn engine_with(knobs: ExecutionKnobs) -> Engine {
     let mut layouts = LayoutRegistry::new();
     layouts.register(layout(STRINGS, DataType::String));
     layouts.register(layout(PAIRS, DataType::Int64));
-    Engine::builder()
+    let mut builder = Engine::builder()
         .catalog(Arc::new(catalog) as Arc<dyn sagax::Catalog>)
         .dialect(Arc::new(StandardDialect::new()) as Arc<dyn sagax::Dialect>)
         .layouts(Arc::new(layouts))
@@ -80,9 +85,11 @@ fn engine_with(knobs: ExecutionKnobs) -> Engine {
                 .build()
                 .unwrap(),
         )
-        .knobs(knobs)
-        .build()
-        .unwrap()
+        .knobs(knobs);
+    if let Some(budget) = soft_spill_budget {
+        builder = builder.soft_spill_budget(budget);
+    }
+    builder.build().unwrap()
 }
 
 fn int(v: i64) -> ScalarValue {
@@ -200,6 +207,17 @@ fn run_on(
     budget: usize,
     poison: bool,
 ) -> Rows {
+    run_on_with_stats(eng, spec, params, feeds, budget, poison).0
+}
+
+fn run_on_with_stats(
+    eng: &Engine,
+    spec: &PlanSpec,
+    params: &[ParamValue<'_>],
+    feeds: &[(CollectionId, Feed<'_>)],
+    budget: usize,
+    poison: bool,
+) -> (Rows, RunStats) {
     let mut ws = eng.workspace();
     let bytes = common::encode_spec(spec);
     let prep = eng.prepare(&mut ws, &bytes).unwrap();
@@ -266,7 +284,7 @@ fn run_on(
                     &mut sink,
                 )
                 .unwrap(),
-            Step::Done => return sink.rows,
+            Step::Done => return (sink.rows, run.stats().clone()),
             other => panic!("unexpected step: {other:?}"),
         };
     }
@@ -605,9 +623,11 @@ fn a_pack_is_handed_on_before_a_yield_in_the_middle_of_an_input() {
     }
 }
 
-/// A filter that keeps one row in five fills a pack 50 rows a page, so the pack steps over the
-/// chunk cap (1,000 rows, then 1,050) instead of landing on it. The group table refuses a larger
-/// chunk than the cap, so the pack goes on before the page that would take it over.
+/// A filter that keeps one row in five fills a pack across chunks and pages so that, without the
+/// pre-pack cap check, the pack steps over `chunk_cap` (e.g., 6+2=8 at cap 7 with threshold 0.35,
+/// 8+2=10 at cap 9, 50+12=62 at cap 60, and 1,000+50=1,050 at cap 1,024). Every chunk handed to
+/// the blocking sink must stay at or below the effective chunk cap (clamped to `1..=1,024`),
+/// including when a caller requests a `chunk_cap` above 1,024.
 #[test]
 fn a_pack_never_hands_a_blocking_sink_more_rows_than_the_cap() {
     let data: Rows = (0..7_500).map(|i| vec![int(i % 5), int(i)]).collect();
@@ -627,6 +647,20 @@ fn a_pack_never_hands_a_blocking_sink_more_rows_than_the_cap() {
         ],
         keep_group_members: false,
     };
+    let cases = [
+        // At cap 7, 2-row chunks have density 2/7 = 0.286; threshold 0.35 packs them so 6 + 2
+        // would step over 7 without the pre-pack guard.
+        (7usize, 0.35f64),
+        // At cap 9 and default threshold 0.25, 2/9 = 0.222 packs so 8 + 2 would step over 9.
+        (9, 0.25),
+        // At cap 60 and PAGE = 250, chunks are 60*4 + 10 (12*4 + 2 = 50 survivors); next 12
+        // would step over 60 to 62.
+        (60, 0.25),
+        // At default cap 1,024, 50 survivors/page * 20 pages = 1,000; next 50 would step to 1,050.
+        (DEFAULT_CHUNK_CAP, 0.25),
+        // A cap above DEFAULT_CHUNK_CAP is clamped to 1,024 so group/join tables never reject it.
+        (2048, 0.25),
+    ];
     for root in [
         grouped(vec![]),
         grouped(vec![col(0)]),
@@ -635,16 +669,174 @@ fn a_pack_never_hands_a_blocking_sink_more_rows_than_the_cap() {
         let spec = spec(root);
         let p = params(1);
         let expected = reference(&spec, &p, &[(PAIRS, &data)]);
-        for chunk_cap in [7, 60, ExecutionKnobs::default().chunk_cap] {
-            let eng = engine_with(ExecutionKnobs {
+        for (chunk_cap, compact_threshold) in cases {
+            let knobs = ExecutionKnobs {
                 chunk_cap,
+                compact_threshold,
                 ..ExecutionKnobs::default()
-            });
+            };
+            let eng = engine_with(knobs);
             let feeds = [(PAIRS, Feed::Pages(docs.clone()))];
+            let (got, stats) = run_on_with_stats(&eng, &spec, &p, &feeds, 256, true);
+            assert_eq!(got, expected, "chunk cap {chunk_cap}");
+            let eff_cap = knobs.effective_chunk_cap() as u64;
+            assert!(
+                stats.max_blocking_chunk_rows > 0 && stats.max_blocking_chunk_rows <= eff_cap,
+                "chunk cap {chunk_cap} (effective {eff_cap}): blocking sink got {} rows",
+                stats.max_blocking_chunk_rows
+            );
+        }
+    }
+}
+
+/// Unmatched build rows drained by `finish_joins` (Right and Full outer joins) flow through a
+/// downstream sparse filter into the cross-chunk pack. Every packed row must be flushed before
+/// the blocking sink (`Sort` or `Count`) finalizes, and long string views into build pages must
+/// be consumed before the join table is released.
+#[test]
+fn right_and_full_join_end_rows_survive_sparse_filter_before_blocking_sink() {
+    let left: Rows = vec![vec![int(-1), int(-1)]];
+    let count_agg = |input| PlanNode::Aggregate {
+        input: Box::new(input),
+        group_by: vec![],
+        aggs: vec![AggSpec {
+            kind: AggregateKind::Count,
+            expr: None,
+            filter: None,
+        }],
+        keep_group_members: false,
+    };
+
+    for (build_rows, expected_survivors) in [(100usize, 24usize), (2_000, 480), (5_120, 1_230)] {
+        let right: Rows = (0..build_rows as i64)
+            .map(|i| vec![int(i), int(i % 25)])
+            .collect();
+        for kind in [JoinKind::Right, JoinKind::Full] {
+            let join = PlanNode::HashJoin {
+                left: Box::new(scan(PAIRS)),
+                right: Box::new(scan(RIGHT)),
+                left_keys: vec![col(0)],
+                right_keys: vec![col(0)],
+                on_filter: None,
+                kind,
+            };
+            // Keeps 6 of every 25 build rows (density 0.24 < compact_threshold 0.25).
+            let sparse = below(join, 3);
+            let p = params(6);
+            let feeds = [
+                (PAIRS, Feed::Decoded(&left)),
+                (RIGHT, Feed::Decoded(&right)),
+            ];
+
+            let sort_spec = spec(sort(sparse.clone(), &[2]));
+            let expected_sort = reference(&sort_spec, &p, &[(PAIRS, &left), (RIGHT, &right)]);
+            assert_eq!(expected_sort.len(), expected_survivors);
+            for budget in [256, 64] {
+                let got = run_with(&sort_spec, &p, &feeds, budget, true);
+                assert_eq!(
+                    got, expected_sort,
+                    "{kind:?} Sort build={build_rows} budget={budget}"
+                );
+            }
+
+            let count_spec = spec(count_agg(sparse));
+            let expected_count = reference(&count_spec, &p, &[(PAIRS, &left), (RIGHT, &right)]);
+            assert_eq!(expected_count, vec![vec![int(expected_survivors as i64)]]);
+            for chunk_cap in [DEFAULT_CHUNK_CAP, 60] {
+                let eng = engine_with(ExecutionKnobs {
+                    chunk_cap,
+                    ..ExecutionKnobs::default()
+                });
+                let got = run_on(&eng, &count_spec, &p, &feeds, 256, true);
+                assert_eq!(
+                    got, expected_count,
+                    "{kind:?} Count build={build_rows} cap={chunk_cap}"
+                );
+            }
+        }
+    }
+
+    // Long strings on the build side of Right/Full outer joins (both in-memory and spilled): views
+    // into build/reader pages must be handed on before the next finish_once call or table release.
+    let right_strings = string_rows(12_000);
+    let right_docs = encode(STRINGS, DataType::String, &right_strings);
+    let spilled_eng = engine_with_spill(ExecutionKnobs::default(), Some(512 * 1024));
+    for kind in [JoinKind::Right, JoinKind::Full] {
+        let join = PlanNode::HashJoin {
+            left: Box::new(scan(PAIRS)),
+            right: Box::new(scan(STRINGS)),
+            left_keys: vec![col(0)],
+            right_keys: vec![col(0)],
+            on_filter: None,
+            kind,
+        };
+        let sparse = below(join, 2);
+        let p = params(1_200);
+        let sort_spec = spec(sort(sparse.clone(), &[2]));
+        let expected = reference(&sort_spec, &p, &[(PAIRS, &left), (STRINGS, &right_strings)]);
+        assert_eq!(expected.len(), 1_200);
+        let feeds = [
+            (PAIRS, Feed::Decoded(&left)),
+            (STRINGS, Feed::Pages(right_docs.clone())),
+        ];
+        assert_eq!(run_with(&sort_spec, &p, &feeds, 128, true), expected);
+        let (got_spilled, stats) =
+            run_on_with_stats(&spilled_eng, &sort_spec, &p, &feeds, 128, true);
+        assert_eq!(got_spilled, expected, "{kind:?} spilled long strings");
+        assert!(stats.spill_bytes > 0, "{kind:?} expected spill");
+    }
+}
+
+/// A hash-join build side fed through a sparse filter packs survivors before `HashJoinBuild`.
+/// Verify pack sizes just under, at, and just over `chunk_cap` (including stepping over across
+/// page boundaries) match the reference evaluator and never exceed `chunk_cap`.
+#[test]
+fn hash_join_build_side_through_sparse_filter_around_chunk_cap() {
+    let make_build = |survivors: usize| -> Rows {
+        // Every 5th row passes `col(1) < 1` (density 0.20 < 0.25), yielding exactly `survivors`.
+        (0..(survivors * 5) as i64)
+            .map(|i| vec![int(i / 5), int(i % 5)])
+            .collect()
+    };
+
+    for chunk_cap in [60usize, DEFAULT_CHUNK_CAP] {
+        let eng = engine_with(ExecutionKnobs {
+            chunk_cap,
+            ..ExecutionKnobs::default()
+        });
+        // Just under, at, just over, and well over (multi-flush stepping across cap).
+        for survivors in [chunk_cap - 1, chunk_cap, chunk_cap + 1, chunk_cap + 50] {
+            let right = make_build(survivors);
+            let left: Rows = (0..survivors as i64)
+                .step_by(7)
+                .map(|k| vec![int(k), int(k * 3)])
+                .collect();
+            let join = PlanNode::HashJoin {
+                left: Box::new(scan(PAIRS)),
+                right: Box::new(below(scan(RIGHT), 1)),
+                left_keys: vec![col(0)],
+                right_keys: vec![col(0)],
+                on_filter: None,
+                kind: JoinKind::Inner,
+            };
+            let plan = spec(sort(join, &[0]));
+            let p = params(1);
+            let expected = reference(&plan, &p, &[(PAIRS, &left), (RIGHT, &right)]);
+            assert_eq!(expected.len(), left.len());
+            let feeds = [
+                (PAIRS, Feed::Decoded(&left)),
+                (RIGHT, Feed::Decoded(&right)),
+            ];
+            let (got, stats) = run_on_with_stats(&eng, &plan, &p, &feeds, 256, true);
             assert_eq!(
-                run_on(&eng, &spec, &p, &feeds, 256, true),
-                expected,
-                "chunk cap {chunk_cap}"
+                got, expected,
+                "build survivors={survivors} chunk_cap={chunk_cap}"
+            );
+            assert!(
+                stats.max_blocking_chunk_rows > 0
+                    && stats.max_blocking_chunk_rows <= chunk_cap as u64,
+                "build survivors={survivors} chunk_cap={chunk_cap}: blocking sink got {} rows",
+                stats.max_blocking_chunk_rows
             );
         }
     }

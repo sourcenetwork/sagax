@@ -374,6 +374,10 @@ impl DriverCore<'_> {
         pipe_sink: &PipelineSink,
     ) -> Result<()> {
         let mut chunk = core::mem::take(self.scratch.pools.chunk(pipe_idx, slot));
+        let rows = chunk.row_count.max(chunk.active_len()) as u64;
+        if rows > self.scratch.state.stats.max_blocking_chunk_rows {
+            self.scratch.state.stats.max_blocking_chunk_rows = rows;
+        }
         let res = if matches!(pipe_sink, PipelineSink::HashJoinBuild { .. }) {
             self.feed_join_build(&mut chunk, pipe_sink)
         } else {
@@ -453,7 +457,7 @@ impl DriverCore<'_> {
         if active == 0 {
             return Ok(None);
         }
-        let cap = self.scratch.state.knobs.chunk_cap.max(1);
+        let cap = self.scratch.state.knobs.effective_chunk_cap();
         let density = active as f64 / chunk.row_count.max(1) as f64;
         if density < self.scratch.state.knobs.compact_threshold {
             // A blocking sink takes at most `cap` rows at once, so a pack this chunk would take past

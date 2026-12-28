@@ -184,6 +184,10 @@ impl DriverCore<'_> {
             return Ok(Some(step));
         }
 
+        // 2b. Flush any sparse packed batch buffered by join-end rows before finalizing the sink.
+        self.flush_packed_blocking_chunk(prog)?;
+        debug_assert!(!self.scratch.pack_active);
+
         // 3. Finalize blocking sink state (Sort/Aggregate use incremental cursors yielding on budget).
         let sink_desc = prog.pipelines[self.scratch.state.pipeline_idx].sink.clone();
         let active = self.scratch.active_sink.take();

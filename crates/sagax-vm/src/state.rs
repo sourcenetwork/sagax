@@ -410,7 +410,8 @@ impl StageTable {
 /// Adaptive runtime parameters tuned from chunk counts and controllable in property tests.
 #[derive(Clone, Copy, Debug)]
 pub struct ExecutionKnobs {
-    /// Maximum rows per vector chunk (default 1,024).
+    /// Maximum rows per vector chunk (default 1,024; clamped to `1..=DEFAULT_CHUNK_CAP` at run
+    /// start, the maximum chunk width blocking tables accept).
     pub chunk_cap: usize,
     /// Selectivity fraction below which sparse chunks are compacted before costly operators.
     pub compact_threshold: f64,
@@ -420,6 +421,26 @@ pub struct ExecutionKnobs {
     pub bitmap_threshold: f64,
     /// Test override of the form choice: `Bitmap` makes every filter part but the last write bits.
     pub selection_mode: SelectionMode,
+}
+
+impl ExecutionKnobs {
+    /// Effective chunk row cap, clamped to `1..=DEFAULT_CHUNK_CAP`.
+    #[inline]
+    pub const fn effective_chunk_cap(&self) -> usize {
+        if self.chunk_cap < 1 {
+            1
+        } else if self.chunk_cap > DEFAULT_CHUNK_CAP {
+            DEFAULT_CHUNK_CAP
+        } else {
+            self.chunk_cap
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn normalized(mut self) -> Self {
+        self.chunk_cap = self.effective_chunk_cap();
+        self
+    }
 }
 
 impl Default for ExecutionKnobs {
@@ -488,6 +509,7 @@ impl PipelineState {
                 native_calls: 0,
                 fallback_decodes: 0,
                 batches_checked: 0,
+                max_blocking_chunk_rows: 0,
                 filter_stats: Vec::new(),
             },
             filter_orders: vec![Vec::new(); n],
@@ -495,7 +517,7 @@ impl PipelineState {
             filter_evals: vec![Vec::new(); n],
             filter_shares: vec![Vec::new(); n],
             filter_last_selectivity: vec![1.0; n],
-            knobs,
+            knobs: knobs.normalized(),
             native: {
                 let mut table = StageTable::default();
                 table.set_hooks(native);
@@ -515,7 +537,7 @@ impl PipelineState {
     /// table itself for every call (the single-document path) resets the rest of the state here.
     pub fn reset_ops(&mut self, num_ops: u16, knobs: ExecutionKnobs) {
         self.pipeline_idx = 0;
-        self.knobs = knobs;
+        self.knobs = knobs.normalized();
 
         let n = num_ops as usize;
         if self.stats.operators.len() > n {
@@ -550,6 +572,7 @@ impl PipelineState {
         self.stats.native_calls = 0;
         self.stats.fallback_decodes = 0;
         self.stats.batches_checked = 0;
+        self.stats.max_blocking_chunk_rows = 0;
         self.stats.filter_stats.clear();
 
         reset_nested_vec(&mut self.filter_orders, n);

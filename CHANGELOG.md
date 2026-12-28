@@ -39,10 +39,14 @@
 
 ### Fixed
 
-- **A filtered aggregate no longer fails with `a chunk has more rows than the group table takes`.**
+- **A filtered blocking pipeline no longer overflows the chunk cap or drops join-end packed rows.**
   A filter that keeps few rows packs its survivors before a blocking operator, and the pack was
-  handed on only after it had passed the chunk cap. It now goes on before the chunk that would
-  take it past the cap.
+  handed on only after it had passed the chunk cap; it now goes on before the chunk that would
+  take it past the cap, and `ExecutionKnobs::chunk_cap` is clamped to `1..=DEFAULT_CHUNK_CAP`
+  (1,024) so blocking tables never see an oversized chunk. Rows emitted during `finish_joins`
+  (spilled join passes and unmatched build rows of Right and Full outer joins) are now also
+  flushed from the sparse pack before releasing each join table and before finalizing the
+  blocking sink, instead of being silently dropped on pipeline advance.
 
 ## 0.1.1
 

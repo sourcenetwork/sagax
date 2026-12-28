@@ -662,6 +662,9 @@ impl<'p> DriverCore<'p> {
                     };
                 }
                 EndPhase::Done => {
+                    // Flush any rows packed from this join stage before releasing its table, so
+                    // views into the table's pages are consumed first and no packed rows remain.
+                    self.flush_packed_blocking_chunk(prog)?;
                     let mut table = self
                         .join_tables
                         .get_mut(tid)
@@ -681,6 +684,9 @@ impl<'p> DriverCore<'p> {
                         self.scratch.wait = PipeStageWait::FinishingPipeline;
                         return Ok(Some(Step::Yield));
                     }
+                    // A spilled join reader closes its previous page at the start of the next
+                    // `finish_once` call, so any long views in the pack must go on first.
+                    self.hand_on_pack(prog)?;
                     let (probed, rows) = self.finish_once(prog, idx, phase, budget_left)?;
                     if probed == Probed::Done {
                         self.scratch.join.end_phase = if phase == EndPhase::Probe

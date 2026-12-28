@@ -9,8 +9,13 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::Duration;
+
+/// Coordinates tests that assert synchronous `kovan` reclamation during `close()` (shared read)
+/// against tests that deliberately block a thread while pinning the process-global `kovan` epoch
+/// across blocking channel waits (exclusive write).
+static KOVAN_EPOCH_GATE: RwLock<()> = RwLock::new(());
 
 use sagax::{
     ArtifactOrigin, BinaryOp, CacheConfig, CappedLedger, CollectionId, CompilePolicy, DataType,
@@ -191,6 +196,7 @@ fn the_directory_lock_is_free_as_soon_as_close_returns() {
 
 #[test]
 fn a_closed_engine_refuses_all_entry_points_and_returns_ledger_bytes() {
+    let _epoch_gate = KOVAN_EPOCH_GATE.read().unwrap();
     let fx = common::TestFixture::build(24);
     let dir = unique_tmp("refuse_all");
     let ledger = Arc::new(CappedLedger::new(8 * 1024 * 1024));
@@ -574,6 +580,7 @@ fn close_reopen_then_drop_closed_engine_keeps_new_engine_native_code_intact() {
 
 #[test]
 fn copied_code_unmaps_and_returns_ledger_bytes_before_close_returns() {
+    let _epoch_gate = KOVAN_EPOCH_GATE.read().unwrap();
     let fx = common::TestFixture::build(24);
     let dir = unique_tmp("copied_unmap");
     let spec = native_filter_spec();
@@ -804,6 +811,7 @@ impl RowSink for BlockingRowSink {
 
 #[test]
 fn active_native_reader_inside_resume_survives_concurrent_close_and_reopen() {
+    let _epoch_gate = KOVAN_EPOCH_GATE.write().unwrap();
     let fx = Arc::new(common::TestFixture::build(32));
     let dir = unique_tmp("active_resume");
     let spec = native_filter_spec();

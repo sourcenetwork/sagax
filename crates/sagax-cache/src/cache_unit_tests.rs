@@ -304,7 +304,9 @@ fn a_dropped_verify_requeue_lets_a_later_run_ask_again() {
     });
     assert!(rec.try_claim_verify());
     // Another job holds the store and the queue is full: the deferral cannot be queued.
-    let _held = cache.store.lock().unwrap();
+    let StoreAcquire::Acquired(_held) = cache.try_acquire_store() else {
+        panic!("expected open idle store");
+    };
     while cache
         .enqueue_job(CacheJob::AddRecord(record(b"filler")))
         .is_ok()
@@ -421,7 +423,9 @@ fn a_persist_batch_that_cannot_be_requeued_is_counted_and_releases_its_claim() {
     let rec = record(b"persist");
     assert!(rec.try_claim_compile() && rec.try_start_compile());
     // The store is busy and the queue is full: the batch goes back nowhere.
-    let _held = cache.store.lock().unwrap();
+    let StoreAcquire::Acquired(_held) = cache.try_acquire_store() else {
+        panic!("expected open idle store");
+    };
     fill(&cache);
     cache.handle_persist_and_load(vec![(Arc::clone(&rec), kernel())]);
     assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 1);
@@ -698,4 +702,97 @@ fn neither_queue_starves_the_other() {
     }
     // Alternating turns: a job from the job queue, then a compile request, and so on.
     assert_eq!(seen, [true, false, true, false, true, false, true, false]);
+}
+
+#[test]
+fn store_guard_panic_hands_off_cleanly_so_close_never_hangs() {
+    let (cache, dir) = dir_cache("panic_handoff");
+    let cache = Arc::new(cache);
+    let entered = Arc::new(AtomicBool::new(false));
+    let release_panic = Arc::new(AtomicBool::new(false));
+
+    let c1 = Arc::clone(&cache);
+    let e1 = Arc::clone(&entered);
+    let r1 = Arc::clone(&release_panic);
+    let holder = std::thread::spawn(move || {
+        let StoreAcquire::Acquired(_guard) = c1.try_acquire_store() else {
+            panic!("expected open idle store");
+        };
+        e1.store(true, Ordering::Release);
+        while !r1.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        panic!("simulated background store job panic");
+    });
+
+    while !entered.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+
+    let c2 = Arc::clone(&cache);
+    let closer = std::thread::spawn(move || c2.close());
+
+    // Wait until `close()` has moved `store_state` into `STORE_CLOSING`, then trigger the panic.
+    while cache.store_state.load(Ordering::Acquire) != STORE_CLOSING {
+        std::thread::yield_now();
+    }
+    release_panic.store(true, Ordering::Release);
+
+    assert!(holder.join().is_err(), "holder thread should have panicked");
+    closer
+        .join()
+        .expect("closer thread must not panic")
+        .expect("close must succeed after StoreGuard unwind");
+    assert!(cache.is_closed());
+    // Directory lock must be released so a second cache can open immediately.
+    let reopened = QueryCache::open(
+        CacheConfig::dir(&dir)
+            .max_bytes(4 * 32 * 1024)
+            .max_memory(1024 * 1024)
+            .segment_size(32 * 1024)
+            .build()
+            .unwrap(),
+        Arc::new(CappedLedger::new(1024 * 1024)),
+        Arc::new(NoopNotifier),
+        None,
+    );
+    assert!(reopened.is_ok());
+    reopened.unwrap().close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn store_guard_panic_without_closer_poisons_store_and_close_still_releases_lock() {
+    let (cache, dir) = dir_cache("poison");
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let StoreAcquire::Acquired(_guard) = cache.try_acquire_store() else {
+            panic!("expected open idle store");
+        };
+        panic!("simulated store panic without concurrent close");
+    }));
+    assert!(res.is_err());
+    assert_eq!(cache.store_state.load(Ordering::Acquire), STORE_POISONED);
+    assert!(
+        matches!(cache.try_acquire_store(), StoreAcquire::Closed),
+        "a poisoned store must never be silently reused"
+    );
+    cache.close().unwrap();
+    assert_eq!(cache.store_state.load(Ordering::Acquire), STORE_CLOSED);
+    let reopened = QueryCache::open(
+        CacheConfig::dir(&dir)
+            .max_bytes(4 * 32 * 1024)
+            .max_memory(1024 * 1024)
+            .segment_size(32 * 1024)
+            .build()
+            .unwrap(),
+        Arc::new(CappedLedger::new(1024 * 1024)),
+        Arc::new(NoopNotifier),
+        None,
+    );
+    assert!(
+        reopened.is_ok(),
+        "close must release DirLock on poisoned store"
+    );
+    reopened.unwrap().close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

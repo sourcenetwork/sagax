@@ -4,8 +4,9 @@
 //! [`QueryCache::request_compile`], touching memory only and never waiting.
 //! All index writes, compiles, file I/O, mappings, and unmappings run inside [`QueryCache::run_job`].
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kovan_map::HopscotchMap;
@@ -115,10 +116,109 @@ pub struct CacheMetrics {
 // until each class's peak is measured. Upgrade path: record the measured peak per class here.
 pub const COMPILE_WORKING_BYTES: [usize; KernelClass::COUNT] = [0; KernelClass::COUNT];
 
+/// Store is open and idle; a background job may claim exclusive access via CAS.
+const STORE_OPEN_IDLE: u8 = 0;
+/// Store is exclusively held by one background job via [`StoreGuard`].
+const STORE_OPEN_BUSY: u8 = 1;
+/// [`QueryCache::close`] requested ownership while a background job holds [`StoreGuard`].
+const STORE_CLOSING: u8 = 2;
+/// The winning [`QueryCache::close`] exclusively owns `store` and is dropping it.
+const STORE_TAKING: u8 = 3;
+/// A job holding [`StoreGuard`] unwound on panic; store will not be reused, only dropped by `close`.
+const STORE_POISONED: u8 = 4;
+/// `store` (and its directory lock) has been taken and dropped.
+const STORE_CLOSED: u8 = 5;
+
+/// Narrow `Sync` wrapper around `UnsafeCell<Option<SegmentStore>>` so Rust auto-checks every
+/// other field of [`QueryCache`] for `Send + Sync`.
+struct StoreCell(UnsafeCell<Option<SegmentStore>>);
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<SegmentStore>();
+};
+
+// SAFETY: `SegmentStore` is `Send`, and `QueryCache::store_state` enforces a strict single-owner
+// protocol (`Acquire`/`Release` handoff via `StoreGuard` and `take_and_drop_store`).
+unsafe impl Sync for StoreCell {}
+
+/// Lock-free single-owner guard over [`QueryCache::store`], acquired by CAS on `store_state`.
+pub(super) struct StoreGuard<'a> {
+    cache: &'a QueryCache,
+}
+
+impl StoreGuard<'_> {
+    #[inline]
+    pub(super) fn get_mut(&mut self) -> &mut Option<SegmentStore> {
+        // SAFETY: `StoreGuard` is created only after transitioning `store_state` from
+        // `STORE_OPEN_IDLE` to `STORE_OPEN_BUSY` with `Acquire` ordering, granting exclusive
+        // mutable access to `self.cache.store` until `Drop` releases it.
+        unsafe { &mut *self.cache.store.0.get() }
+    }
+}
+
+impl Drop for StoreGuard<'_> {
+    fn drop(&mut self) {
+        let next = if std::thread::panicking() {
+            STORE_POISONED
+        } else {
+            STORE_OPEN_IDLE
+        };
+        if self
+            .cache
+            .store_state
+            .compare_exchange(STORE_OPEN_BUSY, next, Ordering::Release, Ordering::Relaxed)
+            .is_err()
+        {
+            // `close()` moved `STORE_OPEN_BUSY -> STORE_CLOSING` while we held the guard; hand
+            // ownership to `close()` (`STORE_TAKING`) cleanly even on unwind.
+            let handoff = self.cache.store_state.compare_exchange(
+                STORE_CLOSING,
+                STORE_TAKING,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+            debug_assert!(handoff.is_ok(), "unexpected store_state: {handoff:?}");
+        }
+    }
+}
+
+/// Bounded progressive backoff for cold contention waits (`close()` waiting on disk `fsync` or
+/// another concurrent `close()`): avoids livelock under `SCHED_FIFO` and never burns a CPU core.
+#[cold]
+#[inline(never)]
+fn backoff_step(step: u32) {
+    if step < 64 {
+        core::hint::spin_loop();
+    } else if step < 80 {
+        std::thread::yield_now();
+    } else {
+        let shift = (step - 80).min(5);
+        let us = (50u64 << shift).min(1_000);
+        std::thread::park_timeout(Duration::from_micros(us));
+    }
+}
+
+/// Result of attempting a non-blocking lock-free acquisition of [`QueryCache::store`].
+pub(super) enum StoreAcquire<'a> {
+    Acquired(StoreGuard<'a>),
+    Busy,
+    Closed,
+}
+
+#[cold]
+#[inline(never)]
+fn cache_closed_err() -> SagaxError {
+    SagaxError::CacheClosed
+}
+
 /// Single shared query cache owned by an `Engine`.
 pub struct QueryCache {
-    config: CacheConfig,
+    /// Set by [`QueryCache::close`]: the store is taken and the directory lock released.
+    /// Kept adjacent to `index` on the hot read-mostly cache line so warm hits pay one load.
+    closed: AtomicBool,
     index: HopscotchMap<PlanKey, Arc<PlanRecord>, rapidhash::fast::GlobalState>,
+    config: CacheConfig,
     jobs: ArrayQueue<CacheJob>,
     /// Entries in `jobs`: the queue has no length of its own.
     jobs_len: AtomicUsize,
@@ -131,12 +231,12 @@ pub struct QueryCache {
     release_queue: Arc<ReleaseQueue>,
     notifier: Arc<dyn JobNotifier>,
     ledger: Arc<dyn Ledger>,
-    /// Set by [`QueryCache::close`]: the store is taken and the directory lock released.
-    closed: AtomicBool,
-    /// Exclusive handle to the disk segment store. Workers never touch this mutex; background
-    /// jobs acquire it non-blockingly with `try_lock`, and [`QueryCache::close`] waits for any
-    /// in-flight store job to finish before releasing the directory lock.
-    store: Mutex<Option<SegmentStore>>,
+    /// Lock-free ownership state machine (`STORE_*`) guarding exclusive access to `store`.
+    store_state: AtomicU8,
+    /// Exclusive handle to the disk segment store. Workers never touch `store` or `store_state`;
+    /// background jobs claim it via CAS (`STORE_OPEN_IDLE -> STORE_OPEN_BUSY`), and
+    /// [`QueryCache::close`] hands off cleanly before dropping the store and releasing `DirLock`.
+    store: StoreCell,
     load_mode: LoadMode,
     load_mode_reason: &'static str,
     native_tier: SimdTier,
@@ -219,11 +319,12 @@ impl QueryCache {
 
         let compile_requests = ArrayQueue::new(config.job_queue_cap);
         Ok(Self {
-            config,
+            closed: AtomicBool::new(false),
             index: HopscotchMap::with_capacity_and_hasher(
                 128,
                 rapidhash::fast::GlobalState::default(),
             ),
+            config,
             jobs,
             jobs_len: AtomicUsize::new(0),
             compiles_len: AtomicUsize::new(0),
@@ -232,8 +333,8 @@ impl QueryCache {
             release_queue,
             notifier,
             ledger,
-            closed: AtomicBool::new(false),
-            store: Mutex::new(store),
+            store_state: AtomicU8::new(STORE_OPEN_IDLE),
+            store: StoreCell(UnsafeCell::new(store)),
             load_mode: resolved_mode,
             load_mode_reason,
             native_tier: SimdTier::Avx512,
@@ -425,7 +526,8 @@ impl QueryCache {
             None => {
                 rec.in_index.store(true, Ordering::Release);
                 self.memory_used.fetch_add(need, Ordering::AcqRel);
-                if self.is_closed() {
+                fence(Ordering::SeqCst);
+                if self.closed.load(Ordering::Acquire) {
                     self.remove_indexed(&rec.key);
                     return rec;
                 }
@@ -685,6 +787,84 @@ impl QueryCache {
         }
     }
 
+    /// Non-blocking lock-free acquisition of exclusive access to `self.store`.
+    /// Must use strong `compare_exchange` (never `_weak`) so a spurious failure on `OPEN_IDLE`
+    /// can never be misclassified as `Closed`.
+    #[inline]
+    pub(super) fn try_acquire_store(&self) -> StoreAcquire<'_> {
+        match self.store_state.compare_exchange(
+            STORE_OPEN_IDLE,
+            STORE_OPEN_BUSY,
+            Ordering::Acquire,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => StoreAcquire::Acquired(StoreGuard { cache: self }),
+            Err(STORE_OPEN_BUSY) => StoreAcquire::Busy,
+            Err(_) => StoreAcquire::Closed,
+        }
+    }
+
+    /// Lock-free handoff used by [`Self::close`] to wait for any in-flight [`StoreGuard`], take
+    /// `self.store`, and drop it (releasing `DirLock`) with zero mutexes and zero syscalls on the
+    /// uncontended path.
+    fn take_and_drop_store(&self) {
+        let mut spins = 0u32;
+        loop {
+            match self.store_state.load(Ordering::Acquire) {
+                cur @ (STORE_OPEN_IDLE | STORE_POISONED) => {
+                    if self
+                        .store_state
+                        .compare_exchange(cur, STORE_TAKING, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        self.drop_store_exclusively();
+                        return;
+                    }
+                }
+                STORE_OPEN_BUSY => {
+                    if self
+                        .store_state
+                        .compare_exchange(
+                            STORE_OPEN_BUSY,
+                            STORE_CLOSING,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        let mut wait_step = 0u32;
+                        while self.store_state.load(Ordering::Acquire) != STORE_TAKING {
+                            backoff_step(wait_step);
+                            wait_step = wait_step.saturating_add(1);
+                        }
+                        self.drop_store_exclusively();
+                        return;
+                    }
+                }
+                STORE_CLOSING | STORE_TAKING => {
+                    backoff_step(spins);
+                    spins = spins.saturating_add(1);
+                }
+                _ => return,
+            }
+        }
+    }
+
+    fn drop_store_exclusively(&self) {
+        struct FinishClose<'a>(&'a AtomicU8);
+        impl Drop for FinishClose<'_> {
+            fn drop(&mut self) {
+                self.0.store(STORE_CLOSED, Ordering::Release);
+            }
+        }
+        let _finish = FinishClose(&self.store_state);
+        // SAFETY: Only the single thread that transitioned `store_state` to `STORE_TAKING`
+        // (from `OPEN_IDLE`/`POISONED`, or via `OPEN_BUSY -> CLOSING` + `StoreGuard::drop`)
+        // reaches here, and no `StoreGuard` can be acquired while `store_state != OPEN_IDLE`.
+        let store = unsafe { (*self.store.0.get()).take() };
+        drop(store);
+    }
+
     /// Close the cache: wait for any in-flight background store job to finish, release the `.sgax`
     /// directory lock, clear cached plans and return their memory ledger bytes, flush retired
     /// native kernels, and unmap every mapping no live reader still holds.
@@ -695,23 +875,15 @@ impl QueryCache {
     /// run already executing native code keeps its `Arc<SegmentReservation>` safely mapped until
     /// it finishes. Closing again does nothing and succeeds.
     pub fn close(&self) -> Result<()> {
-        // 1. Publish closed with SeqCst FIRST so every concurrent inserter/job observes closed
-        //    before we snapshot and clear the index.
-        self.closed.store(true, Ordering::SeqCst);
+        // 1. Publish closed + full SeqCst fence FIRST (Dekker pair with cold-path inserts) so
+        //    every concurrent inserter/job observes closed before we snapshot and clear the index.
+        self.closed.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
 
-        // 2. Acquire `store` ONLY long enough to wait for any in-flight store job to finish,
-        //    take the store, and drop it (releasing DirLock immediately without calling any user
-        //    `Ledger` or `FileOps` callbacks while holding the mutex). Releasing `guard` BEFORE
-        //    `clear_index()` and `drain_releases()` ensures a reentrant `close()` from inside
-        //    `Ledger::release()` never deadlocks, and keeps the mutex off any wait loop.
-        {
-            let mut guard = self
-                .store
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let store = guard.take();
-            drop(store);
-        }
+        // 2. Lock-free ownership handoff: wait for any in-flight store job to finish, take the
+        //    store, and drop it (releasing DirLock immediately without holding any lock across
+        //    `clear_index()` or `Ledger::release()`, so reentrant `close()` never deadlocks).
+        self.take_and_drop_store();
 
         // 3. Drain queued work and remove every indexed record with full ledger/memory accounting.
         while self.dequeue_job().is_some() {}
@@ -719,14 +891,13 @@ impl QueryCache {
         let detached = self.clear_index();
 
         // 4. Flush retired `LoadedKernel`s from kovan FIRST so their `SegmentMapping`s push onto
-        //    the lossless `ReleaseQueue`, then drain every release.
+        //    the lossless lock-free `ReleaseQueue`, then drain every release.
         kovan::flush_pending();
         self.drain_releases();
 
-        // 5. If another thread momentarily held a transient kovan guard, wait briefly using short
-        //    parked steps (outside `store.lock()` and without spinning a core) so unheld mappings
-        //    and ledger bytes are reclaimed before `close` returns.
-        if detached.iter().any(|f| !f.load(Ordering::Acquire)) {
+        // 5. Fast return when idle (zero `Instant::now()` / yield / park syscalls). Only wait
+        //    briefly if another thread momentarily held a transient kovan guard.
+        if !detached.is_empty() && detached.iter().any(|f| !f.load(Ordering::Acquire)) {
             let deadline = Instant::now() + Duration::from_millis(50);
             let mut step = 0u32;
             while detached.iter().any(|f| !f.load(Ordering::Acquire)) && Instant::now() < deadline {
@@ -746,17 +917,17 @@ impl QueryCache {
 
     /// Whether [`close`](Self::close) has run: the directory lock is released and the cache is
     /// empty.
-    #[inline]
+    #[inline(always)]
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
+        self.closed.load(Ordering::Relaxed)
     }
 
     /// Refuse work on a closed cache with [`SagaxError::CacheClosed`], so a host or a kept plan
     /// that outlived the close gets a typed error rather than a run against a released directory.
-    #[inline]
+    #[inline(always)]
     pub fn ensure_open(&self) -> Result<()> {
-        if self.is_closed() {
-            return Err(SagaxError::CacheClosed);
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(cache_closed_err());
         }
         Ok(())
     }
@@ -790,23 +961,21 @@ impl QueryCache {
     /// Release every mapping, ledger byte, and unlinked disk byte the release queue still holds.
     /// Returns `true` if at least one release was processed.
     fn drain_releases(&self) -> bool {
-        let mut drained = false;
-        while let Some(rel) = self.release_queue.pop() {
-            drained = true;
-            drop(rel);
-        }
-        drained
+        self.release_queue.drain_all()
     }
 }
 
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<QueryCache>();
+};
+
 impl Drop for QueryCache {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::SeqCst);
-        let _ = self
-            .store
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        self.closed.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        self.store_state.store(STORE_CLOSED, Ordering::Release);
+        let _ = self.store.0.get_mut().take();
         while self.dequeue_job().is_some() {}
         while self.dequeue_compile().is_some() {}
         self.clear_index();

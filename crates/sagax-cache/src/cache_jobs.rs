@@ -1,7 +1,7 @@
 //! Background job execution, compilation, disk recovery, and segment persistence for [`QueryCache`].
 
-use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, TryLockError};
+use core::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::Arc;
 use std::time::Instant;
 
 use sagax_core::{Dialect, Ledger, Result, cycles};
@@ -9,7 +9,7 @@ use sagax_data::LayoutRegistry;
 use sagax_jit::{ExecutableMapping, JitCompiler, LoadMode, StageShape};
 use sagax_plan::PlanKey;
 
-use super::{CacheJob, QueryCache};
+use super::{CacheJob, QueryCache, StoreAcquire};
 use crate::dissemination::PlanEventKind;
 use crate::gate::{StageInput, stage_inputs};
 use crate::record::{
@@ -273,7 +273,8 @@ impl QueryCache {
         {
             rec.in_index.store(true, Ordering::Release);
             self.memory_used.fetch_add(need, Ordering::AcqRel);
-            if self.is_closed() {
+            fence(Ordering::SeqCst);
+            if self.closed.load(Ordering::Acquire) {
                 self.remove_indexed(&rec.key);
             }
         } else {
@@ -284,12 +285,14 @@ impl QueryCache {
     /// The next record recovery has to hand over, reading one segment when the last is used up.
     /// None when nothing remains or another job holds the store, which a later job retries.
     fn next_recovered(&self) -> Option<RecoveredRecord> {
-        let mut guard = match self.store.try_lock() {
-            Ok(g) => g,
-            Err(TryLockError::WouldBlock) => return None,
-            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        let mut guard = match self.try_acquire_store() {
+            StoreAcquire::Acquired(g) => g,
+            StoreAcquire::Busy | StoreAcquire::Closed => return None,
         };
-        guard.as_mut().and_then(SegmentStore::next_recovered)
+        guard
+            .get_mut()
+            .as_mut()
+            .and_then(SegmentStore::next_recovered)
     }
 
     fn handle_recovered_record(
@@ -329,18 +332,10 @@ impl QueryCache {
                 layouts: Arc::clone(layouts),
             },
         ));
-        match self.store.try_lock() {
-            Ok(mut guard) => {
-                if let Some(st) = guard.as_mut() {
-                    st.register_recovered_record(seg_id, Arc::clone(&rec));
-                }
-            }
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Poisoned(p)) => {
-                if let Some(st) = p.into_inner().as_mut() {
-                    st.register_recovered_record(seg_id, Arc::clone(&rec));
-                }
-            }
+        if let StoreAcquire::Acquired(mut guard) = self.try_acquire_store()
+            && let Some(st) = guard.get_mut().as_mut()
+        {
+            st.register_recovered_record(seg_id, Arc::clone(&rec));
         }
 
         self.insert_with_memory_bound(Arc::clone(&rec));
@@ -450,13 +445,13 @@ impl QueryCache {
             self.drop_unusable_code(&record, compiler);
             return;
         }
-        let mut guard = match self.store.try_lock() {
-            Ok(g) => g,
-            Err(TryLockError::WouldBlock) => {
+        let mut guard = match self.try_acquire_store() {
+            StoreAcquire::Acquired(g) => g,
+            StoreAcquire::Busy => {
                 self.push_job(CacheJob::VerifyDiskCode(record));
                 return;
             }
-            Err(TryLockError::Poisoned(_)) => {
+            StoreAcquire::Closed => {
                 record.verify_requested.store(false, Ordering::Release);
                 return;
             }
@@ -465,6 +460,7 @@ impl QueryCache {
             return;
         }
         let res = guard
+            .get_mut()
             .as_mut()
             .map(|st| st.load_from_disk(&loc, &self.ledger));
         let verified = match res {
@@ -603,18 +599,17 @@ impl QueryCache {
                 ));
                 let loaded =
                     LoadedKernel::new(mapping, kernel.code.len(), kernel.tag, kernel.entries);
-                let guard = self
-                    .store
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if self.is_closed() {
-                    drop(loaded);
-                    drop(guard);
+                // Wait-free Dekker fence-pair with `close()`: publish first, issue a SeqCst
+                // fence, then recheck `closed` (`Acquire`). If `close()` won the race, detach and
+                // immediately flush/drain our mapping without touching `store_state` or spinning.
+                record.publish_kernel(loaded);
+                fence(Ordering::SeqCst);
+                if self.closed.load(Ordering::Acquire) {
+                    record.native_slot.store_none();
+                    kovan::flush_pending();
                     self.drain_releases();
                     return;
                 }
-                record.publish_kernel(loaded);
-                drop(guard);
                 self.emit_dissemination(&record, PlanEventKind::Compiled, elapsed_ns);
             } else {
                 self.ledger.release(aligned);
@@ -626,16 +621,15 @@ impl QueryCache {
         if batch.is_empty() || self.is_closed() {
             return;
         }
-        let mut guard = match self.store.try_lock() {
-            Ok(g) => g,
-            Err(TryLockError::WouldBlock) => {
+        let mut guard = match self.try_acquire_store() {
+            StoreAcquire::Acquired(g) => g,
+            StoreAcquire::Busy => {
                 for (record, kernel) in batch.drain(..) {
                     self.push_job(CacheJob::PersistAndLoad { record, kernel });
                 }
                 return;
             }
-            Err(TryLockError::Poisoned(_)) => {
-                self.write_failures.fetch_add(1, Ordering::Relaxed);
+            StoreAcquire::Closed => {
                 for (record, _) in batch.drain(..) {
                     record.release_compile_claim();
                 }
@@ -645,7 +639,7 @@ impl QueryCache {
         if self.is_closed() {
             return;
         }
-        let (res, evicted_now, carried_now) = match guard.as_mut() {
+        let (res, evicted_now, carried_now) = match guard.get_mut().as_mut() {
             Some(st) => {
                 let live_fn = |k: &[u8]| self.index.contains_key(k);
                 let r = st.write_batch(&batch, &self.ledger, &live_fn);

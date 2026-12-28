@@ -462,31 +462,30 @@ impl Engine {
     /// temporary heap allocations on warm cache hits. The handle borrows this engine.
     pub fn prepare_workspace(&self, workspace: &mut Workspace) -> Result<PreparedPlan<'_>> {
         self.inner.cache.ensure_open()?;
-        let cat = self.inner.catalog.load();
-        let lay = self.inner.layouts.load();
-        let dia = self.inner.dialect.load();
+        let (cat, lay, dia) = {
+            let cat = self.inner.catalog.load();
+            let lay = self.inner.layouts.load();
+            let dia = self.inner.dialect.load();
 
-        PlanKey::write_into(
-            &mut workspace.key_scratch,
-            cat.version(),
-            lay.digest(),
-            dia.digest(),
-            &workspace.plan_scratch,
-        );
+            PlanKey::write_into(
+                &mut workspace.key_scratch,
+                cat.version(),
+                lay.digest(),
+                dia.digest(),
+                &workspace.plan_scratch,
+            );
 
-        if let Some(rec) = self.inner.cache.lookup(&workspace.key_scratch) {
-            workspace.hits += 1;
-            return Ok(PreparedPlan {
-                engine: self,
-                record: rec,
-                settled: SetOnce::new(),
-            });
-        }
-
-        // Drop kovan guards before slow lowering/encoding/registration on the miss path.
-        let cat = Arc::clone(&*cat);
-        let lay = Arc::clone(&*lay);
-        let dia = Arc::clone(&*dia);
+            if let Some(rec) = self.inner.cache.lookup(&workspace.key_scratch) {
+                workspace.hits += 1;
+                return Ok(PreparedPlan {
+                    engine: self,
+                    record: rec,
+                    settled: SetOnce::new(),
+                });
+            }
+            // Clone Arcs and drop kovan guards before slow lowering/encoding/registration.
+            (Arc::clone(&*cat), Arc::clone(&*lay), Arc::clone(&*dia))
+        };
         workspace.misses += 1;
         self.prepare_miss(
             &workspace.plan_scratch,
@@ -505,35 +504,36 @@ impl Engine {
         plan_bytes: &[u8],
     ) -> Result<PreparedPlan<'_>> {
         self.inner.cache.ensure_open()?;
-        let cat = self.inner.catalog.load();
-        let lay = self.inner.layouts.load();
-        let dia = self.inner.dialect.load();
+        let (cat, lay, dia) = {
+            let cat = self.inner.catalog.load();
+            let lay = self.inner.layouts.load();
+            let dia = self.inner.dialect.load();
 
-        PlanKey::write_into(
-            &mut workspace.key_scratch,
-            cat.version(),
-            lay.digest(),
-            dia.digest(),
-            plan_bytes,
-        );
+            PlanKey::write_into(
+                &mut workspace.key_scratch,
+                cat.version(),
+                lay.digest(),
+                dia.digest(),
+                plan_bytes,
+            );
 
-        if let Some(rec) = self.inner.cache.lookup(&workspace.key_scratch) {
-            workspace.hits += 1;
-            return Ok(PreparedPlan {
-                engine: self,
-                record: rec,
-                settled: SetOnce::new(),
-            });
-        }
-
-        // Drop kovan guards before slow lowering/encoding/registration on the miss path.
-        let cat = Arc::clone(&*cat);
-        let lay = Arc::clone(&*lay);
-        let dia = Arc::clone(&*dia);
+            if let Some(rec) = self.inner.cache.lookup(&workspace.key_scratch) {
+                workspace.hits += 1;
+                return Ok(PreparedPlan {
+                    engine: self,
+                    record: rec,
+                    settled: SetOnce::new(),
+                });
+            }
+            // Clone Arcs and drop kovan guards before slow lowering/encoding/registration.
+            (Arc::clone(&*cat), Arc::clone(&*lay), Arc::clone(&*dia))
+        };
         workspace.misses += 1;
         self.prepare_miss(plan_bytes, &workspace.key_scratch, &*cat, &dia, &lay)
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn prepare_miss(
         &self,
         plan_bytes: &[u8],

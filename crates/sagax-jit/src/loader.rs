@@ -2,7 +2,7 @@
 //! single-VMA segment reservations, startup probing, optional `mlock`, and
 //! cross-core instruction-cache coherence on `aarch64`.
 
-#[cfg(all(feature = "jit", target_os = "linux"))]
+#[cfg(unix)]
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::fs::File;
 #[cfg(all(feature = "jit", target_os = "linux"))]
@@ -11,8 +11,6 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(unix)]
-use std::sync::Mutex;
 
 use sagax_core::{Result, SagaxError};
 
@@ -48,13 +46,17 @@ pub struct SegmentReservation {
     #[cfg(unix)]
     ptr: *mut u8,
     len: usize,
-    /// Non-overlapping `[start, end)` offsets inside this reservation already mapped via
-    /// `MAP_FIXED`, preventing a duplicate load from overwriting a live executable slice.
     #[cfg(unix)]
-    occupied: Mutex<Vec<(usize, usize)>>,
+    page_size: usize,
+    /// Lock-free atomic occupancy bitmap (1 bit per OS page of `[ptr..ptr+len)`), preventing
+    /// any duplicate or overlapping `MAP_FIXED` from overwriting a live executable slice without
+    /// acquiring a mutex or allocating on the mapping path.
+    #[cfg(unix)]
+    occupied_pages: Box<[AtomicU64]>,
 }
 
-// SAFETY: Virtual address reservation owns `[ptr..ptr+len)` exclusively until dropped.
+// SAFETY: Virtual address reservation owns `[ptr..ptr+len)` exclusively until dropped, and
+// `occupied_pages` coordinates disjoint page ownership atomically.
 unsafe impl Send for SegmentReservation {}
 unsafe impl Sync for SegmentReservation {}
 
@@ -62,7 +64,9 @@ impl SegmentReservation {
     /// Reserve `len` bytes (rounded up to OS page size) with `PROT_NONE`.
     #[cfg(unix)]
     pub fn reserve(len: usize) -> Result<Self> {
-        let aligned_len = align_up(len.max(1), os_page_size() as usize);
+        let page_size = (os_page_size() as usize).max(1);
+        let aligned_len = checked_align_up(len.max(1), page_size)
+            .ok_or_else(|| SagaxError::JitLoad("segment reservation length overflow".to_owned()))?;
         let ptr = unsafe {
             libc::mmap(
                 core::ptr::null_mut(),
@@ -79,11 +83,45 @@ impl SegmentReservation {
                 std::io::Error::last_os_error()
             )));
         }
+        let num_pages = aligned_len / page_size;
+        let num_words = num_pages.div_ceil(64);
+        let occupied_pages: Box<[AtomicU64]> = (0..num_words)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Ok(Self {
             ptr: ptr.cast::<u8>(),
             len: aligned_len,
-            occupied: Mutex::new(Vec::new()),
+            page_size,
+            occupied_pages,
         })
+    }
+
+    #[cfg(unix)]
+    fn try_claim_pages(&self, first_page: usize, end_page: usize) -> bool {
+        let first_word = first_page / 64;
+        let last_word = (end_page - 1) / 64;
+        for w in first_word..=last_word {
+            let mask = page_word_mask(w, first_page, end_page);
+            if !try_claim_word(&self.occupied_pages[w], mask) {
+                for prev_w in first_word..w {
+                    let prev_mask = page_word_mask(prev_w, first_page, end_page);
+                    self.occupied_pages[prev_w].fetch_and(!prev_mask, Ordering::Release);
+                }
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    fn release_pages(&self, first_page: usize, end_page: usize) {
+        let first_word = first_page / 64;
+        let last_word = (end_page - 1) / 64;
+        for w in first_word..=last_word {
+            let mask = page_word_mask(w, first_page, end_page);
+            self.occupied_pages[w].fetch_and(!mask, Ordering::Release);
+        }
     }
 
     /// Unsupported on non-Unix targets.
@@ -119,7 +157,7 @@ impl SegmentReservation {
         lock_memory: bool,
     ) -> Result<ExecutableMapping> {
         use std::os::fd::AsRawFd;
-        let page = os_page_size() as usize;
+        let page = self.page_size;
         if code_len == 0 {
             return Err(SagaxError::JitLoad("empty executable mapping".to_owned()));
         }
@@ -128,7 +166,11 @@ impl SegmentReservation {
                 "unaligned reserve_offset for segment reservation".to_owned(),
             ));
         }
-        let aligned_len = align_up(code_len, page);
+        let Some(aligned_len) = checked_align_up(code_len, page) else {
+            return Err(SagaxError::JitLoad(
+                "segment reservation mapping length overflow".to_owned(),
+            ));
+        };
         let Some(end) = reserve_offset.checked_add(aligned_len) else {
             return Err(SagaxError::JitLoad(
                 "segment reservation offset overflow".to_owned(),
@@ -139,14 +181,9 @@ impl SegmentReservation {
                 "mapping exceeds segment virtual reservation".to_owned(),
             ));
         }
-        let mut occupied = self
-            .occupied
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if occupied
-            .iter()
-            .any(|&(start, stop)| reserve_offset < stop && start < end)
-        {
+        let first_page = reserve_offset / page;
+        let end_page = end / page;
+        if !self.try_claim_pages(first_page, end_page) {
             return Err(SagaxError::JitLoad(
                 "segment reservation range is already mapped".to_owned(),
             ));
@@ -163,6 +200,8 @@ impl SegmentReservation {
             )
         };
         if ptr == libc::MAP_FAILED {
+            // Conservatively keep page bits claimed: on pre-6.12 Linux kernels a failed
+            // `MAP_FIXED` can leave a VMA hole, so never reuse this address slice.
             return Err(SagaxError::JitLoad(format!(
                 "mmap(MAP_FIXED, PROT_READ|PROT_EXEC) failed: {}",
                 std::io::Error::last_os_error()
@@ -181,14 +220,12 @@ impl SegmentReservation {
                     0,
                 )
             };
-            if restored == libc::MAP_FAILED {
-                // Keep the range marked occupied so no future MAP_FIXED can collide with it.
-                occupied.push((reserve_offset, end));
+            if restored != libc::MAP_FAILED {
+                self.release_pages(first_page, end_page);
             }
+            // If restoring PROT_NONE failed, leave page bits set so no future MAP_FIXED collides.
             return Err(SagaxError::JitLoad(format!("mlock failed: {err}")));
         }
-        occupied.push((reserve_offset, end));
-        drop(occupied);
         // SAFETY: `ptr` is the live mapping of at least `aligned_len >= code_len` bytes made above.
         unsafe { synchronize_icache(ptr.cast::<u8>(), code_len) };
         Ok(ExecutableMapping {
@@ -257,7 +294,8 @@ impl ExecutableMapping {
         if code_len == 0 {
             return Err(SagaxError::JitLoad("empty executable mapping".to_owned()));
         }
-        let aligned_len = align_up(code_len, os_page_size() as usize);
+        let aligned_len = checked_align_up(code_len, os_page_size() as usize)
+            .ok_or_else(|| SagaxError::JitLoad("executable mapping length overflow".to_owned()))?;
         let ptr = unsafe {
             libc::mmap(
                 core::ptr::null_mut(),
@@ -315,7 +353,8 @@ impl ExecutableMapping {
         if code.is_empty() {
             return Err(SagaxError::JitLoad("empty code slice".to_owned()));
         }
-        let aligned_len = align_up(code.len(), os_page_size() as usize);
+        let aligned_len = checked_align_up(code.len(), os_page_size() as usize)
+            .ok_or_else(|| SagaxError::JitLoad("copied code length overflow".to_owned()))?;
 
         #[cfg(target_os = "macos")]
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_JIT;
@@ -601,7 +640,72 @@ fn try_probe_copied(stub: &[u8]) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn align_up(n: usize, align: usize) -> usize {
+fn checked_align_up(n: usize, align: usize) -> Option<usize> {
     let a = align.max(1);
-    (n + a - 1) & !(a - 1)
+    debug_assert!(a.is_power_of_two());
+    n.checked_add(a - 1).map(|v| v & !(a - 1))
+}
+
+#[cfg(unix)]
+fn page_word_mask(word_idx: usize, first_page: usize, end_page: usize) -> u64 {
+    let word_start = word_idx * 64;
+    let lo = first_page.saturating_sub(word_start);
+    let hi = (end_page - word_start).min(64);
+    let count = hi - lo;
+    let bits = if count == 64 {
+        u64::MAX
+    } else {
+        (1u64 << count) - 1
+    };
+    bits << lo
+}
+
+#[cfg(unix)]
+fn try_claim_word(word: &AtomicU64, mask: u64) -> bool {
+    let mut cur = word.load(Ordering::Relaxed);
+    loop {
+        if cur & mask != 0 {
+            return false;
+        }
+        match word.compare_exchange_weak(cur, cur | mask, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod reservation_bitmap_tests {
+    use super::*;
+
+    #[test]
+    fn atomic_page_bitmap_handles_multi_word_overlap_and_rollback() {
+        let page = (os_page_size() as usize).max(1);
+        assert_eq!(checked_align_up(usize::MAX, page), None);
+        assert_eq!(checked_align_up(1, page), Some(page));
+
+        let resv = SegmentReservation::reserve(page * 200).unwrap();
+        assert!(resv.try_claim_pages(0, 2));
+        // Partial overlap with [0..2) fails in word 0 and leaves page 2 unclaimed.
+        assert!(!resv.try_claim_pages(1, 3));
+        assert!(resv.try_claim_pages(2, 3));
+
+        // Claim [64..66) in word 1 FIRST while word 0 pages [50..64) are completely free.
+        assert!(resv.try_claim_pages(64, 66));
+        // Now attempt [50..66): word 0 claims [50..64), word 1 conflicts on [64..66), so the
+        // cross-word rollback loop MUST run and release [50..64) in word 0.
+        assert!(!resv.try_claim_pages(50, 66));
+        assert!(
+            resv.try_claim_pages(50, 64),
+            "word 0 pages must be rolled back when word 1 conflicts"
+        );
+
+        // Full 64-bit word claim (`count == 64`) in word 2 (pages [128..192)).
+        assert!(resv.try_claim_pages(128, 192));
+        assert!(!resv.try_claim_pages(191, 193));
+
+        // Release and reclaim.
+        resv.release_pages(50, 64);
+        assert!(resv.try_claim_pages(50, 64));
+    }
 }

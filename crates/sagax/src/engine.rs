@@ -568,8 +568,10 @@ impl Engine {
             return false;
         }
         let cat_ver = self.inner.catalog.load().version();
-        let lay = self.inner.layouts.load();
-        let dia = self.inner.dialect.load();
+        // Clone the Arcs and drop the kovan guards before running background compile/disk I/O so
+        // epoch reclamation is never pinned across slow background jobs.
+        let lay = Arc::clone(&*self.inner.layouts.load());
+        let dia = Arc::clone(&*self.inner.dialect.load());
         self.inner
             .cache
             .run_job(self.inner.compiler.as_ref(), cat_ver, &dia, &lay)
@@ -586,11 +588,14 @@ impl Engine {
         }
     }
 
-    /// Close the engine's cache: release the `.sgax` directory lock so another engine may open the
-    /// same directory in this process, and drop the cache's mappings. Awaited by a host at
-    /// shutdown; after it returns the lock is free. Idempotent, and every later [`prepare`](Self::prepare),
-    /// [`run_job`](Self::run_job) or run of a plan kept from this engine fails with
-    /// [`SagaxError::CacheClosed`].
+    /// Close the engine's cache: wait for any in-flight background store job to finish, release
+    /// the `.sgax` directory lock so another engine may open the same directory in this process,
+    /// clear cached plans and return their memory ledger bytes, and unmap unheld executable code.
+    /// Any run already in flight keeps its mapping safely alive until it finishes or downgrades
+    /// to the interpreter. Idempotent; after it returns, [`prepare`](Self::prepare),
+    /// [`prepare_workspace`](Self::prepare_workspace), [`import_plan_artifact`](Self::import_plan_artifact),
+    /// starting a [`KeptPlan`] or calling [`KeptPlan::eval_single_doc`] fails with
+    /// [`SagaxError::CacheClosed`], and [`run_job`](Self::run_job) runs nothing.
     pub fn close(&self) -> Result<()> {
         self.inner.cache.close()
     }

@@ -7,6 +7,7 @@ pub type Result<T> = core::result::Result<T, SagaxError>;
 
 /// Structured error enum covering all public and internal `sagax` failures.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum SagaxError {
     /// Plan encoding or decoding failed due to malformed or truncated bytes.
     #[error("invalid canonical plan encoding: {0}")]

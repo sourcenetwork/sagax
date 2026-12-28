@@ -240,10 +240,13 @@ fn load_mode_probe_and_file_backed_execution() {
     }
     let ro = std::fs::File::open(&file_path).unwrap();
     if mode == LoadMode::FromFile {
-        let resv = SegmentReservation::reserve(page * 2).unwrap();
+        let resv = std::sync::Arc::new(SegmentReservation::reserve(page * 2).unwrap());
         let mapping = resv
             .map_readonly_file_at(&ro, 0, 0, kernel.code.len(), false)
             .unwrap();
+        // Dropping the store's reservation handle while a slice mapping is still live must keep
+        // the virtual address range mapped until the mapping itself drops.
+        drop(resv);
         let helpers = HelperTable::new();
         let f_fn: unsafe extern "C" fn(
             *const c_void,

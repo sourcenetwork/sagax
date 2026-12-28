@@ -1,0 +1,565 @@
+//! Unit tests for [`QueryCache`] lifecycle, queues, compile gating, and `close`.
+
+use sagax_core::{
+    BYTECODE_VERSION, CappedLedger, Dialect, Digest32, NoopNotifier, SampleCounts, StandardDialect,
+    cycles,
+};
+use sagax_data::LayoutRegistry;
+use sagax_data::native::{NativePlan, NativeStage};
+use sagax_jit::{CodeTag, KernelClass};
+use sagax_plan::PlanKey;
+use sagax_vm::BytecodeProgram;
+
+use super::*;
+use crate::record::{DiskCodeLoc, PlanCode, RecordPins};
+
+pub(super) fn record(key: &[u8]) -> Arc<PlanRecord> {
+    let program = Arc::new(BytecodeProgram {
+        version: BYTECODE_VERSION,
+        param_types: Vec::new(),
+        pipelines: Vec::new(),
+        num_buffers: 0,
+        num_join_tables: 0,
+        num_nest_states: 0,
+        num_set_states: 0,
+        num_rf_states: 0,
+        num_ops: 0,
+        final_schema: Vec::new(),
+    });
+    Arc::new(PlanRecord::new(
+        PlanKey::from_bytes(key),
+        Box::new([]),
+        program,
+        0,
+        RecordPins {
+            dialect: Arc::new(StandardDialect::new()),
+            layouts: Arc::new(LayoutRegistry::new()),
+        },
+    ))
+}
+
+/// A directory cache over a fresh path, and the path.
+fn dir_cache(tag: &str) -> (QueryCache, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "sagax_cache_close_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let seg = 32 * 1024;
+    let cache = QueryCache::open(
+        CacheConfig::dir(&dir)
+            .max_bytes(4 * seg as u64)
+            .max_memory(1024 * 1024)
+            .segment_size(seg)
+            .build()
+            .unwrap(),
+        Arc::new(CappedLedger::new(1024 * 1024)),
+        Arc::new(NoopNotifier),
+        None,
+    )
+    .unwrap();
+    (cache, dir)
+}
+
+#[test]
+fn close_releases_the_directory_lock_before_it_returns() {
+    let (cache, dir) = dir_cache("lock");
+    // While it is open the directory is locked: a second cache over it is refused.
+    assert!(matches!(
+        QueryCache::open(
+            CacheConfig::dir(&dir)
+                .max_bytes(4 * 32 * 1024)
+                .max_memory(1024 * 1024)
+                .segment_size(32 * 1024)
+                .build()
+                .unwrap(),
+            Arc::new(CappedLedger::new(1024 * 1024)),
+            Arc::new(NoopNotifier),
+            None,
+        ),
+        Err(SagaxError::DirectoryLocked(_))
+    ));
+    cache.close().unwrap();
+    assert!(cache.is_closed());
+    // No sleep, no retry: the next open, with the closed cache still alive, succeeds.
+    let reopened = QueryCache::open(
+        CacheConfig::dir(&dir)
+            .max_bytes(4 * 32 * 1024)
+            .max_memory(1024 * 1024)
+            .segment_size(32 * 1024)
+            .build()
+            .unwrap(),
+        Arc::new(CappedLedger::new(1024 * 1024)),
+        Arc::new(NoopNotifier),
+        None,
+    );
+    assert!(reopened.is_ok(), "the directory stayed locked after close");
+    drop(cache);
+    reopened.unwrap().close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn close_is_idempotent_and_refuses_later_work() {
+    let (cache, dir) = dir_cache("idem");
+    cache.close().unwrap();
+    cache.close().unwrap();
+    assert!(cache.is_closed());
+    assert!(matches!(cache.ensure_open(), Err(SagaxError::CacheClosed)));
+    let dialect: Arc<dyn Dialect> = Arc::new(StandardDialect::default());
+    assert!(!cache.run_job(None, 1, &dialect, &Arc::new(LayoutRegistry::new())));
+    drop(cache);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn close_returns_indexed_plan_ledger_bytes_before_returning() {
+    let ledger = Arc::new(CappedLedger::new(1024 * 1024));
+    let cache = QueryCache::open(
+        CacheConfig::memory()
+            .max_memory(1024 * 1024)
+            .build()
+            .unwrap(),
+        Arc::clone(&ledger) as Arc<dyn Ledger>,
+        Arc::new(NoopNotifier),
+        None,
+    )
+    .unwrap();
+    assert_eq!(ledger.used_bytes(), 0);
+    let _rec = cache.register_or_get(record(b"plan_ledger"));
+    assert!(ledger.used_bytes() > 0);
+    assert!(cache.metrics().memory_bytes > 0);
+    cache.close().unwrap();
+    assert_eq!(
+        ledger.used_bytes(),
+        0,
+        "close must release indexed plan ledger bytes before returning"
+    );
+    assert_eq!(cache.metrics().memory_bytes, 0);
+    assert_eq!(cache.metrics().index_len, 0);
+}
+
+#[test]
+fn a_dropped_verify_requeue_lets_a_later_run_ask_again() {
+    let cache = QueryCache::open(
+        CacheConfig::memory()
+            .max_memory(1024 * 1024)
+            .job_queue_cap(16)
+            .build()
+            .unwrap(),
+        Arc::new(CappedLedger::new(1024 * 1024)),
+        Arc::new(NoopNotifier),
+        None,
+    )
+    .unwrap();
+    let rec = record(b"verify");
+    rec.disk_loc.store_some(DiskCodeLoc {
+        segment_id: 1,
+        code_offset: 0,
+        code_len: 0,
+        code_digest: Digest32([0; 32]),
+        code_tag: CodeTag::current("", "", ""),
+        entries: Box::new([]),
+        verified: false,
+    });
+    assert!(rec.try_claim_verify());
+    // Another job holds the store and the queue is full: the deferral cannot be queued.
+    let _held = cache.store.lock().unwrap();
+    while cache
+        .jobs
+        .push(CacheJob::AddRecord(record(b"filler")))
+        .is_ok()
+    {}
+    cache.handle_verify_disk(Arc::clone(&rec), None);
+    assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 1);
+    assert!(
+        rec.try_claim_verify(),
+        "the dropped request must release its claim"
+    );
+}
+
+pub(super) fn small_cache() -> QueryCache {
+    QueryCache::open(
+        CacheConfig::memory()
+            .max_memory(1024 * 1024)
+            .job_queue_cap(16)
+            .load_mode(LoadMode::Copied)
+            .build()
+            .unwrap(),
+        Arc::new(CappedLedger::new(1024 * 1024)),
+        Arc::new(NoopNotifier),
+        None,
+    )
+    .unwrap()
+}
+
+pub(super) fn fill(cache: &QueryCache) {
+    while cache.enqueue_job(CacheJob::EvictStalePins).is_ok() {}
+}
+
+fn drain(cache: &QueryCache) {
+    while cache.dequeue_job().is_some() {}
+}
+
+/// Fill the compile queue with requests of records that hold no claim.
+pub(super) fn fill_compiles(cache: &QueryCache) {
+    while cache.enqueue_compile(record(b"filler")).is_ok() {}
+}
+
+fn drain_compiles(cache: &QueryCache) {
+    while cache.dequeue_compile().is_some() {}
+}
+
+pub(super) fn one_stage_plan() -> NativePlan {
+    NativePlan {
+        entries: Box::new([NativeStage::new(0, KernelClass::MultiFilter)]),
+    }
+}
+
+fn kernel() -> PlanCode {
+    PlanCode {
+        tag: CodeTag::current("", "", ""),
+        code: Vec::new(),
+        entries: Box::new([]),
+    }
+}
+
+#[test]
+fn a_full_queue_counts_the_drop_of_every_request_and_a_later_run_asks_again() {
+    let cache = small_cache();
+    // A compile request.
+    let rec = record(b"compile");
+    rec.set_native_plan(one_stage_plan());
+    fill_compiles(&cache);
+    assert!(!cache.request_compile(Arc::clone(&rec)));
+    assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 1);
+    drain_compiles(&cache);
+    assert!(
+        cache.request_compile(Arc::clone(&rec)),
+        "a later run must be able to ask again"
+    );
+    drain_compiles(&cache);
+
+    // A disk check.
+    let rec = record(b"verify");
+    fill(&cache);
+    assert!(!cache.request_verify_disk(&rec));
+    assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 2);
+    drain(&cache);
+    assert!(cache.request_verify_disk(&rec));
+    drain(&cache);
+
+    // An add and a stale-pin pass.
+    fill(&cache);
+    assert!(!cache.submit_add(record(b"add")));
+    assert!(!cache.submit_evict_stale());
+    assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn a_dropped_stale_tag_recompile_or_persist_clears_the_claim_and_the_start() {
+    let cache = small_cache();
+    let rec = record(b"stale");
+    assert!(rec.try_claim_compile() && rec.try_start_compile());
+    fill(&cache);
+    assert!(!cache.push_job(CacheJob::RecompileStaleTag(Arc::clone(&rec))));
+    assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 1);
+    assert!(
+        rec.try_claim_compile() && rec.try_start_compile(),
+        "a dropped recompile must leave the plan free to ask and compile again"
+    );
+    assert!(!cache.push_job(CacheJob::PersistAndLoad {
+        record: Arc::clone(&rec),
+        kernel: kernel(),
+    }));
+    assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 2);
+    assert!(rec.try_claim_compile() && rec.try_start_compile());
+}
+
+#[test]
+fn a_persist_batch_that_cannot_be_requeued_is_counted_and_releases_its_claim() {
+    let cache = small_cache();
+    let rec = record(b"persist");
+    assert!(rec.try_claim_compile() && rec.try_start_compile());
+    // The store is busy and the queue is full: the batch goes back nowhere.
+    let _held = cache.store.lock().unwrap();
+    fill(&cache);
+    cache.handle_persist_and_load(vec![(Arc::clone(&rec), kernel())]);
+    assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 1);
+    assert!(rec.try_claim_compile() && rec.try_start_compile());
+}
+
+#[test]
+fn the_estimate_scales_the_sampled_cycles_by_every_call_over_the_sampled_calls() {
+    let cache = small_cache();
+    let rec = record(b"estimate");
+    assert_eq!(rec.estimated_cycles(), None, "no call sampled yet");
+    assert_eq!(cache.estimated_ns(&rec), None);
+    // Two runs: 10 calls with 2 timed at 300 cycles, then 6 calls with 1 timed at 100.
+    let tick = cache.epoch();
+    rec.record_run(
+        10,
+        SampleCounts {
+            kernel_calls: 10,
+            sampled_calls: 2,
+            sampled_cycles: 300,
+        },
+        tick,
+    );
+    rec.record_run(
+        6,
+        SampleCounts {
+            kernel_calls: 6,
+            sampled_calls: 1,
+            sampled_cycles: 100,
+        },
+        tick,
+    );
+    // 400 sampled cycles * 16 calls / 3 sampled calls.
+    assert_eq!(rec.estimated_cycles(), Some(400 * 16 / 3));
+    // The products overflow u64 and stay exact in u128.
+    let big = record(b"big");
+    big.record_run(
+        1,
+        SampleCounts {
+            kernel_calls: u64::MAX,
+            sampled_calls: u64::MAX,
+            sampled_cycles: u64::MAX / 2,
+        },
+        tick,
+    );
+    assert_eq!(big.estimated_cycles(), Some(u64::MAX / 2));
+}
+
+#[test]
+fn cycles_become_nanoseconds_by_the_ratio_the_jobs_summed() {
+    let cache = small_cache();
+    if counter_hz() != 0 {
+        // The counter states its frequency: no job ratio is read.
+        assert_eq!(
+            cache.cycles_to_ns(counter_hz()),
+            Some(1_000_000_000),
+            "one second of counter cycles"
+        );
+        return;
+    }
+    assert_eq!(cache.cycles_to_ns(1_000), None, "no job has run");
+    cache.job_ns.store(500, Ordering::Relaxed);
+    cache.job_cycles.store(1_000, Ordering::Relaxed);
+    assert_eq!(cache.cycles_to_ns(4_000), Some(2_000));
+}
+
+#[test]
+fn a_job_that_ran_adds_its_time_and_cycles_to_the_sums() {
+    let cache = small_cache();
+    let (d, l) = (
+        Arc::new(StandardDialect::new()) as Arc<dyn Dialect>,
+        Arc::new(LayoutRegistry::new()),
+    );
+    assert!(!cache.run_job(None, 1, &d, &l), "no job queued");
+    assert_eq!(cache.job_cycles.load(Ordering::Relaxed), 0);
+    assert!(cache.push_job(CacheJob::AddRecord(record(b"timed"))));
+    assert!(cache.run_job(None, 1, &d, &l));
+    if cycles() != 0 {
+        assert!(cache.job_cycles.load(Ordering::Relaxed) > 0);
+    }
+}
+
+/// A record with a one-stage plan that has run `cost` ns of interpreter time, requested.
+pub(super) fn requested(
+    cache: &QueryCache,
+    key: &[u8],
+    cost: u64,
+    use_count: u64,
+) -> Arc<PlanRecord> {
+    let rec = record(key);
+    rec.set_native_plan(one_stage_plan());
+    // One call, timed: its cycles are the plan's whole interpreter time.
+    rec.counts.kernel_calls.store(1, Ordering::Relaxed);
+    rec.counts.sampled_calls.store(1, Ordering::Relaxed);
+    rec.counts.sampled_cycles.store(cost, Ordering::Relaxed);
+    rec.counts.use_count.store(use_count, Ordering::Relaxed);
+    assert!(rec.try_claim_compile());
+    assert!(cache.push_compile_request(Arc::clone(&rec)));
+    rec
+}
+
+/// One compile of `class` that took `ns`, as `handle_compile_job` records it.
+pub(super) fn timed_compile(cache: &QueryCache, class: KernelClass, ns: u64) {
+    cache.compile_ns_sum[class.index()].fetch_add(ns, Ordering::Relaxed);
+    cache.compile_ns_cnt[class.index()].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Make `rec` look like a plan the interpreter has spent `ns` nanoseconds on, whatever the
+/// target's counter: one timed call, with the clock set to one nanosecond per cycle.
+pub(super) fn spent(cache: &QueryCache, rec: &PlanRecord, ns: u64) {
+    let ratio = counter_hz() == 0;
+    if ratio {
+        cache.job_ns.store(1_000, Ordering::Relaxed);
+        cache.job_cycles.store(1_000, Ordering::Relaxed);
+    }
+    let hz = counter_hz();
+    let cycles = if ratio {
+        ns
+    } else {
+        u64::try_from(u128::from(ns) * u128::from(hz) / 1_000_000_000).unwrap_or(u64::MAX)
+    };
+    rec.counts.kernel_calls.store(1, Ordering::Relaxed);
+    rec.counts.sampled_calls.store(1, Ordering::Relaxed);
+    rec.counts.sampled_cycles.store(cycles, Ordering::Relaxed);
+}
+
+#[test]
+fn the_expected_compile_time_is_the_sum_of_the_class_averages() {
+    let cache = small_cache();
+    let plan = NativePlan {
+        entries: Box::new([
+            NativeStage::new(0, KernelClass::MultiFilter),
+            NativeStage::new(1, KernelClass::LayoutDecode),
+        ]),
+    };
+    assert_eq!(
+        cache.expected_compile_ns(&plan),
+        None,
+        "no seed, no compile yet"
+    );
+    timed_compile(&cache, KernelClass::MultiFilter, 300);
+    timed_compile(&cache, KernelClass::MultiFilter, 100);
+    assert_eq!(
+        cache.expected_compile_ns(&plan),
+        None,
+        "one class still unknown"
+    );
+    timed_compile(&cache, KernelClass::LayoutDecode, 50);
+    assert_eq!(cache.expected_compile_ns(&plan), Some(200 + 50));
+    assert_eq!(cache.expected_compile_ns(&NativePlan::default()), Some(0));
+}
+
+#[test]
+fn a_plan_asks_at_the_first_run_end_where_the_estimate_passes_and_not_before() {
+    let cache = small_cache();
+    let rec = record(b"earns");
+    assert!(!cache.earns_compile(&rec), "no plan selected yet");
+    rec.set_native_plan(one_stage_plan());
+    assert!(
+        cache.earns_compile(&rec),
+        "first compile of the class in this process: asked without the test"
+    );
+    timed_compile(&cache, KernelClass::MultiFilter, 1_000);
+    assert!(
+        !cache.earns_compile(&rec),
+        "known compile time, no sampled call"
+    );
+    spent(&cache, &rec, 999);
+    assert!(
+        !cache.earns_compile(&rec),
+        "999 ns spent against a 1000 ns compile"
+    );
+    spent(&cache, &rec, 1_000);
+    assert!(
+        cache.earns_compile(&rec),
+        "the estimate passes the expected time"
+    );
+}
+
+#[test]
+fn a_plan_with_no_entry_never_asks() {
+    let cache = small_cache();
+    let rec = record(b"empty");
+    rec.set_native_plan(NativePlan::default());
+    spent(&cache, &rec, u64::MAX / 4);
+    assert!(!cache.earns_compile(&rec));
+}
+
+#[test]
+fn waiting_requests_are_compiled_in_order_of_their_current_estimates() {
+    let cache = small_cache();
+    // The frozen `use_count + rows_processed` of the old push would order these cold, warm,
+    // hot; their estimates order them hot, cold, warm.
+    let cold = requested(&cache, b"cold", 500, 9_000);
+    let warm = requested(&cache, b"warm", 100, 1_000);
+    let hot = requested(&cache, b"hot", 900, 1);
+    let mut order = Vec::new();
+    while let Some(rec) = cache.pick_hottest() {
+        order.push(if Arc::ptr_eq(&rec, &cold) {
+            "cold"
+        } else if Arc::ptr_eq(&rec, &warm) {
+            "warm"
+        } else {
+            assert!(Arc::ptr_eq(&rec, &hot));
+            "hot"
+        });
+    }
+    assert_eq!(order, ["hot", "cold", "warm"]);
+    assert!(!cache.run_compile_request(None), "the queue is empty");
+}
+
+#[test]
+fn a_push_back_into_a_full_queue_releases_the_claim_counts_the_drop_and_a_later_run_asks_again() {
+    let cache = small_cache();
+    let first = requested(&cache, b"first", 10, 0);
+    let second = requested(&cache, b"second", 20, 0);
+    // A worker fills the queue while the scan holds one request: the push-back finds it full.
+    let held = cache.dequeue_compile().unwrap();
+    fill_compiles(&cache);
+    assert!(cache.compile_requests.is_full());
+    assert!(!cache.push_compile_request(Arc::clone(&held)));
+    assert_eq!(cache.dropped_jobs.load(Ordering::Relaxed), 1);
+    assert!(
+        held.try_claim_compile(),
+        "the drop released the claim, so the plan asks again"
+    );
+    drop((first, second));
+}
+
+#[test]
+fn job_status_counts_queued_requests_and_moves_jobs_run() {
+    let cache = small_cache();
+    assert_eq!(cache.job_status(), JobStatus::default());
+    assert!(cache.submit_add(record(b"add")));
+    let _ = requested(&cache, b"asks", 1, 0);
+    let st = cache.job_status();
+    assert_eq!((st.queued, st.compiles_waiting, st.jobs_run), (1, 1, 0));
+    let (d, l) = (
+        Arc::new(StandardDialect::new()) as Arc<dyn Dialect>,
+        Arc::new(LayoutRegistry::new()),
+    );
+    // Turn 0 tries the job queue first, turn 1 the compile queue: both run, in that order.
+    assert!(cache.run_job(None, 1, &d, &l));
+    assert_eq!(cache.job_status().queued, 0);
+    assert_eq!(cache.job_status().compiles_waiting, 1);
+    assert!(cache.run_job(None, 1, &d, &l));
+    let st = cache.job_status();
+    assert_eq!((st.queued, st.compiles_waiting, st.jobs_run), (0, 0, 2));
+    assert!(!cache.run_job(None, 1, &d, &l));
+    assert_eq!(
+        cache.job_status().jobs_run,
+        2,
+        "no job ran, so the count stays"
+    );
+}
+
+#[test]
+fn neither_queue_starves_the_other() {
+    let cache = small_cache();
+    let (d, l) = (
+        Arc::new(StandardDialect::new()) as Arc<dyn Dialect>,
+        Arc::new(LayoutRegistry::new()),
+    );
+    for i in 0..4u8 {
+        assert!(cache.submit_add(record(&[i])));
+        let _ = requested(&cache, &[b'r', i], 1, 0);
+    }
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        let before = cache.job_status();
+        assert!(cache.run_job(None, 1, &d, &l));
+        let after = cache.job_status();
+        seen.push(after.queued < before.queued);
+    }
+    // Alternating turns: a job from the job queue, then a compile request, and so on.
+    assert_eq!(seen, [true, false, true, false, true, false, true, false]);
+}

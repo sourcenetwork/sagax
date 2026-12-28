@@ -44,6 +44,7 @@ impl Engine {
         origin: ArtifactOrigin,
         enqueue_compile: bool,
     ) -> Result<PlanKey> {
+        self.inner.cache.ensure_open()?;
         artifact.verify(self.inner.cache.integrity_key())?;
 
         let catalog = self.inner.catalog.load();

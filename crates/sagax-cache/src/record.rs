@@ -1,9 +1,9 @@
 //! Cached plan record, kovan atomic native-code slot, and deferred mapping release.
 //!
 //! `SegmentMapping`'s destructor NEVER performs a `munmap` syscall because kovan
-//! may reclaim values on a worker thread. Instead, dropping `SegmentMapping` pushes
-//! the raw `(ptr, len, segment_id, allocated_bytes)` descriptor onto a lock-free
-//! `ArrayQueue`, and a background job unmaps it and returns the disk cap bytes.
+//! may reclaim values on a worker thread. Instead, dropping `SegmentMapping` moves
+//! its owned `ExecutableMapping` onto a lock-free `ArrayQueue`, and a background job
+//! (or `close` / cache drop) drops it and returns any ledger and disk cap bytes.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -13,43 +13,44 @@ use kovan_queue::array_queue::ArrayQueue;
 use sagax_core::{Dialect, Digest32, SampleCounts};
 use sagax_data::LayoutRegistry;
 use sagax_data::native::{InputForm, NativePlan};
-use sagax_jit::{CodeTag, CompiledPlan, KernelClass};
+use sagax_jit::{CodeTag, CompiledPlan, ExecutableMapping, KernelClass};
 use sagax_plan::PlanKey;
 use sagax_vm::BytecodeProgram;
 
 use crate::gate::infer_multi_filter_terms;
 
 /// Deferred unmap descriptor queued when the last reference to a [`SegmentMapping`] drops.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct MappingRelease {
-    /// Base pointer of the mapping (`null` if dummy/no-op).
-    pub ptr: usize,
-    /// Mapped byte length.
-    pub mapped_len: usize,
+    /// Owned executable mapping dropped by a background job, `close`, or cache drop — never on a
+    /// worker thread.
+    pub mapping: Option<ExecutableMapping>,
     /// Segment id (for disk accounting; `0` for anonymous copied mappings).
     pub segment_id: u64,
     /// Anonymous copied bytes reserved on the cache ledger (`0` for file-backed mappings).
     pub copied_reserved_bytes: usize,
     /// Allocated file bytes released back to the disk cap once unmapped (`0` for copied memory).
     pub disk_bytes_to_release: u64,
+    /// Set to `true` after `drain_releases` has unmapped `mapping` and returned its ledger bytes.
+    pub(crate) drained: Arc<AtomicBool>,
 }
 
 /// Shared executable mapping owner keeping mapped segment pages alive while any
 /// [`LoadedKernel`] or kovan guard references them.
 pub struct SegmentMapping {
-    ptr: usize,
-    mapped_len: usize,
+    base_ptr: usize,
+    mapping: Option<ExecutableMapping>,
     segment_id: u64,
     copied_reserved_bytes: usize,
     disk_bytes: AtomicU64,
+    drained: Arc<AtomicBool>,
     release_queue: Arc<ArrayQueue<MappingRelease>>,
 }
 
 impl core::fmt::Debug for SegmentMapping {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SegmentMapping")
-            .field("ptr", &self.ptr)
-            .field("mapped_len", &self.mapped_len)
+            .field("base_ptr", &self.base_ptr)
             .field("segment_id", &self.segment_id)
             .field("copied_reserved_bytes", &self.copied_reserved_bytes)
             .finish_non_exhaustive()
@@ -57,32 +58,37 @@ impl core::fmt::Debug for SegmentMapping {
 }
 
 impl SegmentMapping {
-    /// Wrap a raw mapping pointer and length owned by `release_queue`.
+    /// Wrap an owned [`ExecutableMapping`] whose deferred drop is handled by `release_queue`.
     pub fn new(
-        ptr: *const u8,
-        mapped_len: usize,
+        mapping: ExecutableMapping,
         segment_id: u64,
         release_queue: Arc<ArrayQueue<MappingRelease>>,
     ) -> Self {
-        Self::new_with_copied(ptr, mapped_len, segment_id, 0, release_queue)
+        Self::new_with_copied(mapping, segment_id, 0, release_queue)
     }
 
-    /// Wrap a raw mapping pointer, tracking exact ledger-reserved bytes for `Copied` mappings.
+    /// Wrap an owned [`ExecutableMapping`], tracking exact ledger-reserved bytes for `Copied` mappings.
     pub fn new_with_copied(
-        ptr: *const u8,
-        mapped_len: usize,
+        mapping: ExecutableMapping,
         segment_id: u64,
         copied_reserved_bytes: usize,
         release_queue: Arc<ArrayQueue<MappingRelease>>,
     ) -> Self {
+        let base_ptr = mapping.as_ptr() as usize;
         Self {
-            ptr: ptr as usize,
-            mapped_len,
+            base_ptr,
+            mapping: Some(mapping),
             segment_id,
             copied_reserved_bytes,
             disk_bytes: AtomicU64::new(0),
+            drained: Arc::new(AtomicBool::new(false)),
             release_queue,
         }
+    }
+
+    /// Flag flipped to `true` once this mapping's deferred release has been drained and unmapped.
+    pub(crate) fn drained_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.drained)
     }
 
     /// Return the owning `.sgax` segment id (`0` if anonymous copied memory).
@@ -99,22 +105,24 @@ impl SegmentMapping {
     /// Base address of this mapping.
     #[inline]
     pub fn base_ptr(&self) -> *const u8 {
-        self.ptr as *const u8
+        self.base_ptr as *const u8
     }
 }
 
 impl Drop for SegmentMapping {
     fn drop(&mut self) {
         let release = MappingRelease {
-            ptr: self.ptr,
-            mapped_len: self.mapped_len,
+            mapping: self.mapping.take(),
             segment_id: self.segment_id,
             copied_reserved_bytes: self.copied_reserved_bytes,
             disk_bytes_to_release: self.disk_bytes.load(Ordering::Acquire),
+            drained: Arc::clone(&self.drained),
         };
-        if self.release_queue.push(release).is_err() {
-            // If the bounded release queue is full (extremely rare), we still leak nothing
-            // dangerous: a process-exit or explicit drain handles remaining items; never syscall on worker!
+        if let Err(dropped) = self.release_queue.push(release) {
+            // If the bounded release queue is full (extremely rare), never invoke `munmap` on a
+            // worker thread; keep the mapping alive rather than performing a syscall here.
+            core::mem::forget(dropped.mapping);
+            dropped.drained.store(true, Ordering::Release);
         }
     }
 }

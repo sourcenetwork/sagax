@@ -1,20 +1,30 @@
 # Changelog
 
-## 0.1.2
+## 0.2.0
 
 ### Added
 
 - **`Engine::close` and `QueryCache::close` release the cache directory.** A `.sgax` directory is
   held by an advisory `flock` on `<dir>/.sgax.lock` for as long as its cache lives, so a host that
   closed a database could not reopen its own directory in the same process: the second open failed
-  with `cache directory is locked by another process`. `close` hands the segment store out of the
-  cache under the same single-holder hand-off every other store access uses and drops it, so the
-  directory is free the moment `close` returns, and the cache's mappings are unmapped then too.
-  `is_closed` says whether it ran; `close` is idempotent.
+  with `cache directory is locked by another process`. `close` waits for any in-flight background
+  store job to finish, drops the segment store so the directory lock is free the moment `close`
+  returns, clears cached plans and returns their ledger bytes, flushes retired native kernels, and
+  unmaps unheld executable code. Any query run already in flight keeps its reservation safely alive
+  until it finishes or downgrades to the interpreter. `is_closed` says whether `close` ran; `close`
+  is idempotent.
 - **A closed engine refuses further work with `SagaxError::CacheClosed`.** `prepare`,
-  `prepare_workspace`, `run_job`, `eval_single_doc` and starting a `KeptPlan` that outlived its
-  engine with a typed error rather than a panic, so a host that closes while a plan is still held
-  gets an error, never undefined behaviour.
+  `prepare_workspace`, `import_plan_artifact`, `eval_single_doc`, and starting a `KeptPlan` that
+  outlived its engine return a typed error rather than panicking, and `run_job` runs nothing.
+
+### Changed
+
+- **`SagaxError` is now `#[non_exhaustive]`.** Adding future error variants will no longer break
+  exhaustive matches in downstream crates.
+- **File-backed `ExecutableMapping` slices retain `Arc<SegmentReservation>`.**
+  `SegmentReservation::map_readonly_file_at` now takes `&Arc<Self>` so the underlying virtual
+  address reservation stays mapped until the last live mapping drops and cannot be double-unmapped
+  after `close` and reopen.
 
 ## 0.1.1
 

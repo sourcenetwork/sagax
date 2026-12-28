@@ -8,6 +8,7 @@ use std::fs::OpenOptions;
 #[cfg(all(feature = "jit", target_os = "linux"))]
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 use sagax_core::{Result, SagaxError};
 
@@ -96,9 +97,12 @@ impl SegmentReservation {
     }
 
     /// Map `code_len` bytes from `ro_file` at `file_offset` into this reservation at `reserve_offset`.
+    ///
+    /// The returned [`ExecutableMapping`] retains an [`Arc`] clone of this reservation so the
+    /// virtual address range stays mapped until every slice and store reference has dropped.
     #[cfg(unix)]
     pub fn map_readonly_file_at(
-        &self,
+        self: &Arc<Self>,
         ro_file: &File,
         file_offset: u64,
         reserve_offset: usize,
@@ -144,11 +148,19 @@ impl SegmentReservation {
             )));
         }
         if lock_memory && unsafe { libc::mlock(ptr, aligned_len) } != 0 {
-            unsafe { libc::munmap(ptr, aligned_len) };
-            return Err(SagaxError::JitLoad(format!(
-                "mlock failed: {}",
-                std::io::Error::last_os_error()
-            )));
+            let err = std::io::Error::last_os_error();
+            // Restore PROT_NONE instead of munmap so no hole is punched in the reservation.
+            unsafe {
+                let _ = libc::mmap(
+                    ptr,
+                    aligned_len,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                    -1,
+                    0,
+                );
+            }
+            return Err(SagaxError::JitLoad(format!("mlock failed: {err}")));
         }
         // SAFETY: `ptr` is the live mapping of at least `aligned_len >= code_len` bytes made above.
         unsafe { synchronize_icache(ptr.cast::<u8>(), code_len) };
@@ -156,13 +168,14 @@ impl SegmentReservation {
             ptr: ptr.cast::<u8>(),
             len: aligned_len,
             mode: LoadMode::FromFile,
+            reservation: Some(Arc::clone(self)),
         })
     }
 
     /// Unsupported on non-Unix targets.
     #[cfg(not(unix))]
     pub fn map_readonly_file_at(
-        &self,
+        self: &Arc<Self>,
         _ro_file: &File,
         _file_offset: u64,
         _reserve_offset: usize,
@@ -185,12 +198,14 @@ impl Drop for SegmentReservation {
     }
 }
 
-/// Active executable mapping owning a region of RX memory (`munmap` on drop).
+/// Active executable mapping owning a region of RX memory (`munmap` on drop, or releasing its
+/// shared [`SegmentReservation`] reference when mapped inside one).
 #[derive(Debug)]
 pub struct ExecutableMapping {
     ptr: *mut u8,
     len: usize,
     mode: LoadMode,
+    reservation: Option<Arc<SegmentReservation>>,
 }
 
 // SAFETY: Mapped memory is immutable RX code pages safe to execute concurrently from any thread.
@@ -245,6 +260,7 @@ impl ExecutableMapping {
             ptr: ptr.cast::<u8>(),
             len: aligned_len,
             mode: LoadMode::FromFile,
+            reservation: None,
         })
     }
 
@@ -339,6 +355,7 @@ impl ExecutableMapping {
             ptr: ptr.cast::<u8>(),
             len: aligned_len,
             mode: LoadMode::Copied,
+            reservation: None,
         })
     }
 
@@ -364,34 +381,17 @@ impl ExecutableMapping {
     pub fn mode(&self) -> LoadMode {
         self.mode
     }
-
-    /// Consume this wrapper without unmapping (used by deferred release queues in `sagax-cache`
-    /// so worker destructors never call `munmap`).
-    pub fn into_raw(self) -> (*mut u8, usize) {
-        let out = (self.ptr, self.len);
-        core::mem::forget(self);
-        out
-    }
-
-    /// Explicitly unmap a raw `(ptr, len)` pair inside a background job.
-    ///
-    /// # Safety
-    /// `(ptr, len)` must have come from [`ExecutableMapping::into_raw`] and no thread may
-    /// execute inside `[ptr..ptr+len)` again.
-    #[cfg(unix)]
-    pub unsafe fn unmap_raw(ptr: *mut u8, len: usize) {
-        if !ptr.is_null() && len > 0 {
-            unsafe { libc::munmap(ptr.cast::<libc::c_void>(), len) };
-        }
-    }
-
-    /// No-op unmap on non-Unix targets.
-    #[cfg(not(unix))]
-    pub unsafe fn unmap_raw(_ptr: *mut u8, _len: usize) {}
 }
 
 impl Drop for ExecutableMapping {
     fn drop(&mut self) {
+        if self.reservation.is_some() {
+            // The slice lives inside a shared `SegmentReservation`; dropping that `Arc`
+            // unmaps the whole reservation once the last slice and store reference drop,
+            // preventing virtual-address holes and double-unmaps.
+            self.ptr = core::ptr::null_mut();
+            return;
+        }
         #[cfg(unix)]
         if !self.ptr.is_null() && self.len > 0 {
             unsafe { libc::munmap(self.ptr.cast::<libc::c_void>(), self.len) };

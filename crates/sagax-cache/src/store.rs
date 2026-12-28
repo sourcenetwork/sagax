@@ -30,7 +30,7 @@ struct ActiveSegment {
     record_cursor: u64,
     mappings: Vec<Arc<SegmentMapping>>,
     records_written: Vec<Arc<PlanRecord>>,
-    reservation: Option<SegmentReservation>,
+    reservation: Option<Arc<SegmentReservation>>,
 }
 
 /// Sealed read-only `.sgax` segment awaiting eviction when disk cap is reached.
@@ -43,7 +43,7 @@ struct SealedSegment {
     size: u64,
     mappings: Vec<Arc<SegmentMapping>>,
     records: Vec<Arc<PlanRecord>>,
-    reservation: Option<SegmentReservation>,
+    reservation: Option<Arc<SegmentReservation>>,
 }
 
 /// Recovered record read from disk during startup scan.
@@ -72,7 +72,6 @@ pub struct SegmentStore {
     allocated_bytes: Arc<AtomicU64>,
     active: Option<ActiveSegment>,
     sealed: Vec<SealedSegment>,
-    retiring_reservations: Vec<(u64, usize, SegmentReservation)>,
     next_seg_id: u64,
     stray_files: u64,
     evicted_segments: u64,
@@ -208,7 +207,9 @@ impl SegmentStore {
             total_disk += len;
 
             let reservation = if load_mode == LoadMode::FromFile && len > page_size {
-                SegmentReservation::reserve((len - page_size) as usize).ok()
+                SegmentReservation::reserve((len - page_size) as usize)
+                    .ok()
+                    .map(Arc::new)
             } else {
                 None
             };
@@ -239,7 +240,6 @@ impl SegmentStore {
             allocated_bytes,
             active: None,
             sealed,
-            retiring_reservations: Vec::new(),
             next_seg_id: max_id + 1,
             stray_files,
             evicted_segments: 0,
@@ -286,26 +286,6 @@ impl SegmentStore {
     pub fn register_recovered_record(&mut self, seg_id: u64, rec: Arc<PlanRecord>) {
         if let Some(seg) = self.sealed.iter_mut().find(|s| s.id == seg_id) {
             seg.records.push(rec);
-        }
-    }
-
-    /// Notify the store that one deferred mapping from `segment_id` was unmapped, releasing any
-    /// retired `SegmentReservation` once all live mappings in that segment have drained.
-    pub fn notify_mapping_released(&mut self, segment_id: u64) {
-        if segment_id == 0 {
-            return;
-        }
-        let mut idx = 0;
-        while idx < self.retiring_reservations.len() {
-            if self.retiring_reservations[idx].0 == segment_id {
-                self.retiring_reservations[idx].1 =
-                    self.retiring_reservations[idx].1.saturating_sub(1);
-                if self.retiring_reservations[idx].1 == 0 {
-                    let _ = self.retiring_reservations.swap_remove(idx);
-                    continue;
-                }
-            }
-            idx += 1;
         }
     }
 
@@ -543,7 +523,7 @@ impl SegmentStore {
         seg_id: u64,
         code_offset: u64,
         code_bytes: &[u8],
-        reservation: Option<&SegmentReservation>,
+        reservation: Option<&Arc<SegmentReservation>>,
         ledger: &dyn Ledger,
     ) -> Result<Arc<SegmentMapping>> {
         match self.load_mode {
@@ -575,10 +555,8 @@ impl SegmentStore {
                         self.config.lock_memory,
                     )?,
                 };
-                let (ptr, mlen) = map.into_raw();
                 Ok(Arc::new(SegmentMapping::new(
-                    ptr,
-                    mlen,
+                    map,
                     seg_id,
                     Arc::clone(&self.release_queue),
                 )))
@@ -596,10 +574,8 @@ impl SegmentStore {
                         return Err(e);
                     }
                 };
-                let (ptr, mlen) = map.into_raw();
                 Ok(Arc::new(SegmentMapping::new_with_copied(
-                    ptr,
-                    mlen,
+                    map,
                     0,
                     aligned,
                     Arc::clone(&self.release_queue),
@@ -660,7 +636,9 @@ impl SegmentStore {
         self.allocated_bytes.fetch_add(seg_size, Ordering::AcqRel);
 
         let reservation = if self.load_mode == LoadMode::FromFile && seg_size > self.page_size {
-            SegmentReservation::reserve((seg_size - self.page_size) as usize).ok()
+            SegmentReservation::reserve((seg_size - self.page_size) as usize)
+                .ok()
+                .map(Arc::new)
         } else {
             None
         };
@@ -688,7 +666,7 @@ impl SegmentStore {
                 "disk cap reached with no sealed segment to evict".to_owned(),
             ));
         }
-        let mut oldest = self.sealed.remove(0);
+        let oldest = self.sealed.remove(0);
 
         // Identify hottest live records inside `oldest` worth carrying forward.
         let mut hot_candidates: Vec<(u64, Arc<PlanRecord>, DiskCodeLoc)> = Vec::new();
@@ -746,17 +724,9 @@ impl SegmentStore {
             }
         }
         let _ = self.file_ops.remove_file(&oldest.path);
-        let live_map_count = oldest
-            .mappings
-            .iter()
-            .filter(|m| m.segment_id() == oldest.id)
-            .count();
-        if let Some(res) = oldest.reservation.take()
-            && live_map_count > 0
-        {
-            self.retiring_reservations
-                .push((oldest.id, live_map_count, res));
-        }
+        // Each reservation-backed `ExecutableMapping` owns an `Arc<SegmentReservation>`, so
+        // dropping `oldest` releases the store's reference while keeping the virtual reservation
+        // mapped until the last live mapping drops and drains.
         if let Some(last_map) = oldest.mappings.last() {
             last_map.mark_unlinked_disk_bytes(oldest.size);
         } else {

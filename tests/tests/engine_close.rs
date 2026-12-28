@@ -1,17 +1,25 @@
 //! Closing an engine releases its cache directory: the `.sgax` lock is free the moment `close`
-//! returns, the directory may be opened again in the same process, and anything that outlives the
-//! close - the engine itself or a plan kept from it - is refused with a typed error.
+//! returns, the directory may be opened again in the same process, any run in flight across
+//! `close` finishes cleanly without SIGSEGV, dropping an older closed engine never disturbs a
+//! newer engine's mappings, copied code and ledger bytes are released before `close` returns,
+//! `close` waits for any in-flight store job, and anything that outlives `close` is refused with
+//! `SagaxError::CacheClosed`.
 
 mod common;
 
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use sagax::{
-    BinaryOp, CacheConfig, CollectionId, DataType, Engine, Expr, FieldId, ParamValue, PlanNode,
-    PlanSpec, SagaxError, Workspace,
+    ArtifactOrigin, BinaryOp, CacheConfig, CappedLedger, CollectionId, CompilePolicy, DataType,
+    Engine, Expr, FieldId, FileOps, Ledger, LoadMode, MemoryRowSink, OsFileOps, ParamValue,
+    PlanNode, PlanSpec, ReferenceEvaluator, ResumeInput, RowEntry, RowPage, SagaxError,
+    ScalarValue, Step, Workspace,
 };
 
-fn unique_tmp(tag: &str) -> std::path::PathBuf {
+fn unique_tmp(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
         "sagax_close_{tag}_{}_{}",
         std::process::id(),
@@ -24,62 +32,147 @@ fn unique_tmp(tag: &str) -> std::path::PathBuf {
     p
 }
 
-/// The directory cache configuration these tests share: four segments, so it validates.
-fn dir_config(dir: &std::path::Path) -> CacheConfig {
-    let seg = 32 * 1024;
-    CacheConfig::dir(dir)
+/// Shared directory cache config with four segments, optional explicit load mode, and optional
+/// warm-on-open recovery.
+fn dir_config(dir: &Path, load_mode: Option<LoadMode>, warm_on_open: bool) -> CacheConfig {
+    let seg = 64 * 1024;
+    let mut b = CacheConfig::dir(dir)
         .max_bytes(4 * seg as u64)
-        .max_memory(2 * 1024 * 1024)
+        .max_memory(4 * 1024 * 1024)
         .segment_size(seg)
-        .build()
-        .unwrap()
+        .warm_on_open(warm_on_open);
+    if let Some(m) = load_mode {
+        b = b.load_mode(m);
+    }
+    b.build().unwrap()
 }
 
-/// A filter-over-scan plan with one `Int64` parameter, as `kept_plan.rs` uses.
-fn filter_spec() -> PlanSpec {
+/// Multi-predicate filter over `Collection(1)` (DFV\x01 rows) that compiles to a native
+/// `MultiFilter` kernel under `CompilePolicy::FirstRun` + `force_jit_multi_filter(true)`.
+fn native_filter_spec() -> PlanSpec {
     PlanSpec {
-        param_types: vec![DataType::Int64],
-        root: PlanNode::Filter {
-            input: Box::new(PlanNode::Scan {
-                collection: CollectionId(3),
-                projection: vec![FieldId(20), FieldId(21)],
-                reverse: false,
-                include_meta: false,
+        param_types: vec![
+            DataType::Int64,
+            DataType::Float64,
+            DataType::Bool,
+            DataType::String,
+        ],
+        root: PlanNode::Project {
+            input: Box::new(PlanNode::Filter {
+                input: Box::new(PlanNode::Scan {
+                    collection: CollectionId(1),
+                    projection: vec![FieldId(1), FieldId(2), FieldId(3), FieldId(4), FieldId(5)],
+                    reverse: false,
+                    include_meta: false,
+                }),
+                predicates: vec![
+                    Expr::Binary {
+                        op: BinaryOp::Ge,
+                        left: Box::new(Expr::Column(1)),
+                        right: Box::new(Expr::Param(0)),
+                    },
+                    Expr::Binary {
+                        op: BinaryOp::Le,
+                        left: Box::new(Expr::Column(2)),
+                        right: Box::new(Expr::Param(1)),
+                    },
+                    Expr::Binary {
+                        op: BinaryOp::Eq,
+                        left: Box::new(Expr::Column(3)),
+                        right: Box::new(Expr::Param(2)),
+                    },
+                    Expr::Binary {
+                        op: BinaryOp::Eq,
+                        left: Box::new(Expr::Column(4)),
+                        right: Box::new(Expr::Param(3)),
+                    },
+                ],
             }),
-            predicates: vec![Expr::Binary {
-                op: BinaryOp::Ge,
-                left: Box::new(Expr::Column(0)),
-                right: Box::new(Expr::Param(0)),
-            }],
+            exprs: vec![Expr::Column(0), Expr::Column(4)],
         },
     }
 }
 
-/// An engine over `dir` with the shared fixture's catalog, dialect and layouts.
-fn engine_on(fx: &common::TestFixture, dir: &std::path::Path) -> Engine {
-    Engine::builder()
+fn native_params() -> [ParamValue<'static>; 4] {
+    [
+        ParamValue::Int64(20),
+        ParamValue::Float64(100.0),
+        ParamValue::Bool(true),
+        ParamValue::String("US"),
+    ]
+}
+
+fn reference_rows(
+    fx: &common::TestFixture,
+    spec: &PlanSpec,
+    params: &[ParamValue<'_>],
+) -> Vec<Vec<ScalarValue>> {
+    let host = fx.host();
+    ReferenceEvaluator::new(&*fx.dialect, &host)
+        .eval(spec, params, Some(&host.kept_rows))
+        .unwrap()
+}
+
+fn engine_on(
+    fx: &common::TestFixture,
+    dir: &Path,
+    load_mode: Option<LoadMode>,
+    warm_on_open: bool,
+    ledger: Option<Arc<dyn Ledger>>,
+) -> Engine {
+    let mut b = Engine::builder()
         .catalog(Arc::clone(&fx.catalog) as Arc<dyn sagax::Catalog>)
         .dialect(Arc::clone(&fx.dialect) as Arc<dyn sagax::Dialect>)
         .layouts(Arc::clone(&fx.layouts))
-        .cache(dir_config(dir))
-        .build()
-        .unwrap()
+        .cache(dir_config(dir, load_mode, warm_on_open))
+        .compile_policy(CompilePolicy::FirstRun)
+        .force_jit_multi_filter(true);
+    if let Some(l) = ledger {
+        b = b.ledger(l);
+    }
+    b.build().unwrap()
+}
+
+/// Seed `dir` using an earlier engine so compiled native code is persisted in `.sgax` segments on
+/// disk before the engine under test opens `dir`.
+fn seed_directory(
+    fx: &common::TestFixture,
+    dir: &Path,
+    load_mode: Option<LoadMode>,
+    bytes: &[u8],
+    params: &[ParamValue<'_>],
+    expected: &[Vec<ScalarValue>],
+) {
+    let seeder = engine_on(fx, dir, load_mode, false, None);
+    let mut ws = seeder.workspace();
+    let rows = common::drive_engine(&seeder, &mut ws, bytes, params, fx, 8);
+    assert_eq!(rows, expected);
+    while seeder.run_job() {}
+    let prep = seeder.prepare(&mut ws, bytes).unwrap();
+    if seeder.metrics().load_mode != LoadMode::InterpreterOnly {
+        assert!(
+            prep.has_native_code(),
+            "seeder must persist native code for {:?}",
+            seeder.metrics().load_mode
+        );
+    }
+    drop(prep);
+    seeder.close().unwrap();
 }
 
 #[test]
 fn the_directory_lock_is_free_as_soon_as_close_returns() {
     let fx = common::TestFixture::build(8);
     let dir = unique_tmp("lock_free");
-    let engine = engine_on(&fx, &dir);
+    let engine = engine_on(&fx, &dir, None, false, None);
     assert!(!engine.is_closed());
 
-    // While it is open the directory is locked, as opening it twice in one process shows today.
     assert!(matches!(
         Engine::builder()
             .catalog(Arc::clone(&fx.catalog) as Arc<dyn sagax::Catalog>)
             .dialect(Arc::clone(&fx.dialect) as Arc<dyn sagax::Dialect>)
             .layouts(Arc::clone(&fx.layouts))
-            .cache(dir_config(&dir))
+            .cache(dir_config(&dir, None, false))
             .build(),
         Err(SagaxError::DirectoryLocked(_))
     ));
@@ -88,7 +181,7 @@ fn the_directory_lock_is_free_as_soon_as_close_returns() {
     assert!(engine.is_closed());
 
     // No sleep and no retry: the very next open, with the closed engine still alive, succeeds.
-    let reopened = engine_on(&fx, &dir);
+    let reopened = engine_on(&fx, &dir, None, false, None);
     assert!(!reopened.is_closed());
 
     reopened.close().unwrap();
@@ -97,24 +190,94 @@ fn the_directory_lock_is_free_as_soon_as_close_returns() {
 }
 
 #[test]
-fn a_closed_engine_refuses_prepare_and_runs_no_job() {
-    let fx = common::TestFixture::build(8);
-    let dir = unique_tmp("refuse_prepare");
-    let engine = engine_on(&fx, &dir);
-    let bytes = common::encode_spec(&filter_spec());
+fn a_closed_engine_refuses_all_entry_points_and_returns_ledger_bytes() {
+    let fx = common::TestFixture::build(24);
+    let dir = unique_tmp("refuse_all");
+    let ledger = Arc::new(CappedLedger::new(8 * 1024 * 1024));
+    let baseline = ledger.used_bytes();
+    assert_eq!(baseline, 0);
+
+    let engine = engine_on(
+        &fx,
+        &dir,
+        None,
+        false,
+        Some(Arc::clone(&ledger) as Arc<dyn Ledger>),
+    );
+    let spec = native_filter_spec();
+    let bytes = common::encode_spec(&spec);
+    let params = native_params();
 
     let mut ws = engine.workspace();
-    engine.prepare(&mut ws, &bytes).unwrap();
+    let rows = common::drive_engine(&engine, &mut ws, &bytes, &params, &fx, 8);
+    assert_eq!(rows, reference_rows(&fx, &spec, &params));
+    while engine.run_job() {}
+
+    // Export an artifact before close so we can verify `import_plan_artifact` after close.
+    let artifacts = engine.export_hot_plans(1, true);
+    assert!(
+        !artifacts.is_empty(),
+        "expected at least one exported hot plan"
+    );
+    let artifact = artifacts[0].clone();
+
+    let kept = engine.prepare(&mut ws, &bytes).unwrap().keep();
+    assert!(
+        ledger.used_bytes() > baseline,
+        "cached plan must reserve memory ledger bytes before close"
+    );
+
+    // Populate workspace plan_scratch so `prepare_workspace` exercises its own `ensure_open` path.
+    ws.plan_builder(&spec.param_types)
+        .unwrap()
+        .finish_node(&spec.root)
+        .unwrap();
+
     engine.close().unwrap();
+    // Recycle/drop workspace scratch so only cache ledger accounting is measured.
+    drop(ws);
+
+    assert_eq!(
+        ledger.used_bytes(),
+        baseline,
+        "memory ledger must return to its pre-plan value as soon as close returns"
+    );
 
     let mut ws = engine.workspace();
+    ws.plan_builder(&spec.param_types)
+        .unwrap()
+        .finish_node(&spec.root)
+        .unwrap();
     assert!(matches!(
         engine.prepare(&mut ws, &bytes),
         Err(SagaxError::CacheClosed)
     ));
+    assert!(matches!(
+        engine.prepare_workspace(&mut ws),
+        Err(SagaxError::CacheClosed)
+    ));
     assert!(!engine.run_job(), "a closed engine runs no job");
+    assert!(matches!(
+        kept.start_in_workspace(&mut ws, &params),
+        Err(SagaxError::CacheClosed)
+    ));
+    let entry = RowEntry {
+        key: b"k",
+        value: fx.dfv_user_blobs[0].as_slice(),
+        doc_id: Some(b"d"),
+        deleted: false,
+        version: 1,
+    };
+    assert!(matches!(
+        kept.eval_single_doc(&mut ws, &params, &entry),
+        Err(SagaxError::CacheClosed)
+    ));
+    assert!(matches!(
+        engine.import_plan_artifact(&artifact, ArtifactOrigin::TrustedSelf, true),
+        Err(SagaxError::CacheClosed)
+    ));
 
-    drop(engine);
+    drop((kept, engine));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -122,26 +285,24 @@ fn a_closed_engine_refuses_prepare_and_runs_no_job() {
 fn a_plan_kept_past_close_is_refused_rather_than_a_panic() {
     let fx = common::TestFixture::build(8);
     let dir = unique_tmp("kept_plan");
-    let bytes = common::encode_spec(&filter_spec());
+    let bytes = common::encode_spec(&native_filter_spec());
+    let params = native_params();
 
-    // The kept plan owns an engine handle, so it holds the cache directory open too.
     let kept = {
-        let engine = engine_on(&fx, &dir);
+        let engine = engine_on(&fx, &dir, None, false, None);
         let mut ws = engine.workspace();
         let kept = engine.prepare(&mut ws, &bytes).unwrap().keep();
         engine.close().unwrap();
         kept
     };
-    // The directory is open again while a kept plan from the closed engine still lives.
-    let reopened = engine_on(&fx, &dir);
+    let reopened = engine_on(&fx, &dir, None, false, None);
 
     let mut ws = Workspace::new();
-    let params = [ParamValue::Int64(5)];
     assert!(matches!(
         kept.start_in_workspace(&mut ws, &params),
         Err(SagaxError::CacheClosed)
     ));
-    let entry = sagax::RowEntry {
+    let entry = RowEntry {
         key: &[],
         value: &[],
         doc_id: None,
@@ -162,13 +323,12 @@ fn a_plan_kept_past_close_is_refused_rather_than_a_panic() {
 fn close_is_idempotent_and_a_memory_cache_closes_too() {
     let fx = common::TestFixture::build(4);
     let dir = unique_tmp("idempotent");
-    let engine = engine_on(&fx, &dir);
+    let engine = engine_on(&fx, &dir, None, false, None);
     engine.close().unwrap();
     engine.close().unwrap();
     assert!(engine.is_closed());
     drop(engine);
 
-    // A cache with no directory has no lock to release, and closes the same way.
     let memory = Engine::builder()
         .catalog(Arc::clone(&fx.catalog) as Arc<dyn sagax::Catalog>)
         .dialect(Arc::clone(&fx.dialect) as Arc<dyn sagax::Dialect>)
@@ -186,5 +346,447 @@ fn close_is_idempotent_and_a_memory_cache_closes_too() {
     assert!(memory.is_closed());
 
     drop(memory);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn check_paused_run_across_close(tag: &str, load_mode: Option<LoadMode>) {
+    let fx = common::TestFixture::build(32);
+    let dir = unique_tmp(tag);
+    let spec = native_filter_spec();
+    let bytes = common::encode_spec(&spec);
+    let params = native_params();
+    let expected = reference_rows(&fx, &spec, &params);
+
+    // Seed the directory so the engine under test loads its compiled native code from disk.
+    seed_directory(&fx, &dir, load_mode, &bytes, &params, &expected);
+
+    let engine_a = engine_on(&fx, &dir, load_mode, true, None);
+    while engine_a.run_job() {}
+    let mut ws_a = engine_a.workspace();
+    let prep_a = engine_a.prepare(&mut ws_a, &bytes).unwrap();
+    if engine_a.metrics().load_mode != LoadMode::InterpreterOnly {
+        assert!(
+            prep_a.has_native_code(),
+            "engine A must load native code from the seeded directory"
+        );
+    }
+
+    let mut run = prep_a.start_in_workspace(&mut ws_a, &params).unwrap();
+    let mut sink = MemoryRowSink::default();
+    let page_size = 4usize;
+
+    // First resume asks for page 0.
+    let req0 = match run.resume(None, 256, &mut sink).unwrap() {
+        Step::NeedPage(req) => req,
+        other => panic!("expected NeedPage(0), got {other:?}"),
+    };
+    assert_eq!(req0.cursor, 0);
+
+    // Deliver page 0 and drive until the run pauses again at NeedPage(1).
+    let page0_entries: Vec<RowEntry<'_>> = fx.dfv_user_blobs[0..page_size]
+        .iter()
+        .enumerate()
+        .map(|(off, b)| RowEntry {
+            key: b"k",
+            value: b.as_slice(),
+            doc_id: Some(b"d"),
+            deleted: false,
+            version: (off + 1) as u64,
+        })
+        .collect();
+    let next_cursor = loop {
+        match run
+            .resume(
+                Some(ResumeInput::Page(RowPage {
+                    page_id: 1,
+                    entries: &page0_entries,
+                })),
+                256,
+                &mut sink,
+            )
+            .unwrap()
+        {
+            Step::Yield => {}
+            Step::NeedPage(req) => break req.cursor,
+            other => panic!("expected NeedPage after first page, got {other:?}"),
+        }
+    };
+    assert_eq!(next_cursor, 1);
+
+    // Close Engine A while `run` is paused mid-flight at `NeedPage(1)`.
+    engine_a.close().unwrap();
+
+    // Directory lock is released immediately even while `run` is still live.
+    let engine_b = engine_on(&fx, &dir, load_mode, true, None);
+    while engine_b.run_job() {}
+
+    // Resume the paused run to completion: must return the exact right rows and never SIGSEGV.
+    let mut cursor = next_cursor;
+    loop {
+        let start = (cursor as usize) * page_size;
+        if start >= fx.dfv_user_blobs.len() {
+            match run
+                .resume(
+                    Some(ResumeInput::DecodedRows {
+                        rows: Vec::new(),
+                        eof: true,
+                    }),
+                    256,
+                    &mut sink,
+                )
+                .unwrap()
+            {
+                Step::Yield => {}
+                Step::Done => break,
+                other => panic!("expected Done on EOF, got {other:?}"),
+            }
+        } else {
+            let end = (start + page_size).min(fx.dfv_user_blobs.len());
+            let entries: Vec<RowEntry<'_>> = fx.dfv_user_blobs[start..end]
+                .iter()
+                .enumerate()
+                .map(|(off, b)| RowEntry {
+                    key: b"k",
+                    value: b.as_slice(),
+                    doc_id: Some(b"d"),
+                    deleted: false,
+                    version: (start + off + 1) as u64,
+                })
+                .collect();
+            loop {
+                match run
+                    .resume(
+                        Some(ResumeInput::Page(RowPage {
+                            page_id: cursor + 1,
+                            entries: &entries,
+                        })),
+                        256,
+                        &mut sink,
+                    )
+                    .unwrap()
+                {
+                    Step::Yield => {}
+                    Step::NeedPage(req) => {
+                        cursor = req.cursor;
+                        break;
+                    }
+                    Step::Done => {
+                        cursor = fx.dfv_user_blobs.len() as u64;
+                        break;
+                    }
+                    other => panic!("unexpected step: {other:?}"),
+                }
+            }
+            if cursor as usize >= fx.dfv_user_blobs.len() {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        sink.rows, expected,
+        "paused run across close must produce exact reference rows"
+    );
+    run.recycle_into(&mut ws_a);
+    drop(prep_a);
+    drop(engine_a);
+
+    // Engine B also runs cleanly after Engine A drops.
+    let mut ws_b = engine_b.workspace();
+    let rows_b = common::drive_engine(&engine_b, &mut ws_b, &bytes, &params, &fx, 8);
+    assert_eq!(rows_b, expected);
+    engine_b.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_paused_at_need_page_across_close_finishes_with_exact_rows() {
+    check_paused_run_across_close("paused_default", None);
+    check_paused_run_across_close("paused_copied", Some(LoadMode::Copied));
+}
+
+fn check_close_reopen_drop_closed_engine(tag: &str, load_mode: Option<LoadMode>) {
+    let fx = common::TestFixture::build(32);
+    let dir = unique_tmp(tag);
+    let spec = native_filter_spec();
+    let bytes = common::encode_spec(&spec);
+    let params = native_params();
+    let expected = reference_rows(&fx, &spec, &params);
+
+    // Seed disk segments so both A and B load compiled code from disk.
+    seed_directory(&fx, &dir, load_mode, &bytes, &params, &expected);
+
+    let engine_a = engine_on(&fx, &dir, load_mode, true, None);
+    while engine_a.run_job() {}
+    let mut ws_a = engine_a.workspace();
+    let prep_a = engine_a.prepare(&mut ws_a, &bytes).unwrap();
+    if engine_a.metrics().load_mode != LoadMode::InterpreterOnly {
+        assert!(prep_a.has_native_code());
+    }
+    drop(prep_a);
+    assert_eq!(
+        common::drive_engine(&engine_a, &mut ws_a, &bytes, &params, &fx, 8),
+        expected
+    );
+
+    // Close A, keep A alive, reopen same dir as B with native code loaded from disk.
+    engine_a.close().unwrap();
+
+    let engine_b = engine_on(&fx, &dir, load_mode, true, None);
+    while engine_b.run_job() {}
+    let mut ws_b = engine_b.workspace();
+    let prep_b = engine_b.prepare(&mut ws_b, &bytes).unwrap();
+    if engine_b.metrics().load_mode != LoadMode::InterpreterOnly {
+        assert!(
+            prep_b.has_native_code(),
+            "engine B must load native code from disk"
+        );
+    }
+    drop(prep_b);
+    assert_eq!(
+        common::drive_engine(&engine_b, &mut ws_b, &bytes, &params, &fx, 8),
+        expected
+    );
+
+    // Now drop closed Engine A: must NEVER unmap Engine B's remapped code!
+    drop(ws_a);
+    drop(engine_a);
+
+    let prep_b_after = engine_b.prepare(&mut ws_b, &bytes).unwrap();
+    if engine_b.metrics().load_mode != LoadMode::InterpreterOnly {
+        assert!(prep_b_after.has_native_code());
+    }
+    drop(prep_b_after);
+    assert_eq!(
+        common::drive_engine(&engine_b, &mut ws_b, &bytes, &params, &fx, 8),
+        expected,
+        "engine B must still execute native code cleanly after closed engine A drops"
+    );
+
+    engine_b.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn close_reopen_then_drop_closed_engine_keeps_new_engine_native_code_intact() {
+    check_close_reopen_drop_closed_engine("drop_after_reopen_default", None);
+    check_close_reopen_drop_closed_engine("drop_after_reopen_copied", Some(LoadMode::Copied));
+}
+
+#[cfg(target_os = "linux")]
+fn count_anon_exec_maps() -> usize {
+    let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+    maps.lines()
+        .filter(|line| {
+            let mut cols = line.split_whitespace();
+            let _addr = cols.next();
+            let perms = cols.next().unwrap_or("");
+            let _off = cols.next();
+            let _dev = cols.next();
+            let inode = cols.next().unwrap_or("");
+            let path = cols.next().unwrap_or("");
+            perms.contains('x') && inode == "0" && path.is_empty()
+        })
+        .count()
+}
+
+#[test]
+fn copied_code_unmaps_and_returns_ledger_bytes_before_close_returns() {
+    let fx = common::TestFixture::build(24);
+    let dir = unique_tmp("copied_unmap");
+    let spec = native_filter_spec();
+    let bytes = common::encode_spec(&spec);
+    let params = native_params();
+    let expected = reference_rows(&fx, &spec, &params);
+
+    let ledger = Arc::new(CappedLedger::new(8 * 1024 * 1024));
+    let engine_a = engine_on(
+        &fx,
+        &dir,
+        Some(LoadMode::Copied),
+        false,
+        Some(Arc::clone(&ledger) as Arc<dyn Ledger>),
+    );
+    assert_eq!(engine_a.metrics().load_mode, LoadMode::Copied);
+
+    let mut ws = engine_a.workspace();
+    assert_eq!(
+        common::drive_engine(&engine_a, &mut ws, &bytes, &params, &fx, 8),
+        expected
+    );
+    while engine_a.run_job() {}
+    let prep = engine_a.prepare(&mut ws, &bytes).unwrap();
+    assert!(prep.has_native_code(), "copied native code must be loaded");
+    drop(prep);
+    drop(ws);
+
+    let used_before_close = ledger.used_bytes();
+    assert!(
+        used_before_close > 0,
+        "copied code and plan record must charge the ledger"
+    );
+    #[cfg(target_os = "linux")]
+    let exec_maps_before_close = count_anon_exec_maps();
+
+    // Close Engine A while keeping Engine A alive!
+    engine_a.close().unwrap();
+
+    assert_eq!(
+        ledger.used_bytes(),
+        0,
+        "copied code mapping and plan bytes must return to the ledger before close returns"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let exec_maps_after_close = count_anon_exec_maps();
+        assert!(
+            exec_maps_after_close < exec_maps_before_close,
+            "expected anonymous r-xp mapping count to drop on close ({exec_maps_before_close} -> {exec_maps_after_close})"
+        );
+    }
+
+    // Engine B reopens cleanly and executes copied native code while closed Engine A still lives.
+    let engine_b = engine_on(&fx, &dir, Some(LoadMode::Copied), true, None);
+    while engine_b.run_job() {}
+    let mut ws_b = engine_b.workspace();
+    let prep_b = engine_b.prepare(&mut ws_b, &bytes).unwrap();
+    assert!(prep_b.has_native_code());
+    drop(prep_b);
+    assert_eq!(
+        common::drive_engine(&engine_b, &mut ws_b, &bytes, &params, &fx, 8),
+        expected
+    );
+
+    drop(engine_a);
+    assert_eq!(
+        common::drive_engine(&engine_b, &mut ws_b, &bytes, &params, &fx, 8),
+        expected
+    );
+    engine_b.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fault-injecting `FileOps` that pauses the first `write_at` call until released, proving
+/// `Engine::close` waits for an in-flight background store job to finish before releasing the
+/// directory lock.
+struct BlockingWriteFileOps {
+    armed: AtomicBool,
+    entered: Mutex<Option<mpsc::Sender<()>>>,
+    release: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl FileOps for BlockingWriteFileOps {
+    fn create_preallocated(&self, path: &Path, size: u64) -> sagax::Result<()> {
+        OsFileOps.create_preallocated(path, size)
+    }
+
+    fn write_at(&self, path: &Path, offset: u64, data: &[u8]) -> sagax::Result<()> {
+        if self.armed.swap(false, Ordering::AcqRel) {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+        }
+        OsFileOps.write_at(path, offset, data)
+    }
+
+    fn sync_file(&self, path: &Path) -> sagax::Result<()> {
+        OsFileOps.sync_file(path)
+    }
+
+    fn read_at(&self, path: &Path, offset: u64, len: usize) -> sagax::Result<Vec<u8>> {
+        OsFileOps.read_at(path, offset, len)
+    }
+
+    fn file_len(&self, path: &Path) -> sagax::Result<u64> {
+        OsFileOps.file_len(path)
+    }
+
+    fn remove_file(&self, path: &Path) -> sagax::Result<()> {
+        OsFileOps.remove_file(path)
+    }
+}
+
+#[test]
+fn close_waits_for_in_flight_background_store_job_then_releases_lock() {
+    let fx = common::TestFixture::build(24);
+    let dir = unique_tmp("busy_store");
+    let spec = native_filter_spec();
+    let bytes = common::encode_spec(&spec);
+    let params = native_params();
+    let expected = reference_rows(&fx, &spec, &params);
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let blocking_ops = Arc::new(BlockingWriteFileOps {
+        armed: AtomicBool::new(true),
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+
+    let engine = Engine::builder()
+        .catalog(Arc::clone(&fx.catalog) as Arc<dyn sagax::Catalog>)
+        .dialect(Arc::clone(&fx.dialect) as Arc<dyn sagax::Dialect>)
+        .layouts(Arc::clone(&fx.layouts))
+        .cache(dir_config(&dir, None, false))
+        .file_ops(blocking_ops)
+        .compile_policy(CompilePolicy::FirstRun)
+        .force_jit_multi_filter(true)
+        .build()
+        .unwrap();
+
+    // Queue add + compile + disk persist jobs by running the plan once.
+    let mut ws = engine.workspace();
+    assert_eq!(
+        common::drive_engine(&engine, &mut ws, &bytes, &params, &fx, 8),
+        expected
+    );
+
+    // Drive background jobs on a worker thread until the store mutex is held inside `write_at`.
+    let bg_engine = engine.clone();
+    let bg_handle = std::thread::spawn(move || while bg_engine.run_job() {});
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("background job must enter SegmentStore::write_at");
+
+    // Start `close()` on another thread while the background job holds the store.
+    let (close_done_tx, close_done_rx) = mpsc::channel();
+    let close_engine = engine.clone();
+    let close_handle = std::thread::spawn(move || {
+        let res = close_engine.close();
+        let _ = close_done_tx.send(res);
+    });
+
+    // `close()` must wait for the in-flight store job rather than returning early or tearing down.
+    assert!(
+        close_done_rx
+            .recv_timeout(Duration::from_millis(30))
+            .is_err(),
+        "close must wait while the background job holds the segment store"
+    );
+
+    // Release the background store write; both the job and `close()` must finish cleanly.
+    release_tx.send(()).unwrap();
+    let close_res = close_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("close must complete once the store job finishes");
+    assert!(close_res.is_ok(), "close failed: {close_res:?}");
+    bg_handle.join().unwrap();
+    close_handle.join().unwrap();
+
+    assert!(engine.is_closed());
+    // Directory lock is immediately available to a new engine.
+    let reopened = engine_on(&fx, &dir, None, true, None);
+    while reopened.run_job() {}
+    let mut ws_b = reopened.workspace();
+    assert_eq!(
+        common::drive_engine(&reopened, &mut ws_b, &bytes, &params, &fx, 8),
+        expected
+    );
+
+    reopened.close().unwrap();
+    drop((ws, engine, reopened));
     let _ = std::fs::remove_dir_all(&dir);
 }

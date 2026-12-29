@@ -21,7 +21,6 @@ pub(crate) fn eval_single_doc<'a>(
     params: &'a [ParamValue<'a>],
     entry: &RowEntry<'_>,
 ) -> Result<bool> {
-    engine.cache.ensure_open()?;
     let record = run_record(engine, record, settled);
     let rec = record.get();
 

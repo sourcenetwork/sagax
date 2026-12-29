@@ -292,7 +292,9 @@ fn prop_cache_close_reopen_and_in_flight_interleavings() {
                 // 2: Close active engine WITHOUT dropping it (separate from Drop).
                 2 => {
                     if let Some(eng) = active.take() {
-                        eng.close().map_err(|e| e.to_string())?;
+                        let _ = eng.close().map_err(|e| e.to_string())?;
+                        // A handed-off close runs on a job thread; this single-threaded model
+                        // has no job running, so `close` finishes on this thread.
                         if !eng.is_closed() {
                             return Err("is_closed must be true after close".to_owned());
                         }
@@ -422,7 +424,7 @@ fn prop_cache_close_reopen_and_in_flight_interleavings() {
                     }
 
                     // Close `eng` while `run` is paused!
-                    eng.close().map_err(|e| e.to_string())?;
+                    let _ = eng.close().map_err(|e| e.to_string())?;
                     for item in &mut kept_plans {
                         item.2 = true;
                     }

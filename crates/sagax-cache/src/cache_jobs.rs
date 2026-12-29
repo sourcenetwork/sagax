@@ -1,6 +1,6 @@
 //! Background job execution, compilation, disk recovery, and segment persistence for [`QueryCache`].
 
-use core::sync::atomic::{AtomicBool, Ordering, fence};
+use core::sync::atomic::{Ordering, fence};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -65,7 +65,7 @@ impl QueryCache {
         dialect: &Arc<dyn Dialect>,
         layouts: &Arc<LayoutRegistry>,
     ) -> bool {
-        if self.is_closed() {
+        if self.refusing() {
             return self.drain_closed_releases();
         }
         // Time is read here, in jobs, never on a worker's path.
@@ -79,6 +79,11 @@ impl QueryCache {
             self.job_ns.fetch_add(ns, Ordering::Relaxed);
             self.job_cycles
                 .fetch_add(cycles().saturating_sub(c0), Ordering::Relaxed);
+            // A job that retired a kernel leaves its mapping in this thread's kovan batch:
+            // flush it here (a no-op when the batch is empty) and drain what it released, so an
+            // idle job thread never holds retired executable code.
+            kovan::flush_pending();
+            self.drain_releases();
         }
         ran
     }
@@ -185,23 +190,6 @@ impl QueryCache {
         true
     }
 
-    /// Remove `key` from the index like [`Self::remove_indexed`], also returning the
-    /// `SegmentMapping` drained flag if a native kernel was attached before clearing.
-    pub(super) fn remove_indexed_returning_flag(&self, key: &PlanKey) -> Option<Arc<AtomicBool>> {
-        let removed = self.index.remove(key.as_bytes())?;
-        removed.in_index.store(false, Ordering::Release);
-        let flag = removed
-            .native_slot
-            .load()
-            .as_ref()
-            .map(|k| k.mapping.drained_flag());
-        removed.native_slot.store_none();
-        self.memory_used
-            .fetch_sub(removed.memory_bytes() as u64, Ordering::AcqRel);
-        self.ledger.release(removed.memory_bytes());
-        flag
-    }
-
     /// Drop the unheld records pinned to snapshots other than `dialect` and `layouts`. A record a
     /// plan handle holds stays: its handle keeps running on the snapshot it pinned.
     // vertexia: one pass over the index per update, bounded by the memory cap; a record held
@@ -225,7 +213,7 @@ impl QueryCache {
     }
 
     fn insert_with_memory_bound(&self, rec: Arc<PlanRecord>) {
-        if self.is_closed() {
+        if self.refusing() {
             return;
         }
         self.select_native_plan(&rec);
@@ -260,7 +248,7 @@ impl QueryCache {
             }
         }
 
-        if already_in_index || self.index.contains_key(rec.key.as_bytes()) || self.is_closed() {
+        if already_in_index || self.index.contains_key(rec.key.as_bytes()) || self.refusing() {
             return;
         }
         if self.ledger.try_reserve(rec.memory_bytes()).is_err() {
@@ -303,7 +291,7 @@ impl QueryCache {
         dialect: &Arc<dyn Dialect>,
         layouts: &Arc<LayoutRegistry>,
     ) {
-        if self.is_closed() {
+        if self.refusing() {
             return;
         }
         let r = recov.record;
@@ -388,7 +376,7 @@ impl QueryCache {
     /// so the plan or check it stood for is asked again by a later run instead of never.
     /// Every push into the job queue goes through here. Returns whether the job was queued.
     pub(super) fn push_job(&self, job: CacheJob) -> bool {
-        if self.is_closed() {
+        if self.refusing() {
             Self::release_dropped_job_claim(job);
             return false;
         }
@@ -456,7 +444,8 @@ impl QueryCache {
                 return;
             }
         };
-        if self.is_closed() {
+        if self.refusing() {
+            record.verify_requested.store(false, Ordering::Release);
             return;
         }
         let res = guard
@@ -467,7 +456,15 @@ impl QueryCache {
             Some(Ok(loaded)) => {
                 self.disk_verifications.fetch_add(1, Ordering::Relaxed);
                 record.publish_kernel(loaded);
-                true
+                fence(Ordering::SeqCst);
+                if self.closed.load(Ordering::Acquire) {
+                    record.native_slot.store_none();
+                    kovan::flush_pending();
+                    self.drain_releases();
+                    false
+                } else {
+                    true
+                }
             }
             Some(Err(_)) => {
                 // Disk code corrupted or missing: clear stale disk_loc cleanly.
@@ -483,15 +480,16 @@ impl QueryCache {
     }
 
     fn handle_compile_job(&self, record: Arc<PlanRecord>, compiler: Option<&JitCompiler>) {
-        if self.is_closed() {
-            return;
-        }
         let record = self.index.get(record.key.as_bytes()).unwrap_or(record);
         // Whichever way the job ends, the classes it was seeding are free to be seeded again.
         let _seeding = SeedingRelease {
             cache: self,
             record: Arc::clone(&record),
         };
+        if self.refusing() {
+            record.release_compile_claim();
+            return;
+        }
         if record.native_slot.load().is_some() {
             return;
         }
@@ -578,12 +576,14 @@ impl QueryCache {
             }
             self.handle_persist_and_load(batch);
         } else {
-            if self.load_mode != LoadMode::Copied || self.is_closed() {
+            if self.load_mode != LoadMode::Copied || self.refusing() {
+                record.release_compile_claim();
                 return;
             }
             let page = sagax_jit::loader::os_page_size() as usize;
             let aligned = ((kernel.code.len() + page - 1) & !(page - 1)).max(page);
             if self.ledger.try_reserve(aligned).is_err() {
+                record.release_compile_claim();
                 return;
             }
             if let Ok(map) = ExecutableMapping::from_copied_bytes_with_lock(
@@ -613,12 +613,19 @@ impl QueryCache {
                 self.emit_dissemination(&record, PlanEventKind::Compiled, elapsed_ns);
             } else {
                 self.ledger.release(aligned);
+                record.release_compile_claim();
             }
         }
     }
 
     pub(super) fn handle_persist_and_load(&self, mut batch: Vec<(Arc<PlanRecord>, PlanCode)>) {
-        if batch.is_empty() || self.is_closed() {
+        if batch.is_empty() {
+            return;
+        }
+        if self.refusing() {
+            for (record, _) in batch.drain(..) {
+                record.release_compile_claim();
+            }
             return;
         }
         let mut guard = match self.try_acquire_store() {
@@ -636,7 +643,10 @@ impl QueryCache {
                 return;
             }
         };
-        if self.is_closed() {
+        if self.refusing() {
+            for (record, _) in batch.drain(..) {
+                record.release_compile_claim();
+            }
             return;
         }
         let (res, evicted_now, carried_now) = match guard.get_mut().as_mut() {
@@ -655,7 +665,16 @@ impl QueryCache {
                 let mut records = Vec::with_capacity(loaded_list.len());
                 for (r, lk) in loaded_list {
                     r.publish_kernel(lk);
-                    records.push(r);
+                    fence(Ordering::SeqCst);
+                    if self.closed.load(Ordering::Acquire) {
+                        r.native_slot.store_none();
+                    } else {
+                        records.push(r);
+                    }
+                }
+                if self.closed.load(Ordering::Acquire) {
+                    kovan::flush_pending();
+                    self.drain_releases();
                 }
                 records
             }

@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use kovan::Atom;
 use sagax_cache::{
-    CacheConfig, CacheMetrics, EntryRef, FileOps, FnPlanCallback, JobStatus, LoadedKernel,
-    PlanDisseminationCallback, PlanEvent, PlanRecord, QueryCache, RecordPins, measured_entries,
+    CacheConfig, CacheMetrics, CloseOutcome, EntryRef, FileOps, FnPlanCallback, JobStatus,
+    LoadedKernel, PlanDisseminationCallback, PlanEvent, PlanRecord, QueryCache, RecordPins,
+    measured_entries,
 };
 use sagax_core::{
     Catalog, DataType, Dialect, JobNotifier, KeyBounds, Ledger, MemorySpillStore, NoopNotifier,
@@ -52,6 +53,7 @@ macro_rules! plan_handle_api {
             workspace: &mut Workspace,
             params: &'p [ParamValue<'p>],
         ) -> Result<QueryRun<'p>> {
+            self.check_open()?;
             let scratch = workspace.scratch.take().unwrap_or_default();
             let (engine, record, settled) = self.parts();
             start_run(
@@ -71,6 +73,7 @@ macro_rules! plan_handle_api {
             workspace: &Workspace,
             params: &'p [ParamValue<'p>],
         ) -> Result<QueryRun<'p>> {
+            self.check_open()?;
             let (engine, record, settled) = self.parts();
             start_run(
                 engine,
@@ -94,6 +97,7 @@ macro_rules! plan_handle_api {
             params: &[ParamValue<'_>],
             entry: &sagax_data::RowEntry<'_>,
         ) -> Result<bool> {
+            self.check_open()?;
             let (engine, record, settled) = self.parts();
             crate::single_doc::eval_single_doc(engine, record, settled, workspace, params, entry)
         }
@@ -461,7 +465,6 @@ impl Engine {
     /// Prepare the canonical plan currently stored inside `workspace.plan_bytes()` with zero
     /// temporary heap allocations on warm cache hits. The handle borrows this engine.
     pub fn prepare_workspace(&self, workspace: &mut Workspace) -> Result<PreparedPlan<'_>> {
-        self.inner.cache.ensure_open()?;
         let (cat, lay, dia) = {
             let cat = self.inner.catalog.load();
             let lay = self.inner.layouts.load();
@@ -503,7 +506,6 @@ impl Engine {
         workspace: &mut Workspace,
         plan_bytes: &[u8],
     ) -> Result<PreparedPlan<'_>> {
-        self.inner.cache.ensure_open()?;
         let (cat, lay, dia) = {
             let cat = self.inner.catalog.load();
             let lay = self.inner.layouts.load();
@@ -574,7 +576,7 @@ impl Engine {
     /// Returns `true` if a job ran. After [`close`](Self::close), runs no normal jobs but still
     /// drains any late deferred mapping releases.
     pub fn run_job(&self) -> bool {
-        if self.inner.cache.is_closed() {
+        if self.inner.cache.ensure_open().is_err() {
             return self.inner.cache.drain_closed_releases();
         }
         let cat_ver = self.inner.catalog.load().version();
@@ -598,22 +600,35 @@ impl Engine {
         }
     }
 
-    /// Close the engine's cache: wait for any in-flight background store job to finish, release
-    /// the `.sgax` directory lock so another engine may open the same directory in this process,
-    /// clear cached plans and return their memory ledger bytes, and unmap unheld executable code.
-    /// Any run already in flight keeps its mapping safely alive until it finishes or downgrades
-    /// to the interpreter. Idempotent; after it returns, [`prepare`](Self::prepare),
+    /// Close the engine's cache without waiting for another thread.
+    ///
+    /// New work is refused from the moment this is called. If no background store job holds the
+    /// segment store, this call drops the store and releases the `.sgax` directory lock, clears
+    /// cached plans and returns their memory ledger bytes, flushes retired native kernels, and
+    /// unmaps unheld executable code before returning [`CloseOutcome::Closed`]. If a background
+    /// store job holds the store, this call returns [`CloseOutcome::HandedOff`] at once and the
+    /// job's guard finishes the same close on its own thread, so calling `close` from a callback
+    /// inside that job (such as the ledger) never waits on itself.
+    ///
+    /// [`is_closed`](Self::is_closed) becomes true only in the final state, once the directory
+    /// lock is released and the cache is empty. After that, [`prepare`](Self::prepare),
     /// [`prepare_workspace`](Self::prepare_workspace), [`import_plan_artifact`](Self::import_plan_artifact),
     /// starting a [`KeptPlan`] or calling [`KeptPlan::eval_single_doc`] fails with
-    /// [`SagaxError::CacheClosed`], and [`run_job`](Self::run_job) runs nothing.
-    pub fn close(&self) -> Result<()> {
+    /// [`SagaxError::CacheClosed`], and [`run_job`](Self::run_job) runs no normal jobs but drains
+    /// late deferred mapping releases. A run does not keep code mapped across a pause: each
+    /// resume reads the record's slot under a guard for that call only; a run paused across close
+    /// finishes on the interpreter with the same rows, and a resume already inside a native call
+    /// keeps its mapping alive until that call returns. Closing again succeeds and does not wait.
+    pub fn close(&self) -> Result<CloseOutcome> {
         self.inner.cache.close()
     }
 
-    /// Whether [`close`](Self::close) has run.
+    /// Whether [`close`](Self::close) has reached its final state: the directory lock is
+    /// released and the cache is empty.
     pub fn is_closed(&self) -> bool {
         self.inner.cache.is_closed()
     }
+
 
     /// The cache's queue lengths, the jobs run and the requests dropped, as read-only loads. A host
     /// that sees work queued while `jobs_run` does not move is not running jobs: sagax starts no
@@ -734,12 +749,24 @@ impl<'e> PreparedPlan<'e> {
         (&self.engine.inner, &self.record, &self.settled)
     }
 
+    /// A prepared plan borrows its engine, so no extra closed check runs on its hot start path.
+    #[inline(always)]
+    fn check_open(&self) -> Result<()> {
+        Ok(())
+    }
+
     plan_handle_api!();
 }
 
 impl KeptPlan {
     pub(super) fn parts(&self) -> (&EngineInner, &Arc<PlanRecord>, &SetOnce<PlanRecord>) {
         (&self.engine.inner, &self.record, &self.settled)
+    }
+
+    /// A kept plan may outlive its engine's close; refuse its start where the record resolves.
+    #[inline]
+    fn check_open(&self) -> Result<()> {
+        self.engine.inner.cache.ensure_open()
     }
 
     plan_handle_api!();
@@ -814,9 +841,6 @@ pub(crate) fn begin_run<'p>(
     mut scratch: Box<DriverScratch<'static>>,
     shadow_seq: &Cell<u64>,
 ) -> Result<QueryRun<'p>> {
-    // A plan a host kept may outlive the close of its engine: starting it is refused rather than
-    // run against a cache whose store and directory are gone.
-    engine.cache.ensure_open()?;
     scratch.set_retained_bytes(engine.workspace_retained_bytes);
     // The slot is read under a guard held to the end of the start: the run keeps the generation
     // its stage table was filled from, never the kernel.
@@ -909,14 +933,20 @@ pub(crate) fn run_env_of<'e>(engine: &'e EngineInner, record: &RunRecord<'e>) ->
     }
 }
 
-/// The stage entries of `kernel`, each with its entry point typed by the signature of its class.
-fn stage_entries(kernel: &LoadedKernel) -> impl ExactSizeIterator<Item = StageEntry> + '_ {
-    kernel.entries.iter().map(|entry| StageEntry {
-        op_index: entry.op_index,
-        class: entry.class,
-        form: entry.form,
-        func: stage_fn(kernel, entry),
-    })
+/// Validate every entry offset of `kernel` against its mapping and return the typed entry points.
+fn validated_entries(kernel: &LoadedKernel) -> Result<Vec<StageEntry>> {
+    let mut entries = Vec::with_capacity(kernel.entries.len());
+    for entry in kernel.entries.iter() {
+        // Check the bounds first so `stage_fn` transmutes only an in-range pointer.
+        let _ = kernel.entry_ptr(entry)?;
+        entries.push(StageEntry {
+            op_index: entry.op_index,
+            class: entry.class,
+            form: entry.form,
+            func: stage_fn(kernel, entry)?,
+        });
+    }
+    Ok(entries)
 }
 
 /// Load the entries of `kernel` into the stage table of `driver`, with the context of the engine's
@@ -927,10 +957,11 @@ pub(crate) fn load_kernel(
     driver: &mut PipelineDriver<'_>,
     kernel: &LoadedKernel,
 ) -> Result<()> {
+    let entries = validated_entries(kernel)?;
     driver.load_native(
         &engine.ledger,
         engine.helpers.native_ctx(),
-        stage_entries(kernel),
+        entries.into_iter(),
     )
 }
 
@@ -951,11 +982,10 @@ pub(crate) fn fill_single_stages(
     let filled = table
         .set_plan(&engine.ledger, plan.map_or(&[], |p| &p.entries))
         .and_then(|()| match kernel {
-            Some(k) => table.load(
-                &engine.ledger,
-                engine.helpers.native_ctx(),
-                stage_entries(k),
-            ),
+            Some(k) => {
+                let entries = validated_entries(k)?;
+                table.load(&engine.ledger, engine.helpers.native_ctx(), entries.into_iter())
+            }
             None => {
                 table.unload();
                 Ok(())
@@ -971,10 +1001,10 @@ pub(crate) fn fill_single_stages(
 }
 
 /// The entry point of `entry`, typed by the signature of its class.
-fn stage_fn(kernel: &LoadedKernel, entry: &EntryRef) -> StageFn {
-    let ptr = kernel.entry_ptr(entry);
+fn stage_fn(kernel: &LoadedKernel, entry: &EntryRef) -> Result<StageFn> {
+    let ptr = kernel.entry_ptr(entry)?;
     // SAFETY: the entry's class names the signature the compiler gave the function at `ptr`.
-    unsafe {
+    Ok(unsafe {
         match entry.class {
             KernelClass::MultiFilter => {
                 StageFn::MultiFilter(core::mem::transmute::<*const u8, MultiFilterFn>(ptr))
@@ -986,5 +1016,5 @@ fn stage_fn(kernel: &LoadedKernel, entry: &EntryRef) -> StageFn {
                 StageFn::Stage(core::mem::transmute::<*const u8, NativeStageFn>(ptr))
             }
         }
-    }
+    })
 }

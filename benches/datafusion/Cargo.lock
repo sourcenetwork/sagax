@@ -2319,9 +2319,10 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sagax"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "kovan",
+ "kovan-queue",
  "rapidhash",
  "sagax-cache",
  "sagax-core",
@@ -2334,7 +2335,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-cache"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "kovan",
@@ -2351,7 +2352,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "kovan",
@@ -2361,7 +2362,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-data"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "rapidhash",
@@ -2370,13 +2371,14 @@ dependencies = [
 
 [[package]]
 name = "sagax-jit"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-native",
  "libc",
+ "rapidhash",
  "sagax-core",
  "sagax-data",
  "sagax-plan",
@@ -2384,7 +2386,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-plan"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "rapidhash",
@@ -2393,7 +2395,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-simd"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "rapidhash",
  "sagax-core",
@@ -2401,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "sagax-vm"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "rapidhash",

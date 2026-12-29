@@ -4,18 +4,23 @@
 
 ### Added
 
-- **`Engine::close` and `QueryCache::close` release the cache directory.** A `.sgax` directory is
-  held by an advisory `flock` on `<dir>/.sgax.lock` for as long as its cache lives, so a host that
-  closed a database could not reopen its own directory in the same process: the second open failed
-  with `cache directory is locked by another process`. `close` waits for any in-flight background
-  store job to finish, drops the segment store so the directory lock is free the moment `close`
-  returns, clears cached plans and returns their ledger bytes, flushes retired native kernels, and
-  unmaps unheld executable code. Any query run already in flight keeps its reservation safely alive
-  until it finishes or downgrades to the interpreter. `is_closed` says whether `close` ran; `close`
-  is idempotent.
+- **`Engine::close` and `QueryCache::close` release the cache directory without waiting.**
+  A `.sgax` directory is held by an advisory `flock` on `<dir>/.sgax.lock` for as long as its cache
+  lives, so a host that closed a database could not reopen its own directory in the same process:
+  the second open failed with `cache directory is locked by another process`. `close` returns a
+  `CloseOutcome`: when no job holds the segment store it drops the store, releases the directory
+  lock, clears cached plans, returns their ledger bytes, flushes retired native kernels and drains
+  deferred releases before returning `Closed`; when a background store job holds the store it
+  returns `HandedOff` at once and the job's guard finishes the same close on its own thread, so
+  `close` called from a callback inside that job never waits on itself. `is_closed` becomes true
+  only in the final state, once the directory lock is released and the cache is empty; `close` is
+  idempotent. A run holds no executable mapping across resume calls: a run paused across `close`
+  finishes on the interpreter with the same rows, and a resume already inside a native call keeps
+  its mapping alive until that call returns.
 - **A closed engine refuses further work with `SagaxError::CacheClosed`.** `prepare`,
   `prepare_workspace`, `import_plan_artifact`, `eval_single_doc`, and starting a `KeptPlan` that
-  outlived its engine return a typed error rather than panicking, and `run_job` runs nothing.
+  outlived its engine return a typed error rather than panicking, and `run_job` runs no normal jobs
+  after `close` while still draining late deferred mapping releases.
 
 ### Changed
 
@@ -33,9 +38,11 @@
     `SegmentStore::open`, `SegmentStore::load_from_disk`, `SegmentStore::write_batch`, and
     `MappingRelease` to carry owned `ExecutableMapping` handles and RAII ledger /
     `SegmentDiskRetirement` accounting.
-  - `QueryCache::close` and `Engine::close` now wait for any in-flight background store job to
-    finish before releasing the directory lock, and `run_job` after `close` runs no normal jobs
-    while still draining any late deferred mapping releases.
+  - `QueryCache::close` and `Engine::close` hand off to an in-flight background store job rather
+    than waiting for it, `store_poisoned_refusals` counts store acquisitions refused after a job
+    panicked while holding the store, `run_job` flushes and drains any retired kernels when a job
+    ends so an idle job thread never holds retired code, and `ReleaseQueue` uses `kovan-queue`'s
+    unbounded `SegQueue` for its overflow instead of a hand-written stack.
 
 ## 0.1.1
 

@@ -200,11 +200,26 @@ impl SegmentReservation {
             )
         };
         if ptr == libc::MAP_FAILED {
-            // Conservatively keep page bits claimed: on pre-6.12 Linux kernels a failed
-            // `MAP_FIXED` can leave a VMA hole, so never reuse this address slice.
+            let err = std::io::Error::last_os_error();
+            // A failed `MAP_FIXED` can leave a VMA hole inside the reservation. Map PROT_NONE
+            // back over the hole before returning, so nothing the process maps there later is
+            // unmapped by `SegmentReservation::drop`. Release the page bits only when the restore
+            // succeeded; otherwise keep them claimed so the slice is never reused.
+            let restored = unsafe {
+                libc::mmap(
+                    target.cast::<libc::c_void>(),
+                    aligned_len,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            if restored != libc::MAP_FAILED {
+                self.release_pages(first_page, end_page);
+            }
             return Err(SagaxError::JitLoad(format!(
-                "mmap(MAP_FIXED, PROT_READ|PROT_EXEC) failed: {}",
-                std::io::Error::last_os_error()
+                "mmap(MAP_FIXED, PROT_READ|PROT_EXEC) failed: {err}"
             )));
         }
         if lock_memory && unsafe { libc::mlock(ptr, aligned_len) } != 0 {
@@ -601,6 +616,16 @@ fn try_probe_from_file(dir: &Path, stub: &[u8]) -> Result<()> {
     static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = dir.join(format!(".sgax_probe.{}.{seq}.tmp", std::process::id()));
+    /// Removes the temporary probe file however this function leaves.
+    struct ProbeFile(std::path::PathBuf);
+    impl Drop for ProbeFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    // A crashed process with the same pid leaves the name behind; remove it before creating.
+    let _ = std::fs::remove_file(&path);
+    let _cleanup = ProbeFile(path.clone());
     let page = os_page_size() as usize;
     let mut padded = vec![0u8; page];
     padded[..stub.len()].copy_from_slice(stub);
@@ -708,4 +733,69 @@ mod reservation_bitmap_tests {
         resv.release_pages(50, 64);
         assert!(resv.try_claim_pages(50, 64));
     }
+}
+
+#[cfg(all(test, unix))]
+mod review_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn a_failed_map_fixed_restores_the_hole_and_releases_its_pages() {
+        let page = os_page_size() as usize;
+        let resv = Arc::new(SegmentReservation::reserve(page * 4).unwrap());
+        let dir = std::env::temp_dir().join(format!(
+            "sagax_jit_failed_fixed_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&dir);
+        let mut file = File::create(&dir).unwrap();
+        file.write_all(&vec![0u8; page * 4]).unwrap();
+        file.sync_all().unwrap();
+        let ro = File::open(&dir).unwrap();
+        // An unaligned file offset makes MAP_FIXED fail with EINVAL after the reservation
+        // claimed the target pages. The hole must be restored (PROT_NONE) and the pages released
+        // so a later valid mapping into the same slice succeeds.
+        let failed = resv.map_readonly_file_at(&ro, 1, 0, 64, false);
+        assert!(failed.is_err(), "unaligned file offset must fail MAP_FIXED");
+        let mapped = resv.map_readonly_file_at(&ro, 0, 0, 64, false);
+        assert!(
+            mapped.is_ok(),
+            "failed MAP_FIXED must restore the hole and release its pages: {mapped:?}"
+        );
+        drop(mapped);
+        drop(resv);
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn claims_and_releases_match_a_model_over_random_ranges() {
+        let page = os_page_size() as usize;
+        let pages = 200usize;
+        let resv = SegmentReservation::reserve(page * pages).unwrap();
+        let mut model = vec![false; pages];
+        let mut held: Vec<(usize, usize)> = Vec::new();
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if x & 3 == 0 && !held.is_empty() {
+                let (a, b) = held.swap_remove((x >> 8) as usize % held.len());
+                resv.release_pages(a, b);
+                model[a..b].fill(false);
+            } else {
+                let a = (x >> 8) as usize % pages;
+                let b = (a + 1 + (x >> 24) as usize % 130).min(pages);
+                let free = model[a..b].iter().all(|taken| !taken);
+                assert_eq!(resv.try_claim_pages(a, b), free, "{a}..{b}");
+                if free {
+                    model[a..b].fill(true);
+                    held.push((a, b));
+                }
+            }
+        }
+    }
+
+
 }

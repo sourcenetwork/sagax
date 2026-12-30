@@ -615,7 +615,6 @@ fn probe_return_42_stub() -> Option<&'static [u8]> {
 fn try_probe_from_file(dir: &Path, stub: &[u8]) -> Result<()> {
     static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!(".sgax_probe.{}.{seq}.tmp", std::process::id()));
     /// Removes the temporary probe file however this function leaves.
     struct ProbeFile(std::path::PathBuf);
     impl Drop for ProbeFile {
@@ -623,26 +622,24 @@ fn try_probe_from_file(dir: &Path, stub: &[u8]) -> Result<()> {
             let _ = std::fs::remove_file(&self.0);
         }
     }
-    // A crashed process with the same pid leaves the name behind; remove it before creating.
-    let _ = std::fs::remove_file(&path);
-    let _cleanup = ProbeFile(path.clone());
+    let path = ProbeFile(dir.join(format!(".sgax_probe.{}.{seq}.tmp", std::process::id())));
     let page = os_page_size() as usize;
     let mut padded = vec![0u8; page];
     padded[..stub.len()].copy_from_slice(stub);
     {
         let mut f = OpenOptions::new()
-            .create_new(true)
+            // A crashed process with the same pid can leave the name behind: write over it.
+            .create(true)
+            .truncate(true)
             .write(true)
-            .open(&path)
+            .open(&path.0)
             .map_err(|e| SagaxError::CacheIo(e.to_string()))?;
         f.write_all(&padded)
             .and_then(|()| f.sync_data())
             .map_err(|e| SagaxError::CacheIo(e.to_string()))?;
     }
-    let ro = File::open(&path).map_err(|e| SagaxError::CacheIo(e.to_string()))?;
-    let mapping = ExecutableMapping::from_readonly_file(&ro, 0, stub.len());
-    let _ = std::fs::remove_file(&path);
-    let mapping = mapping?;
+    let ro = File::open(&path.0).map_err(|e| SagaxError::CacheIo(e.to_string()))?;
+    let mapping = ExecutableMapping::from_readonly_file(&ro, 0, stub.len())?;
     let fn_ptr: extern "C" fn() -> i32 = unsafe { core::mem::transmute(mapping.as_ptr()) };
     let val = fn_ptr();
     if val == 42 {
@@ -740,6 +737,8 @@ mod review_tests {
     use super::*;
     use std::io::Write;
 
+    // macOS refuses to map an unsigned file executable, so only Linux can map the slice again.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_failed_map_fixed_restores_the_hole_and_releases_its_pages() {
         let page = os_page_size() as usize;

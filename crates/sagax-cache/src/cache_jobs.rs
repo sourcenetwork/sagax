@@ -451,11 +451,11 @@ impl QueryCache {
         let res = guard
             .get_mut()
             .as_mut()
-            .map(|st| st.load_from_disk(&loc, &self.ledger));
+            .map(|st| st.load_from_disk(&loc, &self.ledger))
+            .map(|loaded| loaded.and_then(|kernel| record.publish_kernel(kernel)));
         let verified = match res {
-            Some(Ok(loaded)) => {
+            Some(Ok(())) => {
                 self.disk_verifications.fetch_add(1, Ordering::Relaxed);
-                record.publish_kernel(loaded);
                 fence(Ordering::SeqCst);
                 if self.closed.load(Ordering::Acquire) {
                     record.native_slot.store_none();
@@ -602,7 +602,10 @@ impl QueryCache {
                 // Wait-free Dekker fence-pair with `close()`: publish first, issue a SeqCst
                 // fence, then recheck `closed` (`Acquire`). If `close()` won the race, detach and
                 // immediately flush/drain our mapping without touching `store_state` or spinning.
-                record.publish_kernel(loaded);
+                if record.publish_kernel(loaded).is_err() {
+                    self.note_native_refusal();
+                    return;
+                }
                 fence(Ordering::SeqCst);
                 if self.closed.load(Ordering::Acquire) {
                     record.native_slot.store_none();
@@ -664,7 +667,10 @@ impl QueryCache {
             Some(Ok(loaded_list)) => {
                 let mut records = Vec::with_capacity(loaded_list.len());
                 for (r, lk) in loaded_list {
-                    r.publish_kernel(lk);
+                    if r.publish_kernel(lk).is_err() {
+                        self.note_native_refusal();
+                        continue;
+                    }
                     fence(Ordering::SeqCst);
                     if self.closed.load(Ordering::Acquire) {
                         r.native_slot.store_none();

@@ -243,10 +243,12 @@ fn close_with_more_than_1024_copied_mappings_leaks_zero_ledger_bytes() {
             stub.len(),
             CodeTag::current("", "", ""),
             Box::new([]),
-        ));
+        ))
+        .unwrap();
     }
     assert!(ledger.used_bytes() >= count * page);
     cache.close().unwrap();
+    drain_until_uncharged(&cache, &ledger);
     assert_eq!(
         ledger.used_bytes(),
         0,
@@ -256,7 +258,7 @@ fn close_with_more_than_1024_copied_mappings_leaks_zero_ledger_bytes() {
 
 #[cfg(unix)]
 #[test]
-fn loaded_kernel_entry_ptr_returns_error_on_out_of_bounds_offset() {
+fn a_kernel_with_an_entry_outside_its_code_is_not_published() {
     use crate::record::{EntryRef, LoadedKernel, ReleaseQueue, SegmentMapping};
     use sagax_data::native::InputForm;
     use sagax_jit::ExecutableMapping;
@@ -268,14 +270,30 @@ fn loaded_kernel_entry_ptr_returns_error_on_out_of_bounds_offset() {
         None,
         Arc::new(ReleaseQueue::new(4)),
     ));
-    let kernel = LoadedKernel::new(seg_map, 8, CodeTag::current("", "", ""), Box::new([]));
-    let bad_entry = EntryRef {
+    let entry = |offset| EntryRef {
         op_index: 0,
         class: KernelClass::MultiFilter,
         form: InputForm::LentBatch,
-        offset: 8,
+        offset,
     };
+    let kernel = |entries| {
+        LoadedKernel::new(
+            Arc::clone(&seg_map),
+            8,
+            CodeTag::current("", "", ""),
+            entries,
+        )
+    };
+    let rec = record(b"entries");
     assert!(matches!(kernel.entry_ptr(&bad_entry), Err(SagaxError::JitLoad(_))));
+        rec.publish_kernel(kernel(Box::new([entry(0), entry(8)]))),
+    assert!(
+        rec.native_slot.load().is_none(),
+        "refused code is not published"
+    );
+    rec.publish_kernel(kernel(Box::new([entry(0), entry(7)])))
+        .unwrap();
+    assert!(rec.native_slot.load().is_some());
 }
 
 #[test]
@@ -753,6 +771,68 @@ fn store_guard_panic_hands_off_cleanly_so_close_never_hangs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A job panics with a close handed to it, and the host's ledger panics too while the job's guard
+/// finishes that close. The second panic must not leave the guard's drop: that aborts the process.
+#[test]
+fn a_ledger_panic_while_an_unwinding_job_finishes_the_close_does_not_abort() {
+    struct PanickingRelease(AtomicBool);
+    impl Ledger for PanickingRelease {
+        fn try_reserve(&self, _bytes: usize) -> Result<()> {
+            Ok(())
+        }
+        fn release(&self, _bytes: usize) {
+            if self.0.swap(false, Ordering::AcqRel) {
+                panic!("simulated ledger panic");
+            }
+        }
+        fn used_bytes(&self) -> usize {
+            0
+        }
+        fn limit_bytes(&self) -> Option<usize> {
+            None
+        }
+    }
+
+    let (first, dir) = dir_cache("double_panic");
+    first.close().unwrap();
+    let ledger = Arc::new(PanickingRelease(AtomicBool::new(false)));
+    let config = CacheConfig::dir(&dir)
+        .max_bytes(4 * 32 * 1024)
+        .max_memory(1024 * 1024)
+        .segment_size(32 * 1024)
+        .build()
+        .unwrap();
+    let cache = QueryCache::open(
+        config,
+        Arc::clone(&ledger) as Arc<dyn Ledger>,
+        Arc::new(NoopNotifier),
+        None,
+    )
+    .unwrap();
+    cache.register_or_get(record(b"charged"));
+
+    let job = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let StoreAcquire::Acquired(_guard) = cache.try_acquire_store() else {
+            panic!("expected an open idle store");
+        };
+        assert_eq!(cache.close().unwrap(), CloseOutcome::HandedOff);
+        ledger.0.store(true, Ordering::Release);
+        panic!("simulated job panic");
+    }));
+    assert_eq!(
+        job.unwrap_err().downcast_ref::<&str>(),
+        Some(&"simulated job panic"),
+        "the job's own panic is the one that goes on"
+    );
+    assert!(
+        !ledger.0.load(Ordering::Acquire),
+        "the ledger never panicked"
+    );
+    assert!(cache.is_closed());
+    drop(open_dir_cache(&dir).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn store_guard_panic_without_closer_poisons_store_and_close_still_releases_lock() {
     let (cache, dir) = dir_cache("poison");
@@ -790,6 +870,36 @@ fn store_guard_panic_without_closer_poisons_store_and_close_still_releases_lock(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn dropping_a_cache_returns_its_plan_memory_to_the_ledger() {
+    let ledger = Arc::new(CappedLedger::new(1024 * 1024));
+    let cache = QueryCache::open(
+        CacheConfig::memory()
+            .max_memory(1024 * 1024)
+            .build()
+            .unwrap(),
+        Arc::clone(&ledger) as Arc<dyn Ledger>,
+        Arc::new(NoopNotifier),
+        None,
+    )
+    .unwrap();
+    for i in 0..8u8 {
+        cache.register_or_get(record(&[i]));
+    }
+    assert!(ledger.used_bytes() > 0);
+    drop(cache);
+    assert_eq!(ledger.used_bytes(), 0);
+}
+
+/// Drain the cache's releases until `ledger` is empty, for at most five seconds. A reader pinned on
+/// another thread (the other tests of this process) can hold a release back for a moment.
+fn drain_until_uncharged(cache: &QueryCache, ledger: &CappedLedger) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while ledger.used_bytes() != 0 && Instant::now() < deadline {
+        cache.drain_releases();
+        std::thread::yield_now();
+    }
+}
 
 fn open_dir_cache(dir: &std::path::Path) -> Result<QueryCache> {
     QueryCache::open(
@@ -883,7 +993,7 @@ fn close_called_by_the_ledger_inside_a_store_job_returns() {
     // The handed-off close finished on the job thread when its StoreGuard dropped.
     assert!(cache.is_closed());
     match open_dir_cache(&dir) {
-        Ok(reopened) => reopened.close().unwrap(),
+        Ok(reopened) => assert_eq!(reopened.close().unwrap(), CloseOutcome::Closed),
         Err(e) => panic!("directory lock was not released: {e}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -928,7 +1038,8 @@ fn close_frees_code_that_an_idle_job_thread_trimmed() {
         16,
         CodeTag::current("", "", ""),
         Box::new([]),
-    ));
+    ))
+    .unwrap();
     drop(rec);
     // Pins differing from the record's make it a stale-pin eviction candidate for the job.
     let mut layouts = LayoutRegistry::new();
@@ -950,12 +1061,15 @@ fn close_frees_code_that_an_idle_job_thread_trimmed() {
     let (quit_tx, quit_rx) = mpsc::channel::<()>();
     let c = Arc::clone(&cache);
     let job = std::thread::spawn(move || {
-        let _ = c.run_job(None, 1, &dialect, &new_layouts);
+        // Registering the record queued a job of its own ahead of the trim: run until none is left.
+        while c.run_job(None, 1, &dialect, &new_layouts) {}
         trimmed_tx.send(c.index.is_empty()).unwrap();
         let _ = quit_rx.recv();
     });
     let trimmed = trimmed_rx.recv().unwrap();
     assert!(trimmed, "the stale-pin job must trim the record");
+    // The job thread is idle but alive.
+    drain_until_uncharged(&cache, &ledger);
     let after = ledger.used_bytes();
     drop(quit_tx);
     job.join().unwrap();

@@ -131,7 +131,7 @@ fn a_refused_stage_table_leaves_a_single_document_call_interpreted() {
 
 #[cfg(all(feature = "jit", unix))]
 #[test]
-fn a_kernel_entry_out_of_bounds_runs_interpreted_instead_of_panicking() {
+fn a_plan_whose_code_has_an_entry_out_of_bounds_runs_interpreted() {
     use crate::cache::record::{EntryRef, LoadedKernel, ReleaseQueue, SegmentMapping};
     use crate::jit::{CodeTag, ExecutableMapping};
 
@@ -154,7 +154,8 @@ fn a_kernel_entry_out_of_bounds_runs_interpreted_instead_of_panicking() {
     let class = prep.record.native_plan().unwrap().entries[0].class;
     let form = prep.record.native_plan().unwrap().entries[0].form;
 
-    // Replace the published kernel with one whose entry lies past the mapping.
+    // Its code goes, and the next code offered has an entry past its mapping: it is refused.
+    prep.record.native_slot.store_none();
     let map = ExecutableMapping::from_copied_bytes(&[0xC3u8; 8]).unwrap();
     let seg_map = Arc::new(SegmentMapping::new(
         map,
@@ -168,19 +169,20 @@ fn a_kernel_entry_out_of_bounds_runs_interpreted_instead_of_panicking() {
         form,
         offset: 64,
     };
-    prep.record.publish_kernel(LoadedKernel::new(
+    let published = prep.record.publish_kernel(LoadedKernel::new(
         seg_map,
         8,
         CodeTag::current("", "", ""),
         Box::new([bad]),
     ));
+    assert!(published.is_err());
+    assert!(!prep.has_native_code());
 
     let mut fresh = engine.workspace();
     let got = prep
         .eval_single_doc(&mut fresh, &params, &entry(&raw))
         .unwrap();
     assert_eq!(got, expected, "an invalid entry must fall back to the interpreter");
-    assert!(engine.metrics().cache.native_load_refusals >= 1);
     assert_eq!(fresh.scratch.as_ref().map(|s| s.native_calls()), Some(0));
 
     // A normal run of the invalid kernel also finishes interpreted and wrong-entry-free.
@@ -207,5 +209,4 @@ fn a_kernel_entry_out_of_bounds_runs_interpreted_instead_of_panicking() {
     }
     drop(run);
     assert_eq!(sink.rows.len(), usize::from(expected));
-    assert!(engine.metrics().cache.native_load_refusals >= 2);
 }

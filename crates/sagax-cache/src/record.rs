@@ -430,25 +430,34 @@ impl LoadedKernel {
         }
     }
 
+    /// Whether every entry starts inside this kernel's mapped code.
+    fn check_entries(&self) -> Result<()> {
+        let len = self.code_len.min(self.mapping.mapped_len());
+        match self.entries.iter().find(|e| e.offset as usize >= len) {
+            None => Ok(()),
+            Some(entry) => Err(entry_out_of_bounds(entry.offset, len)),
+        }
+    }
+
     /// The executable function pointer of `entry`, one of this kernel's [`Self::entries`].
     ///
-    /// Returns an error when `entry.offset` is outside `self.code_len` or
-    /// `self.mapping.mapped_len()`, so a corrupt or stale entry table falls back to the
-    /// interpreter instead of panicking.
+    /// # Safety
+    /// This kernel was read from a [`PlanRecord::native_slot`]: [`PlanRecord::publish_kernel`], the
+    /// only way in, checked its entries.
     #[inline]
-    pub fn entry_ptr(&self, entry: &EntryRef) -> Result<*const u8> {
-        let offset = entry.offset as usize;
-        if offset >= self.code_len || offset >= self.mapping.mapped_len() {
-            return Err(SagaxError::JitLoad(format!(
-                "entry offset {offset} out of bounds for code_len={} mapped_len={}",
-                self.code_len,
-                self.mapping.mapped_len()
-            )));
-        }
-        // SAFETY: `offset < self.mapping.mapped_len()`, and `self.mapping` holds the whole blob
-        // live for at least as long as `self` lives.
-        Ok(unsafe { self.mapping.base_ptr().add(offset) })
+    pub unsafe fn entry_ptr(&self, entry: &EntryRef) -> *const u8 {
+        // SAFETY: the caller checked that the offset is inside the mapping, which `self.mapping`
+        // keeps live for at least as long as `self` lives.
+        unsafe { self.mapping.base_ptr().add(entry.offset as usize) }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn entry_out_of_bounds(offset: u32, len: usize) -> SagaxError {
+    SagaxError::JitLoad(format!(
+        "entry offset {offset} is outside the {len} bytes of mapped code"
+    ))
 }
 
 /// The dialect and layout snapshots whose digests a record's key names. A run reads them through
@@ -628,7 +637,11 @@ impl PlanRecord {
     /// Publish `kernel` into [`PlanRecord::native_slot`] with a fresh generation and the
     /// per-plan derivations a run would otherwise make at every start. Every publish site has
     /// already matched the kernel's tag against the compiler of this process, so a run checks none.
-    pub fn publish_kernel(&self, mut kernel: LoadedKernel) {
+    ///
+    /// The entry table is checked here too, once: a kernel with an entry outside its mapped code is
+    /// refused with an error and the plan keeps running on the interpreter.
+    pub fn publish_kernel(&self, mut kernel: LoadedKernel) -> Result<()> {
+        kernel.check_entries()?;
         kernel.generation = KERNEL_GENERATION.fetch_add(1, Ordering::Relaxed);
         kernel.multi_filter_op = kernel
             .entries
@@ -639,6 +652,7 @@ impl PlanRecord {
         self.native_slot.store_some(kernel);
         self.earned.store(false, Ordering::Release);
         self.disk_unchecked.store(false, Ordering::Release);
+        Ok(())
     }
 
     /// Drop the on-disk code location: the code is gone, stale or failed its check.

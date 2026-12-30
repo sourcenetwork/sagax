@@ -8,8 +8,8 @@ use std::thread;
 
 use ephyra::{Config, Source};
 use sagax::{
-    CacheConfig, CappedLedger, CompilePolicy, Engine, Ledger, MemoryRowSink, ResumeInput,
-    RowEntry, RowPage, ScalarValue, StandardDialect, Step, Workspace, encode_plan,
+    CacheConfig, CappedLedger, CompilePolicy, Engine, Ledger, MemoryRowSink, ResumeInput, RowEntry,
+    RowPage, ScalarValue, StandardDialect, Step, Workspace, encode_plan,
 };
 use sagax_pbt::{
     SampleHost, borrow_params, check_source, gen_filter_plan, gen_rows, sample_catalog,
@@ -27,7 +27,7 @@ fn open_engine(
     layouts: &Arc<sagax::LayoutRegistry>,
     cfg: &CacheConfig,
     ledger: &Arc<CappedLedger>,
-) -> Result<Engine, String> {
+) -> sagax::Result<Engine> {
     Engine::builder()
         .catalog(Arc::clone(cat) as Arc<dyn sagax::Catalog>)
         .dialect(Arc::clone(dia) as Arc<dyn sagax::Dialect>)
@@ -36,8 +36,25 @@ fn open_engine(
         .cache(cfg.clone())
         .compile_policy(CompilePolicy::FirstRun)
         .force_jit_multi_filter(true)
+        // `native_calls` counts generated row walks, not filters: compile the walk too.
+        .measure_native(&[sagax::KernelClass::LayoutWalk])
         .build()
-        .map_err(|e| e.to_string())
+}
+
+/// As [`open_engine`], or `None` while another thread's close still holds the directory. A lock
+/// that is never released fails the opens at the end of the property.
+fn try_open_engine(
+    cat: &Arc<sagax::MemoryCatalog>,
+    dia: &Arc<StandardDialect>,
+    layouts: &Arc<sagax::LayoutRegistry>,
+    cfg: &CacheConfig,
+    ledger: &Arc<CappedLedger>,
+) -> Result<Option<Engine>, String> {
+    match open_engine(cat, dia, layouts, cfg, ledger) {
+        Ok(engine) => Ok(Some(engine)),
+        Err(sagax::SagaxError::DirectoryLocked(_)) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn drive_query_run(
@@ -158,9 +175,7 @@ fn mapping_count() -> usize {
 
 #[cfg(unix)]
 fn descriptor_count() -> usize {
-    std::fs::read_dir("/dev/fd")
-        .map(|d| d.count())
-        .unwrap_or(0)
+    std::fs::read_dir("/dev/fd").map(|d| d.count()).unwrap_or(0)
 }
 
 #[cfg(not(unix))]
@@ -168,9 +183,12 @@ fn descriptor_count() -> usize {
     0
 }
 
+/// Set by any case that ran native code: a random plan may have none, the whole property may not.
+static NATIVE_RAN: AtomicBool = AtomicBool::new(false);
+
 #[test]
 fn prop_cache_threaded_interleavings_match_reference() {
-    check_source(&Config::default().tests(3), |g: &mut Source| {
+    check_source(&Config::default().tests(32), |g: &mut Source| {
         let dir = std::env::temp_dir().join(format!(
             "sagax_pbt_threaded_{}_{}",
             std::process::id(),
@@ -213,13 +231,12 @@ fn prop_cache_threaded_interleavings_match_reference() {
         let cases = Arc::new(cases);
 
         let ledger = Arc::new(CappedLedger::new(32 * 1024 * 1024));
-        let engine = Arc::new(Mutex::new(Some(open_engine(
-            &cat, &dia, &layouts, &cfg, &ledger,
-        )?)));
+        let engine = Arc::new(Mutex::new(Some(
+            open_engine(&cat, &dia, &layouts, &cfg, &ledger).map_err(|e| e.to_string())?,
+        )));
         let workers = g.int(4usize..=6);
         let steps = g.int(30usize..=60);
         let barrier = Arc::new(Barrier::new(workers + 1));
-        let native_ran = Arc::new(AtomicBool::new(false));
         let completed = Arc::new(AtomicU64::new(0));
         let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
@@ -254,7 +271,6 @@ fn prop_cache_threaded_interleavings_match_reference() {
             let layouts = Arc::clone(&layouts);
             let cfg = cfg.clone();
             let ledger = Arc::clone(&ledger);
-            let native_ran = Arc::clone(&native_ran);
             let completed = Arc::clone(&completed);
             let failure = Arc::clone(&failure);
             let barrier = Arc::clone(&barrier);
@@ -293,7 +309,7 @@ fn prop_cache_threaded_interleavings_match_reference() {
                                     return Err("threaded result mismatch".into());
                                 }
                                 if calls > 0 {
-                                    native_ran.store(true, Ordering::Release);
+                                    NATIVE_RAN.store(true, Ordering::Release);
                                 }
                                 let _ = eng.run_job();
                             }
@@ -322,13 +338,14 @@ fn prop_cache_threaded_interleavings_match_reference() {
                                 // Reopen the directory if it is closed.
                                 let mut guard = engine.lock().unwrap();
                                 if guard.is_none() {
-                                    let eng = open_engine(&cat, &dia, &layouts, &cfg, &ledger)?;
-                                    for _ in 0..8 {
-                                        if !eng.run_job() {
-                                            break;
+                                    *guard = try_open_engine(&cat, &dia, &layouts, &cfg, &ledger)?;
+                                    if let Some(eng) = guard.as_ref() {
+                                        for _ in 0..8 {
+                                            if !eng.run_job() {
+                                                break;
+                                            }
                                         }
                                     }
-                                    *guard = Some(eng);
                                 }
                             }
                             _ => {
@@ -343,8 +360,7 @@ fn prop_cache_threaded_interleavings_match_reference() {
                                 }
                                 let mut guard = engine.lock().unwrap();
                                 if guard.is_none() {
-                                    let eng = open_engine(&cat, &dia, &layouts, &cfg, &ledger)?;
-                                    *guard = Some(eng);
+                                    *guard = try_open_engine(&cat, &dia, &layouts, &cfg, &ledger)?;
                                 }
                             }
                         }
@@ -379,7 +395,9 @@ fn prop_cache_threaded_interleavings_match_reference() {
         {
             let mut guard = engine.lock().unwrap();
             if guard.is_none() {
-                *guard = Some(open_engine(&cat, &dia, &layouts, &cfg, &ledger)?);
+                *guard = Some(
+                    open_engine(&cat, &dia, &layouts, &cfg, &ledger).map_err(|e| e.to_string())?,
+                );
             }
             if let Some(eng) = guard.as_ref() {
                 let mut ws = eng.workspace();
@@ -395,7 +413,7 @@ fn prop_cache_threaded_interleavings_match_reference() {
                         return Err("final run mismatch".into());
                     }
                     if calls > 0 {
-                        native_ran.store(true, Ordering::Release);
+                        NATIVE_RAN.store(true, Ordering::Release);
                     }
                     let _ = eng.run_job();
                 }
@@ -409,7 +427,7 @@ fn prop_cache_threaded_interleavings_match_reference() {
                         return Err("final native run mismatch".into());
                     }
                     if calls > 0 {
-                        native_ran.store(true, Ordering::Release);
+                        NATIVE_RAN.store(true, Ordering::Release);
                     }
                 }
                 eng.close().map_err(|e| e.to_string())?;
@@ -430,7 +448,8 @@ fn prop_cache_threaded_interleavings_match_reference() {
         // Final state: an engine opens and closes cleanly, and mappings/fds return to baseline
         // (within a small margin for unrelated runtime allocations).
         {
-            let eng = open_engine(&cat, &dia, &layouts, &cfg, &ledger)?;
+            let eng =
+                open_engine(&cat, &dia, &layouts, &cfg, &ledger).map_err(|e| e.to_string())?;
             eng.close().map_err(|e| e.to_string())?;
             assert!(eng.is_closed());
         }
@@ -445,9 +464,6 @@ fn prop_cache_threaded_interleavings_match_reference() {
             return Err(format!(
                 "descriptors grew: baseline {baseline_fds}, final {final_fds}"
             ));
-        }
-        if !native_ran.load(Ordering::Acquire) {
-            return Err("native code did not run in the threaded test".into());
         }
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

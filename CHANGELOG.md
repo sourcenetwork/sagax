@@ -16,7 +16,7 @@
   only in the final state, once the directory lock is released and the cache is empty; `close` is
   idempotent. A run holds no executable mapping across resume calls: a run paused across `close`
   finishes on the interpreter with the same rows, and a resume already inside a native call keeps
-  its mapping alive until that call returns.
+  its mapping alive, and charged to the ledger, until that call returns and `run_job` drains it.
 - **A closed engine refuses further work with `SagaxError::CacheClosed`.** `prepare`,
   `prepare_workspace`, `import_plan_artifact`, `eval_single_doc`, and starting a `KeptPlan` that
   outlived its engine return a typed error rather than panicking, and `run_job` runs no normal jobs
@@ -43,6 +43,8 @@
     panicked while holding the store, `run_job` flushes and drains any retired kernels when a job
     ends so an idle job thread never holds retired code, and `ReleaseQueue` uses `kovan-queue`'s
     unbounded `SegQueue` for its overflow instead of a hand-written stack.
+  - `PlanRecord::publish_kernel` returns a `Result`: a kernel with an entry outside its mapped code
+    is refused, and its plan runs on the interpreter.
 
 ## 0.1.1
 

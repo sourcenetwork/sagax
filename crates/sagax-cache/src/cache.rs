@@ -124,8 +124,9 @@ pub const COMPILE_WORKING_BYTES: [usize; KernelClass::COUNT] = [0; KernelClass::
 /// off to an in-flight background store job whose [`StoreGuard`] finishes it when the job ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseOutcome {
-    /// This call finished the close: the directory lock is released, the index is empty, and
-    /// all charged bytes are returned.
+    /// This call finished the close: the directory lock is released and the index is empty. Code a
+    /// thread is still reading stays mapped and charged until that thread is done; then
+    /// [`QueryCache::drain_closed_releases`] returns it.
     Closed,
     /// A background store job held the store (or a close was already in progress). The call
     /// returned without waiting; the job's [`StoreGuard::drop`] drops the store, clears the
@@ -195,10 +196,23 @@ impl Drop for StoreGuard<'_> {
         if self
             .cache
             .store_state
-            .compare_exchange(STORE_CLOSING, STORE_TAKING, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                STORE_CLOSING,
+                STORE_TAKING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
         {
-            self.cache.finish_close();
+            if next == STORE_POISONED {
+                // The job is already unwinding: a second panic leaving this drop would abort the
+                // process, so one from the host's ledger stops here. The job's own panic goes on.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.cache.finish_close();
+                }));
+            } else {
+                self.cache.finish_close();
+            }
         }
     }
 }
@@ -305,7 +319,9 @@ impl QueryCache {
         // A first open of a new directory must probe the same directory the store will use: make
         // the directory before probing, so the first open does not fall back to Copied and the
         // second pick FromFile.
-        if let Some(dir) = config.dir.as_deref() {
+        if let Some(dir) = config.dir.as_deref()
+            && !dir.is_dir()
+        {
             let _ = std::fs::create_dir_all(dir);
         }
         let (probed_mode, probed_reason) = probe_load_mode_with_reason(config.dir.as_deref());
@@ -429,8 +445,8 @@ impl QueryCache {
         }
     }
 
-    /// Count a run or call that stayed interpreted because the ledger refused the memory of its
-    /// native stage table.
+    /// Count native code that was not used: the ledger refused the memory of a run's native stage
+    /// table, or a kernel's entry table was not valid.
     pub fn note_native_refusal(&self) {
         self.native_load_refusals.fetch_add(1, Ordering::Relaxed);
     }
@@ -818,8 +834,7 @@ impl QueryCache {
             Ok(_) => StoreAcquire::Acquired(StoreGuard { cache: self }),
             Err(STORE_OPEN_BUSY) => StoreAcquire::Busy,
             Err(STORE_POISONED) => {
-                self.store_poisoned_refusals
-                    .fetch_add(1, Ordering::Relaxed);
+                self.store_poisoned_refusals.fetch_add(1, Ordering::Relaxed);
                 StoreAcquire::Closed
             }
             Err(_) => StoreAcquire::Closed,
@@ -964,18 +979,16 @@ impl QueryCache {
 
     /// Remove every record from `index`, clearing its native slot and returning its accounted
     /// memory bytes to both `memory_used` and `ledger`. Removes while iterating (one record at a
-    /// time, no collected key list) and repeats until the index is empty so no concurrent
-    /// insertion that lost the close race is left without ledger accounting.
+    /// time, no collected key list) and passes again only while a pass removed something. It never
+    /// loops on the map's length: another thread's removal lowers that counter after taking the
+    /// entry, so waiting for zero would be waiting for that thread. An insertion that lost the
+    /// close race removes itself.
     fn clear_index(&self) {
-        while !self.index.is_empty() {
-            let mut removed = false;
+        let mut removed = true;
+        while removed {
+            removed = false;
             for (key, _) in self.index.iter() {
-                if self.remove_indexed(&key) {
-                    removed = true;
-                }
-            }
-            if !removed && self.index.is_empty() {
-                break;
+                removed |= self.remove_indexed(&key);
             }
         }
     }
@@ -1009,14 +1022,11 @@ impl Drop for QueryCache {
         let _ = self.store.0.get_mut().take();
         while self.dequeue_job().is_some() {}
         while self.dequeue_compile().is_some() {}
-        // In drop the index itself is going away: release each record's native slot and accounted
-        // bytes in one pass over the values, without cloning keys or collecting flags, then clear.
-        for rec in self.index.values() {
-            rec.in_index.store(false, Ordering::Release);
-            rec.native_slot.store_none();
-            self.memory_used
-                .fetch_sub(rec.memory_bytes() as u64, Ordering::AcqRel);
-            self.ledger.release(rec.memory_bytes());
+        // The index goes as a whole: `memory_used` is what its records hold of the ledger, so no walk
+        // over them is needed. Dropping a record drops its native code into the release queue.
+        let held = usize::try_from(*self.memory_used.get_mut()).unwrap_or(usize::MAX);
+        if held > 0 {
+            self.ledger.release(held);
         }
         self.index.clear();
         kovan::flush_pending();

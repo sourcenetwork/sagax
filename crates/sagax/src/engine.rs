@@ -933,20 +933,16 @@ pub(crate) fn run_env_of<'e>(engine: &'e EngineInner, record: &RunRecord<'e>) ->
     }
 }
 
-/// Validate every entry offset of `kernel` against its mapping and return the typed entry points.
-fn validated_entries(kernel: &LoadedKernel) -> Result<Vec<StageEntry>> {
-    let mut entries = Vec::with_capacity(kernel.entries.len());
-    for entry in kernel.entries.iter() {
-        // Check the bounds first so `stage_fn` transmutes only an in-range pointer.
-        let _ = kernel.entry_ptr(entry)?;
-        entries.push(StageEntry {
-            op_index: entry.op_index,
-            class: entry.class,
-            form: entry.form,
-            func: stage_fn(kernel, entry)?,
-        });
-    }
-    Ok(entries)
+/// The stage entries of `kernel`, a kernel read from a record's native slot, each with its entry
+/// point typed by the signature of its class.
+fn stage_entries(kernel: &LoadedKernel) -> impl ExactSizeIterator<Item = StageEntry> + '_ {
+    kernel.entries.iter().map(|entry| StageEntry {
+        op_index: entry.op_index,
+        class: entry.class,
+        form: entry.form,
+        // SAFETY: every caller passes the kernel of a native slot, checked when it was published.
+        func: unsafe { stage_fn(kernel, entry) },
+    })
 }
 
 /// Load the entries of `kernel` into the stage table of `driver`, with the context of the engine's
@@ -957,11 +953,10 @@ pub(crate) fn load_kernel(
     driver: &mut PipelineDriver<'_>,
     kernel: &LoadedKernel,
 ) -> Result<()> {
-    let entries = validated_entries(kernel)?;
     driver.load_native(
         &engine.ledger,
         engine.helpers.native_ctx(),
-        entries.into_iter(),
+        stage_entries(kernel),
     )
 }
 
@@ -1001,10 +996,14 @@ pub(crate) fn fill_single_stages(
 }
 
 /// The entry point of `entry`, typed by the signature of its class.
-fn stage_fn(kernel: &LoadedKernel, entry: &EntryRef) -> Result<StageFn> {
-    let ptr = kernel.entry_ptr(entry)?;
-    // SAFETY: the entry's class names the signature the compiler gave the function at `ptr`.
-    Ok(unsafe {
+///
+/// # Safety
+/// `kernel` was read from a record's native slot, so its entries were checked.
+unsafe fn stage_fn(kernel: &LoadedKernel, entry: &EntryRef) -> StageFn {
+    // SAFETY: the offsets were checked at publish, and the entry's class names the signature the
+    // compiler gave the function at `ptr`.
+    unsafe {
+        let ptr = kernel.entry_ptr(entry);
         match entry.class {
             KernelClass::MultiFilter => {
                 StageFn::MultiFilter(core::mem::transmute::<*const u8, MultiFilterFn>(ptr))
@@ -1016,5 +1015,5 @@ fn stage_fn(kernel: &LoadedKernel, entry: &EntryRef) -> Result<StageFn> {
                 StageFn::Stage(core::mem::transmute::<*const u8, NativeStageFn>(ptr))
             }
         }
-    })
+    }
 }

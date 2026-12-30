@@ -150,11 +150,23 @@ fn engine_on_knobs(
         .cache(dir_config(dir, load_mode, warm_on_open))
         .compile_policy(CompilePolicy::FirstRun)
         .force_jit_multi_filter(true)
+        // `native_calls` counts generated row walks, not filters: compile the walk too.
+        .measure_native(&[sagax::KernelClass::LayoutWalk])
         .knobs(knobs);
     if let Some(l) = ledger {
         b = b.ledger(l);
     }
     b.build().unwrap()
+}
+
+/// Drain a closed engine until `ledger` is down to `bytes`, for at most five seconds. A reader pinned
+/// on another thread (the other tests of this process) can hold a release back for a moment.
+fn drain_to(engine: &Engine, ledger: &CappedLedger, bytes: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ledger.used_bytes() != bytes && std::time::Instant::now() < deadline {
+        engine.run_job();
+        std::thread::yield_now();
+    }
 }
 
 /// Seed `dir` using an earlier engine so compiled native code is persisted in `.sgax` segments on
@@ -262,10 +274,11 @@ fn a_closed_engine_refuses_all_entry_points_and_returns_ledger_bytes() {
     // Recycle/drop workspace scratch so only cache ledger accounting is measured.
     drop(ws);
 
+    drain_to(&engine, &ledger, baseline);
     assert_eq!(
         ledger.used_bytes(),
         baseline,
-        "memory ledger must return to its pre-plan value as soon as close returns"
+        "memory ledger must return to its pre-plan value after close"
     );
 
     let mut ws = engine.workspace();
@@ -281,7 +294,14 @@ fn a_closed_engine_refuses_all_entry_points_and_returns_ledger_bytes() {
         engine.prepare_workspace(&mut ws),
         Err(SagaxError::CacheClosed)
     ));
-    assert!(!engine.run_job(), "a closed engine runs no job");
+    // `run_job` may still return true here: it also releases memory a reader held back.
+    let jobs_run = engine.job_status().jobs_run;
+    engine.run_job();
+    assert_eq!(
+        engine.job_status().jobs_run,
+        jobs_run,
+        "a closed engine runs no job"
+    );
     assert!(matches!(
         kept.start_in_workspace(&mut ws, &params),
         Err(SagaxError::CacheClosed)
@@ -598,7 +618,7 @@ fn close_reopen_then_drop_closed_engine_keeps_new_engine_native_code_intact() {
 }
 
 #[test]
-fn copied_code_unmaps_and_returns_ledger_bytes_before_close_returns() {
+fn copied_code_unmaps_and_returns_ledger_bytes_after_close() {
     let _epoch_gate = KOVAN_EPOCH_GATE.read().unwrap();
     let fx = common::TestFixture::build(24);
     let dir = unique_tmp("copied_unmap");
@@ -638,11 +658,12 @@ fn copied_code_unmaps_and_returns_ledger_bytes_before_close_returns() {
 
     // `MappingRelease::drop` unmaps `ExecutableMapping` before releasing its RAII ledger grant,
     // so `ledger.used_bytes() == 0` here proves both plan bytes and copied executable pages were
-    // unmapped and refunded before `close()` returned, deterministically under parallel tests.
+    // unmapped and refunded while the closed engine is still alive.
+    drain_to(&engine_a, &ledger, 0);
     assert_eq!(
         ledger.used_bytes(),
         0,
-        "copied code mapping and plan bytes must return to the ledger before close returns"
+        "copied code mapping and plan bytes must return to the ledger once closed"
     );
 
     // Engine B reopens cleanly and executes copied native code while closed Engine A still lives.
@@ -948,6 +969,7 @@ fn active_native_reader_inside_resume_survives_concurrent_close_and_reopen() {
     // Late deferred releases drain cleanly via `run_job()` / `close()` / `drop()`.
     while engine_a.run_job() {}
     engine_a.close().unwrap();
+    drain_to(&engine_a, &ledger, 0);
     drop(engine_a);
     assert_eq!(
         ledger.used_bytes(),

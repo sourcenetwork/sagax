@@ -436,9 +436,10 @@ impl SegmentStore {
         let carry_items = self.ensure_space(code_aligned + estimated_rec_len, live_keys)?;
         if !carry_items.is_empty() {
             for item in carry_items {
-                if let Ok((_, lk)) = self.write_raw_into_active(&item.record, &item.kernel, ledger)
-                {
-                    item.record.publish_kernel(lk);
+                let carried = self
+                    .write_raw_into_active(&item.record, &item.kernel, ledger)
+                    .and_then(|(_, lk)| item.record.publish_kernel(lk));
+                if carried.is_ok() {
                     self.carried_over_records += 1;
                 }
             }

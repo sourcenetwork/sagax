@@ -527,6 +527,26 @@ fn protocol_error_ends_the_run(wrong: Option<u64>) {
         matches!(bad, Err(sagax::SagaxError::Protocol(_))),
         "{bad:?}"
     );
+    // The run is over: the right page now gets the same error, and the call after it too.
+    let first = bad.unwrap_err().to_string();
+    for input in [Some(page(1)), None, Some(end())] {
+        let again = run
+            .resume(input, 4, &mut sink)
+            .expect_err("a failed run is over");
+        assert!(matches!(again, sagax::SagaxError::Protocol(_)), "{again:?}");
+        assert_eq!(again.to_string(), first);
+    }
+    assert_eq!(eng.metrics().shadow_mismatches, before);
+    assert!(prep.has_native_code(), "native stays enabled");
+    run.recycle_into(&mut ws);
+
+    // A new run on the same workspace completes.
+    let mut run = prep.start_in_workspace(&mut ws, &params).unwrap();
+    let mut sink = MemoryRowSink::default();
+    assert!(matches!(
+        run.resume(None, 4, &mut sink).unwrap(),
+        Step::NeedPage(_)
+    ));
     let mut done = false;
     for _ in 0..100 {
         match run.resume(Some(page(1)), 4, &mut sink).unwrap() {

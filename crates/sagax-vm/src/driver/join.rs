@@ -1,12 +1,14 @@
 //! The hash join in the driver: the build sink feeds chunks to a `JoinTable`, the probe stage
 //! joins a chunk against it into the stage's own pool slot (views into the probe chunk and the
-//! build pages, 1,024 rows at most), and the end of the probe pipeline runs the spilled passes and
-//! drains the unmatched build rows. A probe that stops inside a chunk (the work budget of the call
-//! is spent, or the downstream stopped) parks a [`JoinHold`], and the chunk stays in its slot until
-//! the probe is done. Invariants: every parked chunk is joined to its end before the next chunk
-//! enters its stage; holds resume deepest stage first, as the deeper stage reads the output chunk
-//! of the shallower one; the downstream of a probe always takes owned rows when it stops (its
-//! `hold` is off), so a hold keeps the probe state and never an output chunk.
+//! build pages, at most the run's chunk cap of rows), and the end of the probe pipeline runs the
+//! spilled passes and drains the unmatched build rows. A probe that stops inside a chunk (the work
+//! budget of the call is spent, or the downstream stopped) parks a [`JoinHold`], and the chunk
+//! stays in its slot until the probe is done; a fan-out stage (`Unnest`, a key lookup) that has
+//! more rows than one chunk takes parks the owned rows it has not sent, as a hold of its own.
+//! Invariants: every parked chunk is joined to its end before the next chunk enters its stage;
+//! holds resume deepest stage first, as the deeper stage reads the output chunk of the shallower
+//! one; the downstream of a probe always takes owned rows when it stops (its `hold` is off), so a
+//! hold keeps the probe state and never an output chunk.
 
 use sagax_core::{DataType, Dialect, Result, SagaxError, ScalarValue, SpillStore};
 use sagax_data::{ChunkArena, ColumnVector, DataChunk};
@@ -35,14 +37,23 @@ enum EndPhase {
     Done,
 }
 
-/// A probe stopped inside its chunk: the stage, the slot of the chunk, where the probe was.
-#[derive(Clone, Copy, Debug)]
+/// A stage stopped inside its work: the stage, and where it was.
+#[derive(Debug)]
 pub(super) struct JoinHold {
     pub(super) stage: usize,
-    pub(super) slot: Slot,
-    /// Whether the chunk may hold views into the host's input, which the host passes again.
+    /// Whether the chunk may hold views into the host's input, which the host passes again. A
+    /// stage of owned rows never does.
     pub(super) input_bound: bool,
-    pub(super) cursor: ProbeCursor,
+    pub(super) state: HoldState,
+}
+
+/// What a parked stage still has to do.
+#[derive(Debug)]
+pub(super) enum HoldState {
+    /// A probe inside its chunk: the slot of the chunk and where the probe was.
+    Probe { slot: Slot, cursor: ProbeCursor },
+    /// A fan-out (`Unnest`, a key lookup) with owned rows not yet sent downstream.
+    Rows(std::vec::IntoIter<Vec<ScalarValue>>),
 }
 
 /// Buffers of the join stages of one run, reused from chunk to chunk.
@@ -53,7 +64,7 @@ pub(super) struct JoinRun {
     pub(super) allowance: usize,
     /// Whether the chunk a probe stage reads may hold views into the host's input: set while a
     /// probe runs the stages after it, whose own `hold` is off.
-    bound: bool,
+    pub(super) bound: bool,
     end_stage: usize,
     end_phase: EndPhase,
     drain: DrainCursor,
@@ -283,7 +294,9 @@ impl<'p> DriverCore<'p> {
             budget: self.soft_spill_budget,
             kind,
         };
-        let table = JoinTable::new(&schema, &keys, cfg, &mut self.scratch.mem)?;
+        let mut table = JoinTable::new(&schema, &keys, cfg, &mut self.scratch.mem)?;
+        // Every output chunk of the join is at most as wide as the chunks the run reads.
+        table.set_out_cap(self.chunk_cap());
         Ok(BlockingSinkState::HashBuild(Box::new(table)))
     }
 
@@ -551,27 +564,39 @@ impl<'p> DriverCore<'p> {
         let join = &mut self.scratch.join;
         join.holds.push(JoinHold {
             stage: idx,
-            slot: cur,
             input_bound,
-            cursor,
+            state: HoldState::Probe { slot: cur, cursor },
         });
         join.holds.sort_unstable_by_key(|h| h.stage);
         self.mark_join_hold();
     }
 
+    /// Record that stage `idx` stopped with owned `rows` still to send downstream.
+    pub(super) fn park_rows(&mut self, idx: usize, rows: std::vec::IntoIter<Vec<ScalarValue>>) {
+        let holds = &mut self.scratch.join.holds;
+        holds.push(JoinHold {
+            stage: idx,
+            input_bound: false,
+            state: HoldState::Rows(rows),
+        });
+        holds.sort_unstable_by_key(|h| h.stage);
+    }
+
     /// Set the marker the input admission turns into a held chunk, when the outermost parked
     /// probe works on a chunk of the host's input.
     fn mark_join_hold(&mut self) {
-        if let Some(h) = self.scratch.join.holds.first().filter(|h| h.input_bound) {
+        if let Some(h) = self.scratch.join.holds.first().filter(|h| h.input_bound)
+            && let HoldState::Probe { slot, .. } = &h.state
+        {
             self.scratch.pending_hold = Some(PendingHold {
-                slot: h.slot,
+                slot: *slot,
                 emit_pos: 0,
                 stage: Some(h.stage),
             });
         }
     }
 
-    /// Continue the probes parked with `input_bound == hold`, deepest stage first, each to its
+    /// Continue the stages parked with `input_bound == hold`, deepest stage first, each to its
     /// end. Returns the step when one stops again.
     pub(super) fn resume_join_hold(
         &mut self,
@@ -579,18 +604,23 @@ impl<'p> DriverCore<'p> {
         hold: bool,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
-        while let Some(h) = self
+        while self
             .scratch
             .join
             .holds
             .last()
-            .copied()
-            .filter(|h| h.input_bound == hold)
+            .is_some_and(|h| h.input_bound == hold)
         {
-            self.scratch.join.holds.pop();
-            if let Some(step) =
-                self.run_join_stage(prog, h.stage, h.slot, h.input_bound, Some(h.cursor), sink)?
-            {
+            let Some(h) = self.scratch.join.holds.pop() else {
+                break;
+            };
+            let step = match h.state {
+                HoldState::Probe { slot, cursor } => {
+                    self.run_join_stage(prog, h.stage, slot, h.input_bound, Some(cursor), sink)?
+                }
+                HoldState::Rows(rows) => self.run_stage_rows(prog, h.stage, rows, sink)?,
+            };
+            if let Some(step) = step {
                 if hold && self.scratch.pending_hold.is_none() {
                     self.mark_join_hold();
                 }
@@ -678,7 +708,6 @@ impl<'p> DriverCore<'p> {
                     table.release(&mut self.scratch.mem, &*self.spill)?;
                     self.scratch.join.end_stage = idx + 1;
                     self.scratch.join.end_phase = EndPhase::Start;
-                    self.scratch.join.drain = DrainCursor::default();
                 }
                 phase @ (EndPhase::Probe | EndPhase::Drain) => {
                     if *budget_left == 0 {
@@ -686,8 +715,17 @@ impl<'p> DriverCore<'p> {
                         return Ok(Some(Step::Yield));
                     }
                     // A spilled join reader closes its previous page at the start of the next
-                    // `finish_once` call, so any long views in the pack must go on first.
-                    self.hand_on_pack(prog)?;
+                    // `finish_once` call, so any long views in the pack must go on first. The
+                    // pages of a table that stayed in memory live until it is released.
+                    let spilled = self
+                        .join_tables
+                        .get(tid)
+                        .and_then(|t| t.as_deref())
+                        .ok_or_else(missing_table)?
+                        .is_spilled();
+                    if spilled {
+                        self.hand_on_pack(prog)?;
+                    }
                     let (probed, rows) = self.finish_once(prog, idx, phase, budget_left)?;
                     if probed == Probed::Done {
                         self.scratch.join.end_phase = if phase == EndPhase::Probe

@@ -115,7 +115,7 @@ impl DriverCore<'_> {
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
         let pipe_idx = self.scratch.state.pipeline_idx;
-        let cap = self.effective_chunk_cap();
+        let cap = self.chunk_cap();
         let schema = prog.pipelines[pipe_idx].source.schema().to_vec();
         let mut start = 0usize;
         let mut stopped = None;
@@ -223,7 +223,7 @@ impl DriverCore<'_> {
         let pipe_idx = self.scratch.state.pipeline_idx;
         let source = &prog.pipelines[pipe_idx].source;
         let stages = prog.pipelines[pipe_idx].stages.len();
-        let cap = self.effective_chunk_cap();
+        let cap = self.chunk_cap();
         if fresh {
             self.open_cursor(InputId::page(&page), page.entries.len(), stop_after);
         }
@@ -289,7 +289,7 @@ impl DriverCore<'_> {
         let pipe_idx = self.scratch.state.pipeline_idx;
         let source = &prog.pipelines[pipe_idx].source;
         let stages = prog.pipelines[pipe_idx].stages.len();
-        let cap = self.effective_chunk_cap();
+        let cap = self.chunk_cap();
         let staged = Self::staged_batch(prog, pipe_idx);
         if staged {
             self.split_staged_columns(prog, pipe_idx);

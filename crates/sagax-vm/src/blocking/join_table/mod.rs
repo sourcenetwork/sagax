@@ -171,6 +171,9 @@ pub(crate) struct JoinTable {
     /// Bytes of build pages the store may hold in memory (the config's budget).
     budget: usize,
     keep_null_keys: bool,
+    /// Rows an output chunk holds at most: [`DEFAULT_CHUNK_CAP`] unless the run's chunk cap is
+    /// lower (see [`JoinTable::set_out_cap`]).
+    out_cap: usize,
     phase: Phase,
     /// Rows appended, and the ones of them with no NULL key column.
     rows: u64,
@@ -275,6 +278,7 @@ impl JoinTable {
             kind: cfg.kind,
             budget: cfg.budget,
             keep_null_keys: matches!(cfg.kind, JoinKind::Right | JoinKind::Full),
+            out_cap: DEFAULT_CHUNK_CAP,
             phase: Phase::Build,
             rows: 0,
             dir_rows: 0,
@@ -327,6 +331,13 @@ impl JoinTable {
             return Err(corrupt());
         }
         Ok(t)
+    }
+
+    /// Bound the rows of every output chunk (probe, spilled passes and drain) to `cap`, at most
+    /// [`DEFAULT_CHUNK_CAP`] and at least 1: the driver passes its chunk cap, so a join emits
+    /// chunks no wider than the chunks its source reads.
+    pub(crate) fn set_out_cap(&mut self, cap: usize) {
+        self.out_cap = cap.clamp(1, DEFAULT_CHUNK_CAP);
     }
 
     /// Rows kept in the store, rows with a NULL key included when the table keeps them.
@@ -487,6 +498,7 @@ impl JoinTable {
             keys: _,
             kind: _,
             keep_null_keys: _,
+            out_cap: _,
             phase: _,
             rows: _,
             dir_rows: _,

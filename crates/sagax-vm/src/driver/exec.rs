@@ -22,7 +22,7 @@ impl DriverCore<'_> {
         budget_left: &mut usize,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
-        let cap = self.effective_chunk_cap();
+        let cap = self.chunk_cap();
         while *budget_left > 0
             && let Some((rows, start_stage)) = self.pending_chunks.front_mut()
         {
@@ -225,10 +225,9 @@ impl DriverCore<'_> {
             return Ok(Some(step));
         }
 
-        // `finish_joins` flushes the pack in `EndPhase::Done` before releasing each join table;
-        // assert that in debug builds and flush defensively before finalizing the sink.
+        // `finish_joins` flushes the pack in `EndPhase::Done` before it releases each join table,
+        // so no pack is active here.
         debug_assert!(!self.scratch.pack_active);
-        self.flush_packed_blocking_chunk(prog)?;
 
         // 3. Finalize blocking sink state (Sort/Aggregate use incremental cursors yielding on budget).
         let sink_desc = prog.pipelines[self.scratch.state.pipeline_idx].sink.clone();
@@ -436,6 +435,7 @@ impl core::fmt::Debug for PipeStageWait<'_> {
             Self::WaitingPage => f.write_str("WaitingPage"),
             Self::WaitingIndexDocs { .. } => f.write_str("WaitingIndexDocs"),
             Self::WaitingKeysLookup { .. } => f.write_str("WaitingKeysLookup"),
+            Self::Failed(err) => f.debug_tuple("Failed").field(err).finish(),
             Self::WaitingHostStep { op_index, .. } => f
                 .debug_struct("WaitingHostStep")
                 .field("op_index", op_index)

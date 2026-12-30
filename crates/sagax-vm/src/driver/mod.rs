@@ -88,6 +88,9 @@ pub(super) enum PipeStageWait<'p> {
         buf_id: u16,
         cursor: GroupFinalizeCursor<'p>,
     },
+    /// The run returned an error and is over: every later call returns a copy of it (see
+    /// [`PipelineDriver::resume`]).
+    Failed(Box<SagaxError>),
     /// The aggregate sink on the group table emits its groups into buffer `buf_id`.
     FinalizingGroup {
         buf_id: u16,
@@ -299,6 +302,11 @@ impl<'p> PipelineDriver<'p> {
 
     /// Run one bounded step of the query, returning the next [`Step`] for the host to fulfil.
     /// The page or batch is passed again on every call until `NeedPage` (see [`ResumeInput`]).
+    ///
+    /// A call that returns an error ends the run: every later call returns that same error, and
+    /// none reads its input or changes the run. A host that wants to go on with a corrected input
+    /// starts a new run. The rows of the pages the run accepted before the error stay with the
+    /// sink that took them, and nothing more is emitted.
     pub fn resume(
         &mut self,
         input: Option<ResumeInput<'_>>,
@@ -310,15 +318,18 @@ impl<'p> PipelineDriver<'p> {
 }
 
 impl DriverCore<'_> {
-    /// Clamped chunk row cap for this run (`1..=DEFAULT_CHUNK_CAP`).
+    /// The chunk row cap of this run, in `1..=DEFAULT_CHUNK_CAP` (`ExecutionKnobs::validate` checks
+    /// it at the run's start).
     #[inline]
-    pub(super) fn effective_chunk_cap(&self) -> usize {
-        self.scratch.state.knobs.effective_chunk_cap()
+    pub(super) fn chunk_cap(&self) -> usize {
+        self.scratch.state.knobs.chunk_cap
     }
 
     /// One call of the run: the steps below, then the pack is handed on whatever step they
-    /// return, since the host may release the input once the call returns. If a call errors while
-    /// borrowed views from this call sit in the pack, clear them so they cannot outlive the call.
+    /// return, since the host may release the input once the call returns.
+    ///
+    /// An error ends the run: it is kept, and every later call returns a copy of it. The pack and
+    /// the lent chunks are dropped with it, so no view of this call's input outlives the call.
     fn resume(
         &mut self,
         prog: &BytecodeProgram,
@@ -328,15 +339,21 @@ impl DriverCore<'_> {
     ) -> Result<Step> {
         let step = match self.resume_steps(prog, input, budget_rows, sink) {
             Ok(step) => step,
-            Err(err) => {
-                if self.scratch.pack_input_views {
-                    self.clear_pack();
-                }
-                return Err(err);
-            }
+            Err(err) => return Err(self.fail(err)),
         };
-        self.hand_on_pack(prog)?;
+        if let Err(err) = self.hand_on_pack(prog) {
+            return Err(self.fail(err));
+        }
         Ok(step)
+    }
+
+    /// End the run with `err`, which is returned again by every later call.
+    #[cold]
+    fn fail(&mut self, err: SagaxError) -> SagaxError {
+        self.clear_pack();
+        self.scratch.release_lent();
+        self.scratch.wait = PipeStageWait::Failed(Box::new(err.clone()));
+        err
     }
 
     fn resume_steps(
@@ -453,7 +470,7 @@ impl DriverCore<'_> {
                     mode,
                     is_nested,
                 } => {
-                    let cap = self.effective_chunk_cap();
+                    let cap = self.chunk_cap();
                     let buf = &self.scratch.buffers[buf_id as usize];
                     let stats = &mut self.scratch.state.stats;
                     let buf_len = buf.len();
@@ -597,7 +614,7 @@ impl DriverCore<'_> {
                         .state
                         .record_op(op_idx, left_in, out_rows.len());
                     if let Some(step) =
-                        self.continue_stages_from(prog, stage_idx + 1, &out_rows, sink)?
+                        self.run_stage_rows(prog, stage_idx, out_rows.into_iter(), sink)?
                     {
                         return Ok(step);
                     }
@@ -641,7 +658,7 @@ impl DriverCore<'_> {
                         .state
                         .record_op(op_index, rows_in, combined.len());
                     if let Some(step) =
-                        self.continue_stages_from(prog, stage_idx + 1, &combined, sink)?
+                        self.run_stage_rows(prog, stage_idx, combined.into_iter(), sink)?
                     {
                         return Ok(step);
                     }
@@ -663,14 +680,7 @@ impl DriverCore<'_> {
                             "expected ResumeInput page/batch/rows after NeedPage".to_owned(),
                         ));
                     };
-                    let processed =
-                        self.process_source_input(prog, inp, fresh, &mut budget_left, sink);
-                    if processed.is_err() {
-                        // The page request stays outstanding: the host's next input is checked
-                        // as a new one, never taken for a continuation of the failed one.
-                        self.scratch.wait = PipeStageWait::WaitingPage;
-                    }
-                    match processed? {
+                    match self.process_source_input(prog, inp, fresh, &mut budget_left, sink)? {
                         Some(step) => return Ok(step),
                         None => {
                             if self.can_finish()
@@ -683,6 +693,8 @@ impl DriverCore<'_> {
                         }
                     }
                 }
+                // `enter_input` returned the error before this point.
+                PipeStageWait::Failed(err) => return Err(*err),
                 PipeStageWait::Idle => {}
             }
 

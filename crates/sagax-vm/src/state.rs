@@ -6,7 +6,7 @@
 use core::ffi::c_void;
 use std::sync::Arc;
 
-use sagax_core::{Ledger, OpCounters, Result, RunStats};
+use sagax_core::{Ledger, OpCounters, Result, RunStats, SagaxError};
 
 use crate::gate::Sampler;
 use sagax_data::layout::NativeWalk;
@@ -410,8 +410,9 @@ impl StageTable {
 /// Adaptive runtime parameters tuned from chunk counts and controllable in property tests.
 #[derive(Clone, Copy, Debug)]
 pub struct ExecutionKnobs {
-    /// Maximum rows per vector chunk (default 1,024; clamped to `1..=DEFAULT_CHUNK_CAP` at run
-    /// start, the maximum chunk width blocking tables accept).
+    /// Maximum rows per vector chunk, in `1..=1,024` (the default is 1,024). A run whose knobs
+    /// are outside that range fails at its start with `SagaxError::InvalidKnobs`: no value is
+    /// replaced silently. Every stage emits chunks of at most this many rows.
     pub chunk_cap: usize,
     /// Selectivity fraction below which sparse chunks are compacted before costly operators.
     pub compact_threshold: f64,
@@ -424,22 +425,17 @@ pub struct ExecutionKnobs {
 }
 
 impl ExecutionKnobs {
-    /// Effective chunk row cap, clamped to `1..=DEFAULT_CHUNK_CAP`.
-    #[inline]
-    pub const fn effective_chunk_cap(&self) -> usize {
-        if self.chunk_cap < 1 {
-            1
-        } else if self.chunk_cap > DEFAULT_CHUNK_CAP {
-            DEFAULT_CHUNK_CAP
-        } else {
-            self.chunk_cap
+    /// Refuse a knob outside its range: `chunk_cap` must be in `1..=DEFAULT_CHUNK_CAP`, the widest
+    /// chunk the blocking tables and the selection vectors take. A run checks its knobs once, at
+    /// its start; none is replaced by another value.
+    pub fn validate(&self) -> Result<()> {
+        if self.chunk_cap == 0 || self.chunk_cap > DEFAULT_CHUNK_CAP {
+            return Err(SagaxError::InvalidKnobs(format!(
+                "chunk_cap must be in 1..={DEFAULT_CHUNK_CAP}, got {}",
+                self.chunk_cap
+            )));
         }
-    }
-
-    #[inline]
-    pub(crate) const fn normalized(mut self) -> Self {
-        self.chunk_cap = self.effective_chunk_cap();
-        self
+        Ok(())
     }
 }
 
@@ -504,7 +500,7 @@ impl PipelineState {
             filter_evals: vec![Vec::new(); n],
             filter_shares: vec![Vec::new(); n],
             filter_last_selectivity: vec![1.0; n],
-            knobs: knobs.normalized(),
+            knobs,
             native: {
                 let mut table = StageTable::default();
                 table.set_hooks(native);
@@ -524,7 +520,7 @@ impl PipelineState {
     /// table itself for every call (the single-document path) resets the rest of the state here.
     pub fn reset_ops(&mut self, num_ops: u16, knobs: ExecutionKnobs) {
         self.pipeline_idx = 0;
-        self.knobs = knobs.normalized();
+        self.knobs = knobs;
 
         let n = num_ops as usize;
         if self.stats.operators.len() > n {

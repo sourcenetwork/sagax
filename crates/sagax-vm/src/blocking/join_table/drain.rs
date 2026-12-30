@@ -1,5 +1,5 @@
 //! Drain of a Right or Full join: after the probe input ends, the build rows no pair passed come out
-//! in build order, in chunks of at most 1,024, with an all-null left side. Build rows with a NULL
+//! in build order, in chunks of at most `out_cap` rows, with an all-null left side. Build rows with a NULL
 //! key are in the store and never marked, so they come out here too.
 
 use sagax_core::{DataType, Result, SagaxError};
@@ -17,7 +17,7 @@ pub(crate) struct DrainCursor {
 
 impl JoinTable {
     /// Emit the next unmatched build rows into `out` (reset first): `left_types` null columns,
-    /// then the build columns, for at most 1,024 rows. One work unit is charged per build row
+    /// then the build columns, for at most `out_cap` rows. One work unit is charged per build row
     /// examined; the call stops when the budget is spent or the chunk is full and returns
     /// [`Probed::More`], and the caller calls again with the same cursor once it has taken `out`.
     /// Call it only after every probe chunk has been joined. A table whose kind keeps no
@@ -42,7 +42,7 @@ impl JoinTable {
         self.ensure_schema(left_types.len(), |i| left_types.get(i).ok_or_else(corrupt))?;
         self.pair_addr.clear();
         let mut done = !self.marks_matched();
-        while !done && self.pair_addr.len() < DEFAULT_CHUNK_CAP && *budget_left > 0 {
+        while !done && self.pair_addr.len() < self.out_cap && *budget_left > 0 {
             let Some((addr, _)) = cursor.rows.next(&self.store, usize::MAX)? else {
                 done = true;
                 break;

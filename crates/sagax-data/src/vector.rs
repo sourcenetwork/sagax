@@ -655,23 +655,9 @@ impl ColumnVector {
         sel: &SelectionVector,
         copy_long_views_into: Option<&mut ChunkArena>,
     ) -> Result<()> {
-        self.append_selected_range(src, sel, 0, sel.len(), copy_long_views_into)
-    }
-
-    /// Append selected positions `start_pos..end_pos` from `src` at indices `sel` into `self`.
-    pub fn append_selected_range(
-        &mut self,
-        src: &Self,
-        sel: &SelectionVector,
-        start_pos: usize,
-        end_pos: usize,
-        copy_long_views_into: Option<&mut ChunkArena>,
-    ) -> Result<()> {
-        let end = end_pos.min(sel.len());
-        let start = start_pos.min(end);
         self.append_rows(
             src,
-            (start..end).map(|pos| sel.get(pos) as usize),
+            (0..sel.len()).map(|pos| sel.get(pos) as usize),
             copy_long_views_into,
         )
     }
@@ -784,25 +770,11 @@ impl DataChunk {
     /// Compact selected rows from `self` into `dst`, moving 16-byte string views without copying
     /// backing page bytes when `copy_long_views` is `false`.
     pub fn compact_into(&self, dst: &mut DataChunk, copy_long_views: bool) -> Result<()> {
-        self.compact_range_into(dst, 0, self.selection.len(), copy_long_views)
-    }
-
-    /// Compact selected positions `start_pos..end_pos` from `self` into `dst`, moving 16-byte
-    /// string views without copying backing page bytes when `copy_long_views` is `false`.
-    pub fn compact_range_into(
-        &self,
-        dst: &mut DataChunk,
-        start_pos: usize,
-        end_pos: usize,
-        copy_long_views: bool,
-    ) -> Result<()> {
         if dst.columns.len() != self.columns.len() {
             return Err(SagaxError::Execution(
                 "target chunk schema length mismatch in compact_into".to_owned(),
             ));
         }
-        let end = end_pos.min(self.selection.len());
-        let start = start_pos.min(end);
         let dst_before = dst.row_count;
         for (dst_col, src_col) in dst.columns.iter_mut().zip(self.columns.iter()) {
             let arena_ref = if copy_long_views {
@@ -810,12 +782,12 @@ impl DataChunk {
             } else {
                 None
             };
-            dst_col.append_selected_range(src_col, &self.selection, start, end, arena_ref)?;
+            dst_col.append_selected(src_col, &self.selection, arena_ref)?;
         }
         dst.row_count = dst
             .columns
             .first()
-            .map_or(dst_before + (end - start), ColumnVector::len);
+            .map_or(dst_before + self.selection.len(), ColumnVector::len);
         dst.selection.reset_flat(dst.row_count);
         Ok(())
     }

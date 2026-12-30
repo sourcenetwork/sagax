@@ -299,6 +299,22 @@ fn verify_stage(
             check_op(*op_index, prog)?;
             cur_schema.extend(output_cols.iter().cloned());
         }
+        StageOp::AccessGate { op_index, id_col } => {
+            check_op(*op_index, prog)?;
+            match cur_schema.get(*id_col as usize) {
+                Some(DataType::Int64) => {}
+                Some(other) => {
+                    return Err(SagaxError::BytecodeVerify(format!(
+                        "AccessGate id_col {id_col} must be Int64, got {other:?}"
+                    )));
+                }
+                None => {
+                    return Err(SagaxError::BytecodeVerify(format!(
+                        "AccessGate id_col {id_col} out of range"
+                    )));
+                }
+            }
+        }
     }
     Ok(cur_schema)
 }

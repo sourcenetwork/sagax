@@ -479,6 +479,21 @@ fn check_node(
             in_schema.extend(output_cols.iter().cloned());
             Ok(in_schema)
         }
+        PlanNode::AccessGate { input, id_col } => {
+            let in_schema = check_node(input, params, catalog, dialect)?;
+            match in_schema.get(*id_col as usize) {
+                Some(DataType::Int64) => Ok(in_schema),
+                Some(other) => Err(SagaxError::TypeCheck(format!(
+                    "AccessGate id_col {} must be Int64, got {:?}",
+                    id_col, other
+                ))),
+                None => Err(SagaxError::TypeCheck(format!(
+                    "AccessGate id_col {} out of range (width {})",
+                    id_col,
+                    in_schema.len()
+                ))),
+            }
+        }
         PlanNode::Sink { input, mode } => {
             let in_schema = check_node(input, params, catalog, dialect)?;
             if matches!(

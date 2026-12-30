@@ -13,7 +13,8 @@ use sagax_core::{Result, SagaxError};
 
 use super::gather::Gather;
 use super::program::{DecodeProgram, SlotTable};
-use super::staged::{Rows, Stage, convert_slot};
+use super::rows::Rows;
+use super::staged::{Stage, convert_slot};
 use crate::ChunkArena;
 use crate::input::RowEntry;
 use crate::native::{NativeCtx, NativeStageFn, RowEntryAbi, STATUS_OK, WalkArgs};
@@ -85,6 +86,7 @@ impl NativeWalk<'_> {
         dst: &mut [ColumnVector],
         arena: &mut ChunkArena,
         gather: &mut Gather,
+        sel_indices: &mut Vec<u16>,
     ) -> Result<()> {
         let abi = RowEntryAbi::probe();
         let (raw_ptr_off, raw_len_off) = if program.use_key {
@@ -92,7 +94,7 @@ impl NativeWalk<'_> {
         } else {
             (abi.value_ptr, abi.value_len)
         };
-        let (target, sel) = rows.native_target();
+        let (target, sel) = rows.native_target(sel_indices);
         let mut state = ConvertState {
             program,
             entries,

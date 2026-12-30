@@ -621,6 +621,7 @@ mod stage_input_tests {
             num_rf_states: 0,
             num_ops: 0,
             final_schema: Vec::new(),
+            has_access_gate: false,
         };
         let plan = NativePlan {
             entries: Box::new([NativeStage::new(0, KernelClass::LayoutWalk)]),

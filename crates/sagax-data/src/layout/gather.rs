@@ -4,7 +4,8 @@
 //! listed as a residual and goes through the generic per-row decoder, so its miss text is unchanged.
 
 use super::program::{DecodeProgram, RowState, SlotTable};
-use super::staged::{Rows, raw_of};
+use super::rows::Rows;
+use super::staged::raw_of;
 use crate::bitmap::ValidityBitmap;
 use crate::input::RowEntry;
 
@@ -13,8 +14,8 @@ use crate::input::RowEntry;
 pub(super) struct Gather {
     raw: Vec<u64>,
     dst: Vec<usize>,
-    /// Selection positions the gather left to the generic decoder.
-    pub(super) residual: Vec<usize>,
+    /// Selection `(pos, phys_row)` pairs the gather left to the generic decoder.
+    pub(super) residual: Vec<(usize, usize)>,
 }
 
 /// The eight little-endian bytes of `payload`, when it holds exactly eight.
@@ -53,13 +54,12 @@ impl Gather {
         // call (pooled capacity kept) reserves nothing.
         self.raw.reserve(rows.valid);
         self.dst.reserve(rows.valid);
-        for pos in 0..rows.valid {
-            let r = rows.phys(pos);
+        rows.for_each_valid(|pos, r| {
             if table.state(r) != RowState::Pending {
-                continue;
+                return;
             }
             let Some((s, e, kind)) = table.range(slot, r) else {
-                continue;
+                return;
             };
             let d = rows.dst(pos, r);
             let loaded = (d < vals.len())
@@ -72,9 +72,9 @@ impl Gather {
                     self.raw.push(x);
                     self.dst.push(d);
                 }
-                None => self.residual.push(pos),
+                None => self.residual.push((pos, r)),
             }
-        }
+        });
         for (&x, &d) in self.raw.iter().zip(&self.dst) {
             if let Some(cell) = vals.get_mut(d) {
                 *cell = map(x);

@@ -322,6 +322,7 @@ pub enum SinkMode {
 
 /// Relational operator node in a `sagax` query plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PlanNode {
     /// Full or bounded collection scan yielding projected fields (and optional `_doc_id`, `_deleted`, `_version`).
     Scan {
@@ -517,6 +518,27 @@ pub enum PlanNode {
         step_id: HostStepId,
         /// Schema of columns added/replaced by the host step.
         output_cols: Vec<DataType>,
+    },
+    /// Zero-copy bitmask access control gate over a row-identifier column (`Int64`, e.g. `_version` / short ID).
+    ///
+    /// Carries no identity or policy parameters so one compiled plan is shared across all callers.
+    ///
+    /// # Lookup-join (`NeedKeys`) contract
+    ///
+    /// Rows returned by the host in `ResumeInput::Keys` for the right (inner) side of a
+    /// [`PlanNode::LookupJoin`] are **not** automatically filtered by an `AccessGate` placed on
+    /// the left (outer) scan:
+    /// - For `Semi` and `Anti` joins (which do not project right-side columns) and `Left`/`Full`
+    ///   outer joins (where filtering above the join would drop unmatched left rows with `NULL`
+    ///   right IDs), the host **must** pre-filter the `NeedKeys` answer before returning it.
+    /// - For `Inner` joins, the host may either pre-filter `NeedKeys` answers or place an
+    ///   additional `AccessGate` above the `LookupJoin` over the joined row's right-side
+    ///   identifier column.
+    AccessGate {
+        /// Upstream plan node.
+        input: Box<PlanNode>,
+        /// Column index in `input` holding the `Int64` row identifier passed to the host mask evaluator.
+        id_col: u16,
     },
     /// Explicit terminal sink node.
     Sink {

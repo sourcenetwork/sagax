@@ -23,6 +23,7 @@ pub(super) enum InputId {
         page_id: u64,
         entries: usize,
         len: usize,
+        mask: Option<(usize, usize)>,
     },
     Batch {
         columns: usize,
@@ -32,12 +33,13 @@ pub(super) enum InputId {
 }
 
 impl InputId {
-    /// The identity of a row page.
-    pub(super) fn page(p: &RowPage<'_>) -> Self {
+    /// The identity of a row page (and optional pre-mask slice).
+    pub(super) fn page(p: &RowPage<'_>, mask: Option<&[u64]>) -> Self {
         Self::Page {
             page_id: p.page_id,
             entries: p.entries.as_ptr() as usize,
             len: p.entries.len(),
+            mask: mask.map(|m| (m.as_ptr() as usize, m.len())),
         }
     }
 
@@ -53,7 +55,8 @@ impl InputId {
     /// The identity of `input`, or `None` for an input the host owns outright.
     pub(super) fn of(input: &ResumeInput<'_>) -> Option<Self> {
         match input {
-            ResumeInput::Page(p) => Some(Self::page(p)),
+            ResumeInput::Page(p) => Some(Self::page(p, None)),
+            ResumeInput::MaskedPage { page: p, mask } => Some(Self::page(p, Some(mask))),
             other => other.lent_batch().map(|(b, _)| Self::batch(b)),
         }
     }
@@ -211,7 +214,8 @@ impl DriverCore<'_> {
             PipeStageWait::Failed(err) => return Err(SagaxError::clone(err)),
             PipeStageWait::WaitingKeysLookup { .. }
             | PipeStageWait::WaitingIndexDocs { .. }
-            | PipeStageWait::WaitingHostStep { .. } => return Ok(false),
+            | PipeStageWait::WaitingHostStep { .. }
+            | PipeStageWait::WaitingAccessMask { .. } => return Ok(false),
             PipeStageWait::WaitingPage => {
                 if input.is_some() {
                     self.scratch.release_lent();
@@ -229,11 +233,12 @@ impl DriverCore<'_> {
                         *input = None;
                     } else if let Some(inp) = input.as_ref() {
                         let same = match (inp, &c.held) {
-                            (ResumeInput::Page(p), Some(h)) => {
-                                p.entries.get(h.start..h.end).is_some_and(|e| {
-                                    HeldSource::Page(e).equals(&self.scratch.held_ident)
-                                })
-                            }
+                            (
+                                ResumeInput::Page(p) | ResumeInput::MaskedPage { page: p, .. },
+                                Some(h),
+                            ) => p.entries.get(h.start..h.end).is_some_and(|e| {
+                                HeldSource::Page(e).equals(&self.scratch.held_ident)
+                            }),
                             // Every call that continues a batch verifies its buffers, held chunk
                             // or not: the bind reads them again.
                             (other, _) => other.lent_batch().is_none_or(|(b, _)| {
@@ -298,6 +303,9 @@ impl DriverCore<'_> {
         cap: usize,
         stop_after: Option<usize>,
     ) -> Option<(usize, usize)> {
+        if self.source_eof {
+            return None;
+        }
         let cursor = self.scratch.cursor.as_mut()?;
         if cursor.next_row >= cursor.end {
             return None;
@@ -322,6 +330,27 @@ impl DriverCore<'_> {
             return None;
         }
         let (start, end) = self.admit_next(cap, stop_after)?;
+        *budget_left = budget_left.saturating_sub(end - start);
+        Some((start, end))
+    }
+
+    /// Admit the next chunk of at most `cap` rows while the call has budget without incrementing
+    /// `scan_rows_seen`: used for pre-masked pages where only allowed rows count toward scan limits.
+    pub(super) fn admit_chunk_uncounted(
+        &mut self,
+        cap: usize,
+        budget_left: &mut usize,
+    ) -> Option<(usize, usize)> {
+        if *budget_left == 0 || self.source_eof {
+            return None;
+        }
+        let cursor = self.scratch.cursor.as_mut()?;
+        if cursor.next_row >= cursor.end {
+            return None;
+        }
+        let start = cursor.next_row;
+        let end = start.saturating_add(cap).min(cursor.end);
+        cursor.next_row = end;
         *budget_left = budget_left.saturating_sub(end - start);
         Some((start, end))
     }

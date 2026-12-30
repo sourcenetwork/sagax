@@ -257,6 +257,18 @@ impl ColumnVector {
         self.validity.resize(len, false);
     }
 
+    /// Borrow the first `len` values of an `Int64` column as `&[u64]` with identical bit
+    /// representation, without copying. Returns `None` if the column is not `Int64` or shorter.
+    #[inline]
+    pub fn as_u64_slice(&self, len: usize) -> Option<&[u64]> {
+        let ColumnData::Int64(vals) = &self.data else {
+            return None;
+        };
+        let slice = vals.get(..len)?;
+        // SAFETY: `i64` and `u64` have identical size, alignment, and valid bit patterns.
+        Some(unsafe { core::slice::from_raw_parts(slice.as_ptr().cast::<u64>(), slice.len()) })
+    }
+
     /// Whether every row is one fixed-width slot, so a row can be written at its own index.
     ///
     /// A staged row decode that fills the columns of a chunk at their page rows needs every
@@ -634,6 +646,21 @@ impl ColumnVector {
         }
     }
 
+    /// Whether this column holds any lent host buffer or non-inline string/bytes view
+    /// pointing outside owned chunk memory.
+    pub fn has_lent_data(&self) -> bool {
+        if self.validity.is_lent() {
+            return true;
+        }
+        match &self.data {
+            ColumnData::Int64(b) | ColumnData::Timestamp(b) => b.is_lent(),
+            ColumnData::Float64(b) => b.is_lent(),
+            ColumnData::String(v) | ColumnData::Bytes(v) => v.iter().any(|s| !s.is_inline()),
+            ColumnData::List { child, .. } => child.has_lent_data(),
+            _ => false,
+        }
+    }
+
     /// Append a contiguous physical row range `start..end` from `src` into `self`.
     pub fn append_range(
         &mut self,
@@ -765,6 +792,11 @@ impl DataChunk {
     #[inline]
     pub fn active_len(&self) -> usize {
         self.selection.len()
+    }
+
+    /// Whether any column holds lent buffers or non-inline views into host memory.
+    pub fn has_lent_data(&self) -> bool {
+        self.columns.iter().any(ColumnVector::has_lent_data)
     }
 
     /// Compact selected rows from `self` into `dst`, moving 16-byte string views without copying

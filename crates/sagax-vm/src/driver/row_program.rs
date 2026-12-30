@@ -146,6 +146,14 @@ impl PipeProgram {
                 .filter_map(|&c| projection.get(usize::from(c)).copied()))
     }
 
+    /// Whether the program built for an identity scan reads `wanted` from layouts of `digest`.
+    pub(super) fn matches_identity(&self, digest: Digest32, wanted: &[FieldId]) -> bool {
+        self.built_for == Some(digest)
+            && !self.split
+            && self.cols.is_empty()
+            && self.main.fields() == wanted
+    }
+
     /// Forget what was built: the next `ensure_*` builds again.
     pub(super) fn invalidate(&mut self) {
         self.built_for = None;
@@ -175,12 +183,14 @@ impl PipeProgram {
         }
     }
 
-    /// Run the predicate stage over every row of `entries`.
+    /// Run the predicate stage over every row of `entries`, or only the rows currently in
+    /// `chunk.selection` when `selected` is `true` (e.g. a pre-masked page).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn first_stage(
         &self,
         entries: &[RowEntry<'_>],
         chunk: &mut DataChunk,
+        selected: bool,
         fallback: Option<&dyn FallbackDecoder>,
         table: &mut SlotTable,
         scratch: &mut DecodeScratch,
@@ -195,7 +205,7 @@ impl PipeProgram {
             program,
             order,
             Stage::First,
-            false,
+            selected,
             entries,
             chunk,
             fallback,

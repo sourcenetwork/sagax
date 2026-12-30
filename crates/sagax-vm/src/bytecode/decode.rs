@@ -42,6 +42,7 @@ pub(super) fn decode_program(bytes: &[u8]) -> Result<BytecodeProgram> {
             "trailing bytes in bytecode".to_owned(),
         ));
     }
+    let has_access_gate = BytecodeProgram::compute_has_access_gate(&pipelines);
     Ok(BytecodeProgram {
         version,
         param_types,
@@ -53,6 +54,7 @@ pub(super) fn decode_program(bytes: &[u8]) -> Result<BytecodeProgram> {
         num_rf_states,
         num_ops,
         final_schema,
+        has_access_gate,
     })
 }
 
@@ -600,6 +602,10 @@ fn decode_pipeline(r: &mut BcReader<'_>) -> Result<PipelineCode> {
                 step_id: HostStepId(r.read_u32()?),
                 output_cols: read_types(r, 0)?,
             },
+            7 => StageOp::AccessGate {
+                op_index: r.read_u16()?,
+                id_col: r.read_u16()?,
+            },
             t => return Err(SagaxError::BytecodeVerify(format!("bad StageOp {t}"))),
         };
         stages.push(stage);
@@ -714,10 +720,5 @@ fn decode_pipeline(r: &mut BcReader<'_>) -> Result<PipelineCode> {
     };
 
     let output_schema = read_types(r, 0)?;
-    Ok(PipelineCode {
-        source,
-        stages,
-        sink,
-        output_schema,
-    })
+    Ok(PipelineCode::new(source, stages, sink, output_schema))
 }

@@ -25,6 +25,7 @@ pub(super) fn record(key: &[u8]) -> Arc<PlanRecord> {
         num_rf_states: 0,
         num_ops: 0,
         final_schema: Vec::new(),
+        has_access_gate: false,
     });
     Arc::new(PlanRecord::new(
         PlanKey::from_bytes(key),

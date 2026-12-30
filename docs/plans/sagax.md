@@ -727,9 +727,25 @@ Where it goes in, read in defradb.rs on 2026-12-01:
   (`database/pg-compat/src/handler/mod.rs`). sagax goes in below it, in the query runner, so no
   surface has an integration of its own. The CLI and the browser client were not read.
 - Who is asking never enters a plan or its key. Identity, signing configuration and the DAC bypass
-  stay in the request's context, in defradb.rs's query task, and access checks are host steps that
-  defradb.rs runs with that context. Two identities share one compiled plan and each sees only its
-  own rows.
+  stay in the request's context, in defradb.rs's query task. Two identities share one compiled plan
+  and each sees only its own rows.
+  - **Plan amendment (0.2.0: `AccessGate` and `MaskedPage`):** While general host extensions stay
+    on `Step::Host`, per-document read access checks use the dedicated identity-agnostic
+    `PlanNode::AccessGate` / `StageOp::AccessGate` operator (`Step::NeedAccessMask` +
+    `ResumeInput::AccessMask`) alongside binding scan-level pre-filtering via
+    `ResumeInput::MaskedPage` and per-run `AccessGateMode` (`Filter`, `AllowAll`, `DenyAll`).
+    Unlike row-materializing `Step::Host`, `AccessGate` operates directly on chunks via LSB-first
+    bitmasks (`pending_access_ids()` + `SelectionVector`), lends the column slice directly when
+    the selection is flat and non-null, avoids decoding denied rows when the host supplies a
+    `MaskedPage`, keeps per-run bypass/deny modes out of the compiled plan key, and enforces
+    `DenyAll` across all plans whether or not they contain a gate. A `MaskedPage` bitmask is
+    always binding at scan decode; `pre_mask_skip_gate` skips only a scan-level `_version`
+    `AccessGate` reachable without crossing a `Limit`, join, unnest, host step, or fallible
+    operator, while every other gate in the plan still runs via `Step::NeedAccessMask`. Rows
+    returned in `ResumeInput::Keys` for the inner side of a `LookupJoin` are not automatically
+    routed through an outer scan's `AccessGate`: hosts must pre-filter `NeedKeys` answers for
+    `Semi`/`Anti`/`Left`/`Full` lookup joins, and for `Inner` joins may either pre-filter
+    `NeedKeys` answers or place an `AccessGate` above the join.
 - A response is one JSON value today (`QueryResponse.data`, `engine/query/src/executor.rs`), so the
   first sink builds that value. Streaming a response to the socket is a defradb.rs change of its
   own, in the Phase 8 package.

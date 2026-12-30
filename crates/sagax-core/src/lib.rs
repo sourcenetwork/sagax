@@ -29,7 +29,7 @@ pub use types::{
 };
 
 /// Bytecode format version encoded into every plan key and `.sgax` record.
-pub const BYTECODE_VERSION: u32 = 2;
+pub const BYTECODE_VERSION: u32 = 3;
 
 /// Code generation epoch encoded into every native code tag.
 pub const CODEGEN_EPOCH: u32 = 9;

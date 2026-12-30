@@ -4,6 +4,25 @@
 
 ### Added
 
+- **Identity-agnostic bitmask access control (`PlanNode::AccessGate`, `StageOp::AccessGate`,
+  `Step::NeedAccessMask`, `AccessMaskRequest`, `ResumeInput::AccessMask`,
+  `ResumeInput::MaskedPage`, `AccessGateMode`).** Plans stay free of caller identity and policy
+  state so one compiled artifact (bytecode and native code) is shared across all identities. Each
+  run selects `AccessGateMode::Filter` (default, fail-closed), `AccessGateMode::AllowAll`, or
+  `AccessGateMode::DenyAll` before the first `resume` via `set_access_mode` (which returns
+  `Err(SagaxError::Protocol)` if called mid-run). `AccessGateMode::DenyAll` denies rows on every
+  plan, whether or not it contains an `AccessGate`. `AccessGate` exposes active candidate row IDs
+  via `pending_access_ids()` and `AccessMaskRequest` (`pipeline_idx`, `op_index`, `id_col`,
+  `row_count`) and filters chunks with a bitmask.
+- **Binding scan-level pre-masking via `ResumeInput::MaskedPage`.** A page mask supplied by the
+  host is always applied at scan decode before layout decoding and excludes masked-out rows from
+  scan `Limit`/`Offset` counts. When a pipeline has a scan-level `_version` `AccessGate` reachable
+  without crossing a `Limit`, join, unnest, host step, or fallible expression, `MaskedPage` in
+  `Filter` mode skips that gate while every other `AccessGate` in the plan still runs.
+- **`PreparedPlan::eval_single_doc_with_access` and `KeptPlan::eval_single_doc_with_access`.**
+  Evaluate gated (and ungated) plans against a single `RowEntry` with an explicit `AccessGateMode`
+  and gate callback, while `eval_single_doc` fails closed with a typed protocol error on gated
+  plans.
 - **`Engine::close` and `QueryCache::close` release the cache directory without waiting.**
   A `.sgax` directory is held by an advisory `flock` on `<dir>/.sgax.lock` for as long as its cache
   lives, so a host that closed a database could not reopen its own directory in the same process:
@@ -26,6 +45,10 @@
 
 - **`SagaxError` is now `#[non_exhaustive]` and `Clone`.** Adding future error variants will no
   longer break exhaustive matches in downstream crates, and a run can keep the error it returned.
+- **Host-facing plan/execution enums are `#[non_exhaustive]` and `BYTECODE_VERSION` is bumped
+  from `2` to `3`.** Added `#[non_exhaustive]` to `PlanNode`, `StageOp`, `Step`, `ResumeInput`,
+  `AccessGateMode`, and `AccessMaskRequest`, and bumped `BYTECODE_VERSION` for the new
+  `PlanNode::AccessGate` and `StageOp::AccessGate` wire tags.
 - **A run that returned an error is over.** Every later `resume` returns the same error, emits
   nothing and does no work; start a new run to go on. Before, a host could retry the failed page
   and the run went on from the state the error left, which could finish `Done` with the rows of
@@ -53,6 +76,10 @@
   - `PlanRecord::publish_kernel` returns a `Result`: a kernel with an entry outside its mapped code
     is refused, and its plan runs on the interpreter.
 - **`RunStats` is `#[non_exhaustive]` and records `max_blocking_chunk_rows`.**
+- **Per-stage `Limit` counters and scoped termination.** Stacked `Limit` operators maintain
+  independent `(seen, emitted)` counters, `LIMIT 0` pipelines (without an earlier `HostStep` or
+  fallible expression) short-circuit before scanning while preserving blocking sinks, and an
+  exhausted `Limit` stops only stages below it so upstream joins above the limit emit all matches.
 
 ### Fixed
 

@@ -42,6 +42,7 @@ impl DriverCore<'_> {
         mut cur: Slot,
         start_stage: usize,
         hold: bool,
+        skip_gate_stage: Option<usize>,
         sink: &mut dyn RowSink,
     ) -> Result<Option<Step>> {
         // Resolved once per chunk: a `Shared` deref branches on its variant.
@@ -94,7 +95,10 @@ impl DriverCore<'_> {
                 StageOp::Project { op_index, exprs } => {
                     let (chunk, next) = self.scratch.pools.pair(pipe_idx, cur, Slot::Stage(idx))?;
                     let rows_in = chunk.active_len();
-                    let re_intern = chunk.arena.capacity_bytes() > 0;
+                    // Pooled stage chunks stay intact until the entire chunk finishes (and sparse
+                    // packing flushes via `arenas_hold_bytes` across every stage slot), so plain
+                    // `LoadCol` columns can forward without re-interning into `next.arena`.
+                    let re_intern = false;
                     // The declared schema is each expression's `result_type`, which the verifier
                     // ties to its result register, and a forwarded `LoadCol` register to the input
                     // column's type (`verify_expr`, `def_reg`), once per program.
@@ -174,6 +178,11 @@ impl DriverCore<'_> {
                     limit_param,
                     offset_param,
                 } => {
+                    let stages_len = prog.pipelines[pipe_idx].stages.len();
+                    if self.scratch.limit_counts.len() < stages_len {
+                        self.scratch.limit_counts.resize(stages_len, (0, 0))?;
+                    }
+                    let (mut seen, mut emitted) = self.scratch.limit_counts.as_slice()[idx];
                     let chunk = self.scratch.pools.chunk(pipe_idx, cur);
                     let rows_in = chunk.active_len();
                     let limit = match self.params[*limit_param as usize] {
@@ -186,25 +195,35 @@ impl DriverCore<'_> {
                     };
                     self.scratch.filter_scratch.indices.clear();
                     for pos in 0..chunk.selection.len() {
-                        if limit >= 0 && self.limit_emitted >= limit as usize {
+                        if limit >= 0 && emitted >= limit as usize {
                             break;
                         }
-                        if self.limit_seen >= offset {
+                        if seen >= offset {
                             self.scratch
                                 .filter_scratch
                                 .indices
                                 .push(chunk.selection.get(pos));
-                            self.limit_emitted += 1;
+                            emitted += 1;
                         }
-                        self.limit_seen += 1;
+                        seen += 1;
                     }
+                    self.scratch.limit_counts.as_mut_slice()[idx] = (seen, emitted);
                     let kept_len = self.scratch.filter_scratch.indices.len();
                     chunk
                         .selection
                         .set_indices(&self.scratch.filter_scratch.indices);
                     self.scratch.state.record_op(*op_index, rows_in, kept_len);
-                    if limit >= 0 && self.limit_emitted >= limit as usize {
+                    if limit >= 0 && emitted >= limit as usize {
                         self.source_eof = true;
+                        self.limit_stopped_at =
+                            Some(self.limit_stopped_at.map_or(idx, |prev| prev.max(idx)));
+                        self.pending_chunks
+                            .retain(|(_, start_stage)| *start_stage > idx);
+                        if let Some(c) = self.scratch.cursor.as_mut() {
+                            c.next_row = c.end;
+                            c.held = None;
+                        }
+                        self.scratch.join.holds.retain(|h| h.stage >= idx);
                     }
                     if chunk.selection.is_empty() {
                         chunk.reset();
@@ -338,6 +357,24 @@ impl DriverCore<'_> {
                         rows,
                     })));
                 }
+                StageOp::AccessGate { op_index, id_col } => {
+                    if self.access_mode != super::AccessGateMode::AllowAll
+                        && skip_gate_stage != Some(idx)
+                    {
+                        return Self::run_access_gate_stage(
+                            &mut self.scratch,
+                            self.access_mode,
+                            super::stage_resume::AccessGateCall {
+                                pipe_idx,
+                                cur,
+                                stage_idx: idx,
+                                op_index: *op_index,
+                                id_col: *id_col,
+                                skip_gate_stage,
+                            },
+                        );
+                    }
+                }
             }
             idx += 1;
         }
@@ -388,7 +425,10 @@ impl DriverCore<'_> {
             let allowance = &mut self.scratch.join.allowance;
             *allowance = allowance.saturating_sub(n);
             let step =
-                self.run_chunk_through_stages(prog, Slot::Stage(idx), idx + 1, false, sink)?;
+                self.run_chunk_through_stages(prog, Slot::Stage(idx), idx + 1, false, None, sink)?;
+            if self.stage_stopped_by_limit(idx) {
+                return Ok(step);
+            }
             if rows.len() == 0 {
                 return Ok(step);
             }

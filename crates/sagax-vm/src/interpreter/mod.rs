@@ -142,6 +142,7 @@ pub fn eval_filter_stage_with_scratch(
 
     // Native Cranelift short-circuiting filter kernel fast path.
     if try_eval_native_multi_filter(op_index, predicates, chunk, params, &state.native, scratch) {
+        state.record_native_call();
         let rows_out = chunk.active_len();
         if let Some(slot) = state.filter_last_selectivity.get_mut(op_index as usize) {
             *slot = rows_out as f64 / rows_in.max(1) as f64;

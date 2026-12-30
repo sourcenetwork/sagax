@@ -15,6 +15,7 @@ mod native_walk;
 mod program;
 #[cfg(feature = "reference-decoder")]
 pub mod reference;
+mod rows;
 mod staged;
 pub use codec::{LayoutEncoder, allocate_vectors_for_fields, empty_chunk_for_fields};
 use dfv1::{decode_cbor_scalar_into, encode_defra_dfv1};
@@ -365,6 +366,7 @@ pub struct DecodeScratch {
     fallback_set: Vec<bool>,
     fallback_rows: u64,
     gather: gather::Gather,
+    sel_indices: Vec<u16>,
 }
 
 impl DecodeScratch {

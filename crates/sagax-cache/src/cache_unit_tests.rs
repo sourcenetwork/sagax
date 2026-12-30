@@ -1140,7 +1140,7 @@ fn is_closed_reopen_succeeds_in_a_loop() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "jit", target_os = "linux"))]
 #[test]
 fn a_full_disk_cache_evicts_one_segment_per_write() {
     let page = sagax_jit::loader::os_page_size() as usize;

@@ -13,6 +13,9 @@
 (*   tier switches between calls, sparse pack cap & host-view hand-on,     *)
 (*   multi-batch join-end admission (finish_joins), join/reader lifetime   *)
 (*   across the final chunk and EndPhase::Done table release.              *)
+(*   A call that returns an error ends the run: the chunk in its slot, the *)
+(*   rows waiting for an answer and the pack are dropped with it, and every *)
+(*   later call returns the same error and emits nothing (Fail).           *)
 (* - Abstracted: row contents and filter selectivity (every row passes,    *)
 (*   so PackCap >= Cap models multiple sparse chunks accumulating in one   *)
 (*   pack), multi-pipeline composition, and spill I/O layout (modeled in   *)
@@ -33,11 +36,13 @@
 (* closes a spilled reader's previous page, before a chunk that would take *)
 (* the pack past PackCap, and before ReleaseJoin frees the join table.     *)
 (***************************************************************************)
-EXTENDS Naturals, Sequences
+EXTENDS Naturals, Sequences, FiniteSets
 
 \* Cap: rows a chunk is admitted with. PackCap: rows a blocking operator takes at once. The code uses
 \* one number for both and packs only the few rows of a chunk that passed its filters; here every row
-\* passes, so PackCap is the larger one, or no pack would ever hold two chunks.
+\* passes, so PackCap is the larger one, or no pack would ever hold two chunks. A configuration whose
+\* pack is to hold two chunks has PackCap >= 2 * Cap, or chunks that do not fill Cap (PageSize does
+\* not divide by Cap).
 CONSTANTS Rows, JoinEndRows, PageSize, Cap, PackCap, Budget, Bug
 
 ASSUME JoinEndRows \in Nat
@@ -45,7 +50,7 @@ ASSUME PackCap >= Cap
 
 ASSUME Bug \in {"None", "EmitAfterDone", "DropRest", "RepeatRest", "KeepLent", "SkipCheck", "NoRebind",
                  "PackAcrossInput", "NativeRestart", "PackOverflow", "DropJoinEndPack",
-                 "EarlyJoinRelease"}
+                 "EarlyJoinRelease", "RetryAfterError"}
 
 TotalRows == Rows + JoinEndRows
 NPages == (Rows + PageSize - 1) \div PageSize
@@ -76,6 +81,8 @@ VARIABLES
     full,         \* the sink answered Full in the current call
     done,         \* the driver returned Done
     cancelled,    \* the host dropped the run, or the driver refused a call
+    failed,       \* a call returned an error: the run is over and every later call returns it again
+    failPack,     \* rows the pack held when the run failed, 0 until then (a witness, nothing reads it)
     kind,         \* "Page" or "Batch": what the host delivered last
     checked,      \* the delivered batch passed its once-per-batch check
     bound,        \* the held chunk's columns were bound from the input of the current call
@@ -83,7 +90,10 @@ VARIABLES
 
 vars == <<page, hostPage, nextRow, joinNext, joinLive, heldJoinView, packed, packPage, packJoinView,
           held, stage, inCall, lent, answer, ansCall, deref, emitted, budgetLeft, full, done,
-          cancelled, kind, checked, bound, tier>>
+          cancelled, failed, failPack, kind, checked, bound, tier>>
+
+\* The error state, untouched by every action but the failing one.
+fl == <<failed, failPack>>
 
 \* Join-end and pack/tier state untouched by host-facing and input-check actions.
 jpk == <<joinNext, joinLive, heldJoinView, packed, packPage, packJoinView, tier>>
@@ -121,6 +131,9 @@ TypeOK ==
     /\ done \in BOOLEAN
     /\ cancelled \in BOOLEAN
     /\ ~(done /\ cancelled)
+    /\ failed \in BOOLEAN
+    /\ ~(done /\ failed)
+    /\ failPack \in 0..PackCap
     /\ kind \in {"Page", "Batch"}
     /\ checked \in BOOLEAN
     /\ bound \in BOOLEAN
@@ -131,7 +144,32 @@ ExactlyOnceInOrder ==
     /\ Len(emitted) <= TotalRows
     /\ \A i \in 1..Len(emitted) : emitted[i] = i
     \* Every admitted row (input or join-end) is emitted, held, in answer or packed, exactly once.
-    /\ Len(emitted) + Cnt(held) + Cnt(answer) + PackCnt = TotalAdmitted
+    \* A run that has not failed has not lost one either. (A failed run drops what it held.)
+    /\ failed \/ Len(emitted) + Cnt(held) + Cnt(answer) + PackCnt = TotalAdmitted
+
+\* Times a row id is in the output.
+Occ(r) == Cardinality({i \in 1..Len(emitted) : emitted[i] = r})
+Count(x) == IF x THEN 1 ELSE 0
+InChunk(t, r) == t # <<>> /\ r >= t[3] /\ r < t[2]
+InPack(r) == packed # <<>> /\ r >= packed[1] /\ r < packed[2]
+\* Admitted: handed out by the input cursor or by finish_joins.
+Admitted(r) == r < nextRow \/ (r > Rows /\ r < joinNext)
+
+\* Row by row, not by count: no row reaches the output twice, in any run, and while a run has not
+\* failed every row it admitted is in exactly one place: the output, the held chunk, the rows waiting
+\* for an answer or the pack. Once a run fails, the rows it held are gone and it emits nothing more
+\* (FailedIsFinal), so the output never holds a row twice and never a row that was not admitted.
+EachAcceptedRowOnce ==
+    /\ \A r \in 1..TotalRows : Occ(r) <= 1
+    /\ \A r \in 1..TotalRows :
+         ~Admitted(r) => (Occ(r) = 0 /\ ~InChunk(held, r) /\ ~InChunk(answer, r) /\ ~InPack(r))
+    /\ ~failed =>
+         \A r \in 1..TotalRows :
+           Admitted(r) => (Occ(r) + Count(InChunk(held, r)) + Count(InChunk(answer, r))
+                           + Count(InPack(r)) = 1)
+
+\* The run that failed is not done, and its error is final: it stays failed and emits nothing.
+FailedIsFinal == [][failed => (failed' /\ emitted' = emitted /\ ~done')]_vars
 
 DoneImpliesComplete == done => Len(emitted) = TotalRows
 
@@ -161,6 +199,13 @@ PackViewsOnlyInCall == (packPage # 0 \/ packJoinView) => inCall
 \* The operator never gets more rows at once than it takes.
 PackFits == PackCnt <= PackCap
 
+\* Witnesses, never invariants of a passing run: a configuration whose pack can hold two chunks
+\* violates the first, and one whose run can fail with two chunks in the pack the second. A red
+\* configuration of each shows the green ones reach those states, so PackFits and the error step
+\* are not checked over a pack that never grew past one chunk.
+PackHoldsOneChunk == PackCnt <= Cap
+FailureHeldOneChunk == failPack <= Cap
+
 \* The page is read only inside a call, and only the page that call carries.
 DerefOnlyInCall == deref # 0 => (inCall /\ stage = "Run" /\ deref = hostPage)
 
@@ -186,10 +231,11 @@ Init ==
     /\ full = FALSE
     /\ done = FALSE
     /\ cancelled = FALSE
+    /\ failed = FALSE /\ failPack = 0
     /\ kind = "Page" /\ checked = FALSE /\ bound = FALSE
     /\ tier = "Interp"
 
-Live == ~done /\ ~cancelled
+Live == ~done /\ ~cancelled /\ ~failed
 
 (* Host actions. *)
 
@@ -205,7 +251,7 @@ Deliver ==
     /\ stage' = "Run" /\ inCall' = TRUE /\ ansCall' = FALSE /\ deref' = 0
     /\ budgetLeft' = Budget /\ full' = FALSE
     /\ kind' \in {"Page", "Batch"} /\ checked' = FALSE /\ bound' = FALSE
-    /\ UNCHANGED <<answer, emitted, done, cancelled, jpk>>
+    /\ UNCHANGED <<answer, emitted, done, cancelled, fl, jpk>>
 
 \* After a Yield the host passes the page it still holds again.
 Repass ==
@@ -214,7 +260,7 @@ Repass ==
     /\ stage' = "Run" /\ inCall' = TRUE /\ ansCall' = FALSE /\ deref' = 0
     /\ budgetLeft' = Budget /\ full' = FALSE
     /\ bound' = FALSE
-    /\ UNCHANGED <<page, hostPage, nextRow, held, lent, answer, emitted, done, cancelled, kind,
+    /\ UNCHANGED <<page, hostPage, nextRow, held, lent, answer, emitted, done, cancelled, fl, kind,
                    checked, jpk>>
 
 \* The host answers a keyed lookup or a host step: no page goes with this call, and the waiting
@@ -225,14 +271,14 @@ Answer ==
     /\ held' = answer /\ answer' = <<>>
     /\ budgetLeft' = Budget /\ full' = FALSE
     /\ bound' = FALSE
-    /\ UNCHANGED <<page, hostPage, nextRow, lent, emitted, done, cancelled, kind, checked, jpk>>
+    /\ UNCHANGED <<page, hostPage, nextRow, lent, emitted, done, cancelled, fl, kind, checked, jpk>>
 
 \* The host drops the run between calls.
 Cancel ==
     /\ Live /\ ~inCall
     /\ cancelled' = TRUE
     /\ UNCHANGED <<page, hostPage, nextRow, held, stage, inCall, lent, answer, ansCall, deref,
-                   emitted, budgetLeft, full, done, kind, checked, bound, jpk>>
+                   emitted, budgetLeft, full, done, kind, checked, bound, fl, jpk>>
 
 \* The host passes a different page while the current one is unfinished: the driver refuses
 \* the call with a protocol error and the run ends without emitting anything.
@@ -240,7 +286,7 @@ PassOther ==
     /\ Live /\ ~inCall /\ stage = "Yield" /\ page # 0 /\ RowsLeft
     /\ cancelled' = TRUE
     /\ UNCHANGED <<page, hostPage, nextRow, held, stage, inCall, lent, answer, ansCall, deref,
-                   emitted, budgetLeft, full, done, kind, checked, bound, jpk>>
+                   emitted, budgetLeft, full, done, kind, checked, bound, fl, jpk>>
 
 (* Driver actions, all inside a call. *)
 
@@ -250,7 +296,7 @@ Check ==
     /\ kind = "Batch" /\ ~checked /\ page # 0
     /\ checked' = TRUE
     /\ UNCHANGED <<page, hostPage, nextRow, held, stage, inCall, lent, answer, ansCall, deref,
-                   emitted, budgetLeft, full, done, cancelled, kind, bound, jpk>>
+                   emitted, budgetLeft, full, done, cancelled, fl, kind, bound, jpk>>
 
 \* A call that finds a chunk held from an earlier call binds its columns again from the batch the
 \* host passed again (verified to be the same one).
@@ -259,7 +305,7 @@ Rebind ==
     /\ kind = "Batch" /\ checked /\ held # <<>> /\ lent # 0 /\ ~bound
     /\ bound' = TRUE /\ deref' = page
     /\ UNCHANGED <<page, hostPage, nextRow, held, stage, inCall, lent, answer, ansCall,
-                   emitted, budgetLeft, full, done, cancelled, kind, checked, jpk>>
+                   emitted, budgetLeft, full, done, cancelled, fl, kind, checked, jpk>>
 
 \* Admit the next chunk of the page into its slot. A call that carries no page cannot.
 Admit ==
@@ -273,7 +319,7 @@ Admit ==
           /\ budgetLeft' = budgetLeft - Min(n, budgetLeft)
     /\ lent' = page /\ deref' = page /\ bound' = TRUE
     /\ UNCHANGED <<page, hostPage, stage, inCall, answer, ansCall, emitted, full, done,
-                   cancelled, kind, checked, jpk>>
+                   cancelled, fl, kind, checked, jpk>>
 
 \* After every input page is admitted, finish_joins emits unmatched build rows or spilled-pass
 \* batches (`(Rows + 1)..TotalRows`). The pre-join pack is handed on before the first batch, and
@@ -296,7 +342,7 @@ JoinEndAdmit ==
     /\ heldJoinView' = TRUE
     /\ lent' = 0 /\ deref' = 0
     /\ UNCHANGED <<page, hostPage, nextRow, packed, packPage, packJoinView, stage, inCall, answer,
-                   ansCall, emitted, full, done, cancelled, kind, checked, bound, tier>>
+                   ansCall, emitted, full, done, cancelled, fl, kind, checked, bound, tier>>
 
 \* Emit the held chunk's next row.
 EmitRow ==
@@ -309,7 +355,7 @@ EmitRow ==
     /\ heldJoinView' = IF held[3] + 1 = held[2] THEN FALSE ELSE heldJoinView
     /\ deref' = lent
     /\ UNCHANGED <<page, hostPage, nextRow, joinNext, joinLive, packed, packPage, packJoinView,
-                   stage, inCall, answer, ansCall, budgetLeft, full, done, cancelled, kind,
+                   stage, inCall, answer, ansCall, budgetLeft, full, done, cancelled, fl, kind,
                    checked, bound, tier>>
 
 \* The sink takes the row and answers Full: the call must stop after it.
@@ -324,7 +370,7 @@ SinkFull ==
     /\ heldJoinView' = IF held[3] + 1 = held[2] THEN FALSE ELSE heldJoinView
     /\ deref' = lent
     /\ UNCHANGED <<page, hostPage, nextRow, joinNext, joinLive, packed, packPage, packJoinView,
-                   stage, inCall, answer, ansCall, budgetLeft, done, cancelled, kind, checked,
+                   stage, inCall, answer, ansCall, budgetLeft, done, cancelled, fl, kind, checked,
                    bound, tier>>
 
 \* The driver moves the whole held chunk into the pack. A chunk with a long view pins the host
@@ -346,7 +392,7 @@ Pack ==
     /\ packed' = IF packed = <<>> THEN <<held[1], held[2]>> ELSE <<packed[1], held[2]>>
     /\ held' = <<>> /\ lent' = 0 /\ heldJoinView' = FALSE /\ deref' = lent
     /\ UNCHANGED <<page, hostPage, nextRow, joinNext, joinLive, stage, inCall, answer, ansCall,
-                   emitted, budgetLeft, full, done, cancelled, kind, checked, bound, tier>>
+                   emitted, budgetLeft, full, done, cancelled, fl, kind, checked, bound, tier>>
 
 \* The pack goes to its operator in row order and empties, whole and without yielding.
 HandOn ==
@@ -354,7 +400,7 @@ HandOn ==
     /\ emitted' = emitted \o [i \in 1..(packed[2] - packed[1]) |-> packed[1] + i - 1]
     /\ packed' = <<>> /\ packPage' = 0 /\ packJoinView' = FALSE
     /\ UNCHANGED <<page, hostPage, nextRow, joinNext, joinLive, heldJoinView, held, stage, inCall,
-                   lent, answer, ansCall, deref, budgetLeft, full, done, cancelled, kind, checked,
+                   lent, answer, ansCall, deref, budgetLeft, full, done, cancelled, fl, kind, checked,
                    bound, tier>>
 
 \* The chunk's remaining rows move to a stage that needs an answer. The cursor keeps its place.
@@ -367,7 +413,7 @@ StageStep ==
     /\ answer' = held /\ held' = <<>>
     /\ lent' = 0 /\ heldJoinView' = FALSE /\ deref' = 0 /\ bound' = FALSE
     /\ UNCHANGED <<page, hostPage, nextRow, joinNext, joinLive, packed, packPage, packJoinView,
-                   ansCall, emitted, budgetLeft, full, done, cancelled, kind, checked, tier>>
+                   ansCall, emitted, budgetLeft, full, done, cancelled, fl, kind, checked, tier>>
 
 \* Leave the call with Yield or NeedPage. A chunk still held keeps its slot and its position.
 Return ==
@@ -384,7 +430,7 @@ Return ==
     /\ heldJoinView' = IF held' = <<>> THEN FALSE ELSE heldJoinView
     /\ inCall' = FALSE /\ deref' = 0 /\ bound' = FALSE
     /\ UNCHANGED <<page, hostPage, nextRow, joinNext, joinLive, packed, packPage, packJoinView,
-                   answer, ansCall, emitted, budgetLeft, full, done, cancelled, kind, checked, tier>>
+                   answer, ansCall, emitted, budgetLeft, full, done, cancelled, fl, kind, checked, tier>>
 
 \* EndPhase::Done releases the join table / reader pages once every join-end batch has been
 \* consumed. Normally the pack is flushed first; with Bug = "DropJoinEndPack", the flush is
@@ -398,7 +444,7 @@ ReleaseJoin ==
     /\ joinLive' = FALSE
     /\ UNCHANGED <<page, hostPage, nextRow, joinNext, heldJoinView, packed, packPage, packJoinView,
                    held, stage, inCall, lent, answer, ansCall, deref, emitted, budgetLeft, full,
-                   done, cancelled, kind, checked, bound, tier>>
+                   done, cancelled, fl, kind, checked, bound, tier>>
 
 \* The last page and every join-end batch are fully admitted and emitted: the driver is done.
 \* With Bug = "DropJoinEndPack", `packed` was never flushed after finish_joins, so `done` becomes
@@ -413,7 +459,30 @@ Finish ==
     /\ inCall' = FALSE /\ deref' = 0 /\ bound' = FALSE
     /\ UNCHANGED <<page, hostPage, nextRow, joinNext, joinLive, heldJoinView, packed, packPage,
                    packJoinView, held, stage, lent, answer, ansCall, emitted, budgetLeft, full,
-                   cancelled, kind, checked, tier>>
+                   cancelled, fl, kind, checked, tier>>
+
+\* A call returns an error: a stage fails on a row, or a lookup answer is refused. The run is over.
+\* The driver drops the chunk in its slot, the rows waiting for an answer and the pack in the same
+\* step (the pack holds no view into an input that is still live), and every later call returns
+\* the same error: nothing more is admitted or emitted. `failPack` records the pack's rows.
+Fail ==
+    /\ Live /\ inCall /\ stage = "Run"
+    /\ failed' = TRUE /\ failPack' = PackCnt
+    /\ inCall' = FALSE
+    /\ held' = <<>> /\ answer' = <<>> /\ lent' = 0 /\ heldJoinView' = FALSE
+    /\ packed' = <<>> /\ packPage' = 0 /\ packJoinView' = FALSE
+    /\ deref' = 0 /\ bound' = FALSE
+    /\ UNCHANGED <<page, hostPage, nextRow, joinNext, joinLive, stage, ansCall, emitted, budgetLeft,
+                   full, done, cancelled, kind, checked, tier>>
+
+\* Injected bug: a call after the error is accepted and the run goes on from where it was, with
+\* the pack dropped by the error, so rows are lost and the run still finishes Done.
+BugRetryAfterError ==
+    /\ Bug = "RetryAfterError"
+    /\ failed /\ ~inCall /\ page # 0
+    /\ failed' = FALSE /\ stage' = "Yield"
+    /\ UNCHANGED <<page, hostPage, nextRow, held, inCall, lent, answer, ansCall, deref, emitted,
+                   budgetLeft, full, done, cancelled, kind, checked, bound, failPack, jpk>>
 
 \* The run reads the kernel slot at the start of every call and loads the code it finds or goes
 \* back to the interpreter: a switch happens only between calls, at any step boundary, a chunk held
@@ -423,7 +492,7 @@ SwitchTier ==
     /\ tier' = IF tier = "Interp" THEN "Native" ELSE "Interp"
     /\ UNCHANGED <<page, hostPage, nextRow, joinNext, joinLive, heldJoinView, packed, packPage,
                    packJoinView, held, stage, inCall, lent, answer, ansCall, deref, emitted,
-                   budgetLeft, full, done, cancelled, kind, checked, bound>>
+                   budgetLeft, full, done, cancelled, fl, kind, checked, bound>>
 
 \* Injected bug: the native tier does not continue from the held chunk's position but starts the
 \* chunk again from its first row, so rows come out twice.
@@ -433,11 +502,11 @@ BugNativeRestart ==
     /\ held # <<>> /\ held[3] > held[1]
     /\ held' = <<held[1], held[2], held[1]>>
     /\ UNCHANGED <<page, hostPage, nextRow, stage, inCall, lent, answer, ansCall, deref,
-                   emitted, budgetLeft, full, done, cancelled, kind, checked, bound, jpk>>
+                   emitted, budgetLeft, full, done, cancelled, fl, kind, checked, bound, jpk>>
 
 \* Terminal self-loop once the run is over.
 Terminal ==
-    /\ done \/ cancelled
+    /\ done \/ cancelled \/ failed
     /\ UNCHANGED vars
 
 \* Injected bug: a row is emitted after Done.
@@ -446,13 +515,13 @@ BugEmitAfterDone ==
     /\ done
     /\ emitted' = Append(emitted, 1)
     /\ UNCHANGED <<page, hostPage, nextRow, held, stage, inCall, lent, answer, ansCall, deref,
-                   budgetLeft, full, done, cancelled, kind, checked, bound, jpk>>
+                   budgetLeft, full, done, cancelled, fl, kind, checked, bound, jpk>>
 
 Next ==
     \/ Deliver \/ Repass \/ Answer \/ Cancel \/ PassOther
     \/ Check \/ Rebind \/ Admit \/ JoinEndAdmit \/ EmitRow \/ SinkFull \/ StageStep \/ Return
     \/ ReleaseJoin \/ Finish \/ Pack \/ HandOn
-    \/ SwitchTier \/ BugNativeRestart
+    \/ Fail \/ SwitchTier \/ BugNativeRestart \/ BugRetryAfterError
     \/ Terminal
     \/ BugEmitAfterDone
 
@@ -465,6 +534,6 @@ FairSpec ==
     /\ WF_vars(EmitRow) /\ WF_vars(Return) /\ WF_vars(ReleaseJoin) /\ WF_vars(Finish)
     /\ WF_vars(HandOn)
 
-FedRunTerminates == <>(done \/ cancelled)
+FedRunTerminates == <>(done \/ cancelled \/ failed)
 
 =============================================================================

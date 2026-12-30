@@ -1,5 +1,6 @@
 //! A hash join probe key that fails to evaluate (NEG of i64::MIN) on one page must hand the lent
-//! arena back: the same page again fails the same way, then a corrected page and a second run succeed.
+//! arena back and end the run: the same page again and a corrected page get the same error, nothing
+//! is emitted, and a second run on the same workspace succeeds.
 use std::sync::Arc;
 
 use sagax::{
@@ -76,7 +77,8 @@ fn spec() -> PlanSpec {
 type Rows = Vec<Vec<ScalarValue>>;
 
 /// One run: the build side, then each of `left_attempts` passed for the probe's first page
-/// request, in order, recording each outcome; returns the outcomes and the rows emitted.
+/// request, in order, recording each outcome (after an error, the later attempts are calls of a
+/// failed run); returns the outcomes and the rows emitted.
 fn one_run(eng: &Engine, ws: &mut sagax::Workspace, left_attempts: &[Rows]) -> (Vec<String>, Rows) {
     let right: Rows = (0..10).map(|i| vec![int(-i), int(100 + i)]).collect();
     let mut bytes = Vec::new();
@@ -112,22 +114,26 @@ fn one_run(eng: &Engine, ws: &mut sagax::Workspace, left_attempts: &[Rows]) -> (
                         eof: true,
                     }
                 };
-                let mut r = run.resume(Some(input), 1 << 20, &mut sink);
-                // A failed page stays outstanding: retry it with the next attempt.
-                while let Err(e) = &r {
+                let r = run.resume(Some(input), 1 << 20, &mut sink);
+                if let Err(e) = &r {
+                    // The failed run is over: every attempt after it gets the same answer.
                     outcomes.push(format!("Err({e})"));
-                    let Some(rows) = attempts.next() else {
-                        run.recycle_into(ws);
-                        return (outcomes, sink.rows);
-                    };
-                    r = run.resume(
-                        Some(ResumeInput::DecodedRows {
-                            rows: rows.clone(),
-                            eof: true,
-                        }),
-                        1 << 20,
-                        &mut sink,
-                    );
+                    for rows in attempts {
+                        let again = run.resume(
+                            Some(ResumeInput::DecodedRows {
+                                rows: rows.clone(),
+                                eof: true,
+                            }),
+                            1 << 20,
+                            &mut sink,
+                        );
+                        outcomes.push(match again {
+                            Ok(_) => "Ok".to_owned(),
+                            Err(e) => format!("Err({e})"),
+                        });
+                    }
+                    run.recycle_into(ws);
+                    return (outcomes, sink.rows);
                 }
                 if cid == LEFT {
                     outcomes.push("Ok".to_owned());
@@ -151,16 +157,25 @@ fn a_failed_join_probe_key_returns_the_lent_arena() {
     let good: Rows = vec![vec![int(3), int(1)], vec![int(4), int(2)]];
 
     let (outcomes, rows) = one_run(&eng, &mut ws, &[bad.clone(), bad.clone(), good.clone()]);
-    println!("run 1 outcomes: {outcomes:?}");
-    println!("run 1 rows: {rows:?}");
-
-    let (outcomes2, rows2) = one_run(&eng, &mut ws, std::slice::from_ref(&good));
-    println!("run 2 (same workspace) outcomes: {outcomes2:?}");
-    println!("run 2 rows: {rows2:?}");
-
+    assert_eq!(outcomes.len(), 3, "{outcomes:?}");
+    assert!(outcomes[0].starts_with("Err("), "{outcomes:?}");
     assert_eq!(
         outcomes[0], outcomes[1],
         "the same page failed differently the second time"
     );
-    assert_eq!(outcomes[2], "Ok", "a corrected page failed");
+    assert_eq!(
+        outcomes[0], outcomes[2],
+        "the corrected page of a failed run got another answer"
+    );
+    assert!(rows.is_empty(), "a failed run emitted {rows:?}");
+
+    let (outcomes2, rows2) = one_run(&eng, &mut ws, std::slice::from_ref(&good));
+    assert_eq!(outcomes2, ["Ok"]);
+    assert_eq!(
+        rows2,
+        vec![
+            vec![int(3), int(1), int(-3), int(103)],
+            vec![int(4), int(2), int(-4), int(104)],
+        ]
+    );
 }

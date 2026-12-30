@@ -6,7 +6,9 @@ use thiserror::Error;
 pub type Result<T> = core::result::Result<T, SagaxError>;
 
 /// Structured error enum covering all public and internal `sagax` failures.
-#[derive(Debug, Error)]
+///
+/// `Clone`: a run that failed returns the same error again on every later call.
+#[derive(Debug, Clone, Error)]
 #[non_exhaustive]
 pub enum SagaxError {
     /// Plan encoding or decoding failed due to malformed or truncated bytes.
@@ -58,6 +60,10 @@ pub enum SagaxError {
     /// Host step or input protocol violation.
     #[error("protocol error: {0}")]
     Protocol(String),
+
+    /// An execution knob is outside its range, for example a `chunk_cap` of 0 or above 1,024.
+    #[error("invalid execution knobs: {0}")]
+    InvalidKnobs(String),
 
     /// Cache configuration is invalid.
     #[error("invalid cache configuration: {0}")]

@@ -562,3 +562,82 @@ fn an_unmatched_probe_row_of_a_left_join_reads_a_null_right_side() {
     assert_eq!(got.len(), 3);
     assert!(nulls(0) && !nulls(1) && nulls(2));
 }
+
+/// With `set_out_cap(cap)` no output chunk of the probe or the drain holds more than `cap` rows,
+/// whatever the kind, and the rows are the reference's.
+#[test]
+fn an_output_chunk_never_holds_more_rows_than_the_out_cap() {
+    let right: Vec<Row> = (0..300)
+        .map(|i| {
+            vec![
+                ScalarValue::Int64(i % 11),
+                ScalarValue::String(long(i as u64)),
+                ScalarValue::Int64(i),
+            ]
+        })
+        .collect();
+    let left: Vec<Row> = (0..60)
+        .map(|i| {
+            vec![
+                ScalarValue::Int64(i % 13),
+                ScalarValue::String(format!("l{i}")),
+                ScalarValue::Int64(i),
+            ]
+        })
+        .collect();
+    for cap in [1usize, 7, 64] {
+        for kind in KINDS {
+            let want = oracle_kind(&left, &right, &[0], &[0], kind, None, 3, 3).unwrap();
+            let mut h = harness();
+            let cfg = JoinConfig {
+                budget: 1 << 30,
+                kind,
+            };
+            let mut t = JoinTable::new(&INT_STR_INT, &[0], cfg, &mut h.mem).expect("new");
+            t.set_out_cap(cap);
+            for mut c in chunks_of(&INT_STR_INT, &right) {
+                t.ingest(&h.simd, &mut c, &mut h.mem, &h.spill)
+                    .expect("ingest");
+            }
+            let mut budget = usize::MAX;
+            assert!(t.seal(&mut h.mem, &mut budget).expect("seal"));
+            let lc = chunk_of(&INT_STR_INT, &left);
+            let mut got = Vec::new();
+            let (mut out, mut cursor) = (DataChunk::empty(), ProbeCursor::default());
+            loop {
+                let mut budget = usize::MAX;
+                let st = t
+                    .probe(
+                        &h.simd,
+                        &lc,
+                        &[0],
+                        &[0, 1, 2],
+                        None,
+                        &mut out,
+                        &mut cursor,
+                        &mut budget,
+                    )
+                    .expect("probe");
+                assert!(out.active_len() <= cap, "{kind:?} cap {cap}: probe chunk");
+                got.extend(rows_of(&out));
+                if st == Probed::Done {
+                    break;
+                }
+            }
+            let mut drain = DrainCursor::default();
+            loop {
+                let mut budget = usize::MAX;
+                let st = t
+                    .drain(&INT_STR_INT, &mut out, &mut drain, &mut budget)
+                    .expect("drain");
+                assert!(out.active_len() <= cap, "{kind:?} cap {cap}: drain chunk");
+                got.extend(rows_of(&out));
+                if st == Probed::Done {
+                    break;
+                }
+            }
+            assert!(same(&got, &want), "{kind:?} cap {cap}");
+            t.release(&mut h.mem, &h.spill).expect("release");
+        }
+    }
+}

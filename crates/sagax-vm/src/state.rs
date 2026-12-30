@@ -6,7 +6,7 @@
 use core::ffi::c_void;
 use std::sync::Arc;
 
-use sagax_core::{Ledger, OpCounters, Result, RunStats};
+use sagax_core::{Ledger, OpCounters, Result, RunStats, SagaxError};
 
 use crate::gate::Sampler;
 use sagax_data::layout::NativeWalk;
@@ -410,7 +410,9 @@ impl StageTable {
 /// Adaptive runtime parameters tuned from chunk counts and controllable in property tests.
 #[derive(Clone, Copy, Debug)]
 pub struct ExecutionKnobs {
-    /// Maximum rows per vector chunk (default 1,024).
+    /// Maximum rows per vector chunk, in `1..=1,024` (the default is 1,024). A run whose knobs
+    /// are outside that range fails at its start with `SagaxError::InvalidKnobs`: no value is
+    /// replaced silently. Every stage emits chunks of at most this many rows.
     pub chunk_cap: usize,
     /// Selectivity fraction below which sparse chunks are compacted before costly operators.
     pub compact_threshold: f64,
@@ -420,6 +422,21 @@ pub struct ExecutionKnobs {
     pub bitmap_threshold: f64,
     /// Test override of the form choice: `Bitmap` makes every filter part but the last write bits.
     pub selection_mode: SelectionMode,
+}
+
+impl ExecutionKnobs {
+    /// Refuse a knob outside its range: `chunk_cap` must be in `1..=DEFAULT_CHUNK_CAP`, the widest
+    /// chunk the blocking tables and the selection vectors take. A run checks its knobs once, at
+    /// its start; none is replaced by another value.
+    pub fn validate(&self) -> Result<()> {
+        if self.chunk_cap == 0 || self.chunk_cap > DEFAULT_CHUNK_CAP {
+            return Err(SagaxError::InvalidKnobs(format!(
+                "chunk_cap must be in 1..={DEFAULT_CHUNK_CAP}, got {}",
+                self.chunk_cap
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Default for ExecutionKnobs {
@@ -473,23 +490,11 @@ impl PipelineState {
             })
             .collect();
         let n = num_ops as usize;
+        let mut stats = RunStats::default();
+        stats.operators = operators;
         Self {
             pipeline_idx: 0,
-            stats: RunStats {
-                operators,
-                total_rows_in: 0,
-                total_rows_out: 0,
-                steps_requested: 0,
-                spill_bytes: 0,
-                peak_memory_bytes: 0,
-                kernel_calls: 0,
-                sampled_calls: 0,
-                sampled_cycles: 0,
-                native_calls: 0,
-                fallback_decodes: 0,
-                batches_checked: 0,
-                filter_stats: Vec::new(),
-            },
+            stats,
             filter_orders: vec![Vec::new(); n],
             filter_drops: vec![Vec::new(); n],
             filter_evals: vec![Vec::new(); n],
@@ -550,6 +555,7 @@ impl PipelineState {
         self.stats.native_calls = 0;
         self.stats.fallback_decodes = 0;
         self.stats.batches_checked = 0;
+        self.stats.max_blocking_chunk_rows = 0;
         self.stats.filter_stats.clear();
 
         reset_nested_vec(&mut self.filter_orders, n);

@@ -452,9 +452,10 @@ fn host_protocol_error_is_not_a_shadow_mismatch() {
     assert!(prep.has_native_code(), "native stays enabled");
 }
 
-/// A budget stop in the middle of a page, then a host contract error, then the right page: the
-/// run completes and the error is neither a shadow mismatch nor the end of native code.
-fn protocol_error_then_retry(wrong: Option<u64>) {
+/// A budget stop in the middle of a page, then a host contract error: the run is over and returns
+/// the same error to every later call, the error is neither a shadow mismatch nor the end of
+/// native code, and the next run on the workspace completes.
+fn protocol_error_ends_the_run(wrong: Option<u64>) {
     let params = [
         ParamValue::Int64(0),
         ParamValue::Float64(1e9),
@@ -526,6 +527,26 @@ fn protocol_error_then_retry(wrong: Option<u64>) {
         matches!(bad, Err(sagax::SagaxError::Protocol(_))),
         "{bad:?}"
     );
+    // The run is over: the right page now gets the same error, and the call after it too.
+    let first = bad.unwrap_err().to_string();
+    for input in [Some(page(1)), None, Some(end())] {
+        let again = run
+            .resume(input, 4, &mut sink)
+            .expect_err("a failed run is over");
+        assert!(matches!(again, sagax::SagaxError::Protocol(_)), "{again:?}");
+        assert_eq!(again.to_string(), first);
+    }
+    assert_eq!(eng.metrics().shadow_mismatches, before);
+    assert!(prep.has_native_code(), "native stays enabled");
+    run.recycle_into(&mut ws);
+
+    // A new run on the same workspace completes.
+    let mut run = prep.start_in_workspace(&mut ws, &params).unwrap();
+    let mut sink = MemoryRowSink::default();
+    assert!(matches!(
+        run.resume(None, 4, &mut sink).unwrap(),
+        Step::NeedPage(_)
+    ));
     let mut done = false;
     for _ in 0..100 {
         match run.resume(Some(page(1)), 4, &mut sink).unwrap() {
@@ -545,20 +566,19 @@ fn protocol_error_then_retry(wrong: Option<u64>) {
             other => panic!("unexpected {other:?}"),
         }
     }
-    assert!(done, "the run finishes after the retry");
+    assert!(done, "the next run finishes");
     assert_eq!(eng.metrics().shadow_mismatches, before);
-    assert!(prep.has_native_code(), "native stays enabled");
     run.recycle_into(&mut ws);
 }
 
 #[test]
-fn protocol_error_for_no_input_then_retry_is_not_a_shadow_mismatch() {
-    protocol_error_then_retry(None);
+fn protocol_error_for_no_input_ends_the_run_and_is_not_a_shadow_mismatch() {
+    protocol_error_ends_the_run(None);
 }
 
 #[test]
-fn protocol_error_for_another_page_then_retry_is_not_a_shadow_mismatch() {
-    protocol_error_then_retry(Some(2));
+fn protocol_error_for_another_page_ends_the_run_and_is_not_a_shadow_mismatch() {
+    protocol_error_ends_the_run(Some(2));
 }
 
 struct NullFallback;

@@ -8,7 +8,6 @@ mod join;
 #[cfg(test)]
 mod pack_tests;
 mod pools;
-use pools::Slot;
 mod row_program;
 mod scratch;
 mod shared;
@@ -23,8 +22,8 @@ use std::sync::Arc;
 
 use rapidhash::RapidHashMap;
 use sagax_core::{
-    DataType, Dialect, IndexId, KeyBounds, Ledger, NullOrder, ParamValue, Result, RunStats,
-    SagaxError, ScalarValue, ScanRange, SortDir, SpillStore,
+    DataType, Dialect, KeyBounds, Ledger, NullOrder, ParamValue, Result, RunStats, SagaxError,
+    ScalarValue, SortDir, SpillStore,
 };
 use sagax_data::{FallbackDecoder, LayoutRegistry};
 use sagax_plan::{JoinKind, SinkMode};
@@ -89,6 +88,9 @@ pub(super) enum PipeStageWait<'p> {
         buf_id: u16,
         cursor: GroupFinalizeCursor<'p>,
     },
+    /// The run returned an error and is over: every later call returns a copy of it (see
+    /// [`PipelineDriver::resume`]).
+    Failed(Box<SagaxError>),
     /// The aggregate sink on the group table emits its groups into buffer `buf_id`.
     FinalizingGroup {
         buf_id: u16,
@@ -144,37 +146,6 @@ pub(super) struct DriverCore<'p> {
     pub(super) limit_seen: usize,
     pub(super) limit_emitted: usize,
     pub(super) soft_spill_budget: usize,
-}
-
-impl core::fmt::Debug for PipeStageWait<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Idle => f.write_str("Idle"),
-            Self::WaitingPage => f.write_str("WaitingPage"),
-            Self::WaitingIndexDocs { .. } => f.write_str("WaitingIndexDocs"),
-            Self::WaitingKeysLookup { .. } => f.write_str("WaitingKeysLookup"),
-            Self::WaitingHostStep { op_index, .. } => f
-                .debug_struct("WaitingHostStep")
-                .field("op_index", op_index)
-                .finish(),
-            Self::DrainingEmit { offset, .. } => f
-                .debug_struct("DrainingEmit")
-                .field("offset", offset)
-                .finish(),
-            Self::DrainingBufferEmit { buf_id, offset, .. } => f
-                .debug_struct("DrainingBufferEmit")
-                .field("buf_id", buf_id)
-                .field("offset", offset)
-                .finish(),
-            _ => f.write_str("PipeStageWait"),
-        }
-    }
-}
-
-impl core::fmt::Debug for BlockingSinkState<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("BlockingSinkState")
-    }
 }
 
 impl<'p> PipelineDriver<'p> {
@@ -331,6 +302,11 @@ impl<'p> PipelineDriver<'p> {
 
     /// Run one bounded step of the query, returning the next [`Step`] for the host to fulfil.
     /// The page or batch is passed again on every call until `NeedPage` (see [`ResumeInput`]).
+    ///
+    /// A call that returns an error ends the run: every later call returns that same error, and
+    /// none reads its input or changes the run. A host that wants to go on with a corrected input
+    /// starts a new run. The rows of the pages the run accepted before the error stay with the
+    /// sink that took them, and nothing more is emitted.
     pub fn resume(
         &mut self,
         input: Option<ResumeInput<'_>>,
@@ -342,46 +318,18 @@ impl<'p> PipelineDriver<'p> {
 }
 
 impl DriverCore<'_> {
-    /// Admit the pending rows a chunk at a time while budget is left, charging each chunk once.
-    /// Returns the step when the sink stops inside a chunk.
-    fn drain_pending_chunks(
-        &mut self,
-        prog: &BytecodeProgram,
-        budget_left: &mut usize,
-        sink: &mut dyn RowSink,
-    ) -> Result<Option<Step>> {
-        let cap = self.scratch.state.knobs.chunk_cap.max(1);
-        while *budget_left > 0
-            && let Some((rows, start_stage)) = self.pending_chunks.front_mut()
-        {
-            let start_stage = *start_stage;
-            let n = cap.min(rows.len());
-            let taken = rows.as_slice();
-            // The chunk is filled from the front of the remaining rows, which are then dropped.
-            let filled = sinks::fill_chunk_from_rows(
-                self.scratch
-                    .pools
-                    .chunk(self.scratch.state.pipeline_idx, Slot::Source),
-                &taken[..n],
-                &self.scratch.stage_schema[self.scratch.state.pipeline_idx][start_stage],
-            );
-            rows.by_ref().take(n).for_each(drop);
-            if rows.len() == 0 {
-                self.pending_chunks.pop_front();
-            }
-            filled?;
-            *budget_left = budget_left.saturating_sub(n);
-            if let Some(step) =
-                self.run_chunk_through_stages(prog, Slot::Source, start_stage, false, sink)?
-            {
-                return Ok(Some(step));
-            }
-        }
-        Ok(None)
+    /// The chunk row cap of this run, in `1..=DEFAULT_CHUNK_CAP` (`ExecutionKnobs::validate` checks
+    /// it at the run's start).
+    #[inline]
+    pub(super) fn chunk_cap(&self) -> usize {
+        self.scratch.state.knobs.chunk_cap
     }
 
     /// One call of the run: the steps below, then the pack is handed on whatever step they
     /// return, since the host may release the input once the call returns.
+    ///
+    /// An error ends the run: it is kept, and every later call returns a copy of it. The pack and
+    /// the lent chunks are dropped with it, so no view of this call's input outlives the call.
     fn resume(
         &mut self,
         prog: &BytecodeProgram,
@@ -389,9 +337,23 @@ impl DriverCore<'_> {
         budget_rows: usize,
         sink: &mut dyn RowSink,
     ) -> Result<Step> {
-        let step = self.resume_steps(prog, input, budget_rows, sink)?;
-        self.hand_on_pack(prog)?;
+        let step = match self.resume_steps(prog, input, budget_rows, sink) {
+            Ok(step) => step,
+            Err(err) => return Err(self.fail(err)),
+        };
+        if let Err(err) = self.hand_on_pack(prog) {
+            return Err(self.fail(err));
+        }
         Ok(step)
+    }
+
+    /// End the run with `err`, which is returned again by every later call.
+    #[cold]
+    fn fail(&mut self, err: SagaxError) -> SagaxError {
+        self.clear_pack();
+        self.scratch.release_lent();
+        self.scratch.wait = PipeStageWait::Failed(Box::new(err.clone()));
+        err
     }
 
     fn resume_steps(
@@ -508,7 +470,7 @@ impl DriverCore<'_> {
                     mode,
                     is_nested,
                 } => {
-                    let cap = self.scratch.state.knobs.chunk_cap.max(1);
+                    let cap = self.chunk_cap();
                     let buf = &self.scratch.buffers[buf_id as usize];
                     let stats = &mut self.scratch.state.stats;
                     let buf_len = buf.len();
@@ -652,7 +614,7 @@ impl DriverCore<'_> {
                         .state
                         .record_op(op_idx, left_in, out_rows.len());
                     if let Some(step) =
-                        self.continue_stages_from(prog, stage_idx + 1, &out_rows, sink)?
+                        self.run_stage_rows(prog, stage_idx, out_rows.into_iter(), sink)?
                     {
                         return Ok(step);
                     }
@@ -696,7 +658,7 @@ impl DriverCore<'_> {
                         .state
                         .record_op(op_index, rows_in, combined.len());
                     if let Some(step) =
-                        self.continue_stages_from(prog, stage_idx + 1, &combined, sink)?
+                        self.run_stage_rows(prog, stage_idx, combined.into_iter(), sink)?
                     {
                         return Ok(step);
                     }
@@ -718,14 +680,7 @@ impl DriverCore<'_> {
                             "expected ResumeInput page/batch/rows after NeedPage".to_owned(),
                         ));
                     };
-                    let processed =
-                        self.process_source_input(prog, inp, fresh, &mut budget_left, sink);
-                    if processed.is_err() {
-                        // The page request stays outstanding: the host's next input is checked
-                        // as a new one, never taken for a continuation of the failed one.
-                        self.scratch.wait = PipeStageWait::WaitingPage;
-                    }
-                    match processed? {
+                    match self.process_source_input(prog, inp, fresh, &mut budget_left, sink)? {
                         Some(step) => return Ok(step),
                         None => {
                             if self.can_finish()
@@ -738,6 +693,8 @@ impl DriverCore<'_> {
                         }
                     }
                 }
+                // `enter_input` returned the error before this point.
+                PipeStageWait::Failed(err) => return Err(*err),
                 PipeStageWait::Idle => {}
             }
 
@@ -821,14 +778,24 @@ impl DriverCore<'_> {
                         match self.process_source_input(prog, inp, fresh, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
                             None => {
-                                if let Some(step) =
-                                    self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                                self.source_eof = true;
+                                if self.can_finish()
+                                    && let Some(step) =
+                                        self.finish_current_pipeline(prog, &mut budget_left, sink)?
                                 {
                                     return Ok(step);
                                 }
                                 continue;
                             }
                         }
+                    }
+                    if self.can_finish() {
+                        if let Some(step) =
+                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                        {
+                            return Ok(step);
+                        }
+                        continue;
                     }
                     let keys = match self.params[*key_param as usize] {
                         ParamValue::List(items) => items.to_vec(),
@@ -1011,70 +978,4 @@ impl DriverCore<'_> {
             }
         }
     }
-
-    /// The range of this pipeline's scan, built at its first page request and shared by
-    /// `Arc::clone` afterwards. Refills in place when the host dropped its old request.
-    fn page_range(
-        &mut self,
-        index: Option<IndexId>,
-        bound_params: Option<(u16, u16)>,
-        reverse: bool,
-    ) -> Result<Arc<ScanRange>> {
-        if !self.scratch.scan_range_built {
-            let params = self.params;
-            let key_bounds = self.key_bounds.as_deref();
-            let build = |out: &mut ScanRange| -> Result<()> {
-                out.reverse = reverse;
-                let (Some(index), Some((lo_p, hi_p))) = (index, bound_params) else {
-                    out.lower = sagax_core::ScanBound::Unbounded;
-                    out.upper = sagax_core::ScanBound::Unbounded;
-                    return Ok(());
-                };
-                let lo_val = params[lo_p as usize];
-                let hi_val = params[hi_p as usize];
-                if let Some(kb) = key_bounds {
-                    let lo_param = (!matches!(lo_val, ParamValue::Null)).then_some([lo_val]);
-                    let hi_param = (!matches!(hi_val, ParamValue::Null)).then_some([hi_val]);
-                    return kb.build_composite_bounds_into(
-                        index,
-                        lo_param.as_ref().map(|a| a.as_slice()),
-                        true,
-                        hi_param.as_ref().map(|a| a.as_slice()),
-                        true,
-                        reverse,
-                        out,
-                    );
-                }
-                refill_included(&mut out.lower, lo_val);
-                refill_included(&mut out.upper, hi_val);
-                Ok(())
-            };
-            match Arc::get_mut(&mut self.scratch.scan_range) {
-                Some(out) => build(out)?,
-                None => {
-                    let mut fresh = ScanRange::default();
-                    build(&mut fresh)?;
-                    self.scratch.scan_range = Arc::new(fresh);
-                }
-            }
-            self.scratch.scan_range_built = true;
-        }
-        Ok(Arc::clone(&self.scratch.scan_range))
-    }
-}
-
-/// Sets `bound` to the raw bytes of `value`, reusing the buffer it already holds.
-fn refill_included(bound: &mut sagax_core::ScanBound, value: ParamValue<'_>) {
-    use sagax_core::ScanBound;
-    let ParamValue::Bytes(b) = value else {
-        *bound = ScanBound::Unbounded;
-        return;
-    };
-    let mut buf = match core::mem::replace(bound, ScanBound::Unbounded) {
-        ScanBound::Included(v) | ScanBound::Excluded(v) => v,
-        ScanBound::Unbounded => Vec::new(),
-    };
-    buf.clear();
-    buf.extend_from_slice(b);
-    *bound = ScanBound::Included(buf);
 }

@@ -42,6 +42,9 @@ pub struct DriverScratch<'p> {
     /// The pack holds a long view that points into the input the host holds; it is handed on
     /// before the call returns (see `hand_on_pack`).
     pub(super) pack_input_views: bool,
+    /// The run wrote a pack, so its pack chunks may hold something: `clear_run` resets them only
+    /// then, and a run that never packs does no pack work at all.
+    pub(super) pack_used: bool,
     /// Lent-batch binding targets: the row path decodes straight into the source chunk and no
     /// longer uses them.
     pub(super) batch_pred_chunk: DataChunk,
@@ -116,6 +119,7 @@ impl Default for DriverScratch<'_> {
             stage_schema: Vec::new(),
             pack_active: false,
             pack_input_views: false,
+            pack_used: false,
             batch_pred_chunk: DataChunk::empty(),
             batch_out_chunk: DataChunk::empty(),
             state: PipelineState::new(0, ExecutionKnobs::default(), NativeHooks::default()),
@@ -196,6 +200,9 @@ impl<'p> DriverScratch<'p> {
 
     pub(super) fn clear_run(&mut self) {
         self.release_lent();
+        if self.pack_used {
+            self.pools.reset_packs();
+        }
         let Self {
             mem: _,
             group_mem: _,
@@ -203,8 +210,9 @@ impl<'p> DriverScratch<'p> {
             chunk: _,
             pools: _,
             stage_schema: _,
-            pack_active: _,
-            pack_input_views: _,
+            pack_active,
+            pack_input_views,
+            pack_used,
             batch_pred_chunk: _,
             batch_out_chunk: _,
             state: _,
@@ -246,6 +254,9 @@ impl<'p> DriverScratch<'p> {
             cursor,
             pending_hold,
         } = self;
+        *pack_active = false;
+        *pack_input_views = false;
+        *pack_used = false;
         *active_sink = None;
         *wait = PipeStageWait::Idle;
         *cursor = None;
@@ -273,6 +284,7 @@ impl<'p> DriverScratch<'p> {
         native: NativeHooks,
         simd: SimdTable,
     ) -> Result<()> {
+        knobs.validate()?;
         if params.len() != program.param_types.len() {
             return Err(SagaxError::ParamMismatch {
                 slot: 0,
@@ -298,10 +310,7 @@ impl<'p> DriverScratch<'p> {
         self.state.reset_for_program(program.num_ops, knobs, native);
         self.param_tables.clear();
         self.filter_scratch.clear();
-        self.pack_active = false;
-        self.pack_input_views = false;
         self.scan_range_built = false;
-        self.pools.reset_packs();
         // A program decodes with the layouts of this run and the columns of this program's scans:
         // each pipeline builds its own again at its first chunk (no allocation once warm).
         if self.row_programs.len() < program.pipelines.len() {
@@ -381,7 +390,7 @@ mod tests {
     use super::*;
     use crate::bytecode::StageOp;
     use crate::driver::cursor::InputId;
-    use crate::driver::join::JoinHold;
+    use crate::driver::join::{HoldState, JoinHold};
     use crate::driver::pools::Slot;
     use crate::driver::pools::tests::program;
 
@@ -444,9 +453,11 @@ mod tests {
         });
         scratch.join.holds.push(JoinHold {
             stage: 0,
-            slot: Slot::Source,
             input_bound: false,
-            cursor: crate::blocking::ProbeCursor::default(),
+            state: HoldState::Probe {
+                slot: Slot::Source,
+                cursor: crate::blocking::ProbeCursor::default(),
+            },
         });
         let idle = scratch.into_idle();
         assert!(idle.active_sink.is_none());

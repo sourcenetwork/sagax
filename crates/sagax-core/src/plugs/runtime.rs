@@ -622,6 +622,7 @@ pub struct OpCounters {
 }
 
 /// Aggregated execution statistics collected for a single query run.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunStats {
     /// Counters indexed by operator slot.
@@ -650,6 +651,8 @@ pub struct RunStats {
     /// Lent batches the driver checked itself when their cursor opened (a batch the host passed
     /// as checked is not counted).
     pub batches_checked: u64,
+    /// Largest chunk (row count) handed to a blocking sink during this run.
+    pub max_blocking_chunk_rows: u64,
     /// Per-filter predicate selectivity observations `(pred_slot, evaluated, dropped)`.
     pub filter_stats: Vec<(u16, u64, u64)>,
 }

@@ -208,6 +208,7 @@ impl DriverCore<'_> {
     /// is an error while the cursor has rows. Answers and owned inputs keep their own paths.
     pub(super) fn enter_input(&mut self, input: &mut Option<ResumeInput<'_>>) -> Result<bool> {
         match &self.scratch.wait {
+            PipeStageWait::Failed(err) => return Err(SagaxError::clone(err)),
             PipeStageWait::WaitingKeysLookup { .. }
             | PipeStageWait::WaitingIndexDocs { .. }
             | PipeStageWait::WaitingHostStep { .. } => return Ok(false),

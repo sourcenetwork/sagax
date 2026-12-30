@@ -71,7 +71,7 @@ fn run_of(dups: &[u64], e: u64) -> Result<(usize, usize)> {
 
 impl JoinTable {
     /// Join the selected rows of `chunk`, whose key columns are `keys`, with the build rows. The
-    /// output chunk `out` is reset and gets, for at most 1,024 rows, the columns `left_cols` of
+    /// output chunk `out` is reset and gets, for at most `out_cap` rows, the columns `left_cols` of
     /// `chunk` (fixed values and 16-byte views, no value byte copied) followed by the build columns
     /// (nothing after the left columns for Semi and Anti), by the table's kind and the optional ON
     /// filter `on`, over the probe rows in order and each one's build rows in build order.
@@ -256,7 +256,7 @@ impl JoinTable {
     ///
     /// A candidate can become an output row, and a row with none can become a padded row or a
     /// Semi or Anti row, so each is counted against the chunk's capacity as it is taken: no call
-    /// emits more than 1,024 rows.
+    /// emits more than `out_cap` rows.
     fn expand(
         &mut self,
         chunk: &DataChunk,
@@ -283,15 +283,15 @@ impl JoinTable {
                 JoinKind::Left | JoinKind::Full => usize::from(count == 0),
                 JoinKind::Inner | JoinKind::Right => 0,
             };
-            if outs + reserve > DEFAULT_CHUNK_CAP {
+            if outs + reserve > self.out_cap {
                 break 'rows;
             }
             outs += reserve;
             let phys = chunk.selection.get(p);
             while k < count {
-                if self.pair_pos.len() == DEFAULT_CHUNK_CAP
+                if self.pair_pos.len() == self.out_cap
                     || *budget_left == 0
-                    || (per_candidate && outs == DEFAULT_CHUNK_CAP)
+                    || (per_candidate && outs == self.out_cap)
                 {
                     break 'rows;
                 }

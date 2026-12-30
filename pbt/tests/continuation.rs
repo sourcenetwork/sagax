@@ -130,13 +130,13 @@ fn cut_sink(g: &mut Source) -> CutSink {
     }
 }
 
-const SPECIAL_CAPS: [usize; 8] = [1, 2, 3, 7, 64, 100, 1024, 2048];
+const SPECIAL_CAPS: [usize; 7] = [1, 2, 3, 7, 64, 100, 1024];
 
 fn chunk_cap(g: &mut Source) -> usize {
     if g.bool() {
         *g.pick(&SPECIAL_CAPS)
     } else {
-        g.int(1usize..=2048)
+        g.int(1usize..=1024)
     }
 }
 
@@ -635,6 +635,9 @@ fn none_inside_a_page_is_a_protocol_error() {
         Step::Yield
     ));
     expect_protocol(d.resume(None, 100, &mut sink));
+    // The error ended the run: the right page now gets the same error, and nothing is emitted.
+    expect_protocol(d.resume(Some(ResumeInput::Page(page)), 100, &mut sink));
+    assert_eq!(sink.rows.len(), 1, "a failed run emitted more rows");
 }
 
 #[test]
@@ -664,6 +667,8 @@ fn a_different_page_inside_a_page_is_a_protocol_error() {
         Step::Yield
     ));
     expect_protocol(d.resume(Some(ResumeInput::Page(other)), 100, &mut sink));
+    expect_protocol(d.resume(Some(ResumeInput::Page(page)), 100, &mut sink));
+    assert_eq!(sink.rows.len(), 1, "a failed run emitted more rows");
 }
 
 #[test]
@@ -695,6 +700,8 @@ fn a_different_batch_or_none_inside_a_batch_is_a_protocol_error() {
             Step::Yield
         ));
         expect_protocol(d.resume(different.map(ResumeInput::Batch), 100, &mut sink));
+        expect_protocol(d.resume(Some(ResumeInput::Batch(batch)), 100, &mut sink));
+        assert_eq!(sink.rows.len(), 1, "a failed run emitted more rows");
     }
 }
 

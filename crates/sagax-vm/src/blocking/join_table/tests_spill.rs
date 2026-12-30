@@ -496,3 +496,158 @@ fn the_first_spill_writes_the_pages_as_they_are() {
     }
     t.release(&mut h.mem, &h.spill).expect("release");
 }
+
+#[test]
+fn final_chunk_keeps_reader_pages_and_large_buffers_live_until_next_call() {
+    // Strings > 256 KiB (PAGE_MAX) use exact, non-pooled buffers freed immediately on release.
+    let big_len = 300 * 1024;
+    let make_big = |tag: u8| {
+        let mut s = String::with_capacity(big_len);
+        let ch = (b'a' + (tag % 26)) as char;
+        for _ in 0..big_len {
+            s.push(ch);
+        }
+        s
+    };
+    let right: Vec<Row> = (0..12i64)
+        .map(|i| {
+            vec![
+                ScalarValue::Int64(i),
+                ScalarValue::String(make_big(i as u8)),
+                ScalarValue::Int64(i * 10),
+            ]
+        })
+        .collect();
+    let left: Vec<Row> = (0..4i64)
+        .map(|i| {
+            vec![
+                ScalarValue::Int64(i * 2),
+                ScalarValue::String(format!("probe-long-string-value-{i:04}")),
+                ScalarValue::Int64(i),
+            ]
+        })
+        .collect();
+
+    let mut h = super::tests::harness();
+    let mut t = JoinTable::new(
+        &INT_STR_INT,
+        &[0],
+        JoinConfig {
+            budget: GRANT,
+            kind: JoinKind::Full,
+        },
+        &mut h.mem,
+    )
+    .expect("table");
+    for mut c in chunks_of(&INT_STR_INT, &right) {
+        t.ingest(&h.simd, &mut c, &mut h.mem, &h.spill)
+            .expect("ingest");
+    }
+    assert!(t.is_spilled(), "large strings must force spill");
+    t.finish_build(&mut h.mem, &h.spill).expect("finish_build");
+    for mut c in chunks_of(&INT_STR_INT, &left) {
+        t.probe_spilled(&h.simd, &mut c, &[0], &[0, 1, 2], &mut h.mem, &h.spill)
+            .expect("probe_spilled");
+    }
+
+    // Grab and poison idle pooled pages of common classes so any prematurely-returned page
+    // backing `out` would be overwritten before `out` is read.
+    let poison_idle = |mem: &mut RunMemory| {
+        let mut pages = Vec::new();
+        for sz in [16 * 1024, 32 * 1024, 64 * 1024, 128 * 1024, 256 * 1024] {
+            if let Ok(mut p) = mem.take_page(sz) {
+                p.region_mut(0, sz).expect("region").fill(0xA5);
+                pages.push(p);
+            }
+        }
+        for p in pages {
+            mem.give_page(p).expect("give_page");
+        }
+    };
+
+    let mut out = DataChunk::empty();
+    let mut got = Vec::new();
+    let mut probe_nonempty = 0usize;
+    loop {
+        let mut budget = usize::MAX;
+        let res = t
+            .finish_probe(&h.simd, None, &mut out, &mut h.mem, &h.spill, &mut budget)
+            .expect("finish_probe");
+        if out.row_count > 0 {
+            assert_eq!(
+                res,
+                Probed::More,
+                "final non-empty finish_probe chunk must keep readers live until next call"
+            );
+            probe_nonempty += 1;
+            poison_idle(&mut h.mem);
+            got.extend(rows_of(&out));
+        } else if res == Probed::Done {
+            break;
+        }
+    }
+    assert!(probe_nonempty > 0);
+
+    let mut drain_nonempty = 0usize;
+    loop {
+        let mut budget = usize::MAX;
+        let res = t
+            .drain_spilled(&INT_STR_INT, &mut out, &mut h.mem, &h.spill, &mut budget)
+            .expect("drain_spilled");
+        if out.row_count > 0 {
+            assert_eq!(
+                res,
+                Probed::More,
+                "final non-empty drain_spilled chunk must keep readers live until next call"
+            );
+            drain_nonempty += 1;
+            poison_idle(&mut h.mem);
+            got.extend(rows_of(&out));
+        } else if res == Probed::Done {
+            break;
+        }
+    }
+    assert!(drain_nonempty > 0);
+
+    let want = oracle_kind(&left, &right, &[0], &[0], JoinKind::Full, None, 3, 3).expect("oracle");
+    assert!(
+        same(&got, &want),
+        "spilled Full join large strings mismatch"
+    );
+    t.release(&mut h.mem, &h.spill).expect("release");
+    h.mem.end_run(0);
+    assert_eq!(h.ledger.used_bytes(), 0);
+
+    // Early abort while `job.eof == true` must still release all memory cleanly.
+    let mut t2 = JoinTable::new(
+        &INT_STR_INT,
+        &[0],
+        JoinConfig {
+            budget: GRANT,
+            kind: JoinKind::Right,
+        },
+        &mut h.mem,
+    )
+    .expect("table2");
+    for mut c in chunks_of(&INT_STR_INT, &right) {
+        t2.ingest(&h.simd, &mut c, &mut h.mem, &h.spill)
+            .expect("ingest2");
+    }
+    t2.finish_build(&mut h.mem, &h.spill).expect("finish2");
+    let mut budget = usize::MAX;
+    assert_eq!(
+        t2.finish_probe(&h.simd, None, &mut out, &mut h.mem, &h.spill, &mut budget)
+            .expect("fp2"),
+        Probed::Done
+    );
+    let mut budget = usize::MAX;
+    let r = t2
+        .drain_spilled(&INT_STR_INT, &mut out, &mut h.mem, &h.spill, &mut budget)
+        .expect("ds2");
+    assert_eq!(r, Probed::More);
+    assert!(out.row_count > 0);
+    // Drop/release without calling drain_spilled a second time.
+    t2.release(&mut h.mem, &h.spill).expect("release2");
+    h.mem.end_run(0);
+    assert_eq!(h.ledger.used_bytes(), 0);
+}

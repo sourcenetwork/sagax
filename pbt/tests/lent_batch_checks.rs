@@ -610,5 +610,7 @@ fn a_different_checked_batch_after_a_yield_is_a_protocol_error() {
         assert!(matches!(r, Err(SagaxError::Protocol(_))), "{r:?}");
         let r = d.resume(None, 1, &mut sink);
         assert!(matches!(r, Err(SagaxError::Protocol(_))), "{r:?}");
+        let r = d.resume(Some(ResumeInput::CheckedBatch(first)), 1, &mut sink);
+        assert!(matches!(r, Err(SagaxError::Protocol(_))), "{r:?}");
     }
 }

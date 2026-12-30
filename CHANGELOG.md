@@ -24,8 +24,15 @@
 
 ### Changed
 
-- **`SagaxError` is now `#[non_exhaustive]`.** Adding future error variants will no longer break
-  exhaustive matches in downstream crates.
+- **`SagaxError` is now `#[non_exhaustive]` and `Clone`.** Adding future error variants will no
+  longer break exhaustive matches in downstream crates, and a run can keep the error it returned.
+- **A run that returned an error is over.** Every later `resume` returns the same error, emits
+  nothing and does no work; start a new run to go on. Before, a host could retry the failed page
+  and the run went on from the state the error left, which could finish `Done` with the rows of
+  earlier pages missing. `QueryRun::resume` and `PipelineDriver::resume` document it.
+- **`ExecutionKnobs::chunk_cap` outside `1..=1,024` is refused when a run starts** with the new
+  `SagaxError::InvalidKnobs`, where it was clamped without a word. `effective_chunk_cap` is gone:
+  the cap is the one given.
 - **Owned executable mappings and shared `Arc<SegmentReservation>` lifetimes (`sagax-jit`,
   `sagax-cache`).**
   - `SegmentReservation::map_readonly_file_at` now takes `&Arc<Self>` and rejects overlapping
@@ -45,6 +52,29 @@
     unbounded `SegQueue` for its overflow instead of a hand-written stack.
   - `PlanRecord::publish_kernel` returns a `Result`: a kernel with an entry outside its mapped code
     is refused, and its plan runs on the interpreter.
+- **`RunStats` is `#[non_exhaustive]` and records `max_blocking_chunk_rows`.**
+
+### Fixed
+
+- **A filtered blocking pipeline no longer overflows the chunk cap, drops join-end packed rows,
+  or releases spilled join reader pages under a live final chunk.**
+  A filter that keeps few rows packs its survivors before a blocking operator, and the pack was
+  handed on only after it had passed the chunk cap; it now goes on before the chunk that would
+  take it past the cap, and `ColumnVector::has_long_view_from` now inspects nested `List` columns
+  too. Rows emitted during `finish_joins` (spilled join passes and unmatched build rows of Right
+  and Full outer joins) are flushed from the sparse pack before each join table is released, and
+  spilled join finalization keeps its reader pages and large buffers live across the final
+  non-empty chunk until the next call releases them.
+- **A stage that makes several rows of one no longer hands later stages a chunk wider than the
+  chunk cap.** Unnest, a lookup join, a host step and the probe of a hash join (in memory or
+  spilled, and its drain of unmatched build rows) emit at most `chunk_cap` rows per chunk and keep
+  the rest, in order, for the next chunk, across work budgets and calls, so a chunk of 1,024
+  rows or more, or of 65,536 or more, never exists. Before, such a chunk was a wrong sum (a
+  selection vector addresses 65,536 rows) or an error, and one document whose list held more than
+  1,024 values could not be read. A chunk wider than the cap that reaches a blocking sink anyway
+  is an `Execution` error, never a wrong read.
+- **A run that never packs no longer resets its pack at its end.** Only a run that wrote a pack
+  pays to reset it.
 
 ## 0.1.1
 

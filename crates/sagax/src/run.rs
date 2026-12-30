@@ -186,6 +186,9 @@ impl QueryRun<'_> {
     /// the next one (see [`ResumeInput`]); a call that answers a keyed lookup or a host step
     /// passes the answer instead.
     ///
+    /// A call that returns an error ends the run: every later call returns the same error and
+    /// emits nothing. To go on, start a new run, with the input corrected.
+    ///
     /// Checks `record.native_slot` at every step boundary so running queries both upgrade
     /// to newly compiled native code and downgrade safely to Interpreter if disabled or evicted.
     pub fn resume(
@@ -255,8 +258,8 @@ impl QueryRun<'_> {
         let step = match res {
             Ok(s) => s,
             Err(e) => {
-                // A host contract error is not a native divergence, and the host may retry with
-                // the right input, which the recorded inputs no longer replay: drop the sample.
+                // A host contract error is not a native divergence, and it ends the run before
+                // the recorded inputs reach the shadow's end: drop the sample.
                 if matches!(e, SagaxError::Protocol(_)) {
                     self.shadow = None;
                 } else if self.shadow.is_some() {

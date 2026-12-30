@@ -10,7 +10,7 @@
 //! Each pass writes one run per probe partition. The runs of a partition are merged `fan` at a
 //! time, in rank order, until one is left. The final merge then reads, per partition, its run and
 //! its probe stream (a probe row with no passing pair is padded, or kept or dropped by the kind,
-//! from the partition's matched bits) and writes chunks of at most 1,024 rows.
+//! from the partition's matched bits) and writes chunks of at most `out_cap` rows.
 //!
 //! Every reader holds at most the page it reads and the one before it, and the one before it is
 //! closed only at the start of the next call, after the chunk that views it has been taken.
@@ -190,6 +190,9 @@ pub(super) struct Job {
     out: Option<PartStore>,
     /// The probe partition a level merge belongs to.
     b: usize,
+    /// The final non-empty chunk was returned to the caller; the next call releases the readers
+    /// once the caller has consumed every view pointing into their pages.
+    eof: bool,
 }
 
 impl Job {
@@ -200,7 +203,12 @@ impl Job {
     }
 
     fn release(self, mem: &mut RunMemory, spill: &dyn SpillStore) -> Result<()> {
-        let Self { rds, out, b: _ } = self;
+        let Self {
+            rds,
+            out,
+            b: _,
+            eof: _,
+        } = self;
         for rd in rds {
             rd.ps.release(mem, spill)?;
         }
@@ -333,7 +341,7 @@ fn too_small() -> SagaxError {
 
 impl JoinTable {
     /// Join every probe row kept by [`JoinTable::probe_spilled`] with the build side and emit the
-    /// output in chunks of at most 1,024 rows, in the order the reference gives: probe order, then
+    /// output in chunks of at most `out_cap` rows, in the order the reference gives: probe order, then
     /// build order within a key. Call it after the last probe chunk has been given, with the same
     /// `out` kept until each [`Probed::More`] chunk is taken, until it returns [`Probed::Done`].
     /// One work unit is charged per row examined or copied; a spent budget returns `More` with the
@@ -382,6 +390,13 @@ impl JoinTable {
         out.selection.reset_flat(0);
         if let Some(j) = sp.fin.job.as_mut() {
             j.close_old(mem, spill)?;
+        }
+        if sp.fin.stage == Stage::Emit && sp.fin.job.as_ref().is_some_and(|j| j.eof) {
+            if let Some(j) = sp.fin.job.take() {
+                j.release(mem, spill)?;
+            }
+            sp.fin.stage = Stage::Done;
+            return Ok(Probed::Done);
         }
         loop {
             if *budget_left == 0 {
@@ -549,6 +564,7 @@ impl JoinTable {
                 rds,
                 out: Some(PartStore::new(&fin.rec_types, sp.sz.rows)?),
                 b,
+                eof: false,
             });
         }
         let Some(job) = fin.job.as_mut() else {
@@ -590,7 +606,13 @@ impl JoinTable {
             unsafe { out.append_all(rec, &fin.rec_cols, self.addrs.as_mut_slice(), mem, spill) }?;
         }
         if end {
-            let Some(Job { rds, out, b }) = fin.job.take() else {
+            let Some(Job {
+                rds,
+                out,
+                b,
+                eof: _,
+            }) = fin.job.take()
+            else {
                 return Err(corrupt());
             };
             for rd in rds {
@@ -635,6 +657,7 @@ impl JoinTable {
             rds,
             out: None,
             b: 0,
+            eof: false,
         });
         fin.stage = Stage::Emit;
         Ok(())
@@ -667,7 +690,7 @@ impl JoinTable {
         let nleft = self.out_left;
         let mut n = 0;
         let done = loop {
-            if n == DEFAULT_CHUNK_CAP || *budget_left == 0 {
+            if n == self.out_cap || *budget_left == 0 {
                 break false;
             }
             match pick(&mut job.rds, mem, spill)? {
@@ -716,6 +739,14 @@ impl JoinTable {
         out.row_count = n;
         out.selection.reset_flat(n);
         if done {
+            if n > 0 {
+                // Keep reader pages and out-of-line large buffers live while the caller consumes
+                // `out`; the following call releases `job` and returns `(Probed::Done, 0)`.
+                if let Some(job) = fin.job.as_mut() {
+                    job.eof = true;
+                }
+                return Ok(Probed::More);
+            }
             if let Some(j) = fin.job.take() {
                 j.release(mem, spill)?;
             }
@@ -726,10 +757,11 @@ impl JoinTable {
     }
 
     /// Emit the build rows no pair passed (Right and Full), in build order, as
-    /// `left_types.len()` null columns and then the build columns, in chunks of at most 1,024 rows.
-    /// Call it after [`JoinTable::finish_probe`] returned [`Probed::Done`]; it returns
-    /// [`Probed::Done`] with the last rows. A kind that keeps no unmatched build rows drains
-    /// nothing. One work unit is charged per row.
+    /// `left_types.len()` null columns and then the build columns, in chunks of at most `out_cap` rows.
+    /// Call it after [`JoinTable::finish_probe`] returned [`Probed::Done`]; when the final batch
+    /// is non-empty, [`Probed::More`] is returned so the reader's pages stay live while the caller
+    /// consumes `out`, and the next call releases them and returns [`Probed::Done`] with zero rows.
+    /// A kind that keeps no unmatched build rows drains nothing. One work unit is charged per row.
     pub(crate) fn drain_spilled(
         &mut self,
         left_types: &[DataType],
@@ -766,6 +798,15 @@ impl JoinTable {
         self.ensure_schema(left_types.len(), |i| left_types.get(i).ok_or_else(corrupt))?;
         out.reset_for_schema(&self.out_schema, DEFAULT_CHUNK_CAP);
         let nleft = left_types.len();
+        if fin.job.as_ref().is_some_and(|j| j.eof) {
+            if let Some(j) = fin.job.take() {
+                j.release(mem, spill)?;
+            }
+            out.row_count = 0;
+            out.selection.reset_flat(0);
+            fin.stage = Stage::Done;
+            return Ok(Probed::Done);
+        }
         if let Some(j) = fin.job.as_mut() {
             j.close_old(mem, spill)?;
         } else if self.marks_matched() && !fin.unmatched.is_empty() {
@@ -780,6 +821,7 @@ impl JoinTable {
                 rds,
                 out: None,
                 b: 0,
+                eof: false,
             });
         }
         let Some(job) = fin.job.as_mut() else {
@@ -789,7 +831,7 @@ impl JoinTable {
         };
         let mut n = 0;
         let done = loop {
-            if n == DEFAULT_CHUNK_CAP || *budget_left == 0 {
+            if n == self.out_cap || *budget_left == 0 {
                 break false;
             }
             match pick(&mut job.rds, mem, spill)? {
@@ -815,6 +857,14 @@ impl JoinTable {
         out.row_count = n;
         out.selection.reset_flat(n);
         if done {
+            if n > 0 {
+                // Keep reader pages and out-of-line large buffers live while the caller consumes
+                // `out`; the following call releases `job` and returns `(Probed::Done, 0)`.
+                if let Some(job) = fin.job.as_mut() {
+                    job.eof = true;
+                }
+                return Ok(Probed::More);
+            }
             if let Some(j) = fin.job.take() {
                 j.release(mem, spill)?;
             }

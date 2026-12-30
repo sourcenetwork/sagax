@@ -128,4 +128,30 @@ no-arrow:
         exit 1
     fi
 
-gate: fmt clippy doc test wasm no-jit aarch64 no-arrow
+# The repo's own rules, limits and exceptions in ci/. Clippy covers library targets only, so test code
+# is exempt; -F stops an #[allow] from getting round a ban.
+rules:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    python3 ci/rules_test.py
+    python3 ci/rules.py
+    # Without its config clippy falls back to its defaults, which ban nothing.
+    if [ ! -f ci/clippy/clippy.toml ]; then
+        echo "error: ci/clippy/clippy.toml is missing; clippy would run without the bans" >&2
+        exit 1
+    fi
+    # rules.py reads lockfiles, so each must hold what its manifests ask for.
+    git ls-files -z -- ':(glob)**/Cargo.lock' | while IFS= read -r -d '' lock; do
+        cargo metadata --locked --format-version 1 --manifest-path "${lock%Cargo.lock}Cargo.toml" >/dev/null
+    done
+    exec 3>&1
+    for features in "" --no-default-features --all-features; do
+        out=$(CLIPPY_CONF_DIR="$PWD/ci/clippy" cargo clippy --locked --workspace --exclude sagax-tests --lib $features -- -A clippy::all -F clippy::disallowed_types -F clippy::disallowed_methods 2>&1 | tee /dev/fd/3)
+        # Clippy only warns about a path it cannot resolve, then skips it.
+        if grep -q 'clippy\.toml:[0-9]' <<<"$out"; then
+            echo "error: fix ci/clippy/clippy.toml; clippy is not checking the entry it warns about" >&2
+            exit 1
+        fi
+    done
+
+gate: fmt clippy doc test wasm no-jit aarch64 no-arrow rules

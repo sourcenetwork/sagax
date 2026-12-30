@@ -137,13 +137,13 @@ pub enum CloseOutcome {
 
 /// Store is open and idle; a background job may claim exclusive access via CAS.
 const STORE_OPEN_IDLE: u8 = 0;
-/// Store is exclusively held by one background job via guard.
+/// Store is exclusively held by one background job via its guard.
 const STORE_OPEN_BUSY: u8 = 1;
-/// [`QueryCache::close`] requested ownership while a background job holds guard.
+/// [`QueryCache::close`] requested ownership while a background job holds the store.
 const STORE_CLOSING: u8 = 2;
 /// The winning closer exclusively owns `store` and is dropping it and clearing the cache.
 const STORE_TAKING: u8 = 3;
-/// A job holding guard unwound on panic; store will not be reused, only dropped by `close`.
+/// A job holding the store unwound on panic; store will not be reused, only dropped by `close`.
 const STORE_POISONED: u8 = 4;
 /// `store` (and its directory lock) has been taken and dropped, and the cache is empty.
 const STORE_CLOSED: u8 = 5;

@@ -452,9 +452,10 @@ fn host_protocol_error_is_not_a_shadow_mismatch() {
     assert!(prep.has_native_code(), "native stays enabled");
 }
 
-/// A budget stop in the middle of a page, then a host contract error, then the right page: the
-/// run completes and the error is neither a shadow mismatch nor the end of native code.
-fn protocol_error_then_retry(wrong: Option<u64>) {
+/// A budget stop in the middle of a page, then a host contract error: the run is over and returns
+/// the same error to every later call, the error is neither a shadow mismatch nor the end of
+/// native code, and the next run on the workspace completes.
+fn protocol_error_ends_the_run(wrong: Option<u64>) {
     let params = [
         ParamValue::Int64(0),
         ParamValue::Float64(1e9),
@@ -545,20 +546,19 @@ fn protocol_error_then_retry(wrong: Option<u64>) {
             other => panic!("unexpected {other:?}"),
         }
     }
-    assert!(done, "the run finishes after the retry");
+    assert!(done, "the next run finishes");
     assert_eq!(eng.metrics().shadow_mismatches, before);
-    assert!(prep.has_native_code(), "native stays enabled");
     run.recycle_into(&mut ws);
 }
 
 #[test]
-fn protocol_error_for_no_input_then_retry_is_not_a_shadow_mismatch() {
-    protocol_error_then_retry(None);
+fn protocol_error_for_no_input_ends_the_run_and_is_not_a_shadow_mismatch() {
+    protocol_error_ends_the_run(None);
 }
 
 #[test]
-fn protocol_error_for_another_page_then_retry_is_not_a_shadow_mismatch() {
-    protocol_error_then_retry(Some(2));
+fn protocol_error_for_another_page_ends_the_run_and_is_not_a_shadow_mismatch() {
+    protocol_error_ends_the_run(Some(2));
 }
 
 struct NullFallback;

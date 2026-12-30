@@ -34,7 +34,7 @@ fn prop_choices_do_not_affect_results() {
             selection_mode: SelectionMode::Indices,
         };
         let knobs_b = ExecutionKnobs {
-            chunk_cap: *g.pick(&[3usize, 11, 256, 4096]),
+            chunk_cap: *g.pick(&[3usize, 11, 256, 1024]),
             compact_threshold: 0.9,
             bitmap_threshold: 0.1,
             selection_mode: SelectionMode::Bitmap,

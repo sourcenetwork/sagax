@@ -349,14 +349,14 @@ fn prop_sparse_pack_blocking_ops_match_reference() {
     let dialect = Arc::new(StandardDialect::new());
 
     check_source(&Config::default().tests(80), |g: &mut Source| {
-        let chunk_cap = *g.pick(&[1usize, 3, 7, 9, 16, 31, 60, 64, 256, 1024, 2048]);
+        let chunk_cap = *g.pick(&[1usize, 3, 7, 9, 16, 31, 60, 64, 256, 1024]);
         let compact_threshold = *g.pick(&[0.0f64, 0.15, 0.25, 0.4, 0.6, 0.9, 1.0]);
         let knobs = ExecutionKnobs {
             chunk_cap,
             compact_threshold,
             ..ExecutionKnobs::default()
         };
-        // Exercise >1,024 rows on large-cap trials so the 1,024 clamp and cap-crossing packs fire.
+        // Exercise >1,024 rows on large-cap trials so cap-crossing packs fire.
         let max_rows = if chunk_cap >= 1024 && g.bool_with(0.35) {
             1_200
         } else {
@@ -374,7 +374,7 @@ fn prop_sparse_pack_blocking_ops_match_reference() {
             *g.pick(&[512usize, 2048, 8192, 64 * 1024])
         };
         let selectivity = g.int(0i64..=100);
-        let eff_cap = knobs.effective_chunk_cap() as u64;
+        let eff_cap = chunk_cap as u64;
 
         let scan_all = || PlanNode::Scan {
             collection: CollectionId(1),

@@ -285,8 +285,10 @@ fn a_kernel_with_an_entry_outside_its_code_is_not_published() {
         )
     };
     let rec = record(b"entries");
-    assert!(matches!(kernel.entry_ptr(&bad_entry), Err(SagaxError::JitLoad(_))));
+    assert!(matches!(
         rec.publish_kernel(kernel(Box::new([entry(0), entry(8)]))),
+        Err(SagaxError::JitLoad(_))
+    ));
     assert!(
         rec.native_slot.load().is_none(),
         "refused code is not published"
@@ -749,7 +751,10 @@ fn store_guard_panic_hands_off_cleanly_so_close_never_hangs() {
     // Hand the close off; it must return at once without waiting for the holder.
     let outcome = cache.close().unwrap();
     assert_eq!(outcome, CloseOutcome::HandedOff);
-    assert!(!cache.is_closed(), "is_closed must wait for the final state");
+    assert!(
+        !cache.is_closed(),
+        "is_closed must wait for the final state"
+    );
 
     release_panic.store(true, Ordering::Release);
     assert!(holder.join().is_err(), "holder thread should have panicked");
@@ -981,14 +986,15 @@ fn close_called_by_the_ledger_inside_a_store_job_returns() {
         c.handle_persist_and_load(vec![(rec, code)]);
         let _ = tx.send(());
     });
-    let returned = rx
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .is_ok();
+    let returned = rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
     assert!(
         !ledger.armed.load(Ordering::Acquire),
         "the job never reached the ledger"
     );
-    assert!(returned, "close() inside a store job waits for its own thread");
+    assert!(
+        returned,
+        "close() inside a store job waits for its own thread"
+    );
     job.join().unwrap();
     // The handed-off close finished on the job thread when its StoreGuard dropped.
     assert!(cache.is_closed());
@@ -1119,10 +1125,7 @@ fn is_closed_is_true_only_once_the_directory_lock_is_free() {
 
 #[test]
 fn is_closed_reopen_succeeds_in_a_loop() {
-    let dir = std::env::temp_dir().join(format!(
-        "sagax_cache_reopen_loop_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("sagax_cache_reopen_loop_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut last = open_dir_cache(&dir).unwrap();
     for cycle in 0..200 {
@@ -1190,7 +1193,9 @@ fn a_full_disk_cache_evicts_one_segment_per_write() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
-        report.iter().all(|l| l.contains("evicted 1 segments, result Ok")),
+        report
+            .iter()
+            .all(|l| l.contains("evicted 1 segments, result Ok")),
         "a full disk cache must evict one segment and take the write: {report:?}"
     );
 }
@@ -1205,7 +1210,10 @@ fn first_open_of_a_new_directory_picks_the_same_load_mode_as_the_second() {
             .map_or(0, |d| d.as_nanos())
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(!dir.exists(), "the directory must not exist before the first open");
+    assert!(
+        !dir.exists(),
+        "the directory must not exist before the first open"
+    );
     let first = open_dir_cache(&dir).unwrap();
     let first_mode = first.load_mode();
     first.close().unwrap();

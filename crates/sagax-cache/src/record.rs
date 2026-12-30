@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use kovan::AtomOption;
 use kovan_queue::array_queue::ArrayQueue;
 use kovan_queue::seg_queue::SegQueue;
-use sagax_core::{Dialect, Digest32, Ledger, Result, SampleCounts, SagaxError};
+use sagax_core::{Dialect, Digest32, Ledger, Result, SagaxError, SampleCounts};
 use sagax_data::LayoutRegistry;
 use sagax_data::native::{InputForm, NativePlan};
 use sagax_jit::{CodeTag, CompiledPlan, ExecutableMapping, KernelClass};
@@ -749,9 +749,7 @@ mod release_queue_tests {
         }
         let _ = q.drain_all();
         assert!(
-            counters
-                .iter()
-                .all(|c| c.load(Ordering::Acquire) == 1),
+            counters.iter().all(|c| c.load(Ordering::Acquire) == 1),
             "every release pushed across fast ring and overflow must be drained"
         );
         assert!(!q.drain_all(), "queue must be empty after drain_all");

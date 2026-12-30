@@ -392,7 +392,6 @@ fn int64_filter_loops_agree_with_plain_evaluation_with_and_without_nulls() {
     }
 }
 
-
 #[cfg(all(feature = "jit", target_os = "linux"))]
 #[test]
 fn a_probe_file_left_by_a_crash_does_not_change_the_load_mode() {
@@ -407,7 +406,10 @@ fn a_probe_file_left_by_a_crash_does_not_change_the_load_mode() {
     }
     let mode = sagax_jit::probe_load_mode(Some(&dir));
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(clean, sagax_jit::LoadMode::FromFile, "this directory cannot map files executable");
+    assert_eq!(
+        clean,
+        sagax_jit::LoadMode::FromFile,
+        "this directory cannot map files executable"
+    );
     assert_eq!(mode, clean);
 }
-

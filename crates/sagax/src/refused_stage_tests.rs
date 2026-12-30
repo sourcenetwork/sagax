@@ -182,7 +182,10 @@ fn a_plan_whose_code_has_an_entry_out_of_bounds_runs_interpreted() {
     let got = prep
         .eval_single_doc(&mut fresh, &params, &entry(&raw))
         .unwrap();
-    assert_eq!(got, expected, "an invalid entry must fall back to the interpreter");
+    assert_eq!(
+        got, expected,
+        "an invalid entry must fall back to the interpreter"
+    );
     assert_eq!(fresh.scratch.as_ref().map(|s| s.native_calls()), Some(0));
 
     // A normal run of the invalid kernel also finishes interpreted and wrong-entry-free.

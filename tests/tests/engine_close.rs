@@ -985,7 +985,6 @@ fn active_native_reader_inside_resume_survives_concurrent_close_and_reopen() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 /// A paused run across `close` with at least two chunks left after `close`: the run must keep
 /// producing the reference rows after the close, with native code unavailable while closed and
 /// native code running again on resume in the reopened engine's mode.
@@ -1017,7 +1016,8 @@ fn check_run_paused_with_two_chunks_left_after_close(tag: &str, load_mode: Optio
     let mut run = prep_a.start_in_workspace(&mut ws_a, &params).unwrap();
     let mut sink = MemoryRowSink::default();
     let page_size = 12usize;
-    let entries: Vec<RowEntry<'_>> = fx.dfv_user_blobs
+    let entries: Vec<RowEntry<'_>> = fx
+        .dfv_user_blobs
         .iter()
         .enumerate()
         .map(|(i, b)| RowEntry {
@@ -1136,12 +1136,8 @@ fn check_run_paused_with_two_chunks_left_after_close(tag: &str, load_mode: Optio
 #[test]
 fn run_paused_with_two_chunks_left_after_close_finishes_interpreted_with_exact_rows() {
     check_run_paused_with_two_chunks_left_after_close("two_chunks_default", None);
-    check_run_paused_with_two_chunks_left_after_close(
-        "two_chunks_copied",
-        Some(LoadMode::Copied),
-    );
+    check_run_paused_with_two_chunks_left_after_close("two_chunks_copied", Some(LoadMode::Copied));
 }
-
 
 #[cfg(target_os = "linux")]
 #[test]

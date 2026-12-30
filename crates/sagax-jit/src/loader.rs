@@ -743,10 +743,8 @@ mod review_tests {
     fn a_failed_map_fixed_restores_the_hole_and_releases_its_pages() {
         let page = os_page_size() as usize;
         let resv = Arc::new(SegmentReservation::reserve(page * 4).unwrap());
-        let dir = std::env::temp_dir().join(format!(
-            "sagax_jit_failed_fixed_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("sagax_jit_failed_fixed_{}", std::process::id()));
         let _ = std::fs::remove_file(&dir);
         let mut file = File::create(&dir).unwrap();
         file.write_all(&vec![0u8; page * 4]).unwrap();
@@ -795,6 +793,4 @@ mod review_tests {
             }
         }
     }
-
-
 }

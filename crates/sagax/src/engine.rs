@@ -629,7 +629,6 @@ impl Engine {
         self.inner.cache.is_closed()
     }
 
-
     /// The cache's queue lengths, the jobs run and the requests dropped, as read-only loads. A host
     /// that sees work queued while `jobs_run` does not move is not running jobs: sagax starts no
     /// thread, timer or callback, and [`JobNotifier::nudge`] stays its only call to the host.
@@ -977,10 +976,11 @@ pub(crate) fn fill_single_stages(
     let filled = table
         .set_plan(&engine.ledger, plan.map_or(&[], |p| &p.entries))
         .and_then(|()| match kernel {
-            Some(k) => {
-                let entries = validated_entries(k)?;
-                table.load(&engine.ledger, engine.helpers.native_ctx(), entries.into_iter())
-            }
+            Some(k) => table.load(
+                &engine.ledger,
+                engine.helpers.native_ctx(),
+                stage_entries(k),
+            ),
             None => {
                 table.unload();
                 Ok(())

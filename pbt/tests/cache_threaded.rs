@@ -469,4 +469,8 @@ fn prop_cache_threaded_interleavings_match_reference() {
         Ok(())
     })
     .assert_passed();
+    assert!(
+        NATIVE_RAN.load(Ordering::Acquire),
+        "no case ran native code"
+    );
 }

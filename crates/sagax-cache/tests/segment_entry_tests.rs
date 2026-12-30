@@ -103,7 +103,7 @@ fn recover(
         config(&dir),
         Arc::new(OsFileOps),
         sagax_jit::LoadMode::Copied,
-        Arc::new(kovan_queue::array_queue::ArrayQueue::new(16)),
+        Arc::new(sagax_cache::ReleaseQueue::new(16)),
         Arc::new(AtomicU64::new(0)),
     )
     .unwrap();

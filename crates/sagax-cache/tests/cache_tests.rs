@@ -682,7 +682,7 @@ fn recovery_holds_at_most_one_segment_of_records() {
         dir_config(&dir),
         Arc::new(OsFileOps),
         sagax_jit::LoadMode::Copied,
-        Arc::new(kovan_queue::array_queue::ArrayQueue::new(16)),
+        Arc::new(sagax_cache::ReleaseQueue::new(16)),
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
     )
     .unwrap();
@@ -810,7 +810,7 @@ fn a_format_1_segment_opens_with_every_bytecode_and_no_code_and_its_records_ask_
         dir_config(&dir),
         Arc::new(OsFileOps),
         sagax_jit::LoadMode::Copied,
-        Arc::new(kovan_queue::array_queue::ArrayQueue::new(16)),
+        Arc::new(sagax_cache::ReleaseQueue::new(16)),
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
     )
     .unwrap();

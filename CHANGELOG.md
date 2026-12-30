@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.2.0
+
+### Added
+
+- **`Engine::close` and `QueryCache::close` release the cache directory without waiting.**
+  A `.sgax` directory is held by an advisory `flock` on `<dir>/.sgax.lock` for as long as its cache
+  lives, so a host that closed a database could not reopen its own directory in the same process:
+  the second open failed with `cache directory is locked by another process`. `close` returns a
+  `CloseOutcome`: when no job holds the segment store it drops the store, releases the directory
+  lock, clears cached plans, returns their ledger bytes, flushes retired native kernels and drains
+  deferred releases before returning `Closed`; when a background store job holds the store it
+  returns `HandedOff` at once and the job's guard finishes the same close on its own thread, so
+  `close` called from a callback inside that job never waits on itself. `is_closed` becomes true
+  only in the final state, once the directory lock is released and the cache is empty; `close` is
+  idempotent. A run holds no executable mapping across resume calls: a run paused across `close`
+  finishes on the interpreter with the same rows, and a resume already inside a native call keeps
+  its mapping alive, and charged to the ledger, until that call returns and `run_job` drains it.
+- **A closed engine refuses further work with `SagaxError::CacheClosed`.** `prepare`,
+  `prepare_workspace`, `import_plan_artifact`, `eval_single_doc`, and starting a `KeptPlan` that
+  outlived its engine return a typed error rather than panicking, and `run_job` runs no normal jobs
+  after `close` while still draining late deferred mapping releases.
+
+### Changed
+
+- **`SagaxError` is now `#[non_exhaustive]`.** Adding future error variants will no longer break
+  exhaustive matches in downstream crates.
+- **Owned executable mappings and shared `Arc<SegmentReservation>` lifetimes (`sagax-jit`,
+  `sagax-cache`).**
+  - `SegmentReservation::map_readonly_file_at` now takes `&Arc<Self>` and rejects overlapping
+    `MAP_FIXED` ranges so reservations stay mapped until the last live mapping drops and cannot be
+    overwritten or double-unmapped.
+  - Removed raw pointer helpers `ExecutableMapping::into_raw` and `ExecutableMapping::unmap_raw`,
+    and removed `SegmentStore::notify_mapping_released`.
+  - Replaced `ArrayQueue<MappingRelease>` with the lossless `ReleaseQueue` (fast ring plus
+    unbounded overflow spill) and updated `SegmentMapping::new`, `SegmentMapping::new_with_copied`,
+    `SegmentStore::open`, `SegmentStore::load_from_disk`, `SegmentStore::write_batch`, and
+    `MappingRelease` to carry owned `ExecutableMapping` handles and RAII ledger /
+    `SegmentDiskRetirement` accounting.
+  - `QueryCache::close` and `Engine::close` hand off to an in-flight background store job rather
+    than waiting for it, `store_poisoned_refusals` counts store acquisitions refused after a job
+    panicked while holding the store, `run_job` flushes and drains any retired kernels when a job
+    ends so an idle job thread never holds retired code, and `ReleaseQueue` uses `kovan-queue`'s
+    unbounded `SegQueue` for its overflow instead of a hand-written stack.
+  - `PlanRecord::publish_kernel` returns a `Result`: a kernel with an entry outside its mapped code
+    is refused, and its plan runs on the interpreter.
+
 ## 0.1.1
 
 ### Fixed

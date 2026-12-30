@@ -7,6 +7,7 @@ pub type Result<T> = core::result::Result<T, SagaxError>;
 
 /// Structured error enum covering all public and internal `sagax` failures.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum SagaxError {
     /// Plan encoding or decoding failed due to malformed or truncated bytes.
     #[error("invalid canonical plan encoding: {0}")]
@@ -65,6 +66,10 @@ pub enum SagaxError {
     /// Cache directory is already locked by another process.
     #[error("cache directory is locked by another process: {0}")]
     DirectoryLocked(String),
+
+    /// The engine or its cache was closed: its directory lock is released and it runs nothing.
+    #[error("the query cache is closed")]
+    CacheClosed,
 
     /// Cache file I/O or mapping error.
     #[error("cache I/O error: {0}")]

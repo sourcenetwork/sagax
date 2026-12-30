@@ -44,15 +44,18 @@ impl Engine {
         origin: ArtifactOrigin,
         enqueue_compile: bool,
     ) -> Result<PlanKey> {
+        self.inner.cache.ensure_open()?;
         artifact.verify(self.inner.cache.integrity_key())?;
 
-        let catalog = self.inner.catalog.load();
-        let dialect = self.inner.dialect.load();
+        // Clone the snapshot Arcs and drop kovan guards before decoding, lowering, or invoking
+        // user dissemination callbacks.
+        let catalog = Arc::clone(&*self.inner.catalog.load());
+        let dialect = Arc::clone(&*self.inner.dialect.load());
+        let layouts = Arc::clone(&*self.inner.layouts.load());
 
         let spec = decode_plan(&artifact.plan_bytes)?;
-        TypeChecker::check(&spec, &**catalog, &**dialect)?;
+        TypeChecker::check(&spec, &*catalog, &*dialect)?;
 
-        let layouts = self.inner.layouts.load();
         let mut key_buf = Vec::new();
         PlanKey::write_into(
             &mut key_buf,
@@ -71,15 +74,17 @@ impl Engine {
         let program = match origin {
             ArtifactOrigin::RemotePeer => {
                 // D12: Never trust remote bytecode or native code; always lower locally.
-                Arc::new(PlanLowerer::lower(&spec, &**catalog, &**dialect)?)
+                Arc::new(PlanLowerer::lower(&spec, &*catalog, &*dialect)?)
             }
             ArtifactOrigin::TrustedSelf | ArtifactOrigin::LocalNode => {
-                if let Some(bc_bytes) = &artifact.bytecode_bytes {
+                if artifact.plan_key == key
+                    && let Some(bc_bytes) = &artifact.bytecode_bytes
+                {
                     let decoded = BytecodeProgram::decode(bc_bytes)?;
                     BytecodeVerifier::verify(&decoded)?;
                     Arc::new(decoded)
                 } else {
-                    Arc::new(PlanLowerer::lower(&spec, &**catalog, &**dialect)?)
+                    Arc::new(PlanLowerer::lower(&spec, &*catalog, &*dialect)?)
                 }
             }
         };
@@ -97,6 +102,7 @@ impl Engine {
             },
         ));
         let rec = self.inner.cache.register_or_get(rec);
+        self.inner.cache.ensure_open()?;
         if enqueue_compile {
             let _ = self.inner.cache.request_compile(rec);
         }

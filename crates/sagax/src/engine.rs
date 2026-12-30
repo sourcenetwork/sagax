@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use kovan::Atom;
 use sagax_cache::{
-    CacheConfig, CacheMetrics, EntryRef, FileOps, FnPlanCallback, JobStatus, LoadedKernel,
-    PlanDisseminationCallback, PlanEvent, PlanRecord, QueryCache, RecordPins, measured_entries,
+    CacheConfig, CacheMetrics, CloseOutcome, EntryRef, FileOps, FnPlanCallback, JobStatus,
+    LoadedKernel, PlanDisseminationCallback, PlanEvent, PlanRecord, QueryCache, RecordPins,
+    measured_entries,
 };
 use sagax_core::{
     Catalog, DataType, Dialect, JobNotifier, KeyBounds, Ledger, MemorySpillStore, NoopNotifier,
@@ -52,6 +53,7 @@ macro_rules! plan_handle_api {
             workspace: &mut Workspace,
             params: &'p [ParamValue<'p>],
         ) -> Result<QueryRun<'p>> {
+            self.check_open()?;
             let scratch = workspace.scratch.take().unwrap_or_default();
             let (engine, record, settled) = self.parts();
             start_run(
@@ -71,6 +73,7 @@ macro_rules! plan_handle_api {
             workspace: &Workspace,
             params: &'p [ParamValue<'p>],
         ) -> Result<QueryRun<'p>> {
+            self.check_open()?;
             let (engine, record, settled) = self.parts();
             start_run(
                 engine,
@@ -94,6 +97,7 @@ macro_rules! plan_handle_api {
             params: &[ParamValue<'_>],
             entry: &sagax_data::RowEntry<'_>,
         ) -> Result<bool> {
+            self.check_open()?;
             let (engine, record, settled) = self.parts();
             crate::single_doc::eval_single_doc(engine, record, settled, workspace, params, entry)
         }
@@ -461,32 +465,35 @@ impl Engine {
     /// Prepare the canonical plan currently stored inside `workspace.plan_bytes()` with zero
     /// temporary heap allocations on warm cache hits. The handle borrows this engine.
     pub fn prepare_workspace(&self, workspace: &mut Workspace) -> Result<PreparedPlan<'_>> {
-        let cat = self.inner.catalog.load();
-        let lay = self.inner.layouts.load();
-        let dia = self.inner.dialect.load();
+        let (cat, lay, dia) = {
+            let cat = self.inner.catalog.load();
+            let lay = self.inner.layouts.load();
+            let dia = self.inner.dialect.load();
 
-        PlanKey::write_into(
-            &mut workspace.key_scratch,
-            cat.version(),
-            lay.digest(),
-            dia.digest(),
-            &workspace.plan_scratch,
-        );
+            PlanKey::write_into(
+                &mut workspace.key_scratch,
+                cat.version(),
+                lay.digest(),
+                dia.digest(),
+                &workspace.plan_scratch,
+            );
 
-        if let Some(rec) = self.inner.cache.lookup(&workspace.key_scratch) {
-            workspace.hits += 1;
-            return Ok(PreparedPlan {
-                engine: self,
-                record: rec,
-                settled: SetOnce::new(),
-            });
-        }
-
+            if let Some(rec) = self.inner.cache.lookup(&workspace.key_scratch) {
+                workspace.hits += 1;
+                return Ok(PreparedPlan {
+                    engine: self,
+                    record: rec,
+                    settled: SetOnce::new(),
+                });
+            }
+            // Clone Arcs and drop kovan guards before slow lowering/encoding/registration.
+            (Arc::clone(&*cat), Arc::clone(&*lay), Arc::clone(&*dia))
+        };
         workspace.misses += 1;
         self.prepare_miss(
             &workspace.plan_scratch,
             &workspace.key_scratch,
-            &**cat,
+            &*cat,
             &dia,
             &lay,
         )
@@ -499,31 +506,36 @@ impl Engine {
         workspace: &mut Workspace,
         plan_bytes: &[u8],
     ) -> Result<PreparedPlan<'_>> {
-        let cat = self.inner.catalog.load();
-        let lay = self.inner.layouts.load();
-        let dia = self.inner.dialect.load();
+        let (cat, lay, dia) = {
+            let cat = self.inner.catalog.load();
+            let lay = self.inner.layouts.load();
+            let dia = self.inner.dialect.load();
 
-        PlanKey::write_into(
-            &mut workspace.key_scratch,
-            cat.version(),
-            lay.digest(),
-            dia.digest(),
-            plan_bytes,
-        );
+            PlanKey::write_into(
+                &mut workspace.key_scratch,
+                cat.version(),
+                lay.digest(),
+                dia.digest(),
+                plan_bytes,
+            );
 
-        if let Some(rec) = self.inner.cache.lookup(&workspace.key_scratch) {
-            workspace.hits += 1;
-            return Ok(PreparedPlan {
-                engine: self,
-                record: rec,
-                settled: SetOnce::new(),
-            });
-        }
-
+            if let Some(rec) = self.inner.cache.lookup(&workspace.key_scratch) {
+                workspace.hits += 1;
+                return Ok(PreparedPlan {
+                    engine: self,
+                    record: rec,
+                    settled: SetOnce::new(),
+                });
+            }
+            // Clone Arcs and drop kovan guards before slow lowering/encoding/registration.
+            (Arc::clone(&*cat), Arc::clone(&*lay), Arc::clone(&*dia))
+        };
         workspace.misses += 1;
-        self.prepare_miss(plan_bytes, &workspace.key_scratch, &**cat, &dia, &lay)
+        self.prepare_miss(plan_bytes, &workspace.key_scratch, &*cat, &dia, &lay)
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn prepare_miss(
         &self,
         plan_bytes: &[u8],
@@ -532,6 +544,7 @@ impl Engine {
         dialect: &Arc<dyn Dialect>,
         layouts: &Arc<LayoutRegistry>,
     ) -> Result<PreparedPlan<'_>> {
+        self.inner.cache.ensure_open()?;
         let spec: PlanSpec = decode_plan(plan_bytes)?;
         let _typed = TypeChecker::check(&spec, cat, &**dialect)?;
         let prog = Arc::new(PlanLowerer::lower(&spec, cat, &**dialect)?);
@@ -550,6 +563,7 @@ impl Engine {
             },
         ));
         let rec = self.inner.cache.register_or_get(rec);
+        self.inner.cache.ensure_open()?;
 
         Ok(PreparedPlan {
             engine: self,
@@ -559,11 +573,17 @@ impl Engine {
     }
 
     /// Execute one bounded background job (index add, compile, disk write/verify, unmap release).
-    /// Returns `true` if a job ran.
+    /// Returns `true` if a job ran. After [`close`](Self::close), runs no normal jobs but still
+    /// drains any late deferred mapping releases.
     pub fn run_job(&self) -> bool {
+        if self.inner.cache.ensure_open().is_err() {
+            return self.inner.cache.drain_closed_releases();
+        }
         let cat_ver = self.inner.catalog.load().version();
-        let lay = self.inner.layouts.load();
-        let dia = self.inner.dialect.load();
+        // Clone the Arcs and drop the kovan guards before running background compile/disk I/O so
+        // epoch reclamation is never pinned across slow background jobs.
+        let lay = Arc::clone(&*self.inner.layouts.load());
+        let dia = Arc::clone(&*self.inner.dialect.load());
         self.inner
             .cache
             .run_job(self.inner.compiler.as_ref(), cat_ver, &dia, &lay)
@@ -578,6 +598,35 @@ impl Engine {
             shadow_mismatches: self.inner.shadow_mismatches.load(Ordering::Relaxed),
             jobs: self.inner.cache.job_status(),
         }
+    }
+
+    /// Close the engine's cache without waiting for another thread.
+    ///
+    /// New work is refused from the moment this is called. If no background store job holds the
+    /// segment store, this call drops the store and releases the `.sgax` directory lock, clears
+    /// cached plans and returns their memory ledger bytes, flushes retired native kernels, and
+    /// unmaps unheld executable code before returning [`CloseOutcome::Closed`]. If a background
+    /// store job holds the store, this call returns [`CloseOutcome::HandedOff`] at once and the
+    /// job's guard finishes the same close on its own thread, so calling `close` from a callback
+    /// inside that job (such as the ledger) never waits on itself.
+    ///
+    /// [`is_closed`](Self::is_closed) becomes true only in the final state, once the directory
+    /// lock is released and the cache is empty. After that, [`prepare`](Self::prepare),
+    /// [`prepare_workspace`](Self::prepare_workspace), [`import_plan_artifact`](Self::import_plan_artifact),
+    /// starting a [`KeptPlan`] or calling [`KeptPlan::eval_single_doc`] fails with
+    /// [`SagaxError::CacheClosed`], and [`run_job`](Self::run_job) runs no normal jobs but drains
+    /// late deferred mapping releases. A run does not keep code mapped across a pause: each
+    /// resume reads the record's slot under a guard for that call only; a run paused across close
+    /// finishes on the interpreter with the same rows, and a resume already inside a native call
+    /// keeps its mapping alive until that call returns. Closing again succeeds and does not wait.
+    pub fn close(&self) -> Result<CloseOutcome> {
+        self.inner.cache.close()
+    }
+
+    /// Whether [`close`](Self::close) has reached its final state: the directory lock is
+    /// released and the cache is empty.
+    pub fn is_closed(&self) -> bool {
+        self.inner.cache.is_closed()
     }
 
     /// The cache's queue lengths, the jobs run and the requests dropped, as read-only loads. A host
@@ -699,12 +748,24 @@ impl<'e> PreparedPlan<'e> {
         (&self.engine.inner, &self.record, &self.settled)
     }
 
+    /// A prepared plan borrows its engine, so no extra closed check runs on its hot start path.
+    #[inline(always)]
+    fn check_open(&self) -> Result<()> {
+        Ok(())
+    }
+
     plan_handle_api!();
 }
 
 impl KeptPlan {
     pub(super) fn parts(&self) -> (&EngineInner, &Arc<PlanRecord>, &SetOnce<PlanRecord>) {
         (&self.engine.inner, &self.record, &self.settled)
+    }
+
+    /// A kept plan may outlive its engine's close; refuse its start where the record resolves.
+    #[inline]
+    fn check_open(&self) -> Result<()> {
+        self.engine.inner.cache.ensure_open()
     }
 
     plan_handle_api!();
@@ -871,13 +932,15 @@ pub(crate) fn run_env_of<'e>(engine: &'e EngineInner, record: &RunRecord<'e>) ->
     }
 }
 
-/// The stage entries of `kernel`, each with its entry point typed by the signature of its class.
+/// The stage entries of `kernel`, a kernel read from a record's native slot, each with its entry
+/// point typed by the signature of its class.
 fn stage_entries(kernel: &LoadedKernel) -> impl ExactSizeIterator<Item = StageEntry> + '_ {
     kernel.entries.iter().map(|entry| StageEntry {
         op_index: entry.op_index,
         class: entry.class,
         form: entry.form,
-        func: stage_fn(kernel, entry),
+        // SAFETY: every caller passes the kernel of a native slot, checked when it was published.
+        func: unsafe { stage_fn(kernel, entry) },
     })
 }
 
@@ -933,10 +996,14 @@ pub(crate) fn fill_single_stages(
 }
 
 /// The entry point of `entry`, typed by the signature of its class.
-fn stage_fn(kernel: &LoadedKernel, entry: &EntryRef) -> StageFn {
-    let ptr = kernel.entry_ptr(entry);
-    // SAFETY: the entry's class names the signature the compiler gave the function at `ptr`.
+///
+/// # Safety
+/// `kernel` was read from a record's native slot, so its entries were checked.
+unsafe fn stage_fn(kernel: &LoadedKernel, entry: &EntryRef) -> StageFn {
+    // SAFETY: the offsets were checked at publish, and the entry's class names the signature the
+    // compiler gave the function at `ptr`.
     unsafe {
+        let ptr = kernel.entry_ptr(entry);
         match entry.class {
             KernelClass::MultiFilter => {
                 StageFn::MultiFilter(core::mem::transmute::<*const u8, MultiFilterFn>(ptr))

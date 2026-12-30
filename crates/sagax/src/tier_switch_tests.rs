@@ -220,7 +220,7 @@ fn a_run_that_switches_tier_at_every_resume_allocates_nothing() {
         if resumes.is_multiple_of(2) {
             record.native_slot.store_none();
         } else {
-            record.publish_kernel(saved.clone());
+            record.publish_kernel(saved.clone()).unwrap();
         }
         let input = if eof {
             ResumeInput::DecodedRows {

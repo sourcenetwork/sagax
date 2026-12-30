@@ -436,9 +436,10 @@ impl SegmentStore {
         let carry_items = self.ensure_space(code_aligned + estimated_rec_len, live_keys)?;
         if !carry_items.is_empty() {
             for item in carry_items {
-                if let Ok((_, lk)) = self.write_raw_into_active(&item.record, &item.kernel, ledger)
-                {
-                    item.record.publish_kernel(lk);
+                let carried = self
+                    .write_raw_into_active(&item.record, &item.kernel, ledger)
+                    .and_then(|(_, lk)| item.record.publish_kernel(lk));
+                if carried.is_ok() {
                     self.carried_over_records += 1;
                 }
             }
@@ -771,8 +772,8 @@ impl SegmentStore {
         let _ = self.file_ops.remove_file(&oldest.path);
         // Every file-backed mapping of `oldest` shares `oldest.disk_retirement` (and its
         // `Arc<SegmentReservation>`). Marking the segment unlinked here subtracts `oldest.size`
-        // from `allocated_bytes` exactly once when the very last mapping (and `oldest` itself)
-        // drops — regardless of drop order or whether `QueryCache` was already closed/dropped.
+        // from `allocated_bytes` immediately, even while mappings of the old segment are still
+        // draining through kovan, so a full cache can evict one segment and take the next write.
         oldest.disk_retirement.mark_unlinked(oldest.size);
         self.evicted_segments += 1;
         Ok(carried)

@@ -66,7 +66,7 @@ tla:
         "${tlc[@]}" -workers auto -metadir "$(mktemp -d -p "$meta")" -config "$1" "$2.tla" >"$meta/out" 2>&1
     }
     fail=0
-    for m in CacheDiskLifecycle CacheFindOrAdd GroupTable PincDissemination KeptStore PipelineDriver RowViewLifetime SpillProtocol ZeroAllocExecution HashJoin; do
+    for m in CacheClose CacheDiskLifecycle CacheFindOrAdd GroupTable PincDissemination KeptStore PipelineDriver RowViewLifetime SpillProtocol ZeroAllocExecution HashJoin; do
         s=$SECONDS
         # `<model>.cfg` is the main config; `<model>_nospill.cfg` and every `<model>_green*.cfg` are
         # further cases of the same model that must hold.

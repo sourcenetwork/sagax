@@ -2,8 +2,8 @@
 //! returns, the directory may be opened again in the same process, any run in flight across
 //! `close` finishes cleanly without SIGSEGV, dropping an older closed engine never disturbs a
 //! newer engine's mappings, copied code and ledger bytes are released before `close` returns,
-//! `close` waits for any in-flight store job, and anything that outlives `close` is refused with
-//! `SagaxError::CacheClosed`.
+//! `close` hands off to an in-flight store job without waiting, and anything that outlives
+//! `close` is refused with `SagaxError::CacheClosed`.
 
 mod common;
 
@@ -18,10 +18,10 @@ use std::time::Duration;
 static KOVAN_EPOCH_GATE: RwLock<()> = RwLock::new(());
 
 use sagax::{
-    ArtifactOrigin, BinaryOp, CacheConfig, CappedLedger, CollectionId, CompilePolicy, DataType,
-    Engine, Expr, FieldId, FileOps, Ledger, LoadMode, MemoryRowSink, OsFileOps, ParamValue,
-    PlanNode, PlanSpec, ReferenceEvaluator, ResumeInput, RowEntry, RowPage, RowSink, SagaxError,
-    ScalarValue, SinkStatus, Step, Workspace,
+    ArtifactOrigin, BinaryOp, CacheConfig, CappedLedger, CloseOutcome, CollectionId, CompilePolicy,
+    DataType, Engine, ExecutionKnobs, Expr, FieldId, FileOps, Ledger, LoadMode, MemoryRowSink,
+    OsFileOps, ParamValue, PlanNode, PlanSpec, ReferenceEvaluator, ResumeInput, RowEntry, RowPage,
+    RowSink, SagaxError, ScalarValue, SinkStatus, Step, Workspace,
 };
 
 fn unique_tmp(tag: &str) -> PathBuf {
@@ -125,17 +125,48 @@ fn engine_on(
     warm_on_open: bool,
     ledger: Option<Arc<dyn Ledger>>,
 ) -> Engine {
+    engine_on_knobs(
+        fx,
+        dir,
+        load_mode,
+        warm_on_open,
+        ledger,
+        ExecutionKnobs::default(),
+    )
+}
+
+fn engine_on_knobs(
+    fx: &common::TestFixture,
+    dir: &Path,
+    load_mode: Option<LoadMode>,
+    warm_on_open: bool,
+    ledger: Option<Arc<dyn Ledger>>,
+    knobs: ExecutionKnobs,
+) -> Engine {
     let mut b = Engine::builder()
         .catalog(Arc::clone(&fx.catalog) as Arc<dyn sagax::Catalog>)
         .dialect(Arc::clone(&fx.dialect) as Arc<dyn sagax::Dialect>)
         .layouts(Arc::clone(&fx.layouts))
         .cache(dir_config(dir, load_mode, warm_on_open))
         .compile_policy(CompilePolicy::FirstRun)
-        .force_jit_multi_filter(true);
+        .force_jit_multi_filter(true)
+        // `native_calls` counts generated row walks, not filters: compile the walk too.
+        .measure_native(&[sagax::KernelClass::LayoutWalk])
+        .knobs(knobs);
     if let Some(l) = ledger {
         b = b.ledger(l);
     }
     b.build().unwrap()
+}
+
+/// Drain a closed engine until `ledger` is down to `bytes`, for at most five seconds. A reader pinned
+/// on another thread (the other tests of this process) can hold a release back for a moment.
+fn drain_to(engine: &Engine, ledger: &CappedLedger, bytes: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ledger.used_bytes() != bytes && std::time::Instant::now() < deadline {
+        engine.run_job();
+        std::thread::yield_now();
+    }
 }
 
 /// Seed `dir` using an earlier engine so compiled native code is persisted in `.sgax` segments on
@@ -243,10 +274,11 @@ fn a_closed_engine_refuses_all_entry_points_and_returns_ledger_bytes() {
     // Recycle/drop workspace scratch so only cache ledger accounting is measured.
     drop(ws);
 
+    drain_to(&engine, &ledger, baseline);
     assert_eq!(
         ledger.used_bytes(),
         baseline,
-        "memory ledger must return to its pre-plan value as soon as close returns"
+        "memory ledger must return to its pre-plan value after close"
     );
 
     let mut ws = engine.workspace();
@@ -262,7 +294,14 @@ fn a_closed_engine_refuses_all_entry_points_and_returns_ledger_bytes() {
         engine.prepare_workspace(&mut ws),
         Err(SagaxError::CacheClosed)
     ));
-    assert!(!engine.run_job(), "a closed engine runs no job");
+    // `run_job` may still return true here: it also releases memory a reader held back.
+    let jobs_run = engine.job_status().jobs_run;
+    engine.run_job();
+    assert_eq!(
+        engine.job_status().jobs_run,
+        jobs_run,
+        "a closed engine runs no job"
+    );
     assert!(matches!(
         kept.start_in_workspace(&mut ws, &params),
         Err(SagaxError::CacheClosed)
@@ -579,7 +618,7 @@ fn close_reopen_then_drop_closed_engine_keeps_new_engine_native_code_intact() {
 }
 
 #[test]
-fn copied_code_unmaps_and_returns_ledger_bytes_before_close_returns() {
+fn copied_code_unmaps_and_returns_ledger_bytes_after_close() {
     let _epoch_gate = KOVAN_EPOCH_GATE.read().unwrap();
     let fx = common::TestFixture::build(24);
     let dir = unique_tmp("copied_unmap");
@@ -619,11 +658,12 @@ fn copied_code_unmaps_and_returns_ledger_bytes_before_close_returns() {
 
     // `MappingRelease::drop` unmaps `ExecutableMapping` before releasing its RAII ledger grant,
     // so `ledger.used_bytes() == 0` here proves both plan bytes and copied executable pages were
-    // unmapped and refunded before `close()` returned — deterministically under parallel tests.
+    // unmapped and refunded while the closed engine is still alive.
+    drain_to(&engine_a, &ledger, 0);
     assert_eq!(
         ledger.used_bytes(),
         0,
-        "copied code mapping and plan bytes must return to the ledger before close returns"
+        "copied code mapping and plan bytes must return to the ledger once closed"
     );
 
     // Engine B reopens cleanly and executes copied native code while closed Engine A still lives.
@@ -648,8 +688,8 @@ fn copied_code_unmaps_and_returns_ledger_bytes_before_close_returns() {
 }
 
 /// Fault-injecting `FileOps` that pauses the first `write_at` call until released, proving
-/// `Engine::close` waits for an in-flight background store job to finish before releasing the
-/// directory lock.
+/// `Engine::close` hands off to an in-flight background store job and returns without waiting,
+/// after which the job's guard finishes the close on its own thread.
 struct BlockingWriteFileOps {
     armed: AtomicBool,
     entered: Mutex<Option<mpsc::Sender<()>>>,
@@ -697,7 +737,7 @@ impl FileOps for BlockingWriteFileOps {
 }
 
 #[test]
-fn close_waits_for_in_flight_background_store_job_then_releases_lock() {
+fn close_hands_off_in_flight_background_store_job_then_releases_lock() {
     let fx = common::TestFixture::build(24);
     let dir = unique_tmp("busy_store");
     let spec = native_filter_spec();
@@ -739,7 +779,7 @@ fn close_waits_for_in_flight_background_store_job_then_releases_lock() {
         expected
     );
 
-    // Drive background jobs on a worker thread until the store mutex is held inside `write_at`.
+    // Drive background jobs on a worker thread until the store is held inside `write_at`.
     let bg_engine = engine.clone();
     let bg_handle = std::thread::spawn(move || while bg_engine.run_job() {});
 
@@ -747,7 +787,8 @@ fn close_waits_for_in_flight_background_store_job_then_releases_lock() {
         .recv_timeout(Duration::from_secs(5))
         .expect("background job must enter SegmentStore::write_at");
 
-    // Start `close()` on another thread while the background job holds the store.
+    // Start `close()` on another thread while the background job holds the store. It must
+    // hand off and return at once, not wait for the paused write.
     let (close_done_tx, close_done_rx) = mpsc::channel();
     let close_engine = engine.clone();
     let finished_at_close = Arc::clone(&write_finished);
@@ -757,23 +798,35 @@ fn close_waits_for_in_flight_background_store_job_then_releases_lock() {
         let _ = close_done_tx.send((res, saw_finished));
     });
 
-    // While `write_at` is paused, `close()` cannot have finished ahead of it.
-    assert!(close_done_rx.try_recv().is_err());
-
-    // Release the background store write; `close()` must observe `write_finished == true`.
-    release_tx.send(()).unwrap();
-    let (close_res, saw_finished) = close_done_rx
+    let (outcome, saw_finished) = close_done_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("close must complete once the store job finishes");
-    assert!(close_res.is_ok(), "close failed: {close_res:?}");
-    assert!(
-        saw_finished,
-        "close() must wait until the in-flight SegmentStore::write_at finishes"
+        .expect("close() must return without waiting for the in-flight store job");
+    assert_eq!(
+        outcome.unwrap(),
+        CloseOutcome::HandedOff,
+        "close() must hand off to the store job holding the store"
     );
+    assert!(!saw_finished, "the background write had not finished yet");
+    assert!(
+        !engine.is_closed(),
+        "is_closed must stay false until the handed-off close finishes"
+    );
+    assert!(matches!(
+        Engine::builder()
+            .catalog(Arc::clone(&fx.catalog) as Arc<dyn sagax::Catalog>)
+            .dialect(Arc::clone(&fx.dialect) as Arc<dyn sagax::Dialect>)
+            .layouts(Arc::clone(&fx.layouts))
+            .cache(dir_config(&dir, None, false))
+            .build(),
+        Err(SagaxError::DirectoryLocked(_))
+    ));
+
+    // Release the background store write; its guard finishes the close on its own thread.
+    release_tx.send(()).unwrap();
     bg_handle.join().unwrap();
     close_handle.join().unwrap();
-
     assert!(engine.is_closed());
+
     let reopened = engine_on(&fx, &dir, None, true, None);
     while reopened.run_job() {}
     let mut ws_b = reopened.workspace();
@@ -916,6 +969,7 @@ fn active_native_reader_inside_resume_survives_concurrent_close_and_reopen() {
     // Late deferred releases drain cleanly via `run_job()` / `close()` / `drop()`.
     while engine_a.run_job() {}
     engine_a.close().unwrap();
+    drain_to(&engine_a, &ledger, 0);
     drop(engine_a);
     assert_eq!(
         ledger.used_bytes(),
@@ -929,4 +983,167 @@ fn active_native_reader_inside_resume_survives_concurrent_close_and_reopen() {
     );
     engine_b.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A paused run across `close` with at least two chunks left after `close`: the run must keep
+/// producing the reference rows after the close, with native code unavailable while closed and
+/// native code running again on resume in the reopened engine's mode.
+fn check_run_paused_with_two_chunks_left_after_close(tag: &str, load_mode: Option<LoadMode>) {
+    let fx = common::TestFixture::build(32);
+    let dir = unique_tmp(tag);
+    let spec = native_filter_spec();
+    let bytes = common::encode_spec(&spec);
+    let params = native_params();
+    let expected = reference_rows(&fx, &spec, &params);
+
+    seed_directory(&fx, &dir, load_mode, &bytes, &params, &expected);
+
+    let knobs = ExecutionKnobs {
+        chunk_cap: 8,
+        ..Default::default()
+    };
+    let engine_a = engine_on_knobs(&fx, &dir, load_mode, true, None, knobs);
+    while engine_a.run_job() {}
+    let mut ws_a = engine_a.workspace();
+    let prep_a = engine_a.prepare(&mut ws_a, &bytes).unwrap();
+    if engine_a.metrics().load_mode != LoadMode::InterpreterOnly {
+        assert!(
+            prep_a.has_native_code(),
+            "engine A must load native code from the seeded directory"
+        );
+    }
+
+    let mut run = prep_a.start_in_workspace(&mut ws_a, &params).unwrap();
+    let mut sink = MemoryRowSink::default();
+    let page_size = 12usize;
+    let entries: Vec<RowEntry<'_>> = fx
+        .dfv_user_blobs
+        .iter()
+        .enumerate()
+        .map(|(i, b)| RowEntry {
+            key: b"k",
+            value: b.as_slice(),
+            doc_id: Some(b"d"),
+            deleted: false,
+            version: (i + 1) as u64,
+        })
+        .collect();
+
+    // Ask for the first page, deliver it, and get the next cursor; then close while at least
+    // 20 rows (two 8-row native chunks with chunk_cap 8) remain undelivered.
+    let first = run.resume(None, 256, &mut sink).unwrap();
+    match first {
+        Step::NeedPage(req) if req.cursor == 0 => {}
+        other => panic!("expected NeedPage(0), got {other:?}"),
+    }
+    let page0 = &entries[..page_size.min(entries.len())];
+    let mut cursor = loop {
+        match run
+            .resume(
+                Some(ResumeInput::Page(RowPage {
+                    page_id: 1,
+                    entries: page0,
+                })),
+                256,
+                &mut sink,
+            )
+            .unwrap()
+        {
+            Step::Yield => {}
+            Step::NeedPage(req) => break req.cursor,
+            Step::Done => {
+                panic!("test requires more than one page of rows to pause with chunks left")
+            }
+            other => panic!("unexpected first page step {other:?}"),
+        }
+    };
+
+    let calls_before_close = run.stats().native_calls;
+    if engine_a.metrics().load_mode != LoadMode::InterpreterOnly {
+        assert!(
+            calls_before_close > 0,
+            "the first page before close must run native code (at least one chunk)"
+        );
+    }
+    engine_a.close().unwrap();
+    assert!(engine_a.is_closed());
+
+    // Resume to completion across the close: must still equal the reference rows.
+    loop {
+        let start = (cursor as usize) * page_size;
+        if start >= entries.len() {
+            match run
+                .resume(
+                    Some(ResumeInput::DecodedRows {
+                        rows: Vec::new(),
+                        eof: true,
+                    }),
+                    256,
+                    &mut sink,
+                )
+                .unwrap()
+            {
+                Step::Yield => {}
+                Step::Done => break,
+                other => panic!("unexpected EOF step {other:?}"),
+            }
+        } else {
+            let end = (start + page_size).min(entries.len());
+            loop {
+                match run
+                    .resume(
+                        Some(ResumeInput::Page(RowPage {
+                            page_id: cursor + 1,
+                            entries: &entries[start..end],
+                        })),
+                        256,
+                        &mut sink,
+                    )
+                    .unwrap()
+                {
+                    Step::Yield => {}
+                    Step::NeedPage(req) => {
+                        cursor = req.cursor;
+                        break;
+                    }
+                    Step::Done => {
+                        cursor = u64::MAX;
+                        break;
+                    }
+                    other => panic!("unexpected step {other:?}"),
+                }
+            }
+            if cursor == u64::MAX {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        sink.rows, expected,
+        "a run paused with chunks left after close must still produce exact rows"
+    );
+    assert_eq!(
+        run.stats().native_calls,
+        calls_before_close,
+        "no native call may run after close cleared the slot"
+    );
+    run.recycle_into(&mut ws_a);
+    drop(prep_a);
+    drop(engine_a);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_paused_with_two_chunks_left_after_close_finishes_interpreted_with_exact_rows() {
+    check_run_paused_with_two_chunks_left_after_close("two_chunks_default", None);
+    check_run_paused_with_two_chunks_left_after_close("two_chunks_copied", Some(LoadMode::Copied));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_paused_with_two_chunks_left_after_close_from_file() {
+    check_run_paused_with_two_chunks_left_after_close(
+        "two_chunks_from_file",
+        Some(LoadMode::FromFile),
+    );
 }

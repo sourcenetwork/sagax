@@ -391,3 +391,25 @@ fn int64_filter_loops_agree_with_plain_evaluation_with_and_without_nulls() {
         }
     }
 }
+
+#[cfg(all(feature = "jit", target_os = "linux"))]
+#[test]
+fn a_probe_file_left_by_a_crash_does_not_change_the_load_mode() {
+    let dir = std::env::temp_dir().join(format!("sagax_probe_left_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let clean = sagax_jit::probe_load_mode(Some(&dir));
+    // What a killed process leaves behind for a restarted container with the same pid.
+    for seq in 0..64 {
+        let name = format!(".sgax_probe.{}.{seq}.tmp", std::process::id());
+        std::fs::write(dir.join(name), b"").unwrap();
+    }
+    let mode = sagax_jit::probe_load_mode(Some(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        clean,
+        sagax_jit::LoadMode::FromFile,
+        "this directory cannot map files executable"
+    );
+    assert_eq!(mode, clean);
+}

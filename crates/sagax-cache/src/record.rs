@@ -1,16 +1,18 @@
 //! Cached plan record, kovan atomic native-code slot, and deferred mapping release.
 //!
-//! `SegmentMapping`'s destructor NEVER performs a `munmap` syscall because kovan
-//! may reclaim values on a worker thread. Instead, dropping `SegmentMapping` moves
-//! its owned `ExecutableMapping` onto a lossless [`ReleaseQueue`], and a background
-//! job (or `close` / cache drop) drops it and returns any ledger and disk cap bytes.
+//! `SegmentMapping`'s destructor never performs a `munmap` syscall on a worker: it moves
+//! its owned `ExecutableMapping` onto a lossless [`ReleaseQueue`]. `run_job` flushes the
+//! calling thread's retired values and drains the queue at the end of every job, `close`
+//! finishes by flushing and draining, and dropping the cache drains what remains, returning
+//! any ledger and disk cap bytes.
 
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use kovan::AtomOption;
 use kovan_queue::array_queue::ArrayQueue;
-use sagax_core::{Dialect, Digest32, Ledger, SampleCounts};
+use kovan_queue::seg_queue::SegQueue;
+use sagax_core::{Dialect, Digest32, Ledger, Result, SagaxError, SampleCounts};
 use sagax_data::LayoutRegistry;
 use sagax_data::native::{InputForm, NativePlan};
 use sagax_jit::{CodeTag, CompiledPlan, ExecutableMapping, KernelClass};
@@ -19,56 +21,11 @@ use sagax_vm::BytecodeProgram;
 
 use crate::gate::infer_multi_filter_terms;
 
-struct ReleaseNode {
-    release: MappingRelease,
-    /// Exposed provenance address of the next node (`0` = null). Storing the exposed address
-    /// avoids dangling-pointer provenance hazards under allocator address reuse across reclaims.
-    next: usize,
-}
-
-struct NodeChain(*mut ReleaseNode);
-
-impl Drop for NodeChain {
-    fn drop(&mut self) {
-        let mut cur = core::mem::replace(&mut self.0, core::ptr::null_mut());
-        while !cur.is_null() {
-            // SAFETY: Every node in a detached chain was created via `Box::into_raw` with
-            // `expose_provenance()` in `ReleaseQueue::push` and exclusively transferred here via
-            // `overflow.0.swap(null)`. Holding the tail in `rest` before dropping `release`
-            // guarantees unwinding from a panicking `Ledger::release` still drops the rest.
-            let ReleaseNode { release, next } = unsafe { *Box::from_raw(cur) };
-            let next_ptr = if next == 0 {
-                core::ptr::null_mut()
-            } else {
-                core::ptr::with_exposed_provenance_mut::<ReleaseNode>(next)
-            };
-            let rest = NodeChain(next_ptr);
-            drop(release);
-            cur = core::mem::ManuallyDrop::new(rest).0;
-        }
-    }
-}
-
-/// Narrow `Sync` wrapper around the overflow Treiber stack head so Rust still auto-checks every
-/// other field of [`ReleaseQueue`].
-struct OverflowHead(AtomicPtr<ReleaseNode>);
-
-const _: fn() = || {
-    fn assert_send<T: Send>() {}
-    assert_send::<MappingRelease>();
-};
-
-// SAFETY: `MappingRelease` is `Send`, and `OverflowHead` transfers sole ownership of heap-allocated
-// `ReleaseNode`s via atomic CAS (`push`) and atomic `swap(null)` (`drain_all`).
-unsafe impl Sync for OverflowHead {}
-
-/// Lossless lock-free deferred release queue: fast bounded `ArrayQueue` backed by an unbounded
-/// Treiber stack spill (`AtomicPtr<ReleaseNode>`) whose links store exposed addresses (`usize`)
-/// for address-reuse provenance safety and whose consumer detaches the whole stack via a single
-/// `swap(null)` (no concurrent per-node pops, strictly ABA-free, zero mutexes).
+/// Lossless lock-free deferred release queue: a bounded `ArrayQueue` fast path backed by an
+/// unbounded [`SegQueue`] spill, so a worker never allocates and never unmaps.
 pub struct ReleaseQueue {
     fast: ArrayQueue<MappingRelease>,
-    overflow: OverflowHead,
+    overflow: SegQueue<MappingRelease>,
 }
 
 const _: fn() = || {
@@ -83,43 +40,31 @@ impl core::fmt::Debug for ReleaseQueue {
 }
 
 impl ReleaseQueue {
-    /// Construct a queue with lock-free fast-path capacity `fast_cap` and lock-free overflow spill.
+    /// Construct a queue with lock-free fast-path capacity `fast_cap` and lock-free overflow.
     pub fn new(fast_cap: usize) -> Self {
         Self {
             fast: ArrayQueue::new(fast_cap.max(1)),
-            overflow: OverflowHead(AtomicPtr::new(core::ptr::null_mut())),
+            overflow: SegQueue::new(),
         }
     }
 
     /// Push `rel` without acquiring a mutex or performing any OS `munmap` syscall.
     pub fn push(&self, rel: MappingRelease) {
         if let Err(rel) = self.fast.push(rel) {
-            let node = Box::into_raw(Box::new(ReleaseNode {
-                release: rel,
-                next: 0,
-            }));
-            let _ = node.expose_provenance();
-            let mut head = self.overflow.0.load(Ordering::Relaxed);
-            loop {
-                // SAFETY: `node` is exclusively owned by this thread until the CAS publishes it.
-                unsafe { (*node).next = head.addr() };
-                match self.overflow.0.compare_exchange_weak(
-                    head,
-                    node,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => head = actual,
-                }
-            }
+            self.overflow.push(rel);
         }
     }
 
-    /// Drain every release currently queued in both the fast ring and the lock-free overflow
-    /// stack. Detaching the entire overflow stack with a single `swap(null)` avoids concurrent
-    /// per-node pops and is strictly ABA-free. Returns `true` if at least one release was drained.
+    /// Drain every release currently queued in both the fast ring and the overflow queue.
+    /// Returns `true` if at least one release was drained.
+    ///
+    /// If a release's `Drop` panics, the guard finishes draining the remaining fast and overflow
+    /// releases (ignoring any further panics) before the original panic resumes.
     pub fn drain_all(&self) -> bool {
+        let mut guard = UnwindDrain {
+            queue: self,
+            armed: true,
+        };
         let mut drained = false;
         loop {
             let mut progress = false;
@@ -128,20 +73,45 @@ impl ReleaseQueue {
                 drained = true;
                 drop(rel);
             }
-            if !self.overflow.0.load(Ordering::Acquire).is_null() {
-                let head = self
-                    .overflow
-                    .0
-                    .swap(core::ptr::null_mut(), Ordering::AcqRel);
-                if !head.is_null() {
-                    progress = true;
-                    drained = true;
-                    drop(NodeChain(head));
-                }
+            while let Some(rel) = self.overflow.pop() {
+                progress = true;
+                drained = true;
+                drop(rel);
             }
             if !progress {
+                guard.armed = false;
                 return drained;
             }
+        }
+    }
+
+    fn drop_remaining_ignoring_panics(&self) {
+        loop {
+            let mut progress = false;
+            while let Some(rel) = self.fast.pop() {
+                progress = true;
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rel)));
+            }
+            while let Some(rel) = self.overflow.pop() {
+                progress = true;
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rel)));
+            }
+            if !progress {
+                return;
+            }
+        }
+    }
+}
+
+struct UnwindDrain<'a> {
+    queue: &'a ReleaseQueue,
+    armed: bool,
+}
+
+impl Drop for UnwindDrain<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.queue.drop_remaining_ignoring_panics();
         }
     }
 }
@@ -153,8 +123,8 @@ impl Drop for ReleaseQueue {
 }
 
 /// Shared per-segment retirement tracker attached to a segment and all of its file-backed
-/// mappings. Once the segment is unlinked during eviction, its size is recorded here and
-/// subtracted from `allocated_bytes` exactly once when the very last mapping (and segment) drops.
+/// mappings. Unlinking subtracts the segment's bytes from `allocated_bytes` immediately so the
+/// disk cap can be reclaimed even while mappings of the old segment are still live.
 #[derive(Debug)]
 pub struct SegmentDiskRetirement {
     allocated_bytes: Arc<AtomicU64>,
@@ -170,20 +140,15 @@ impl SegmentDiskRetirement {
         }
     }
 
-    /// Record the byte size of an unlinked segment to subtract when the last reference drops.
+    /// Record the byte size of an unlinked segment, subtracting it from `allocated_bytes` once.
     pub fn mark_unlinked(&self, bytes: u64) {
-        self.unlinked_bytes.store(bytes, Ordering::Release);
-    }
-}
-
-impl Drop for SegmentDiskRetirement {
-    fn drop(&mut self) {
-        let bytes = self.unlinked_bytes.swap(0, Ordering::AcqRel);
-        if bytes > 0 {
+        let prev = self.unlinked_bytes.swap(bytes, Ordering::AcqRel);
+        let delta = bytes.saturating_sub(prev);
+        if delta > 0 {
             let _ = self
                 .allocated_bytes
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(bytes))
+                    Some(cur.saturating_sub(delta))
                 });
         }
     }
@@ -216,28 +181,23 @@ impl Drop for CopiedLedgerRelease {
 /// Deferred unmap descriptor queued when the last reference to a [`SegmentMapping`] drops.
 ///
 /// Dropping a [`MappingRelease`] unmaps its [`ExecutableMapping`], returns any copied-code ledger
-/// bytes, releases any shared [`SegmentDiskRetirement`] reference, and only then flips its
-/// internal `drained` completion flag.
+/// bytes, and releases any shared [`SegmentDiskRetirement`] reference.
 #[derive(Debug)]
 pub struct MappingRelease {
-    /// Owned executable mapping dropped by a background job, `close`, or cache drop — never on a
+    /// Owned executable mapping dropped by a background job, `close`, or cache drop, never on a
     /// worker thread.
     pub mapping: Option<ExecutableMapping>,
     /// Segment id (for diagnostics; `0` for anonymous copied mappings).
     pub segment_id: u64,
     copied_ledger: Option<CopiedLedgerRelease>,
     disk_retirement: Option<Arc<SegmentDiskRetirement>>,
-    pub(crate) drained: Arc<AtomicBool>,
 }
 
 impl Drop for MappingRelease {
     fn drop(&mut self) {
-        // Discharge the OS mapping, ledger reservation, and disk retirement BEFORE setting
-        // `drained = true` so `close()` observes completion only after all cleanup has run.
         drop(self.mapping.take());
         drop(self.copied_ledger.take());
         drop(self.disk_retirement.take());
-        self.drained.store(true, Ordering::Release);
     }
 }
 
@@ -250,7 +210,6 @@ pub struct SegmentMapping {
     segment_id: u64,
     copied_ledger: Option<CopiedLedgerRelease>,
     disk_retirement: Option<Arc<SegmentDiskRetirement>>,
-    drained: Arc<AtomicBool>,
     release_queue: Arc<ReleaseQueue>,
 }
 
@@ -266,8 +225,7 @@ impl core::fmt::Debug for SegmentMapping {
 
 impl SegmentMapping {
     /// Wrap an owned file-backed [`ExecutableMapping`] whose deferred drop is handled by
-    /// `release_queue`, retaining `disk_retirement` so evicted disk bytes are returned once the
-    /// last mapping of that segment drops.
+    /// `release_queue`, retaining `disk_retirement`.
     pub fn new(
         mapping: ExecutableMapping,
         segment_id: u64,
@@ -283,7 +241,6 @@ impl SegmentMapping {
             segment_id,
             copied_ledger: None,
             disk_retirement,
-            drained: Arc::new(AtomicBool::new(false)),
             release_queue,
         }
     }
@@ -311,14 +268,8 @@ impl SegmentMapping {
             segment_id,
             copied_ledger,
             disk_retirement: None,
-            drained: Arc::new(AtomicBool::new(false)),
             release_queue,
         }
-    }
-
-    /// Flag flipped to `true` once this mapping's deferred release has been drained and unmapped.
-    pub(crate) fn drained_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.drained)
     }
 
     /// Return the owning `.sgax` segment id (`0` if anonymous copied memory).
@@ -346,7 +297,6 @@ impl Drop for SegmentMapping {
             segment_id: self.segment_id,
             copied_ledger: self.copied_ledger.take(),
             disk_retirement: self.disk_retirement.take(),
-            drained: Arc::clone(&self.drained),
         };
         self.release_queue.push(release);
     }
@@ -480,26 +430,34 @@ impl LoadedKernel {
         }
     }
 
+    /// Whether every entry starts inside this kernel's mapped code.
+    fn check_entries(&self) -> Result<()> {
+        let len = self.code_len.min(self.mapping.mapped_len());
+        match self.entries.iter().find(|e| e.offset as usize >= len) {
+            None => Ok(()),
+            Some(entry) => Err(entry_out_of_bounds(entry.offset, len)),
+        }
+    }
+
     /// The executable function pointer of `entry`, one of this kernel's [`Self::entries`].
     ///
-    /// # Panics
-    /// Panics if `entry.offset` is outside `self.code_len` or `self.mapping.mapped_len()`.
+    /// # Safety
+    /// This kernel was read from a [`PlanRecord::native_slot`]: [`PlanRecord::publish_kernel`], the
+    /// only way in, checked its entries.
     #[inline]
-    pub fn entry_ptr(&self, entry: &EntryRef) -> *const u8 {
-        let offset = entry.offset as usize;
-        if offset >= self.code_len || offset >= self.mapping.mapped_len() {
-            entry_offset_oob(offset, self.code_len, self.mapping.mapped_len());
-        }
-        // SAFETY: `offset < self.mapping.mapped_len()`, and `self.mapping` holds the whole blob
-        // live for at least as long as `self` lives.
-        unsafe { self.mapping.base_ptr().add(offset) }
+    pub unsafe fn entry_ptr(&self, entry: &EntryRef) -> *const u8 {
+        // SAFETY: the caller checked that the offset is inside the mapping, which `self.mapping`
+        // keeps live for at least as long as `self` lives.
+        unsafe { self.mapping.base_ptr().add(entry.offset as usize) }
     }
 }
 
 #[cold]
 #[inline(never)]
-fn entry_offset_oob(offset: usize, code_len: usize, mapped_len: usize) -> ! {
-    panic!("entry offset {offset} out of bounds for code_len={code_len} mapped_len={mapped_len}");
+fn entry_out_of_bounds(offset: u32, len: usize) -> SagaxError {
+    SagaxError::JitLoad(format!(
+        "entry offset {offset} is outside the {len} bytes of mapped code"
+    ))
 }
 
 /// The dialect and layout snapshots whose digests a record's key names. A run reads them through
@@ -679,7 +637,11 @@ impl PlanRecord {
     /// Publish `kernel` into [`PlanRecord::native_slot`] with a fresh generation and the
     /// per-plan derivations a run would otherwise make at every start. Every publish site has
     /// already matched the kernel's tag against the compiler of this process, so a run checks none.
-    pub fn publish_kernel(&self, mut kernel: LoadedKernel) {
+    ///
+    /// The entry table is checked here too, once: a kernel with an entry outside its mapped code is
+    /// refused with an error and the plan keeps running on the interpreter.
+    pub fn publish_kernel(&self, mut kernel: LoadedKernel) -> Result<()> {
+        kernel.check_entries()?;
         kernel.generation = KERNEL_GENERATION.fetch_add(1, Ordering::Relaxed);
         kernel.multi_filter_op = kernel
             .entries
@@ -690,6 +652,7 @@ impl PlanRecord {
         self.native_slot.store_some(kernel);
         self.earned.store(false, Ordering::Release);
         self.disk_unchecked.store(false, Ordering::Release);
+        Ok(())
     }
 
     /// Drop the on-disk code location: the code is gone, stale or failed its check.
@@ -730,30 +693,50 @@ impl PlanRecord {
 #[cfg(test)]
 mod release_queue_tests {
     use super::*;
+    use core::sync::atomic::AtomicUsize;
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Ledger for DropCounter {
+        fn try_reserve(&self, _bytes: usize) -> sagax_core::Result<()> {
+            Ok(())
+        }
+        fn release(&self, bytes: usize) {
+            self.0.fetch_add(bytes, Ordering::Relaxed);
+        }
+        fn used_bytes(&self) -> usize {
+            0
+        }
+        fn limit_bytes(&self) -> Option<usize> {
+            None
+        }
+    }
 
     #[test]
-    fn treiber_overflow_concurrent_push_and_drain_drops_every_release() {
+    fn overflow_concurrent_push_and_drain_drops_every_release() {
         let q = Arc::new(ReleaseQueue::new(4));
         let threads = 4usize;
         let per_thread = 512usize;
-        let flags: Arc<Vec<Arc<AtomicBool>>> = Arc::new(
+        let counters: Arc<Vec<Arc<AtomicUsize>>> = Arc::new(
             (0..threads * per_thread)
-                .map(|_| Arc::new(AtomicBool::new(false)))
+                .map(|_| Arc::new(AtomicUsize::new(0)))
                 .collect(),
         );
         let mut handles = Vec::with_capacity(threads);
         for t in 0..threads {
             let q = Arc::clone(&q);
-            let flags = Arc::clone(&flags);
+            let counters = Arc::clone(&counters);
             handles.push(std::thread::spawn(move || {
                 for i in 0..per_thread {
                     let idx = t * per_thread + i;
                     q.push(MappingRelease {
                         mapping: None,
                         segment_id: idx as u64,
-                        copied_ledger: None,
+                        copied_ledger: Some(CopiedLedgerRelease {
+                            ledger: Arc::new(DropCounter(Arc::clone(&counters[idx])))
+                                as Arc<dyn Ledger>,
+                            bytes: 1,
+                        }),
                         disk_retirement: None,
-                        drained: Arc::clone(&flags[idx]),
                     });
                     if i % 32 == 0 {
                         let _ = q.drain_all();
@@ -766,16 +749,14 @@ mod release_queue_tests {
         }
         let _ = q.drain_all();
         assert!(
-            flags.iter().all(|f| f.load(Ordering::Acquire)),
-            "every release pushed across fast ring and Treiber overflow must be drained"
+            counters.iter().all(|c| c.load(Ordering::Acquire) == 1),
+            "every release pushed across fast ring and overflow must be drained"
         );
         assert!(!q.drain_all(), "queue must be empty after drain_all");
     }
 
     #[test]
-    fn node_chain_unwind_from_panicking_ledger_still_drops_remaining_overflow_nodes() {
-        use core::sync::atomic::AtomicUsize;
-
+    fn drain_unwind_from_panicking_ledger_still_drops_remaining_releases() {
         struct PanicOnceLedger {
             panicked: AtomicBool,
             released: AtomicUsize,
@@ -804,18 +785,18 @@ mod release_queue_tests {
             released: AtomicUsize::new(0),
         });
         let q = ReleaseQueue::new(1);
-        // Occupy fast ring slot 0 with a benign release, then spill 5 nodes onto overflow.
-        let fast_flag = Arc::new(AtomicBool::new(false));
+        // Occupy fast ring slot 0 with a benign release, then spill 5 onto overflow.
+        let fast_flag = Arc::new(AtomicUsize::new(0));
         q.push(MappingRelease {
             mapping: None,
             segment_id: 0,
-            copied_ledger: None,
+            copied_ledger: Some(CopiedLedgerRelease {
+                ledger: Arc::new(DropCounter(Arc::clone(&fast_flag))) as Arc<dyn Ledger>,
+                bytes: 1,
+            }),
             disk_retirement: None,
-            drained: Arc::clone(&fast_flag),
         });
-        let mut flags = Vec::new();
         for i in 1..=5u64 {
-            let f = Arc::new(AtomicBool::new(false));
             q.push(MappingRelease {
                 mapping: None,
                 segment_id: i,
@@ -824,23 +805,18 @@ mod release_queue_tests {
                     bytes: 64,
                 }),
                 disk_retirement: None,
-                drained: Arc::clone(&f),
             });
-            flags.push(f);
         }
 
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = q.drain_all();
         }));
         assert!(res.is_err(), "expected simulated Ledger::release panic");
-        assert!(fast_flag.load(Ordering::Acquire));
+        assert_eq!(fast_flag.load(Ordering::Acquire), 1);
         assert_eq!(
             ledger.released.load(Ordering::Relaxed),
             5 * 64,
-            "every overflow node's ledger bytes must be released even after a panic mid-chain"
+            "every overflow node's ledger bytes must be released even after a panic mid-queue"
         );
-        // The 4 non-panicking nodes ran `MappingRelease::drop` to completion.
-        let completed = flags.iter().filter(|f| f.load(Ordering::Acquire)).count();
-        assert_eq!(completed, 4);
     }
 }

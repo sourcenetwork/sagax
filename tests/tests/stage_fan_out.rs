@@ -309,10 +309,11 @@ impl ReferenceHost for FanHost {
     ) -> sagax::Result<Vec<(ScalarValue, Vec<ScalarValue>)>> {
         let mut out = Vec::new();
         for key in keys {
-            let ScalarValue::String(text) = key else {
-                continue;
+            let n: i64 = match key {
+                ScalarValue::String(text) => text[1..].parse().expect("a key is k<number>"),
+                ScalarValue::Int64(n) => *n,
+                _ => continue,
             };
-            let n: i64 = text[1..].parse().expect("a key is k<number>");
             if n % 5 == 0 {
                 continue;
             }
@@ -380,6 +381,37 @@ fn run_lookup(
             Step::Done => return run.stats().clone(),
             other => panic!("unexpected step: {other:?}"),
         };
+    }
+}
+
+/// A fan-out into a fan-out: the rows an Unnest has not sent yet wait while the lookup after it
+/// asks the host for keys and sends its own rows a chunk at a time.
+#[test]
+fn an_unnest_wider_than_the_cap_feeds_a_lookup_join() {
+    let (left, node) = unnest(3, 1500);
+    let host = FanHost { left, fan: 3 };
+    let lookup = PlanNode::LookupJoin {
+        left: Box::new(node),
+        right_collection: RIGHT,
+        left_key_col: 1,
+        right_projection: vec![FieldId(1), FieldId(2)],
+        kind: JoinKind::Left,
+    };
+    let p = params(0);
+    for root in [count_and_sum(lookup.clone(), 2), lookup] {
+        let plan = spec(root);
+        let expected = ReferenceEvaluator::new(&StandardDialect::new(), &host)
+            .eval(&plan, &p, None)
+            .unwrap();
+        for (chunk_cap, budget) in [(DEFAULT_CHUNK_CAP, 100_000), (DEFAULT_CHUNK_CAP, 1), (7, 5)] {
+            let eng = engine_with(ExecutionKnobs {
+                chunk_cap,
+                ..ExecutionKnobs::default()
+            });
+            let mut sink = WidthSink::default();
+            run_lookup(&eng, &plan, &p, &host, budget, &mut sink);
+            assert_eq!(sink.rows, expected, "cap {chunk_cap}, budget {budget}");
+        }
     }
 }
 

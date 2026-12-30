@@ -121,7 +121,7 @@ pub struct CacheMetrics {
 pub const COMPILE_WORKING_BYTES: [usize; KernelClass::COUNT] = [0; KernelClass::COUNT];
 
 /// What [`QueryCache::close`] did: performed the close on the calling thread, or handed it
-/// off to an in-flight background store job whose [`StoreGuard`] finishes it when the job ends.
+/// off to an in-flight background store job whose guard finishes it when the job ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseOutcome {
     /// This call finished the close: the directory lock is released and the index is empty. Code a
@@ -129,7 +129,7 @@ pub enum CloseOutcome {
     /// [`QueryCache::drain_closed_releases`] returns it.
     Closed,
     /// A background store job held the store (or a close was already in progress). The call
-    /// returned without waiting; the job's [`StoreGuard::drop`] drops the store, clears the
+    /// returned without waiting; the job's guard drops the store, clears the
     /// index, flushes retired kernels and drains the release queue on its own thread, after
     /// which [`QueryCache::is_closed`] is true.
     HandedOff,
@@ -137,13 +137,13 @@ pub enum CloseOutcome {
 
 /// Store is open and idle; a background job may claim exclusive access via CAS.
 const STORE_OPEN_IDLE: u8 = 0;
-/// Store is exclusively held by one background job via [`StoreGuard`].
+/// Store is exclusively held by one background job via guard.
 const STORE_OPEN_BUSY: u8 = 1;
-/// [`QueryCache::close`] requested ownership while a background job holds [`StoreGuard`].
+/// [`QueryCache::close`] requested ownership while a background job holds guard.
 const STORE_CLOSING: u8 = 2;
 /// The winning closer exclusively owns `store` and is dropping it and clearing the cache.
 const STORE_TAKING: u8 = 3;
-/// A job holding [`StoreGuard`] unwound on panic; store will not be reused, only dropped by `close`.
+/// A job holding guard unwound on panic; store will not be reused, only dropped by `close`.
 const STORE_POISONED: u8 = 4;
 /// `store` (and its directory lock) has been taken and dropped, and the cache is empty.
 const STORE_CLOSED: u8 = 5;
@@ -257,7 +257,7 @@ pub struct QueryCache {
     ledger: Arc<dyn Ledger>,
     /// Exclusive handle to the disk segment store. Workers never touch `store` or `store_state`;
     /// background jobs claim it via CAS (`STORE_OPEN_IDLE -> STORE_OPEN_BUSY`); [`QueryCache::close`]
-    /// either takes it itself or hands the finish to the in-flight [`StoreGuard::drop`].
+    /// either takes it itself or hands the finish to the in-flight guard.
     store: StoreCell,
     load_mode: LoadMode,
     load_mode_reason: &'static str,
@@ -842,7 +842,7 @@ impl QueryCache {
     }
 
     /// Finish a close on the thread that won `STORE_TAKING` (either [`Self::close`] on an idle
-    /// or poisoned store, or a [`StoreGuard::drop`] that saw `STORE_CLOSING`): drop the store so
+    /// or poisoned store, or a guard that saw `STORE_CLOSING`): drop the store so
     /// its directory lock is released, discard queued work, clear the index, flush retired
     /// kernels, and drain every deferred release. The final state is set by a panic-safe guard.
     fn finish_close(&self) {
@@ -874,7 +874,7 @@ impl QueryCache {
     ///   deferred mapping release before returning [`CloseOutcome::Closed`];
     /// - if a background store job holds the store (`STORE_OPEN_BUSY`), it moves the state to
     ///   `STORE_CLOSING` and returns [`CloseOutcome::HandedOff`] at once. The job's
-    ///   [`StoreGuard::drop`] then finishes the same close on its own thread once the job ends, so
+    ///   guard then finishes the same close on its own thread once the job ends, so
     ///   a host that calls `close` from a callback inside that job (for example the ledger) does
     ///   not wait on itself.
     ///

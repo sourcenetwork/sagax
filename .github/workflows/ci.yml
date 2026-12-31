@@ -121,9 +121,18 @@ jobs:
 
 
   package:
+    needs: scope
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: A version bump can be released
+        if: needs.scope.outputs.unreleasable != ''
+        env:
+          WHY: ${{ needs.scope.outputs.unreleasable }}
+        run: |
+          echo "::error::$WHY"
+          exit 1
       - uses: actions/checkout@v7
       - uses: extractions/setup-just@v4
       - name: Install the pinned Rust toolchain
@@ -140,18 +149,9 @@ jobs:
       - run: just no-arrow
 
   rules:
-    needs: scope
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: A version bump can be released
-        if: needs.scope.outputs.unreleasable != ''
-        env:
-          WHY: ${{ needs.scope.outputs.unreleasable }}
-        run: |
-          echo "::error::$WHY"
-          exit 1
       - uses: actions/checkout@v7
       - uses: extractions/setup-just@v4
       - name: Install the pinned Rust toolchain

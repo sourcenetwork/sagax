@@ -63,5 +63,5 @@ jobs:
           git show "$base:ci/version_only.py" > "$RUNNER_TEMP/version_only.py" || everything "the base has no ci/version_only.py"
           code=0
           python3 "$RUNNER_TEMP/version_only.py" --root . "$base" HEAD >> "$GITHUB_OUTPUT" || code=$?
-          # 3 is a version bump that cannot be released: the rules job fails on it.
+          # 3 is a version bump that cannot be released: the package job fails on it.
           [ "$code" = 0 ] || [ "$code" = 3 ]

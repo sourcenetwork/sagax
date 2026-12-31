@@ -120,6 +120,8 @@ pub(super) fn run_e3() {
     // A) Torn writes: the record zeroed from each cut to its end, then the same with the length
     // field kept, because a zeroed length stops the walk before the decoder.
     let mut zeroed = Tally::default();
+    // The length-kept cuts again on their own: they are the ones that must all reach the digest.
+    let mut length_kept = Tally::default();
     for cut in (rec_start..orig_bytes.len())
         .step_by((rec_len / 64).max(1))
         // Zeroing bytes that are all zero already is no damage.
@@ -156,6 +158,9 @@ pub(super) fn run_e3() {
                 }
             }
             zeroed.add(mismatch, accepted);
+            if keep_len {
+                length_kept.add(mismatch, accepted);
+            }
         }
     }
 
@@ -297,7 +302,18 @@ pub(super) fn run_e3() {
         accepted_bad, 0,
         "E3 KILL CRITERION FAILED: corrupted record accepted"
     );
-    for (check, t) in [("A", &zeroed), ("D", &damaged), ("E", &code_flip)] {
+    assert!(
+        length_kept.faults > 0 && length_kept.digest_rejects == length_kept.faults,
+        "E3 A: {} of {} cuts with the length kept reach the digest check",
+        length_kept.digest_rejects,
+        length_kept.faults
+    );
+    for (check, t) in [
+        ("A", &zeroed),
+        ("B", &flips),
+        ("D", &damaged),
+        ("E", &code_flip),
+    ] {
         assert!(
             t.digest_rejects > 0,
             "E3 {check} no longer reaches the digest check"

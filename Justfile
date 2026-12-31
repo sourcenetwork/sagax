@@ -119,6 +119,11 @@ bench:
 bench-datafusion *args:
     cd benches/datafusion && cargo bench {{args}}
 
+# Fails when the working tree runs more instructions or allocates more than its merge base with
+# <base> does, case by case. Needs Valgrind on x86_64 Linux. Settings are in ci/bench_gate.json.
+bench-gate base *args:
+    python3 ci/bench_gate.py {{quote(base)}} {{args}}
+
 # Arrow and DataFusion stay out of every sagax dependency graph; only benches/datafusion may hold them.
 no-arrow:
     #!/usr/bin/env bash
@@ -134,6 +139,7 @@ rules:
     #!/usr/bin/env bash
     set -euo pipefail
     python3 ci/rules_test.py
+    python3 ci/bench_gate_test.py
     python3 ci/rules.py
     # Without its config clippy falls back to its defaults, which ban nothing.
     if [ ! -f ci/clippy/clippy.toml ]; then

@@ -1,0 +1,83 @@
+{
+    "limits": {
+        "why": "three runs of identical code differed by at most 0.034% under Callgrind (issue 26)",
+        "instructions_percent": 1.0
+    },
+    "counting": {
+        "why": "each case runs its own inner repetitions, at most max_iterations; one code generation unit keeps an unrelated edit from moving inlining",
+        "max_iterations": 200,
+        "iterations": {},
+        "valgrind_args": ["--smc-check=all-non-file"],
+        "codegen_units": 1,
+        "timeout_seconds": 900,
+        "report_rows": 40
+    },
+    "suites": {
+        "why": "every bench target of benches/Cargo.toml is listed here; the number is how many processes count it",
+        "shards": {
+            "analytics_ops": 1,
+            "native_tier": 1,
+            "phase0_alloc": 1,
+            "phase0_derisking": 1,
+            "plan_cache": 1,
+            "primitives": 2,
+            "row_decode": 2,
+            "scan_filter": 1,
+            "sgax_persistence": 1,
+            "simd_kernels": 1,
+            "workload_e2e": 1
+        },
+        "excluded": {}
+    },
+    "cases": {
+        "excluded": {
+            "primitives/*_256rows_*": "time: the chunk size picks no other code than the 4,096-row lines run",
+            "primitives/*_1024rows_*": "time: the chunk size picks no other code than the 4,096-row lines run",
+            "primitives/*_10pct_*": "time: no density crossover is entered in sagax-simd's gate, so 1, 50 and 100 percent cover both bodies",
+            "primitives/*_32pct_*": "time: no density crossover is entered in sagax-simd's gate, so 1, 50 and 100 percent cover both bodies",
+            "primitives/*_90pct_*": "time: no density crossover is entered in sagax-simd's gate, so 1, 50 and 100 percent cover both bodies",
+            "row_decode/*/reference": "the reference decoder is the oracle the production decoder is checked against; no build of the engine holds it",
+            "plan_cache/engine_prepare_kovan_hit_8t_concurrent": "threaded: its instruction count depends on how the threads interleave",
+            "workload_e2e/e2e_warm_workspace_1row_hot_hit_all_cores": "threaded: one thread per core, so the count depends on the machine and on interleaving",
+            "phase0_derisking/e2_ro_exec_and_worker_stall": "threaded: pinned worker and writer threads that loop until the other finishes",
+            "phase0_derisking/e3_crash_recovery_fault_injection": "known broken on master: panics with 'segment file written' in plain cargo bench too",
+            "workload_e2e/e2e_hash_join_50k_build_100k_probe_one_spill": "known broken on master: the join no longer spills at this grant, so its assertion fails",
+            "workload_e2e/e2e_groupby_50k_groups_100k_rows_one_spill": "known broken on master: fails with 'needs more memory than its budget allows', possibly an engine bug",
+            "workload_e2e/e2e_groupby_50k_groups_100k_rows_many_segments": "known broken on master: fails with 'needs more memory than its budget allows', possibly an engine bug"
+        },
+        "budgets": {
+            "phase0_alloc/e7_ws_prepare_hit_only": {
+                "why": "a warm prepare allocates nothing",
+                "allocations_per_iteration": 0,
+                "bytes_per_iteration": 0
+            },
+            "phase0_alloc/e7_ws_full_1row_hit": {
+                "why": "the warm one-row hit allocates nothing",
+                "allocations_per_iteration": 0,
+                "bytes_per_iteration": 0
+            },
+            "workload_e2e/e2e_warm_workspace_1row_hot_hit": {
+                "why": "the warm one-row hit allocates nothing",
+                "allocations_per_iteration": 0,
+                "bytes_per_iteration": 0
+            }
+        }
+    },
+    "accepted": [],
+    "selection": {
+        "why": "an ignored file runs no suite, even inside a folder of run_all; otherwise a run_all file or one no package holds runs everything, and a file in a crate runs the suites that depend on it",
+        "run_all": ["benches/*", "ci/*", "rust-toolchain*", "*Cargo.lock"],
+        "ignored": {
+            "*.md": "prose",
+            "docs/*": "design notes",
+            "art/*": "pictures",
+            "proofs/*": "TLA+ and Lean models, not built into the engine",
+            "pbt/*": "property tests, a separate workspace",
+            "tests/*": "integration tests, which no suite depends on",
+            "crates/*/tests/*": "a crate's integration tests are not part of its library",
+            "benches/datafusion/*": "the DataFusion comparison, a separate workspace the gate does not run",
+            "LICENSE": "licence text",
+            ".gitignore": "what git leaves out"
+        }
+    }
+}

@@ -2,6 +2,7 @@
 """version_only.py on a throwaway workspace (a real bump, and each way a change is more than one),
 and the shell that release.toml and scope.yml run around it."""
 
+import contextlib
 import os
 import re
 import subprocess
@@ -371,43 +372,80 @@ class ReleaseHook(unittest.TestCase):
 
 
 class Detect(unittest.TestCase):
-    """The shell of scope.yml's detection, run as GitHub runs it for a push to master."""
+    """The shell of scope.yml's detection, run as GitHub runs it for a push to master or a pull
+    request."""
 
-    def detect(self, before, after, forced="false", script=None):
-        """Commits each of `before` and `after` over BASE and pushes from the first to the second.
-
-        `script` stands in for ci/version_only.py. Returns the exit status, outputs and log.
-        """
-        # The workflow ends with the shell, so all that follows `run: |` is it.
-        run = repo_file(".github/workflows/scope.yml").decode("utf-8").split("run: |\n", 1)[1]
+    @contextlib.contextmanager
+    def repo(self, script=None):
+        """A repository holding BASE, with `script` standing in for ci/version_only.py."""
         env = git_env()
-        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as runner:
+        with tempfile.TemporaryDirectory() as root:
             git(root, env, "init", "-q")
             files = dict(BASE, **{RELEASE: repo_file(RELEASE)})
             files["ci/version_only.py"] = script or repo_file("ci/version_only.py")
-            base = commit(root, env, files)
-            start = commit(root, env, before)
-            git(root, env, "reset", "-q", "--hard", base)
-            end = commit(root, env, after)
-            git(root, env, "remote", "add", "origin", root)
+            yield root, env, commit(root, env, files)
+
+    def run_step(self, root, env, **variables):
+        """Runs the step at HEAD with `variables` set. Returns the exit status, outputs and log."""
+        # The workflow ends with the shell, so all that follows `run: |` is it.
+        run = repo_file(".github/workflows/scope.yml").decode("utf-8").split("run: |\n", 1)[1]
+        head = git(root, env, "rev-parse", "HEAD")
+        with tempfile.TemporaryDirectory() as runner:
             shell, output = os.path.join(runner, "run.sh"), os.path.join(runner, "output")
             with open(shell, "w") as handle:
                 handle.write(textwrap.dedent(run))
             open(output, "w").close()
-            env.update(
-                GITHUB_EVENT_NAME="push", BEFORE=start, FORCED=forced, RUNNER_TEMP=runner, GITHUB_OUTPUT=output
-            )
             done = subprocess.run(
                 ["bash", "--noprofile", "--norc", "-eo", "pipefail", shell],
                 cwd=root,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 universal_newlines=True,
-                env=env,
+                env=dict(env, RUNNER_TEMP=runner, GITHUB_OUTPUT=output, **variables),
             )
-            self.assertEqual(git(root, env, "rev-parse", "HEAD"), end)
+            self.assertEqual(git(root, env, "rev-parse", "HEAD"), head)
             with open(output) as handle:
                 return done.returncode, handle.read(), done.stdout
+
+    def detect(self, before, after, forced="false", script=None):
+        """Commits each of `before` and `after` over BASE and pushes from the first to the second."""
+        with self.repo(script) as (root, env, base):
+            start = commit(root, env, before)
+            git(root, env, "reset", "-q", "--hard", base)
+            commit(root, env, after)
+            git(root, env, "remote", "add", "origin", root)
+            return self.run_step(root, env, GITHUB_EVENT_NAME="push", BEFORE=start, FORCED=forced)
+
+    def pull_request(self, change, moved=None):
+        """Commits `change` on a branch from BASE and merges it as GitHub does: the base, with
+        `moved` committed to it since, is the first parent."""
+        with self.repo() as (root, env, base):
+            head = commit(root, env, change)
+            git(root, env, "reset", "-q", "--hard", base)
+            if moved:
+                commit(root, env, moved)
+            git(root, env, "merge", "-q", "--no-ff", "-m", "merge", head)
+            return self.run_step(root, env, GITHUB_EVENT_NAME="pull_request")
+
+    def test_version_only_pull_request(self):
+        status, out, log = self.pull_request(BUMP)
+        self.assertEqual((status, out), (0, "version_only=true\n"), log)
+
+    def test_code_pull_request(self):
+        status, out, log = self.pull_request({"crates/kit-core/src/lib.rs": "pub fn two() {}\n"})
+        self.assertEqual((status, out), (0, "version_only=false\n"), log)
+
+    def test_version_only_pull_request_whose_base_moved(self):
+        status, out, log = self.pull_request(BUMP, moved={"crates/kit-core/src/lib.rs": "pub fn two() {}\n"})
+        self.assertEqual((status, out), (0, "version_only=true\n"), log)
+
+    def test_pull_request_head_that_is_not_a_merge(self):
+        # Its parent differs by the version alone, so only the check for a merge refuses it.
+        with self.repo() as (root, env, _):
+            commit(root, env, BUMP)
+            status, out, log = self.run_step(root, env, GITHUB_EVENT_NAME="pull_request")
+        self.assertEqual((status, out), (0, ""), log)
+        self.assertIn("HEAD is not a merge commit", log)
 
     def test_version_only_push(self):
         status, out, log = self.detect({}, BUMP)

@@ -44,6 +44,20 @@ impl RowSink for CountingSink {
     }
 }
 
+fn dfv_entries(ds: &DfvUserDataset) -> Vec<RowEntry<'_>> {
+    ds.encoded_rows
+        .iter()
+        .enumerate()
+        .map(|(i, b)| RowEntry {
+            key: &[],
+            value: b,
+            doc_id: None,
+            deleted: false,
+            version: i as u64,
+        })
+        .collect()
+}
+
 fn compile_probe_isa(
     triple_name: &str,
     opt_level: &str,
@@ -365,8 +379,8 @@ fn run_e3() {
         while eng.run_job() {}
         let prepared = eng.prepare(&mut ws, &p).expect("prep2");
         let mut run = prepared.start(&ws, &[ParamValue::Int64(10), ParamValue::Float64(1.0), ParamValue::String("US")]).expect("start");
-        let mut sink = CountingSink::default();
-        let _ = run.resume(Some(ResumeInput::DecodedRows { rows: Vec::new(), eof: true }), 100, &mut sink);
+        // A plan asks for native code only after a run that filtered at least one row.
+        sagax_benches::drive_dfv_pages(&mut run, &dfv_entries(&ds), 1024);
         while eng.run_job() {}
     }
     for e in std::fs::read_dir(&dir).expect("readdir") {
@@ -719,18 +733,7 @@ fn run_e5_and_e0_proxy() {
 
     // 4. Generic LayoutDecoder (DFV\x01) vs specialized inline DFV decoder on 100k rows.
     let spec = ds.layouts.get(LayoutId::CollectionValue(CollectionId(1))).expect("layout").clone();
-    let entries: Vec<RowEntry<'_>> = ds
-        .encoded_rows
-        .iter()
-        .enumerate()
-        .map(|(i, b)| RowEntry {
-            key: &[],
-            value: b,
-            doc_id: None,
-            deleted: false,
-            version: i as u64,
-        })
-        .collect();
+    let entries = dfv_entries(&ds);
     let fids = [FieldId(1), FieldId(4), FieldId(5)];
     let mut vecs = vec![
         sagax::ColumnVector::with_capacity(DataType::Int64, 1024),

@@ -38,13 +38,22 @@ Compiled 3-term `MultiFilter`, `KeyHash`, and 6-column `FixedDecode` kernels thr
 
 ## E3: Crash-Resistant `.sgax` Segment Recovery
 
-Injected `312` fault cases against a live compiled `.sgax` segment file:
-- Byte-by-byte torn/zeroed suffix truncations inside the record and trailer.
-- Single-bit flips across `SegmentHeader` (`0..64`), code pages (`4096..4128`), record body, and trailer.
-- Shifted/reordered record slices (`segment_id` / `record_offset` mismatch inside digest).
-- Full directory reopen via `QueryCache::open` + `run_job` on a mid-record torn `.sgax` file.
+Harness: [`benches/benches/phase0_derisking/crash_recovery.rs`](../../benches/benches/phase0_derisking/crash_recovery.rs). Each fault is applied to a copy of a segment file holding one compiled record.
 
-**Result**: `312` faults tested, `0` corrupted records accepted. Kill criterion satisfied.
+| Check | Fault | Faults | Refused by a digest | Accepted |
+|---|---|---|---|---|
+| A | Record zeroed from each sampled cut to its end; where that zeroes the length field, again with the field kept | `129` | `65` | `0` |
+| B | One bit flipped in each byte of the `SegmentHeader` (`0..64`) and in sampled bytes of the record body and trailer | `194` | `130` | `0` |
+| C | Record moved 8 bytes nearer the front | `1` | `0` | `0` |
+| D | Engine recovery (`QueryCache::open` + `run_job`) of a torn body, a tear through the trailer, and a flipped digest byte | `3` | `2` | `0` |
+| E | One native code byte flipped, then engine load | `1` | `1` | `0` |
+
+- A: every cut that leaves the length field intact is refused by the record digest; with the length zeroed, the walk stops before decoding.
+- B: the header check refuses the header flips; the record digest refuses the rest.
+- C: the digest still matches, so the stored record offset is what refuses it.
+- D and E first recover the intact file, which must give its record back (D) and load its code (E). E's damaged record is still recovered, but its code is not loaded.
+
+**Result**: `328` faults tested, `0` corrupted records accepted. Kill criterion satisfied. The benchmark also fails if a length-kept cut in A is not refused by a digest, or if A, B, D or E stop reaching one.
 
 ---
 

@@ -1,23 +1,46 @@
 # cargo-release configuration for the workspace.
 #
-#   cargo release --workspace                    dry run of the current version
-#   cargo release <level> --workspace --execute  bump, publish, tag and push
+# A release is one version of [workspace.package] and one tag `v<version>` on a commit of master.
+# Nothing here commits to master or pushes it: master takes pull requests only.
 #
-# A release is one version of [workspace.package], one commit, and one tag `v<version>`. The tag
-# belongs to the `sagax` crate (crates/sagax/Cargo.toml), which depends on every other crate and
-# is published last, so the tag exists only after all eight crates are on crates.io. Pushing it
+# 1. The version on master is already the one to release. Once that commit's CI has passed:
+#      git switch master && git pull --ff-only
+#      cargo release --workspace              dry run
+#      cargo release --workspace --execute    publishes, tags and pushes the tag
+#    A pre-release (`0.3.0-rc.1`) releases the same way, with no level: the `release` level would drop
+#    its suffix.
+#
+# 2. The version has to change. Bump it in a pull request, merge it, then release as in 1.
+#      git switch -c <branch> origin/master
+#      cargo release version <level> --workspace --execute
+#      for lock in $(git ls-files '*/Cargo.lock'); do
+#          cargo metadata --format-version 1 --manifest-path "${lock%lock}toml" >/dev/null
+#      done
+#    Add the `## <version>` section to CHANGELOG.md, commit and open the pull request. CI runs only
+#    the quick checks on a change that moves nothing but the version, so before releasing, check
+#    that the full run of the commit before it passed.
+#
+# The tag belongs to the `sagax` crate (crates/sagax/Cargo.toml), which depends on every other crate
+# and is published last, so the tag exists only after all of them are on crates.io. Pushing it
 # starts the Release workflow, which makes the GitHub release.
 #
-# crates.io accepts 5 new crates at once and then 1 more every 10 minutes, so the first release
-# is staged: the five crates below first, then `sagax-jit`, `sagax-cache` and `sagax` one by one
-# 10 minutes apart. Only the last one makes the tag.
-#   cargo release -p sagax-core -p sagax-plan -p sagax-data -p sagax-simd -p sagax-vm --execute
+# Nothing was committed, so only the tag is pushed and master may move while the crates publish. A
+# commit of your own on master would be pushed with it, refused, and take the tag along: have none.
+# If the push fails after the crates are out, the tag is already here: `git push origin v<version>`.
 
 # Every crate releases with the one version of [workspace.package].
 shared-version = true
-consolidate-commits = true
-pre-release-commit-message = "chore: release {{version}}"
+# Releases are made from master. Elsewhere `cargo release version` only warns.
+allow-branch = ["master"]
 # No tag per crate: `sagax` alone makes the release's tag.
 tag = false
-# A release without its CHANGELOG.md section stops here, before anything is published.
-pre-release-hook = ["bash", "-c", "bash \"$WORKSPACE_ROOT/.github/workflows/release.sh\" \"v$NEW_VERSION\" --check"]
+# Runs before anything is committed, published or pushed. cargo-release has no setting that refuses
+# a commit, so the hook stops `cargo release <level>`, which would bump on master and push there.
+# A release without its CHANGELOG.md section stops here too.
+pre-release-hook = ["bash", "-c", """
+if [ "$PREV_VERSION" != "$NEW_VERSION" ]; then
+    echo "Bump the version in a pull request, then release it (see release.toml). Nothing was committed, published or pushed; undo any edit with: git restore Cargo.toml Cargo.lock" >&2
+    exit 1
+fi
+bash "$WORKSPACE_ROOT/.github/workflows/release.sh" "v$NEW_VERSION" --check
+"""]

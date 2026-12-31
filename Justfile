@@ -134,6 +134,7 @@ rules:
     #!/usr/bin/env bash
     set -euo pipefail
     python3 ci/rules_test.py
+    python3 ci/version_only_test.py
     python3 ci/rules.py
     # Without its config clippy falls back to its defaults, which ban nothing.
     if [ ! -f ci/clippy/clippy.toml ]; then

@@ -26,7 +26,8 @@
 # starts the Release workflow, which makes the GitHub release.
 #
 # Nothing was committed, so only the tag is pushed and master may move while the crates publish. A
-# commit of your own on master would be pushed with it, refused, and take the tag along: have none.
+# commit of your own on master would be pushed with it, refused, and take the tag along. The hook
+# refuses one made before the release; make none while it runs.
 # If the push fails after the crates are out, the tag is already here: `git push origin v<version>`.
 
 # Every crate releases with the one version of [workspace.package].
@@ -35,12 +36,19 @@ shared-version = true
 allow-branch = ["master"]
 # No tag per crate: `sagax` alone makes the release's tag.
 tag = false
-# Runs before anything is committed, published or pushed. cargo-release has no setting that refuses
-# a commit, so the hook stops `cargo release <level>`, which would bump on master and push there.
-# A release without its CHANGELOG.md section stops here too.
+# Runs before anything is committed, published or pushed, once for each crate and in its folder; the
+# first refusal ends the release. cargo-release has no setting that refuses a commit, so the hook
+# stops `cargo release <level>`, which would bump on master and push there. It also refuses a commit
+# that is not on origin/master. cargo-release fetches that first and ignores a failure, but a stale
+# origin/master still refuses a commit of your own. A release without its CHANGELOG.md section stops
+# here too.
 pre-release-hook = ["bash", "-c", """
 if [ "$PREV_VERSION" != "$NEW_VERSION" ]; then
     echo "Bump the version in a pull request, then release it (see release.toml). Nothing was committed, published or pushed; undo any edit with: git restore Cargo.toml Cargo.lock" >&2
+    exit 1
+fi
+if ! git merge-base --is-ancestor HEAD origin/master; then
+    echo "HEAD is not on origin/master, or that cannot be told. Nothing was committed, published or pushed. Run: git fetch origin master. If a commit of your own is on master, keep it with: git branch <name>, open a pull request for it, then: git reset --keep origin/master" >&2
     exit 1
 fi
 bash "$WORKSPACE_ROOT/.github/workflows/release.sh" "v$NEW_VERSION" --check

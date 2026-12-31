@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""version_only.py on a throwaway workspace: a real bump, and each way a change is more than one."""
+"""version_only.py on a throwaway workspace (a real bump, and each way a change is more than one),
+and the shell that release.toml and scope.yml run around it."""
 
 import os
 import re
@@ -8,6 +9,8 @@ import sys
 import tempfile
 import textwrap
 import unittest
+
+from version_only import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "version_only.py")
@@ -301,6 +304,70 @@ class ChangelogSection(unittest.TestCase):
         for version in versions:
             with self.subTest(version=version):
                 self.assertEqual(self.check(version, text), 0)
+
+
+class ReleaseHook(unittest.TestCase):
+    """release.toml's pre-release hook, run as cargo-release runs it: in the folder of a crate."""
+
+    def run_hook(self, arrange=None, prev="1.0.0", new="1.0.0"):
+        """Runs the hook in a clone at origin/master, after `arrange(root, env)`."""
+        hook = tomllib.loads(repo_file("release.toml").decode("utf-8"))["pre-release-hook"]
+        env = git_env()
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as origin:
+            git(origin, env, "init", "-q", "--bare")
+            git(root, env, "init", "-q")
+            files = {
+                RELEASE: repo_file(RELEASE),
+                "CHANGELOG.md": changelog("1.0.1", "1.0.0"),
+                "crates/kit-core/Cargo.toml": member("kit-core"),
+            }
+            commit(root, env, files)
+            git(root, env, "remote", "add", "origin", origin)
+            git(root, env, "push", "-q", "origin", "HEAD:master")
+            if arrange:
+                arrange(root, env)
+            env.update(PREV_VERSION=prev, NEW_VERSION=new, WORKSPACE_ROOT=root)
+            done = subprocess.run(
+                hook,
+                cwd=os.path.join(root, "crates", "kit-core"),
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                env=env,
+            )
+        return done.returncode, done.stderr
+
+    def assert_refused(self, why, **case):
+        status, err = self.run_hook(**case)
+        self.assertEqual(status, 1, err)
+        self.assertIn(why, err)
+
+    def test_head_at_origin_master(self):
+        status, err = self.run_hook()
+        self.assertEqual(status, 0, err)
+
+    def test_head_behind_origin_master(self):
+        def behind(root, env):
+            commit(root, env, {})
+            git(root, env, "push", "-q", "origin", "HEAD:master")
+            git(root, env, "reset", "-q", "--hard", "HEAD^")
+
+        status, err = self.run_hook(behind)
+        self.assertEqual(status, 0, err)
+
+    def test_local_commit(self):
+        self.assert_refused("HEAD is not on origin/master", arrange=lambda root, env: commit(root, env, {}))
+
+    def test_no_origin_master(self):
+        def forget(root, env):
+            git(root, env, "update-ref", "-d", "refs/remotes/origin/master")
+
+        self.assert_refused("HEAD is not on origin/master", arrange=forget)
+
+    def test_version_change(self):
+        self.assert_refused("Bump the version in a pull request", new="1.0.1")
+
+    def test_version_without_a_changelog_section(self):
+        self.assert_refused("CHANGELOG.md has no section for 2.0.0", prev="2.0.0", new="2.0.0")
 
 
 class Detect(unittest.TestCase):

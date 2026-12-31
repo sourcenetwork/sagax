@@ -504,12 +504,16 @@ def render(out, header, cap):
     if out.changes:
         low = min(out.changes, key=out.changes.get)
         high = max(out.changes, key=out.changes.get)
-        lines += [
-            "",
-            "%d cases compared (instructions and allocations are per iteration). "
-            "Instructions changed between %+.3f%% (%s) and %+.3f%% (%s)."
-            % (out.compared, out.changes[low], low, out.changes[high], high),
-        ]
+        spread = "No case's instructions changed."
+        if out.changes[low] or out.changes[high]:
+            spread = "Instructions changed between %+.3f%% (%s) and %+.3f%% (%s)." % (
+                out.changes[low],
+                low,
+                out.changes[high],
+                high,
+            )
+        compared = "%d cases compared (instructions and allocations are per iteration)."
+        lines += ["", "%s %s" % (compared % out.compared, spread)]
     for title, items in (("Warnings", out.warnings), ("Notes", out.notes)):
         if items:
             lines += ["", "### %s" % title, ""] + ["- %s" % item for item in items[:cap]]
@@ -517,6 +521,14 @@ def render(out, header, cap):
 
 
 # Trees, builds and runs
+
+
+def failure_line(tail):
+    """What a failed suite said: from its panic on, or else its last two lines."""
+    said = [t.strip() for t in tail if t.strip() and not t.startswith(("==", "note:"))]
+    panics = [i for i, line in enumerate(said) if "panicked at" in line]
+    said = said[panics[-1] :] if panics else said[-2:]
+    return " ".join(said)[:300]
 
 
 def git(*args, **kwargs):
@@ -699,8 +711,7 @@ class Gate:
             with open(stem + ".log", "rb") as handle:
                 tail = handle.read().decode("utf-8", "replace").strip().split("\n")[-15:]
             print("\n".join(["--- %s %s ended with %s ---" % (side, suite, status)] + tail))
-            said = [t for t in tail if t.strip() and not t.startswith(("==", "note:"))]
-            return {}, set(), "%s ended with %s: %s" % (side, status, " ".join(said[-2:])[:300])
+            return {}, set(), "%s ended with %s: %s" % (side, status, failure_line(tail))
         try:
             with open(report, encoding="utf-8") as handle:
                 reported = handle.read()
@@ -874,7 +885,7 @@ def run_gate(args):
     )
     out.notes += notes
     header.append(
-        "Counted under %s in %.0f s. Valgrind has no AVX-512, so kernels and compiled code take "
+        "Built and counted under %s in %.0f s. Valgrind has no AVX-512, so kernels and compiled code take "
         "the AVX2 path or below." % (version, time.time() - started)
     )
     with open(os.path.join(work, "cases.tsv"), "w", encoding="utf-8") as handle:

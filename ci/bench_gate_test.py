@@ -188,6 +188,21 @@ class Reading(unittest.TestCase):
             ],
         )
 
+    def test_a_failed_suite_is_quoted_from_its_panic(self):
+        tail = [
+            "thread 'main' panicked at benches/phase0_alloc.rs:12:5:",
+            "assertion `left == right` failed",
+            "  left: 400",
+            " right: 0",
+            "note: run with `RUST_BACKTRACE=1`",
+            "==12== callgrind noise",
+        ]
+        self.assertEqual(
+            gate.failure_line(tail),
+            "thread 'main' panicked at benches/phase0_alloc.rs:12:5: "
+            "assertion `left == right` failed left: 400 right: 0",
+        )
+
     def test_a_garbled_report_is_refused(self):
         with self.assertRaises(CannotRun):
             gate.parse_report("case\thalf a li")

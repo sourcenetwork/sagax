@@ -632,12 +632,8 @@ fn main() {
             filter: None,
         },
     ]);
-    let agg_rows: Vec<Vec<ScalarValue>> = main_rows
-        .iter()
-        .map(|r| vec![r[1].clone(), r[2].clone()])
-        .collect();
     run_bench("e2e_groupby_sum_10k", n_main as u64, 3, 15, 1, || {
-        drive_rows_map(&engine, &mut ws, &agg_plan, &[], &agg_rows, &build_rows)
+        drive_rows_map(&engine, &mut ws, &agg_plan, &[], &main_rows, &build_rows)
     });
 
     // 3. E2E HashJoin 5k x 2k via Engine.

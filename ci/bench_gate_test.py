@@ -748,5 +748,15 @@ class Measuring(unittest.TestCase):
             self.assertEqual((made["problems"], made["notes"]), ([problem], []), harness)
 
 
+class WorkFolder(unittest.TestCase):
+    def test_a_second_run_in_the_same_folder_is_refused(self):
+        with tempfile.TemporaryDirectory() as work:
+            held = gate.lock_work(work)
+            with self.assertRaises(CannotRun):
+                gate.lock_work(work)
+            held.close()
+            gate.lock_work(work).close()
+
+
 if __name__ == "__main__":
     unittest.main()

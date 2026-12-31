@@ -13,6 +13,7 @@ run.
 import argparse
 import collections
 import concurrent.futures
+import fcntl
 import io
 import json
 import os
@@ -523,6 +524,18 @@ def render(out, header, cap):
 # Trees, builds and runs
 
 
+def lock_work(work):
+    """Holds the work folder until the returned file closes. Two runs in one folder would replace
+    each other's binaries while they run, which ends them in crashes."""
+    handle = open(os.path.join(work, "lock"), "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise CannotRun("another bench-gate run is using %s" % work)
+    return handle
+
+
 def failure_line(tail):
     """What a failed suite said: from its panic on, or else its last two lines."""
     said = [t.strip() for t in tail if t.strip() and not t.startswith(("==", "note:"))]
@@ -852,6 +865,7 @@ def run_gate(args):
 
     work = os.path.abspath(args.work_dir or os.path.join(ROOT, "target", "bench-gate"))
     os.makedirs(work, exist_ok=True)
+    held = lock_work(work)  # noqa: F841, open until this process ends
     header = [
         "Base `%s`, head `%s`%s." % (base[:8], head, " with uncommitted changes" if dirty else ""),
         "Suites: %s (%s)." % (", ".join(suites) or "none", why),
@@ -885,8 +899,8 @@ def run_gate(args):
     )
     out.notes += notes
     header.append(
-        "Built and counted under %s in %.0f s. Valgrind has no AVX-512, so kernels and compiled code take "
-        "the AVX2 path or below." % (version, time.time() - started)
+        "Built and counted under %s in %.0f s. Valgrind has no AVX-512, so kernels and compiled "
+        "code take the AVX2 path or below." % (version, time.time() - started)
     )
     with open(os.path.join(work, "cases.tsv"), "w", encoding="utf-8") as handle:
         handle.write("case\tside\titerations\tinstructions\tallocations\tbytes\n")

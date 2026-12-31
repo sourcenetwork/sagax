@@ -61,7 +61,7 @@ fn main() {
             ];
             // Strings of 3 to 40 bytes that share a 4-byte head, so the compare reads past it.
             let text: Vec<Vec<u8>> = (0..n)
-                .map(|_| format!("key-{:0w$}", rng.bound(50), w = 3 + rng.bound(38) as usize).into_bytes())
+                .map(|_| format!("key-{:0w$}", rng.bound(50), w = 3 + rng.bound(38)).into_bytes())
                 .collect();
             // SAFETY: `text` outlives every view and is not modified.
             let views: Vec<StringView> = text.iter().map(|b| unsafe { StringView::from_borrowed(b) }).collect();

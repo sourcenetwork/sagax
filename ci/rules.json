@@ -1,0 +1,46 @@
+{
+    "lockfiles": {
+        "why": "sagax starts no thread or runtime of its own; only the DataFusion comparison may hold one",
+        "name": "Cargo.lock",
+        "refused": [
+            "tokio",
+            "async-std",
+            "smol",
+            "rayon",
+            "rayon-core",
+            "futures",
+            "futures-executor",
+            "async-executor",
+            "async-io",
+            "async-global-executor"
+        ],
+        "exempt": ["benches/datafusion/Cargo.lock"]
+    },
+    "file_size": {
+        "why": "a large file is hard to review; each count below is the file's size today and may only go down",
+        "suffix": ".rs",
+        "max_lines": 1000,
+        "over": {
+            "crates/sagax-cache/src/cache.rs": 1043,
+            "crates/sagax-cache/src/cache_unit_tests.rs": 1225,
+            "crates/sagax-cache/tests/cache_tests.rs": 1169,
+            "crates/sagax-core/src/plugs/dialect.rs": 1089,
+            "crates/sagax-core/src/vector.rs": 1033,
+            "crates/sagax-data/src/kept/pool.rs": 1078,
+            "crates/sagax-data/tests/data_tests.rs": 1306,
+            "crates/sagax-data/tests/reference_agreement.rs": 1311,
+            "crates/sagax-jit/src/compiler/layout_walk.rs": 1090,
+            "crates/sagax-simd/src/prim.rs": 1014,
+            "crates/sagax/src/engine.rs": 1019,
+            "pbt/tests/native.rs": 1047,
+            "tests/tests/engine_close.rs": 1149,
+            "tests/tests/phase7_coverage_and_stability.rs": 1351
+        }
+    },
+    "text": {
+        "why": "house style bans en and em dashes, and unfinished code must not merge",
+        "banned_chars": ["\u2013", "\u2014"],
+        "source_suffix": ".rs",
+        "banned_markers": ["todo!", "unimplemented!", "TODO", "FIXME"]
+    }
+}

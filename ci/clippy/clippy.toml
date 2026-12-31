@@ -1,0 +1,39 @@
+# Read only by `just rules`, through CLIPPY_CONF_DIR, over library targets: test code is exempt.
+# A misspelt path gets no error from clippy, so `just rules` fails on its warning.
+
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "a worker never waits on a lock: share state through kovan (kovan::Atom, kovan-map) or atomics, see docs/plans/sagax.md" },
+    { path = "std::sync::RwLock", reason = "a worker never waits on a lock: share state through kovan (kovan::Atom, kovan-map) or atomics, see docs/plans/sagax.md" },
+    { path = "std::sync::Condvar", reason = "a worker never waits: return to the host and let it resume the work" },
+    { path = "std::sync::Barrier", reason = "a worker never waits for another: return to the host and let it resume the work" },
+    { path = "std::sync::mpsc::Sender", reason = "pass work through a kovan-queue ArrayQueue" },
+    { path = "std::sync::mpsc::SyncSender", reason = "pass work through a kovan-queue ArrayQueue" },
+    { path = "std::sync::mpsc::Receiver", reason = "pass work through a kovan-queue ArrayQueue" },
+    { path = "std::sync::mpsc::Iter", reason = "pass work through a kovan-queue ArrayQueue" },
+    { path = "std::sync::mpsc::TryIter", reason = "pass work through a kovan-queue ArrayQueue" },
+    { path = "std::sync::mpsc::IntoIter", reason = "pass work through a kovan-queue ArrayQueue" },
+    { path = "std::sync::mpsc::SendError", reason = "pass work through a kovan-queue ArrayQueue" },
+    { path = "std::sync::mpsc::TrySendError", reason = "pass work through a kovan-queue ArrayQueue" },
+    { path = "std::sync::mpsc::RecvError", reason = "pass work through a kovan-queue ArrayQueue" },
+    { path = "std::sync::mpsc::TryRecvError", reason = "pass work through a kovan-queue ArrayQueue" },
+    { path = "std::sync::mpsc::RecvTimeoutError", reason = "pass work through a kovan-queue ArrayQueue" },
+]
+
+disallowed-methods = [
+    { path = "std::thread::spawn", reason = "the host owns the threads: hand it a job to run" },
+    { path = "std::thread::scope", reason = "the host owns the threads: hand it a job to run" },
+    { path = "std::thread::Builder::spawn", reason = "the host owns the threads: hand it a job to run" },
+    { path = "std::thread::Builder::spawn_unchecked", reason = "the host owns the threads: hand it a job to run" },
+    { path = "std::thread::sleep", reason = "a worker never waits: return to the host and let it resume the work" },
+    { path = "std::thread::park", reason = "a worker never waits: return to the host and let it resume the work" },
+    { path = "std::thread::park_timeout", reason = "a worker never waits: return to the host and let it resume the work" },
+    { path = "std::thread::yield_now", reason = "a worker never waits: return to the host and let it resume the work" },
+    { path = "std::sync::mpsc::channel", reason = "pass work through a kovan-queue ArrayQueue" },
+    { path = "std::sync::mpsc::sync_channel", reason = "pass work through a kovan-queue ArrayQueue" },
+    { path = "std::process::Command::new", reason = "the library starts no process: leave it to the host" },
+    { path = "std::net::TcpStream::connect", reason = "the library does no network I/O: leave it to the host" },
+    { path = "std::net::TcpStream::connect_timeout", reason = "the library does no network I/O: leave it to the host" },
+    { path = "std::net::TcpListener::bind", reason = "the library does no network I/O: leave it to the host" },
+    { path = "std::net::UdpSocket::bind", reason = "the library does no network I/O: leave it to the host" },
+    { path = "std::net::UdpSocket::connect", reason = "the library does no network I/O: leave it to the host" },
+]

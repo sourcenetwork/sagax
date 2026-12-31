@@ -472,32 +472,42 @@ fn run_e3() {
         }
     }
 
-    // D) Full directory recovery test on truncated file.
+    // D) Full directory recovery: the intact segment gives its record back, the torn one does not.
     {
-        let trunc_dir = dir.join("recover_test");
-        let _ = std::fs::create_dir_all(&trunc_dir);
+        let recover = |name: &str, bytes: &[u8]| {
+            let sub = dir.join(name);
+            std::fs::create_dir_all(&sub).expect("mkdir");
+            std::fs::write(sub.join(format!("{:016x}.sgax", 1)), bytes).expect("write seg");
+            let rec_cfg = CacheConfig::dir(&sub)
+                .max_bytes(4 * seg_sz as u64)
+                .max_memory(4 * 1024 * 1024)
+                .segment_size(seg_sz)
+                .warm_on_open(true)
+                .build()
+                .expect("rec cfg");
+            let qc = QueryCache::open(
+                rec_cfg,
+                Arc::new(UnlimitedLedger::new()),
+                Arc::new(NoopNotifier),
+                None,
+            )
+            .expect("recover");
+            let dialect = Arc::clone(&dialect) as Arc<dyn sagax::Dialect>;
+            // A record is only taken back under the catalog and layouts it was made with.
+            let version = sagax::Catalog::version(&*ds.catalog);
+            while qc.run_job(None, version, &dialect, &ds.layouts) {}
+            qc.metrics().index_len
+        };
+        assert_ne!(
+            recover("control", &orig_bytes),
+            0,
+            "the intact segment must be recovered, or the torn one proves nothing"
+        );
         let mut torn = orig_bytes.clone();
         let mid = rec_start + rec_len / 2;
         torn[mid..].fill(0xAA);
-        std::fs::write(trunc_dir.join(format!("{:016x}.sgax", 1)), &torn).expect("write torn");
-        let rec_cfg = CacheConfig::dir(&trunc_dir)
-            .max_bytes(4 * seg_sz as u64)
-            .max_memory(4 * 1024 * 1024)
-            .segment_size(seg_sz)
-            .warm_on_open(true)
-            .build()
-            .expect("rec cfg");
-        let qc = QueryCache::open(
-            rec_cfg,
-            Arc::new(UnlimitedLedger::new()),
-            Arc::new(NoopNotifier),
-            None,
-        )
-        .expect("recover");
-        let dialect: Arc<dyn sagax::Dialect> = Arc::new(sagax::StandardDialect::new());
-        while qc.run_job(None, 0, &dialect, &Arc::new(sagax::LayoutRegistry::new())) {}
         faults_tested += 1;
-        if qc.metrics().index_len != 0 {
+        if recover("recover_test", &torn) != 0 {
             accepted_bad += 1;
         }
     }

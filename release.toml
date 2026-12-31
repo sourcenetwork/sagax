@@ -18,7 +18,8 @@
 #      done
 #    Add the `## <version>` section to CHANGELOG.md, commit and open the pull request. CI runs only
 #    the quick checks on a change that moves nothing but the version, so before releasing, check
-#    that the full run of the commit before it passed.
+#    that every workflow passed on the last commit of master that was not version-only. That is the
+#    newest one whose CI run ran the `clippy` and `test` jobs; a version-only run skips them.
 #
 # The tag belongs to the `sagax` crate (crates/sagax/Cargo.toml), which depends on every other crate
 # and is published last, so the tag exists only after all of them are on crates.io. Pushing it

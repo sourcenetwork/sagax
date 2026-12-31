@@ -1,0 +1,67 @@
+name: Scope
+
+# Says whether a change only moves the version, so that a workflow can skip the jobs a version cannot
+# break. `version_only` is 'true' for such a change and empty or 'false' otherwise. A job that skips
+# on it must run on anything else:
+#
+#   needs: scope
+#   if: ${{ !cancelled() && needs.scope.outputs.version_only != 'true' }}
+#
+# `!cancelled()` runs the job when the detection fails; a job skipped for that would count as passed.
+# It does not cover a cancelled run, whose jobs that never started may be reported as skipped. So each
+# workflow names its calling job `scope-<workflow>`, and its check, `scope-<workflow> / detect`, must
+# be required: a cancelled detection does not pass it. A job whose name comes from a matrix puts the
+# condition on its steps instead, since a skipped one does not report those names.
+
+on:
+  workflow_call:
+    outputs:
+      version_only:
+        description: "'true' only when the change moves the version and nothing else"
+        value: ${{ jobs.detect.outputs.version_only }}
+      unreleasable:
+        description: Why a version-only change cannot be released; empty when it can
+        value: ${{ jobs.detect.outputs.unreleasable }}
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version_only: ${{ steps.detect.outputs.version_only }}
+      unreleasable: ${{ steps.detect.outputs.unreleasable }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # On a pull request HEAD is its merge commit and HEAD^1 the base it merges into.
+          fetch-depth: 2
+      - id: detect
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          FORCED: ${{ github.event.forced }}
+        run: |
+          everything() { echo "every job runs: $1"; exit 0; }
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              git rev-parse -q --verify HEAD^2 >/dev/null || everything "HEAD is not a merge commit"
+              base=$(git rev-parse HEAD^1)
+              ;;
+            push)
+              # A forced push can go back over a version bump, and that looks version-only too.
+              [ "$FORCED" = false ] || everything "the push was forced, or that cannot be told"
+              # All zeros on a first push, which cannot be fetched.
+              base=$BEFORE
+              git fetch --no-tags --depth=1 origin "$base" || everything "the commit before the push cannot be fetched"
+              ;;
+            *) everything "a $GITHUB_EVENT_NAME run has no change to judge" ;;
+          esac
+          # The base's own script, so a change cannot declare itself version-only.
+          git show "$base:ci/version_only.py" > "$RUNNER_TEMP/version_only.py" || everything "the base has no ci/version_only.py"
+          code=0
+          python3 "$RUNNER_TEMP/version_only.py" --root . "$base" HEAD >> "$GITHUB_OUTPUT" || code=$?
+          # 3 is a version bump that cannot be released: the rules job fails on it.
+          [ "$code" = 0 ] || [ "$code" = 3 ]

@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -300,6 +301,77 @@ class ChangelogSection(unittest.TestCase):
         for version in versions:
             with self.subTest(version=version):
                 self.assertEqual(self.check(version, text), 0)
+
+
+class Detect(unittest.TestCase):
+    """The shell of scope.yml's detection, run as GitHub runs it for a push to master."""
+
+    def detect(self, before, after, forced="false", script=None):
+        """Commits each of `before` and `after` over BASE and pushes from the first to the second.
+
+        `script` stands in for ci/version_only.py. Returns the exit status, outputs and log.
+        """
+        # The workflow ends with the shell, so all that follows `run: |` is it.
+        run = repo_file(".github/workflows/scope.yml").decode("utf-8").split("run: |\n", 1)[1]
+        env = git_env()
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as runner:
+            git(root, env, "init", "-q")
+            files = dict(BASE, **{RELEASE: repo_file(RELEASE)})
+            files["ci/version_only.py"] = script or repo_file("ci/version_only.py")
+            base = commit(root, env, files)
+            start = commit(root, env, before)
+            git(root, env, "reset", "-q", "--hard", base)
+            end = commit(root, env, after)
+            git(root, env, "remote", "add", "origin", root)
+            shell, output = os.path.join(runner, "run.sh"), os.path.join(runner, "output")
+            with open(shell, "w") as handle:
+                handle.write(textwrap.dedent(run))
+            open(output, "w").close()
+            env.update(
+                GITHUB_EVENT_NAME="push", BEFORE=start, FORCED=forced, RUNNER_TEMP=runner, GITHUB_OUTPUT=output
+            )
+            done = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-eo", "pipefail", shell],
+                cwd=root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                universal_newlines=True,
+                env=env,
+            )
+            self.assertEqual(git(root, env, "rev-parse", "HEAD"), end)
+            with open(output) as handle:
+                return done.returncode, handle.read(), done.stdout
+
+    def test_version_only_push(self):
+        status, out, log = self.detect({}, BUMP)
+        self.assertEqual((status, out), (0, "version_only=true\n"), log)
+
+    def test_code_push(self):
+        status, out, log = self.detect({}, {"crates/kit-core/src/lib.rs": "pub fn two() {}\n"})
+        self.assertEqual((status, out), (0, "version_only=false\n"), log)
+
+    def test_forced_push_back_over_a_version_bump(self):
+        # The two commits differ by the version alone, so only `forced` tells them from a bump.
+        for forced in ("true", ""):
+            with self.subTest(forced=forced):
+                status, out, log = self.detect(BUMP, {}, forced=forced)
+                self.assertEqual((status, out), (0, ""), log)
+                self.assertIn("every job runs", log)
+
+    def test_failing_script(self):
+        status, out, log = self.detect({}, BUMP, script="raise SystemExit(1)\n")
+        self.assertEqual((status, out), (1, ""), log)
+
+    def test_push_that_rewrites_the_script(self):
+        # Only the base's script can refuse this one: the pushed one says yes to everything.
+        status, out, log = self.detect({}, {"ci/version_only.py": 'print("version_only=true")\n'})
+        self.assertEqual((status, out), (0, "version_only=false\n"), log)
+
+    def test_unreleasable_bump(self):
+        # The script exits 3, which must not fail the step: the package job reports it.
+        status, out, log = self.detect({}, dict(BUMP, **{"CHANGELOG.md": changelog("1.0.0")}))
+        self.assertEqual(status, 0, log)
+        self.assertRegex(out, r"\Aversion_only=true\nunreleasable=CHANGELOG\.md has no section.*\n\Z")
 
 
 if __name__ == "__main__":

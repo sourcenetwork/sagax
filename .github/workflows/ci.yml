@@ -134,8 +134,9 @@ jobs:
       - run: just rules
 
   bench-gate:
-    # Pushes to master run it too: a pull request restores caches only from itself and its base
-    # branch, so without them each new one starts cold. A manual run has no change to judge.
+    # Pushes to master run it too, with every suite: a pull request restores caches only from itself
+    # and its base branch, so without a built one there each new one starts cold. A manual run has
+    # no change to judge.
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -153,4 +154,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: benches -> ../target/bench-gate/target
-      - run: just bench-gate HEAD^1
+      - run: just bench-gate HEAD^1 ${{ github.event_name == 'push' && '--all' || '' }}

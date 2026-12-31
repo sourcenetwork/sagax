@@ -836,6 +836,8 @@ def run_gate(args):
     changed |= set(names("ls-files", "-z", "--others", "--exclude-standard"))
     dirty = bool(git("status", "--porcelain").strip())
     suites, why = select_suites(cargo_metadata(), ROOT, changed, config)
+    if args.all:
+        suites, why = sorted(config["suites"]["shards"]), "--all"
 
     work = os.path.abspath(args.work_dir or os.path.join(ROOT, "target", "bench-gate"))
     os.makedirs(work, exist_ok=True)
@@ -888,6 +890,7 @@ def run_gate(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("base", help="the ref the change is compared with, from their merge base")
+    parser.add_argument("--all", action="store_true", help="run every suite, whatever changed")
     parser.add_argument("--work-dir", help="build and run folder, default target/bench-gate")
     parser.add_argument("--jobs", type=int, help="processes counted at once, default one per CPU")
     try:

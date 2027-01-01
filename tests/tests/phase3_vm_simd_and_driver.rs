@@ -63,12 +63,13 @@ fn bytecode_verifier_rejects_def_before_use_and_schema_mismatch() {
         num_rf_states: 0,
         final_schema: vec![DataType::Int64],
         pipelines: vec![],
+        has_access_gate: false,
     };
-    bad.pipelines.push(PipelineCode {
-        source: PipelineSource::KeptInput {
+    bad.pipelines.push(PipelineCode::new(
+        PipelineSource::KeptInput {
             schema: vec![DataType::Int64],
         },
-        stages: vec![StageOp::Project {
+        vec![StageOp::Project {
             op_index: 0,
             exprs: vec![sagax_vm::bytecode::ExprCode {
                 num_regs: 1,
@@ -84,11 +85,11 @@ fn bytecode_verifier_rejects_def_before_use_and_schema_mismatch() {
                 }],
             }],
         }],
-        sink: PipelineSink::Emit {
+        PipelineSink::Emit {
             mode: SinkMode::Rows,
         },
-        output_schema: vec![DataType::Int64],
-    });
+        vec![DataType::Int64],
+    ));
     assert!(BytecodeVerifier::verify(&bad).is_err());
 
     let mut bad_final = bad.clone();

@@ -90,13 +90,14 @@ impl PlanLowerer {
                 typed.output_schema
             )));
         }
-        ctx.pipelines.push(PipelineCode {
-            source: open.source,
-            stages: open.stages,
-            sink: PipelineSink::Emit { mode: sink_mode },
-            output_schema: final_schema.clone(),
-        });
+        ctx.pipelines.push(PipelineCode::new(
+            open.source,
+            open.stages,
+            PipelineSink::Emit { mode: sink_mode },
+            final_schema.clone(),
+        ));
 
+        let has_access_gate = BytecodeProgram::compute_has_access_gate(&ctx.pipelines);
         let prog = BytecodeProgram {
             version: BYTECODE_VERSION,
             param_types: plan.param_types.clone(),
@@ -108,6 +109,7 @@ impl PlanLowerer {
             num_rf_states: ctx.num_rf_states,
             num_ops: ctx.num_ops,
             final_schema,
+            has_access_gate,
         };
         BytecodeVerifier::verify(&prog)?;
         Ok(prog)
@@ -172,12 +174,12 @@ impl<'a> LowerCtx<'a> {
         out_schema: Vec<DataType>,
     ) {
         stage_scan_predicates(&mut open);
-        self.pipelines.push(PipelineCode {
-            source: open.source,
-            stages: open.stages,
+        self.pipelines.push(PipelineCode::new(
+            open.source,
+            open.stages,
             sink,
-            output_schema: out_schema,
-        });
+            out_schema,
+        ));
     }
 
     fn lower_open(&mut self, node: &PlanNode) -> Result<OpenPipeline> {
@@ -800,7 +802,19 @@ impl<'a> LowerCtx<'a> {
                 });
                 Ok(open)
             }
+            PlanNode::AccessGate { input, id_col } => {
+                let mut open = self.lower_open(input)?;
+                let op_index = self.next_op();
+                open.stages.push(StageOp::AccessGate {
+                    op_index,
+                    id_col: *id_col,
+                });
+                Ok(open)
+            }
             PlanNode::Sink { input, .. } => self.lower_open(input),
+            other => Err(SagaxError::Unsupported(format!(
+                "unsupported plan node: {other:?}"
+            ))),
         }
     }
 

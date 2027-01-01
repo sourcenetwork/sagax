@@ -660,6 +660,11 @@ fn write_node(out: &mut Vec<u8>, node: &PlanNode, depth: usize) -> Result<()> {
             write_u32(out, step_id.0);
             write_types(out, output_cols, depth)?;
         }
+        PlanNode::AccessGate { input, id_col } => {
+            out.push(20);
+            write_node(out, input, depth + 1)?;
+            write_u16(out, *id_col);
+        }
         PlanNode::Sink { input, mode } => {
             out.push(19);
             write_node(out, input, depth + 1)?;

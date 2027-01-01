@@ -287,19 +287,25 @@ impl ReferenceHost for SampleHost {
         _collection: CollectionId,
         projection: &[FieldId],
         reverse: bool,
-        _include_meta: bool,
+        include_meta: bool,
     ) -> Result<Vec<Vec<ScalarValue>>> {
-        let iter: Box<dyn Iterator<Item = &Vec<ScalarValue>>> = if reverse {
-            Box::new(self.rows.iter().rev())
+        let iter: Box<dyn Iterator<Item = (usize, &Vec<ScalarValue>)>> = if reverse {
+            Box::new(self.rows.iter().enumerate().rev())
         } else {
-            Box::new(self.rows.iter())
+            Box::new(self.rows.iter().enumerate())
         };
         Ok(iter
-            .map(|r| {
-                projection
+            .map(|(i, r)| {
+                let mut row: Vec<ScalarValue> = projection
                     .iter()
                     .map(|fid| r[fid.0 as usize].clone())
-                    .collect()
+                    .collect();
+                if include_meta {
+                    row.push(ScalarValue::Bytes(Vec::new()));
+                    row.push(ScalarValue::Bool(false));
+                    row.push(ScalarValue::Int64(i as i64));
+                }
+                row
             })
             .collect())
     }
@@ -479,10 +485,17 @@ pub fn drive_row_pages(
     // request, except on a call that answers a lookup or a host step.
     let mut current: Option<RowPage<'_>> = None;
     let mut answer: Option<sagax::ResumeInput<'_>> = None;
+    let mut mask_buf: Vec<u64> = Vec::new();
+    let mut pending_mask = false;
     loop {
-        let input = answer
-            .take()
-            .or_else(|| current.map(sagax::ResumeInput::Page));
+        let input = if pending_mask {
+            pending_mask = false;
+            Some(sagax::ResumeInput::AccessMask(&mask_buf))
+        } else {
+            answer
+                .take()
+                .or_else(|| current.map(sagax::ResumeInput::Page))
+        };
         match driver.resume(input, budget, sink)? {
             sagax::Step::NeedPage(req) => {
                 let start = (req.cursor as usize) * ps;
@@ -508,8 +521,25 @@ pub fn drive_row_pages(
                 let extra = host.host_step(hreq.step_id, &hreq.rows)?;
                 answer = Some(sagax::ResumeInput::HostColumns(extra));
             }
+            sagax::Step::NeedAccessMask(req) => {
+                let ids = driver.pending_access_ids();
+                debug_assert_eq!(ids.len(), req.row_count);
+                mask_buf.clear();
+                mask_buf.resize(ids.len().div_ceil(64), 0);
+                for (i, &id) in ids.iter().enumerate() {
+                    if host.access_allow(id as i64)? {
+                        mask_buf[i / 64] |= 1u64 << (i % 64);
+                    }
+                }
+                pending_mask = true;
+            }
             sagax::Step::Yield => {}
             sagax::Step::Done => return Ok(()),
+            other => {
+                return Err(sagax::SagaxError::Protocol(format!(
+                    "unexpected step {other:?}"
+                )));
+            }
         }
     }
 }

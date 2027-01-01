@@ -61,3 +61,7 @@ harness = false
 [[bench]]
 name = "workload_e2e"
 harness = false
+
+[[bench]]
+name = "access_gate"
+harness = false

@@ -379,6 +379,7 @@ pub struct BytecodeAgg {
 
 /// Streaming stage operator inside a pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StageOp {
     /// Conjunctive filter stage supporting adaptive predicate reordering.
     Filter {
@@ -451,6 +452,13 @@ pub enum StageOp {
         /// Appended output column types.
         output_cols: Vec<DataType>,
     },
+    /// Zero-copy bitmask access control gate over an `Int64` row-identifier column.
+    AccessGate {
+        /// Operator counter index.
+        op_index: u16,
+        /// Column index holding the `Int64` row identifier.
+        id_col: u16,
+    },
 }
 
 impl StageOp {
@@ -463,7 +471,8 @@ impl StageOp {
             | Self::LookupJoin { op_index, .. }
             | Self::HashJoinProbe { op_index, .. }
             | Self::Unnest { op_index, .. }
-            | Self::HostStep { op_index, .. } => *op_index,
+            | Self::HostStep { op_index, .. }
+            | Self::AccessGate { op_index, .. } => *op_index,
         }
     }
 }
@@ -582,6 +591,92 @@ pub struct PipelineCode {
     pub sink: PipelineSink,
     /// Schema reaching the sink.
     pub output_schema: Vec<DataType>,
+    /// Stage index of a scan-level `_version` [`StageOp::AccessGate`] reachable without crossing
+    /// a `Limit`, join, unnest, host step, or fallible expression, if any.
+    pub pre_mask_skip_gate: Option<usize>,
+    /// Whether this pipeline contains any [`StageOp::Limit`] stage.
+    pub has_limit: bool,
+}
+
+impl PipelineCode {
+    /// Construct a [`PipelineCode`] with its derived metadata populated.
+    pub fn new(
+        source: PipelineSource,
+        stages: Vec<StageOp>,
+        sink: PipelineSink,
+        output_schema: Vec<DataType>,
+    ) -> Self {
+        let pre_mask_skip_gate = Self::compute_pre_mask_skip_gate(&source, &stages);
+        let has_limit = stages.iter().any(|s| matches!(s, StageOp::Limit { .. }));
+        Self {
+            source,
+            stages,
+            sink,
+            output_schema,
+            pre_mask_skip_gate,
+            has_limit,
+        }
+    }
+
+    /// Compute the stage index of a scan-level `_version` [`StageOp::AccessGate`] that a
+    /// [`crate::ResumeInput::MaskedPage`] may skip in `Filter` mode.
+    pub fn compute_pre_mask_skip_gate(
+        source: &PipelineSource,
+        stages: &[StageOp],
+    ) -> Option<usize> {
+        let mut version_col: Option<u16> = match source {
+            PipelineSource::Scan {
+                projection,
+                include_meta: true,
+                ..
+            } => projection
+                .len()
+                .checked_add(2)
+                .and_then(|idx| u16::try_from(idx).ok()),
+            _ => None,
+        };
+        version_col?;
+
+        for (idx, stage) in stages.iter().enumerate() {
+            match stage {
+                StageOp::Filter { predicates, .. } => {
+                    if predicates.iter().any(|p| p.fallible) {
+                        break;
+                    }
+                }
+                StageOp::Project { exprs, .. } => {
+                    if exprs.iter().any(|e| e.fallible) {
+                        break;
+                    }
+                    version_col = version_col.and_then(|v| {
+                        exprs
+                            .iter()
+                            .position(|e| {
+                                matches!(
+                                    e.insts.as_slice(),
+                                    [RegInst::LoadCol { dst, col }]
+                                        if *dst == e.result_reg && *col == v
+                                )
+                            })
+                            .and_then(|pos| u16::try_from(pos).ok())
+                    });
+                    version_col?;
+                }
+                StageOp::AccessGate { id_col, .. } => {
+                    if version_col == Some(*id_col) {
+                        return Some(idx);
+                    }
+                }
+                StageOp::Limit { .. }
+                | StageOp::LookupJoin { .. }
+                | StageOp::HashJoinProbe { .. }
+                | StageOp::Unnest { .. }
+                | StageOp::HostStep { .. } => break,
+            }
+        }
+
+        None
+    }
 }
 
 /// Complete compiled bytecode program stored in cache records and `.sgax` segments.
@@ -607,6 +702,8 @@ pub struct BytecodeProgram {
     pub num_ops: u16,
     /// Final output schema of the last pipeline.
     pub final_schema: Vec<DataType>,
+    /// Whether any pipeline contains a [`StageOp::AccessGate`].
+    pub has_access_gate: bool,
 }
 
 /// The type an [`StageOp::Unnest`] of `mode` gives the exploded column of type `ty`, or `None`
@@ -640,6 +737,32 @@ impl BytecodeProgram {
     /// Deserialize a [`BytecodeProgram`] from bytes, checking framing and version bounds.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         decode::decode_program(bytes)
+    }
+
+    /// Per-pipeline sequence of [`StageOp::AccessGate`] `id_col` values. Used to verify that
+    /// imported bytecode preserves every access gate declared by its plan.
+    pub fn gate_signature(&self) -> Vec<Vec<u16>> {
+        self.pipelines
+            .iter()
+            .map(|p| {
+                p.stages
+                    .iter()
+                    .filter_map(|s| match s {
+                        StageOp::AccessGate { id_col, .. } => Some(*id_col),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Whether any pipeline in `pipelines` contains a [`StageOp::AccessGate`].
+    pub(crate) fn compute_has_access_gate(pipelines: &[PipelineCode]) -> bool {
+        pipelines.iter().any(|p| {
+            p.stages
+                .iter()
+                .any(|s| matches!(s, StageOp::AccessGate { .. }))
+        })
     }
 
     /// The key under which the generated decode of pipeline `pipe_idx` is selected, loaded and

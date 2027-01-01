@@ -7,27 +7,24 @@ use std::sync::Arc;
 
 use kovan::Atom;
 use sagax_cache::{
-    CacheConfig, CacheMetrics, CloseOutcome, EntryRef, FileOps, FnPlanCallback, JobStatus,
-    LoadedKernel, PlanDisseminationCallback, PlanEvent, PlanRecord, QueryCache, RecordPins,
-    measured_entries,
+    CacheConfig, CacheMetrics, CloseOutcome, FileOps, FnPlanCallback, JobStatus,
+    PlanDisseminationCallback, PlanEvent, PlanRecord, QueryCache, RecordPins, measured_entries,
 };
 use sagax_core::{
     Catalog, DataType, Dialect, JobNotifier, KeyBounds, Ledger, MemorySpillStore, NoopNotifier,
-    ParamValue, Result, SagaxError, ScalarValue, SimdTier, SpillStore, UnlimitedLedger,
+    ParamValue, Result, SagaxError, SimdTier, SpillStore, UnlimitedLedger,
 };
-use sagax_data::native::{NativePlan, NativeStageFn};
 use sagax_data::{FallbackDecoder, LayoutRegistry};
 use sagax_jit::{HelperTable, JitCompiler, KernelClass, LoadMode};
 use sagax_plan::{PlanBuilder, PlanKey, PlanSpec, TypeChecker, decode_plan};
 use sagax_simd::SimdTable;
-use sagax_vm::state::{
-    ExecutionKnobs, MultiFilterFn, NativeHooks, StageEntry, StageFn, StageTable, TaggedDecodeFn,
-};
+use sagax_vm::state::{ExecutionKnobs, NativeHooks};
 use sagax_vm::{
     BytecodeProgram, DEFAULT_WORKSPACE_RETAINED_BYTES, DriverEnv, DriverScratch, PipelineDriver,
     PlanLowerer,
 };
 
+pub(crate) use crate::native_load::{fill_single_stages, load_kernel};
 use crate::run::{QueryRun, RunRecord, ShadowRecorder};
 use crate::settled::SetOnce;
 
@@ -91,6 +88,10 @@ macro_rules! plan_handle_api {
         /// Uses a zero-allocation worker-scratch fast path for `Scan -> Filter* -> Project* ->
         /// Emit` plans (reusing [`Workspace`] buffers without constructing a [`crate::QueryRun`])
         /// and falls back cleanly to a full run for complex or multi-pipeline plans.
+        ///
+        /// Refuses plans containing [`sagax_plan::PlanNode::AccessGate`] with a protocol error;
+        /// use [`Self::eval_single_doc_with_access`] for gated plans so the access mode and gate
+        /// decision are explicit.
         pub fn eval_single_doc(
             &self,
             workspace: &mut Workspace,
@@ -100,6 +101,31 @@ macro_rules! plan_handle_api {
             self.check_open()?;
             let (engine, record, settled) = self.parts();
             crate::single_doc::eval_single_doc(engine, record, settled, workspace, params, entry)
+        }
+
+        /// Evaluate this prepared plan against a single [`sagax_data::RowEntry`] with an explicit
+        /// [`sagax_vm::AccessGateMode`] and per-gate decision callback.
+        ///
+        /// In [`sagax_vm::AccessGateMode::Filter`], `allow` is called for each candidate row id at
+        /// every [`sagax_plan::PlanNode::AccessGate`] reached by the document and returns `true`
+        /// if the row is permitted. In [`sagax_vm::AccessGateMode::AllowAll`] and
+        /// [`sagax_vm::AccessGateMode::DenyAll`], `allow` is not invoked.
+        pub fn eval_single_doc_with_access<F>(
+            &self,
+            workspace: &mut Workspace,
+            params: &[ParamValue<'_>],
+            entry: &sagax_data::RowEntry<'_>,
+            mode: sagax_vm::AccessGateMode,
+            allow: F,
+        ) -> Result<bool>
+        where
+            F: FnMut(sagax_vm::AccessMaskRequest, u64) -> Result<bool>,
+        {
+            self.check_open()?;
+            let (engine, record, settled) = self.parts();
+            crate::single_doc::eval_single_doc_with_access(
+                engine, record, settled, workspace, params, entry, mode, allow,
+            )
         }
     };
 }
@@ -139,7 +165,7 @@ pub(crate) struct EngineInner {
     pub(super) cache: QueryCache,
     pub(super) simd: SimdTable,
     compiler: Option<JitCompiler>,
-    helpers: Box<HelperTable>,
+    pub(crate) helpers: Box<HelperTable>,
     pub(super) knobs: ExecutionKnobs,
     pub(crate) soft_spill_budget: usize,
     workspace_retained_bytes: usize,
@@ -852,14 +878,10 @@ pub(crate) fn begin_run<'p>(
         && generation != 0
         && take_shadow_sample(shadow_seq, shadow.sample_every)
     {
-        let owned_params: Vec<ScalarValue> = params.iter().map(|p| p.to_owned()).collect();
-        shadow_rec = Some(ShadowRecorder {
-            params: owned_params,
-            inputs: Vec::new(),
-            native_rows: Vec::new(),
-            expect_new: true,
-            last_id: None,
-        });
+        shadow_rec = Some(Box::new(ShadowRecorder::new(
+            params,
+            Arc::clone(&engine.ledger),
+        )));
     }
 
     let env = run_env_of(engine, &record);
@@ -928,92 +950,6 @@ pub(crate) fn run_env_of<'e>(engine: &'e EngineInner, record: &RunRecord<'e>) ->
                 Arc::clone(&engine.ledger),
                 Arc::clone(&engine.spill),
             )
-        }
-    }
-}
-
-/// The stage entries of `kernel`, a kernel read from a record's native slot, each with its entry
-/// point typed by the signature of its class.
-fn stage_entries(kernel: &LoadedKernel) -> impl ExactSizeIterator<Item = StageEntry> + '_ {
-    kernel.entries.iter().map(|entry| StageEntry {
-        op_index: entry.op_index,
-        class: entry.class,
-        form: entry.form,
-        // SAFETY: every caller passes the kernel of a native slot, checked when it was published.
-        func: unsafe { stage_fn(kernel, entry) },
-    })
-}
-
-/// Load the entries of `kernel` into the stage table of `driver`, with the context of the engine's
-/// helper table. The kernel is read under the caller's guard and not kept: only entry points are
-/// copied, into rows the ledger already holds, so a warm tier switch allocates nothing.
-pub(crate) fn load_kernel(
-    engine: &EngineInner,
-    driver: &mut PipelineDriver<'_>,
-    kernel: &LoadedKernel,
-) -> Result<()> {
-    driver.load_native(
-        &engine.ledger,
-        engine.helpers.native_ctx(),
-        stage_entries(kernel),
-    )
-}
-
-/// Fill `table` for one single-document call: the rows of the record's plan, and the entries of
-/// its code when `kernel` is loaded. The table keeps nothing from an earlier call, and a table
-/// still holding the rows and entries of this kernel (one generation, one number per publish) is
-/// left as it is. A refusal of the ledger leaves the call interpreted and is counted.
-pub(crate) fn fill_single_stages(
-    engine: &EngineInner,
-    table: &mut StageTable,
-    plan: Option<&NativePlan>,
-    kernel: Option<&LoadedKernel>,
-) {
-    let generation = kernel.map_or(0, |k| k.generation);
-    if generation != 0 && table.filled_for() == generation {
-        return;
-    }
-    let filled = table
-        .set_plan(&engine.ledger, plan.map_or(&[], |p| &p.entries))
-        .and_then(|()| match kernel {
-            Some(k) => table.load(
-                &engine.ledger,
-                engine.helpers.native_ctx(),
-                stage_entries(k),
-            ),
-            None => {
-                table.unload();
-                Ok(())
-            }
-        });
-    match filled {
-        Ok(()) => table.mark_filled(generation),
-        Err(_) => {
-            table.unload();
-            engine.cache.note_native_refusal();
-        }
-    }
-}
-
-/// The entry point of `entry`, typed by the signature of its class.
-///
-/// # Safety
-/// `kernel` was read from a record's native slot, so its entries were checked.
-unsafe fn stage_fn(kernel: &LoadedKernel, entry: &EntryRef) -> StageFn {
-    // SAFETY: the offsets were checked at publish, and the entry's class names the signature the
-    // compiler gave the function at `ptr`.
-    unsafe {
-        let ptr = kernel.entry_ptr(entry);
-        match entry.class {
-            KernelClass::MultiFilter => {
-                StageFn::MultiFilter(core::mem::transmute::<*const u8, MultiFilterFn>(ptr))
-            }
-            KernelClass::LayoutDecode => {
-                StageFn::TaggedDecode(core::mem::transmute::<*const u8, TaggedDecodeFn>(ptr))
-            }
-            KernelClass::LayoutWalk | KernelClass::FilterLoop | KernelClass::KeyLoop => {
-                StageFn::Stage(core::mem::transmute::<*const u8, NativeStageFn>(ptr))
-            }
         }
     }
 }

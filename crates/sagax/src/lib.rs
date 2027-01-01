@@ -34,6 +34,7 @@ mod dissemination;
 pub mod engine;
 #[cfg(test)]
 mod epoch_tests;
+mod native_load;
 #[cfg(all(test, feature = "jit"))]
 mod refused_stage_tests;
 mod run;
@@ -98,9 +99,10 @@ pub use sagax_simd::mixed::{IntCmp, rewrite_int_col};
 pub use sagax_simd::text::{InTable, LikeShape};
 pub use sagax_simd::{ArithKind, ArithOut, CmpKind, SimdTable, into_error as prim_error_into};
 pub use sagax_vm::{
-    BytecodeProgram, BytecodeVerifier, DocIdSink, DriverEnv, DriverScratch, HostStepRequest,
-    KeySink, KeysRequest, MemoryRowSink, PageRequest, PipelineDriver, PlanLowerer, ResumeInput,
-    RowSink, SinkStatus, Step, state::ExecutionKnobs, state::NativeHooks,
+    AccessGateMode, AccessMaskRequest, BytecodeProgram, BytecodeVerifier, DocIdSink, DriverEnv,
+    DriverScratch, HostStepRequest, KeySink, KeysRequest, MemoryRowSink, PageRequest,
+    PipelineDriver, PlanLowerer, ResumeInput, RowSink, SinkStatus, StageOp, Step,
+    state::ExecutionKnobs, state::NativeHooks,
 };
 
 /// Re-exports the crate's entire public surface for a single glob import.

@@ -201,6 +201,42 @@ pub struct KeysRequest {
     pub projection: Vec<FieldId>,
 }
 
+/// Per-run mode controlling [`sagax_plan::PlanNode::AccessGate`] execution.
+///
+/// The compiled plan itself is identity-agnostic; the host chooses the mode once per [`crate::PipelineDriver`] run.
+/// Defaults to [`Self::Filter`] (fail-closed) so a host that forgets to call `set_access_mode`
+/// never bypasses an `AccessGate`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AccessGateMode {
+    /// No-op: every row passes through `AccessGate` without pausing (e.g. bypass or wildcard grant).
+    AllowAll,
+    /// Deny all rows regardless of whether the plan contains an `AccessGate`: no row leaves the
+    /// run and execution completes immediately without scanning.
+    DenyAll,
+    /// Active (default, fail-closed): each `AccessGate` yields [`Step::NeedAccessMask`] for
+    /// candidate rows unless satisfied by a scan-level [`ResumeInput::MaskedPage`] pushdown.
+    #[default]
+    Filter,
+}
+
+/// Request asking the host to evaluate read access for active candidate rows.
+///
+/// Borrow the candidate row identifiers with [`crate::PipelineDriver::pending_access_ids`]
+/// (zero-copy slice of length `row_count`) and resume with [`ResumeInput::AccessMask`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AccessMaskRequest {
+    /// Pipeline index awaiting the access bitmask.
+    pub pipeline_idx: usize,
+    /// Operator counter index identifying the specific [`crate::bytecode::StageOp::AccessGate`].
+    pub op_index: u16,
+    /// Column index of the `Int64` identifier exposed in `pending_access_ids()`.
+    pub id_col: u16,
+    /// Number of active candidate rows in `pending_access_ids()`.
+    pub row_count: usize,
+}
+
 /// Request asking the host to run a host step (ACP, lens migration, tokenizer) over rows.
 #[derive(Clone, Debug)]
 pub struct HostStepRequest {
@@ -212,6 +248,7 @@ pub struct HostStepRequest {
 
 /// Control returned from [`crate::driver::PipelineDriver::resume`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Step {
     /// Pipeline needs the next page of rows or column batch. The host releases the page or batch
     /// it held and delivers the next one; until this step it passes the current one again on
@@ -221,6 +258,11 @@ pub enum Step {
     NeedKeys(KeysRequest),
     /// Pipeline needs a host step executed over the attached chunk rows.
     Host(HostStepRequest),
+    /// Pipeline needs an LSB-first access allow bitmask for the active candidate IDs
+    /// exposed by `pending_access_ids()`.
+    ///
+    /// Contract P still applies: the host keeps any open [`RowPage`] alive until [`Step::NeedPage`] or [`Step::Done`].
+    NeedAccessMask(AccessMaskRequest),
     /// Work budget or sink capacity reached; the host flushes its sink and calls `resume` again,
     /// passing the page or batch it holds again (see [`ResumeInput`]).
     Yield,
@@ -232,14 +274,29 @@ pub enum Step {
 ///
 /// The host keeps the page or batch it delivered and passes it again on every call until the
 /// driver returns [`Step::NeedPage`] or [`Step::Done`], except on a call that answers
-/// [`Step::NeedKeys`] or [`Step::Host`], which passes the answer. A run that stops inside a page
-/// (a full sink, a spent budget, a lookup) continues in that same page on the next call: passing
-/// a different page, or `None`, while the current one has rows left is a protocol error, and a
-/// page that is already finished is ignored. This is the "valid until the host releases the page"
-/// of the lent-buffer rules, with the release made explicit.
+/// [`Step::NeedKeys`], [`Step::Host`], or [`Step::NeedAccessMask`], which passes the answer. A run
+/// that stops inside a page (a full sink, a spent budget, a lookup, an access check) continues in
+/// that same page on the next call: passing a different page, or `None`, while the current one has
+/// rows left is a protocol error, and a page that is already finished is ignored. This is the
+/// "valid until the host releases the page" of the lent-buffer rules, with the release made
+/// explicit.
+#[non_exhaustive]
 pub enum ResumeInput<'a> {
     /// Row-store page bytes decoded via declared [`sagax_data::LayoutRegistry`].
     Page(RowPage<'a>),
+    /// Row-store page paired with an LSB-first allow bitmask over `0..page.entries.len()`.
+    ///
+    /// The bitmask is always binding at scan decode regardless of [`AccessGateMode`] or plan
+    /// shape: entries with bit `0` are never decoded or emitted. In [`AccessGateMode::Filter`],
+    /// when the pipeline has a single scan-level `_version` [`crate::bytecode::StageOp::AccessGate`]
+    /// with no `Limit`, join, unnest, host step, or fallible expression below it, that gate is
+    /// skipped because the mask already enforced it; every other `AccessGate` still runs.
+    MaskedPage {
+        /// Borrowed row page.
+        page: RowPage<'a>,
+        /// Packed LSB-first `u64` words with bit `i == 1` allowing `page.entries[i]`.
+        mask: &'a [u64],
+    },
     /// Column-store lent Arrow-compatible batch.
     Batch(sagax_data::ColumnBatch<'a>),
     /// A batch the host checked once with [`sagax_data::ColumnBatch::checked`]: the driver makes
@@ -256,6 +313,8 @@ pub enum ResumeInput<'a> {
     Keys(Vec<(ScalarValue, Vec<ScalarValue>)>),
     /// Appended columns returned from [`Step::Host`].
     HostColumns(Vec<Vec<ScalarValue>>),
+    /// LSB-first allow bitmask answering [`Step::NeedAccessMask`] (bit `k == 1` keeps candidate `k`).
+    AccessMask(&'a [u64]),
 }
 
 pub(super) fn emit_one_slice(

@@ -6,9 +6,11 @@
 //! Rule P3: a stage that consumes rows (lookup join, hash join probe, unnest, host step) reads
 //! the chunk and leaves it in its slot.
 
+use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use sagax_core::{DataType, Result, SagaxError};
+use sagax_core::{DataType, Ledger, Result, SagaxError};
 use sagax_data::DataChunk;
 
 use super::sinks::{schema_for_pipeline, visit_stage_output};
@@ -16,7 +18,7 @@ use crate::bytecode::BytecodeProgram;
 
 /// Where the rows currently moving through a pipeline's stages live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Slot {
+pub(crate) enum Slot {
     /// The pipeline's source chunk (decoded page, loaded batch or owned rows).
     Source,
     /// The output chunk of stage `n` (a projection, a compaction or an owned-row stage).
@@ -47,11 +49,23 @@ pub(super) fn schemas_match(program: &BytecodeProgram, schemas: &[Vec<Arc<[DataT
 }
 
 /// Chunks of one program, indexed by pipeline (and stage). Sized lazily on first use and kept.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct ChunkPools {
     source: Vec<DataChunk>,
     stage: Vec<Vec<DataChunk>>,
     pack: Vec<DataChunk>,
+    bound_ledger: Option<Arc<dyn Ledger>>,
+    arena_grew: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for ChunkPools {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChunkPools")
+            .field("source", &self.source.len())
+            .field("stage", &self.stage.len())
+            .field("pack", &self.pack.len())
+            .finish()
+    }
 }
 
 impl ChunkPools {
@@ -61,12 +75,26 @@ impl ChunkPools {
     pub(super) fn for_program(program: &BytecodeProgram) -> (Self, Vec<Vec<Arc<[DataType]>>>) {
         let mut pools = Self::default();
         let mut schemas = Vec::with_capacity(program.pipelines.len());
+        let flag = Arc::clone(&pools.arena_grew);
         for pipe in &program.pipelines {
-            pools.source.push(DataChunk::empty());
-            pools
-                .stage
-                .push((0..pipe.stages.len()).map(|_| DataChunk::empty()).collect());
-            pools.pack.push(DataChunk::empty());
+            let mut src = DataChunk::empty();
+            src.arena.set_retain(usize::MAX);
+            src.arena.set_grow_flag(Arc::clone(&flag));
+            pools.source.push(src);
+            pools.stage.push(
+                (0..pipe.stages.len())
+                    .map(|_| {
+                        let mut c = DataChunk::empty();
+                        c.arena.set_retain(usize::MAX);
+                        c.arena.set_grow_flag(Arc::clone(&flag));
+                        c
+                    })
+                    .collect(),
+            );
+            let mut pack = DataChunk::empty();
+            pack.arena.set_retain(usize::MAX);
+            pack.arena.set_grow_flag(Arc::clone(&flag));
+            pools.pack.push(pack);
             schemas.push(
                 (0..=pipe.stages.len())
                     .map(|i| Arc::from(schema_for_pipeline(pipe, i)))
@@ -90,6 +118,71 @@ impl ChunkPools {
     pub(super) fn reset_packs(&mut self) {
         for chunk in &mut self.pack {
             chunk.reset();
+        }
+    }
+
+    /// Bind every pooled chunk arena's backing `PagePool` to `ledger`. On later runs against the
+    /// same ledger this is a single pointer comparison.
+    #[inline]
+    pub(super) fn bind(&mut self, ledger: &Arc<dyn Ledger>) -> Result<()> {
+        if self
+            .bound_ledger
+            .as_ref()
+            .is_some_and(|l| std::ptr::addr_eq(Arc::as_ptr(l), Arc::as_ptr(ledger)))
+        {
+            return Ok(());
+        }
+        self.bind_slow(ledger)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bind_slow(&mut self, ledger: &Arc<dyn Ledger>) -> Result<()> {
+        let chunks = self
+            .source
+            .iter_mut()
+            .chain(self.stage.iter_mut().flatten())
+            .chain(self.pack.iter_mut());
+        for chunk in chunks {
+            chunk.arena.rebind_ledger(ledger)?;
+        }
+        self.bound_ledger = Some(Arc::clone(ledger));
+        Ok(())
+    }
+
+    /// Trim idle arena blocks across all pooled chunks to an aggregate `retain` byte cap between
+    /// runs, skipping the walk entirely when no arena took a block during the run.
+    #[inline]
+    pub(super) fn end_run(&mut self, retain: usize) {
+        if !self.arena_grew.load(Ordering::Relaxed) {
+            return;
+        }
+        self.end_run_slow(retain);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn end_run_slow(&mut self, retain: usize) {
+        let mut remaining = retain;
+        let chunks = self
+            .source
+            .iter_mut()
+            .chain(self.stage.iter_mut().flatten())
+            .chain(self.pack.iter_mut());
+        for chunk in chunks {
+            let kept = chunk.arena.trim_to(remaining);
+            remaining = remaining.saturating_sub(kept);
+        }
+        self.arena_grew.store(false, Ordering::Relaxed);
+    }
+
+    /// Shared reference to the chunk in `slot` of pipeline `pipe`.
+    #[inline]
+    pub(super) fn chunk_ref(&self, pipe: usize, slot: Slot) -> &DataChunk {
+        match slot {
+            Slot::Source => &self.source[pipe],
+            Slot::Stage(n) => &self.stage[pipe][n],
+            Slot::Pack => &self.pack[pipe],
         }
     }
 
@@ -149,8 +242,8 @@ pub(super) mod tests {
         BytecodeProgram {
             version: 0,
             param_types: Vec::new(),
-            pipelines: vec![PipelineCode {
-                source: PipelineSource::Scan {
+            pipelines: vec![PipelineCode::new(
+                PipelineSource::Scan {
                     collection: sagax_core::CollectionId(1),
                     projection: Vec::new(),
                     schema: schema.clone(),
@@ -160,16 +253,16 @@ pub(super) mod tests {
                     include_meta: false,
                     limit_param: None,
                 },
-                stages: vec![StageOp::Unnest {
+                vec![StageOp::Unnest {
                     op_index: 0,
                     col_idx: 1,
                     mode,
                 }],
-                sink: PipelineSink::Emit {
+                PipelineSink::Emit {
                     mode: SinkMode::Rows,
                 },
-                output_schema: schema,
-            }],
+                schema,
+            )],
             num_buffers: 0,
             num_join_tables: 0,
             num_nest_states: 0,
@@ -177,6 +270,7 @@ pub(super) mod tests {
             num_rf_states: 0,
             num_ops: 1,
             final_schema: Vec::new(),
+            has_access_gate: false,
         }
     }
 

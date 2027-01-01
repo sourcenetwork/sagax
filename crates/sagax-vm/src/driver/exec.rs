@@ -44,12 +44,29 @@ impl DriverCore<'_> {
             filled?;
             *budget_left = budget_left.saturating_sub(n);
             if let Some(step) =
-                self.run_chunk_through_stages(prog, Slot::Source, start_stage, false, sink)?
+                self.run_chunk_through_stages(prog, Slot::Source, start_stage, false, None, sink)?
             {
                 return Ok(Some(step));
             }
+            if self.stage_stopped_by_limit(start_stage) {
+                break;
+            }
         }
         Ok(None)
+    }
+
+    /// Whether a filled `Limit` stage has stopped new source admission for the current pipeline.
+    #[inline]
+    pub(super) fn source_stopped_by_limit(&self) -> bool {
+        self.limit_stopped_at.is_some()
+    }
+
+    /// Whether stage `stage_idx` sits below a filled `Limit` stage and should stop producing rows.
+    /// Stages at or above a filled `Limit` (for example a `HashJoinProbe` above a `Limit`) are
+    /// never stopped by it.
+    #[inline]
+    pub(super) fn stage_stopped_by_limit(&self, stage_idx: usize) -> bool {
+        self.limit_stopped_at.is_some_and(|lim| stage_idx < lim)
     }
 
     pub(super) fn advance_pipeline(&mut self) {
@@ -60,13 +77,57 @@ impl DriverCore<'_> {
         self.page_cursor = 0;
         self.scan_rows_seen = 0;
         self.pending_chunks.clear();
-        self.limit_seen = 0;
-        self.limit_emitted = 0;
+        self.scratch.limit_counts.clear();
+        self.limit_stopped_at = None;
+        self.pipeline_checked = false;
         self.scratch.join.reset_end();
         self.scratch.pack_active = false;
         self.scratch.pack_input_views = false;
         self.scratch.scan_range_built = false;
         self.scratch.wait = PipeStageWait::Idle;
+    }
+
+    /// Stage index of the highest `LIMIT 0` stage reachable in `pipe` without crossing a
+    /// `HostStep` or any fallible expression, so the pipeline can short-circuit its source (and
+    /// any stages below that limit) before scanning while preserving blocking sinks and any
+    /// `Right`/`Full` join above the limit.
+    pub(super) fn pipeline_upfront_zero_limit_stage(
+        &self,
+        pipe: &crate::bytecode::PipelineCode,
+    ) -> Option<usize> {
+        let mut zero_stage = None;
+        for (idx, stage) in pipe.stages.iter().enumerate() {
+            match stage {
+                StageOp::Limit { limit_param, .. } => {
+                    if matches!(self.params[*limit_param as usize], ParamValue::Int64(0)) {
+                        zero_stage = Some(idx);
+                    }
+                }
+                StageOp::HostStep { .. } => break,
+                StageOp::Filter { predicates, .. } if predicates.iter().any(|p| p.fallible) => {
+                    break;
+                }
+                StageOp::Project { exprs, .. } if exprs.iter().any(|e| e.fallible) => {
+                    break;
+                }
+                StageOp::HashJoinProbe {
+                    left_keys,
+                    on_filter,
+                    ..
+                } if left_keys.iter().any(|k| k.fallible)
+                    || on_filter.as_ref().is_some_and(|f| f.fallible) =>
+                {
+                    break;
+                }
+                StageOp::Filter { .. }
+                | StageOp::Project { .. }
+                | StageOp::LookupJoin { .. }
+                | StageOp::HashJoinProbe { .. }
+                | StageOp::Unnest { .. }
+                | StageOp::AccessGate { .. } => {}
+            }
+        }
+        zero_stage
     }
 
     pub(super) fn ensure_sink_initialized(&mut self, prog: &BytecodeProgram) -> Result<()> {
@@ -438,6 +499,10 @@ impl core::fmt::Debug for PipeStageWait<'_> {
             Self::Failed(err) => f.debug_tuple("Failed").field(err).finish(),
             Self::WaitingHostStep { op_index, .. } => f
                 .debug_struct("WaitingHostStep")
+                .field("op_index", op_index)
+                .finish(),
+            Self::WaitingAccessMask { op_index, .. } => f
+                .debug_struct("WaitingAccessMask")
                 .field("op_index", op_index)
                 .finish(),
             Self::DrainingEmit { offset, .. } => f

@@ -5,20 +5,176 @@ use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use sagax_cache::PlanRecord;
-use sagax_core::{DataType, ParamValue, Result, RunStats, SagaxError, SampleCounts, ScalarValue};
+use sagax_core::{
+    FieldId, JsonValue, Ledger, ParamValue, Result, RunStats, SagaxError, SampleCounts, ScalarValue,
+};
 use sagax_data::native::NativePlan;
-use sagax_data::{RowEntry, RowPage};
+use sagax_data::{ColumnBatch, ColumnBufferRef, RowEntry, RowPage};
 use sagax_jit::LoadMode;
 use sagax_vm::state::NativeHooks;
-use sagax_vm::{MemoryRowSink, PipelineDriver, ResumeInput, RowSink, SinkStatus, Step};
+use sagax_vm::{AccessGateMode, PipelineDriver, ResumeInput, RowSink, SinkStatus, Step};
 
 use crate::engine::{CompilePolicy, EngineInner, Workspace, load_kernel, run_env_of};
+
+#[derive(Clone)]
+pub(crate) struct OwnedShadowEntry {
+    pub(crate) key: Vec<u8>,
+    pub(crate) value: Vec<u8>,
+    pub(crate) doc_id: Option<Vec<u8>>,
+    pub(crate) deleted: bool,
+    pub(crate) version: u64,
+}
+
+#[derive(Clone)]
+pub(crate) enum OwnedShadowCol {
+    Bool {
+        bits: Vec<u8>,
+        validity: Vec<u8>,
+    },
+    Int64 {
+        values: Vec<i64>,
+        validity: Vec<u8>,
+    },
+    Float64 {
+        values: Vec<f64>,
+        validity: Vec<u8>,
+    },
+    Timestamp {
+        values: Vec<i64>,
+        validity: Vec<u8>,
+    },
+    Utf8 {
+        offsets: Vec<i32>,
+        data: Vec<u8>,
+        validity: Vec<u8>,
+    },
+    Binary {
+        offsets: Vec<i32>,
+        data: Vec<u8>,
+        validity: Vec<u8>,
+    },
+    FixedVector {
+        dim: u32,
+        data: Vec<f32>,
+        validity: Vec<u8>,
+    },
+    Json {
+        values: Vec<JsonValue>,
+        validity: Vec<u8>,
+    },
+    Null {
+        len: usize,
+    },
+}
+
+impl OwnedShadowCol {
+    fn from_ref(buf: &ColumnBufferRef<'_>) -> Option<Self> {
+        Some(match buf {
+            ColumnBufferRef::Bool { bits, validity } => Self::Bool {
+                bits: bits.to_vec(),
+                validity: validity.to_vec(),
+            },
+            ColumnBufferRef::Int64 { values, validity } => Self::Int64 {
+                values: values.to_vec(),
+                validity: validity.to_vec(),
+            },
+            ColumnBufferRef::Float64 { values, validity } => Self::Float64 {
+                values: values.to_vec(),
+                validity: validity.to_vec(),
+            },
+            ColumnBufferRef::Timestamp { values, validity } => Self::Timestamp {
+                values: values.to_vec(),
+                validity: validity.to_vec(),
+            },
+            ColumnBufferRef::Utf8 {
+                offsets,
+                data,
+                validity,
+            } => Self::Utf8 {
+                offsets: offsets.to_vec(),
+                data: data.to_vec(),
+                validity: validity.to_vec(),
+            },
+            ColumnBufferRef::Binary {
+                offsets,
+                data,
+                validity,
+            } => Self::Binary {
+                offsets: offsets.to_vec(),
+                data: data.to_vec(),
+                validity: validity.to_vec(),
+            },
+            ColumnBufferRef::FixedVector {
+                dim,
+                data,
+                validity,
+            } => Self::FixedVector {
+                dim: *dim,
+                data: data.to_vec(),
+                validity: validity.to_vec(),
+            },
+            ColumnBufferRef::Json { values, validity } => Self::Json {
+                values: values.to_vec(),
+                validity: validity.to_vec(),
+            },
+            ColumnBufferRef::Null { len } => Self::Null { len: *len },
+            ColumnBufferRef::List { .. } => return None,
+        })
+    }
+
+    fn as_ref(&self) -> ColumnBufferRef<'_> {
+        match self {
+            Self::Bool { bits, validity } => ColumnBufferRef::Bool { bits, validity },
+            Self::Int64 { values, validity } => ColumnBufferRef::Int64 { values, validity },
+            Self::Float64 { values, validity } => ColumnBufferRef::Float64 { values, validity },
+            Self::Timestamp { values, validity } => ColumnBufferRef::Timestamp { values, validity },
+            Self::Utf8 {
+                offsets,
+                data,
+                validity,
+            } => ColumnBufferRef::Utf8 {
+                offsets,
+                data,
+                validity,
+            },
+            Self::Binary {
+                offsets,
+                data,
+                validity,
+            } => ColumnBufferRef::Binary {
+                offsets,
+                data,
+                validity,
+            },
+            Self::FixedVector {
+                dim,
+                data,
+                validity,
+            } => ColumnBufferRef::FixedVector {
+                dim: *dim,
+                data,
+                validity,
+            },
+            Self::Json { values, validity } => ColumnBufferRef::Json { values, validity },
+            Self::Null { len } => ColumnBufferRef::Null { len: *len },
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) enum OwnedShadowInput {
     Page {
         page_id: u64,
-        entries: Vec<(Vec<u8>, Vec<u8>)>,
+        entries: Vec<OwnedShadowEntry>,
+    },
+    MaskedPage {
+        page_id: u64,
+        entries: Vec<OwnedShadowEntry>,
+        mask: Vec<u64>,
+    },
+    Batch {
+        columns: Vec<(FieldId, OwnedShadowCol)>,
+        len: usize,
     },
     DecodedRows {
         rows: Vec<Vec<ScalarValue>>,
@@ -26,18 +182,64 @@ pub(crate) enum OwnedShadowInput {
     },
     Keys(Vec<(ScalarValue, Vec<ScalarValue>)>),
     HostColumns(Vec<Vec<ScalarValue>>),
+    AccessMask(Vec<u64>),
     /// The page or batch of the previous call, passed again: replay passes the same owned page.
     Same,
 }
+
+/// Upper bound on bytes retained by one best-effort [`ShadowRecorder`] sample.
+const MAX_SHADOW_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) struct ShadowRecorder {
     pub(crate) params: Vec<ScalarValue>,
     pub(crate) inputs: Vec<(Option<OwnedShadowInput>, usize)>,
     pub(crate) native_rows: Vec<Vec<ScalarValue>>,
+    /// 1-based emitted row counts where the live sink returned [`SinkStatus::Full`].
+    pub(crate) full_at: Vec<usize>,
     /// Whether the last step asked for new input, so a page or batch now is a new one.
     pub(crate) expect_new: bool,
     /// Identity of the page or batch last recorded, so only that very input counts as the same.
     pub(crate) last_id: Option<InputIdent>,
+    ledger: Arc<dyn Ledger>,
+    charged: usize,
+}
+
+impl Drop for ShadowRecorder {
+    fn drop(&mut self) {
+        if self.charged > 0 {
+            self.ledger.release(self.charged);
+            self.charged = 0;
+        }
+    }
+}
+
+impl ShadowRecorder {
+    pub(crate) fn new(params: &[ParamValue<'_>], ledger: Arc<dyn Ledger>) -> Self {
+        Self {
+            params: params.iter().map(|p| p.to_owned()).collect(),
+            inputs: Vec::new(),
+            native_rows: Vec::new(),
+            full_at: Vec::new(),
+            expect_new: true,
+            last_id: None,
+            ledger,
+            charged: 0,
+        }
+    }
+
+    fn charge(&mut self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        if self.charged.saturating_add(bytes) > MAX_SHADOW_BYTES {
+            return false;
+        }
+        if self.ledger.try_reserve(bytes).is_err() {
+            return false;
+        }
+        self.charged += bytes;
+        true
+    }
 }
 
 /// Where a page or batch lives and how long it is: kind, address, length and a page id or column
@@ -47,6 +249,12 @@ pub(crate) type InputIdent = (u8, usize, usize, u64);
 fn input_ident(inp: &ResumeInput<'_>) -> Option<InputIdent> {
     match inp {
         ResumeInput::Page(p) => Some((0, p.entries.as_ptr() as usize, p.entries.len(), p.page_id)),
+        ResumeInput::MaskedPage { page: p, mask } => Some((
+            2,
+            p.entries.as_ptr() as usize ^ (mask.as_ptr() as usize).rotate_left(17),
+            p.entries.len(),
+            p.page_id ^ ((mask.len() as u64).rotate_left(32)),
+        )),
         other => other.lent_batch().map(|(b, _)| {
             (
                 1,
@@ -144,6 +352,7 @@ pub(crate) fn one_row_is_wide(plan: Option<&NativePlan>) -> bool {
 struct ShadowSinkProxy<'a> {
     inner: &'a mut dyn RowSink,
     captured: &'a mut Vec<Vec<ScalarValue>>,
+    full_at: &'a mut Vec<usize>,
 }
 
 impl RowSink for ShadowSinkProxy<'_> {
@@ -153,11 +362,32 @@ impl RowSink for ShadowSinkProxy<'_> {
 
     fn emit_row(&mut self, row: &[ScalarValue]) -> Result<SinkStatus> {
         self.captured.push(row.to_vec());
-        self.inner.emit_row(row)
+        let status = self.inner.emit_row(row)?;
+        if status == SinkStatus::Full {
+            self.full_at.push(self.captured.len());
+        }
+        Ok(status)
     }
 
     fn close_list(&mut self) -> Result<()> {
         self.inner.close_list()
+    }
+}
+
+struct ReplayRowSink {
+    rows: Vec<Vec<ScalarValue>>,
+    full_at: Vec<usize>,
+    next_full: usize,
+}
+
+impl RowSink for ReplayRowSink {
+    fn emit_row(&mut self, row: &[ScalarValue]) -> Result<SinkStatus> {
+        self.rows.push(row.to_vec());
+        if self.full_at.get(self.next_full) == Some(&self.rows.len()) {
+            self.next_full += 1;
+            return Ok(SinkStatus::Full);
+        }
+        Ok(SinkStatus::Ok)
     }
 }
 
@@ -174,7 +404,7 @@ pub struct QueryRun<'p> {
     pub(crate) driver: PipelineDriver<'p>,
     /// Generation of the native code the driver's hooks were filled from; `0` for none.
     pub(crate) generation: u64,
-    pub(crate) shadow: Option<ShadowRecorder>,
+    pub(crate) shadow: Option<Box<ShadowRecorder>>,
     pub(crate) finished: bool,
 }
 
@@ -222,23 +452,40 @@ impl QueryRun<'_> {
 
         if let Some(rec) = &mut self.shadow {
             let ident = input.as_ref().and_then(input_ident);
-            let owned_inp = input.as_ref().map(|inp| {
+            let mut snapshot_ok = true;
+            let owned_inp = input.as_ref().and_then(|inp| {
                 if ident.is_some() && !rec.expect_new && ident == rec.last_id {
-                    OwnedShadowInput::Same
+                    Some(OwnedShadowInput::Same)
                 } else {
-                    snapshot_resume_input(inp)
+                    let est = estimate_resume_input_bytes(inp);
+                    if !rec.charge(est) {
+                        snapshot_ok = false;
+                        return None;
+                    }
+                    match snapshot_resume_input(inp) {
+                        Some(s) => Some(s),
+                        None => {
+                            snapshot_ok = false;
+                            None
+                        }
+                    }
                 }
             });
-            if ident.is_some() {
-                rec.last_id = ident;
+            if !snapshot_ok {
+                self.shadow = None;
+            } else {
+                if ident.is_some() {
+                    rec.last_id = ident;
+                }
+                rec.inputs.push((owned_inp, budget_rows));
             }
-            rec.inputs.push((owned_inp, budget_rows));
         }
 
         let res = if let Some(rec) = &mut self.shadow {
             let mut proxy = ShadowSinkProxy {
                 inner: sink,
                 captured: &mut rec.native_rows,
+                full_at: &mut rec.full_at,
             };
             self.driver
                 .resume_counted(input, budget_rows, &mut proxy, interpreted)
@@ -251,7 +498,7 @@ impl QueryRun<'_> {
         if let Some(rec) = &mut self.shadow {
             rec.expect_new = matches!(
                 res,
-                Ok(Step::NeedPage(_) | Step::NeedKeys(_) | Step::Host(_))
+                Ok(Step::NeedPage(_) | Step::NeedKeys(_) | Step::Host(_) | Step::NeedAccessMask(_))
             );
         }
 
@@ -283,7 +530,7 @@ impl QueryRun<'_> {
     }
 
     fn verify_shadow_result(&mut self, native_errored: bool) {
-        let Some(rec) = self.shadow.take() else {
+        let Some(mut rec) = self.shadow.take() else {
             return;
         };
         let borrowed: Vec<ParamValue<'_>> = rec.params.iter().map(scalar_to_param).collect();
@@ -298,13 +545,20 @@ impl QueryRun<'_> {
         ) else {
             return;
         };
+        let Ok(()) = shadow_drv.set_access_mode(self.driver.access_mode()) else {
+            return;
+        };
 
-        let mut shadow_sink = MemoryRowSink::default();
+        let mut shadow_sink = ReplayRowSink {
+            rows: Vec::new(),
+            full_at: core::mem::take(&mut rec.full_at),
+            next_full: 0,
+        };
         let mut shadow_errored = false;
         let mut idx = 0usize;
         let mut guard_steps = 0usize;
-        // The page the replay holds: passed again on every call until the next one arrives.
-        let mut held: Option<(u64, Vec<RowEntry<'_>>)> = None;
+        // The page or batch the replay holds: passed again on every call until the next one arrives.
+        let mut held: Option<HeldShadowInput<'_>> = None;
         while guard_steps < rec.inputs.len().saturating_add(16) {
             guard_steps += 1;
             let (next_inp, b) = match rec.inputs.get(idx) {
@@ -315,19 +569,48 @@ impl QueryRun<'_> {
             let tail = idx > rec.inputs.len();
             let res = match next_inp {
                 Some(OwnedShadowInput::Page { page_id, entries }) => {
-                    held = Some((
-                        *page_id,
-                        entries
+                    held = Some(HeldShadowInput::Page {
+                        page_id: *page_id,
+                        entries: entries
                             .iter()
-                            .map(|(k, v)| RowEntry {
-                                key: k.as_slice(),
-                                value: v.as_slice(),
-                                doc_id: Some(k.as_slice()),
-                                deleted: false,
-                                version: 1,
+                            .map(|e| RowEntry {
+                                key: e.key.as_slice(),
+                                value: e.value.as_slice(),
+                                doc_id: e.doc_id.as_deref(),
+                                deleted: e.deleted,
+                                version: e.version,
                             })
                             .collect(),
-                    ));
+                        mask: None,
+                    });
+                    replay_held(&mut shadow_drv, &held, b, &mut shadow_sink)
+                }
+                Some(OwnedShadowInput::MaskedPage {
+                    page_id,
+                    entries,
+                    mask,
+                }) => {
+                    held = Some(HeldShadowInput::Page {
+                        page_id: *page_id,
+                        entries: entries
+                            .iter()
+                            .map(|e| RowEntry {
+                                key: e.key.as_slice(),
+                                value: e.value.as_slice(),
+                                doc_id: e.doc_id.as_deref(),
+                                deleted: e.deleted,
+                                version: e.version,
+                            })
+                            .collect(),
+                        mask: Some(mask.as_slice()),
+                    });
+                    replay_held(&mut shadow_drv, &held, b, &mut shadow_sink)
+                }
+                Some(OwnedShadowInput::Batch { columns, len }) => {
+                    held = Some(HeldShadowInput::Batch {
+                        columns: columns.iter().map(|(id, c)| (*id, c.as_ref())).collect(),
+                        len: *len,
+                    });
                     replay_held(&mut shadow_drv, &held, b, &mut shadow_sink)
                 }
                 Some(OwnedShadowInput::Same) => {
@@ -354,6 +637,11 @@ impl QueryRun<'_> {
                     b,
                     &mut shadow_sink,
                 ),
+                Some(OwnedShadowInput::AccessMask(mask)) => shadow_drv.resume(
+                    Some(ResumeInput::AccessMask(mask.as_slice())),
+                    b,
+                    &mut shadow_sink,
+                ),
             };
             match res {
                 Ok(Step::Done) => break,
@@ -369,6 +657,24 @@ impl QueryRun<'_> {
         {
             self.report_shadow_mismatch();
         }
+    }
+
+    /// Configure how [`sagax_plan::PlanNode::AccessGate`] behaves for this run.
+    ///
+    /// Must be called before the first [`Self::resume`]; changing the access mode mid-run returns
+    /// [`SagaxError::Protocol`].
+    pub fn set_access_mode(&mut self, mode: AccessGateMode) -> Result<()> {
+        self.driver.set_access_mode(mode)
+    }
+
+    /// Current [`AccessGateMode`] of this run.
+    pub fn access_mode(&self) -> AccessGateMode {
+        self.driver.access_mode()
+    }
+
+    /// Borrow the active candidate row IDs awaiting a bitmask after [`Step::NeedAccessMask`].
+    pub fn pending_access_ids(&self) -> &[u64] {
+        self.driver.pending_access_ids()
     }
 
     /// Return this run's internal [`sagax_vm::DriverScratch`] into `workspace` for zero-alloc reuse on the
@@ -402,76 +708,160 @@ impl QueryRun<'_> {
     }
 }
 
-/// One replay call passing the held page again, or nothing when the replay holds none.
+enum HeldShadowInput<'a> {
+    Page {
+        page_id: u64,
+        entries: Vec<RowEntry<'a>>,
+        mask: Option<&'a [u64]>,
+    },
+    Batch {
+        columns: Vec<(FieldId, ColumnBufferRef<'a>)>,
+        len: usize,
+    },
+}
+
+/// One replay call passing the held page or batch again, or nothing when the replay holds none.
 fn replay_held(
     drv: &mut PipelineDriver<'_>,
-    held: &Option<(u64, Vec<RowEntry<'_>>)>,
+    held: &Option<HeldShadowInput<'_>>,
     budget: usize,
-    sink: &mut MemoryRowSink,
+    sink: &mut ReplayRowSink,
 ) -> Result<Step> {
-    let input = held.as_ref().map(|(page_id, entries)| {
-        ResumeInput::Page(RowPage {
-            page_id: *page_id,
+    let input = held.as_ref().map(|h| match h {
+        HeldShadowInput::Page {
+            page_id,
             entries,
-        })
+            mask,
+        } => {
+            let page = RowPage {
+                page_id: *page_id,
+                entries,
+            };
+            match mask {
+                Some(mask) => ResumeInput::MaskedPage { page, mask },
+                None => ResumeInput::Page(page),
+            }
+        }
+        HeldShadowInput::Batch { columns, len } => {
+            ResumeInput::Batch(ColumnBatch { columns, len: *len })
+        }
     });
     drv.resume(input, budget, sink)
 }
 
-fn snapshot_resume_input(inp: &ResumeInput<'_>) -> OwnedShadowInput {
+fn estimate_resume_input_bytes(inp: &ResumeInput<'_>) -> usize {
     match inp {
+        ResumeInput::Page(p) => p
+            .entries
+            .iter()
+            .map(|e| e.key.len() + e.value.len() + e.doc_id.map_or(0, <[u8]>::len) + 64)
+            .sum(),
+        ResumeInput::MaskedPage { page: p, mask } => {
+            p.entries
+                .iter()
+                .map(|e| e.key.len() + e.value.len() + e.doc_id.map_or(0, <[u8]>::len) + 64)
+                .sum::<usize>()
+                + mask.len() * 8
+        }
+        ResumeInput::Batch(b) => estimate_batch_bytes(b),
+        ResumeInput::CheckedBatch(c) => estimate_batch_bytes(c.batch()),
+        ResumeInput::DecodedRows { rows, .. } => rows
+            .iter()
+            .map(|r| r.len() * size_of::<ScalarValue>() + 24)
+            .sum(),
+        ResumeInput::Keys(k) => k
+            .iter()
+            .map(|(_, r)| (r.len() + 1) * size_of::<ScalarValue>() + 24)
+            .sum(),
+        ResumeInput::HostColumns(hc) => hc
+            .iter()
+            .map(|r| r.len() * size_of::<ScalarValue>() + 24)
+            .sum(),
+        ResumeInput::AccessMask(mask) => mask.len() * 8,
+        _ => 0,
+    }
+}
+
+fn estimate_batch_bytes(b: &sagax_data::ColumnBatch<'_>) -> usize {
+    b.columns
+        .iter()
+        .map(|(_, buf)| match buf {
+            ColumnBufferRef::Bool { bits, validity } => bits.len() + validity.len(),
+            ColumnBufferRef::Int64 { values, validity }
+            | ColumnBufferRef::Timestamp { values, validity } => values.len() * 8 + validity.len(),
+            ColumnBufferRef::Float64 { values, validity } => values.len() * 8 + validity.len(),
+            ColumnBufferRef::Utf8 {
+                offsets,
+                data,
+                validity,
+            }
+            | ColumnBufferRef::Binary {
+                offsets,
+                data,
+                validity,
+            } => offsets.len() * 4 + data.len() + validity.len(),
+            ColumnBufferRef::FixedVector { data, validity, .. } => data.len() * 4 + validity.len(),
+            ColumnBufferRef::Json { values, validity } => {
+                core::mem::size_of_val(*values) + validity.len()
+            }
+            ColumnBufferRef::Null { .. } | ColumnBufferRef::List { .. } => 0,
+        })
+        .sum()
+}
+
+fn snapshot_resume_input(inp: &ResumeInput<'_>) -> Option<OwnedShadowInput> {
+    Some(match inp {
         ResumeInput::Page(p) => OwnedShadowInput::Page {
             page_id: p.page_id,
             entries: p
                 .entries
                 .iter()
-                .map(|e| (e.key.to_vec(), e.value.to_vec()))
+                .map(|e| OwnedShadowEntry {
+                    key: e.key.to_vec(),
+                    value: e.value.to_vec(),
+                    doc_id: e.doc_id.map(|d| d.to_vec()),
+                    deleted: e.deleted,
+                    version: e.version,
+                })
                 .collect(),
         },
-        ResumeInput::Batch(b) => snapshot_batch(b),
-        ResumeInput::CheckedBatch(c) => snapshot_batch(c.batch()),
+        ResumeInput::MaskedPage { page: p, mask } => OwnedShadowInput::MaskedPage {
+            page_id: p.page_id,
+            entries: p
+                .entries
+                .iter()
+                .map(|e| OwnedShadowEntry {
+                    key: e.key.to_vec(),
+                    value: e.value.to_vec(),
+                    doc_id: e.doc_id.map(|d| d.to_vec()),
+                    deleted: e.deleted,
+                    version: e.version,
+                })
+                .collect(),
+            mask: mask.to_vec(),
+        },
+        ResumeInput::Batch(b) => snapshot_batch(b)?,
+        ResumeInput::CheckedBatch(c) => snapshot_batch(c.batch())?,
         ResumeInput::DecodedRows { rows, eof } => OwnedShadowInput::DecodedRows {
             rows: rows.clone(),
             eof: *eof,
         },
         ResumeInput::Keys(k) => OwnedShadowInput::Keys(k.clone()),
         ResumeInput::HostColumns(hc) => OwnedShadowInput::HostColumns(hc.clone()),
-    }
+        ResumeInput::AccessMask(mask) => OwnedShadowInput::AccessMask(mask.to_vec()),
+        _ => return None,
+    })
 }
 
-fn snapshot_batch(b: &sagax_data::ColumnBatch<'_>) -> OwnedShadowInput {
-    let fids: Vec<sagax_core::FieldId> = b.columns.iter().map(|(id, _)| *id).collect();
-    let col_types: Vec<DataType> = b
-        .columns
-        .iter()
-        .map(|(_, buf)| match buf {
-            sagax_data::ColumnBufferRef::Bool { .. } => DataType::Bool,
-            sagax_data::ColumnBufferRef::Int64 { .. } => DataType::Int64,
-            sagax_data::ColumnBufferRef::Float64 { .. } => DataType::Float64,
-            sagax_data::ColumnBufferRef::Timestamp { .. } => DataType::Timestamp,
-            sagax_data::ColumnBufferRef::Utf8 { .. } => DataType::String,
-            sagax_data::ColumnBufferRef::Binary { .. } => DataType::Bytes,
-            sagax_data::ColumnBufferRef::FixedVector { dim, .. } => DataType::FixedVector(*dim),
-            sagax_data::ColumnBufferRef::Json { .. } => DataType::Json,
-            sagax_data::ColumnBufferRef::Null { .. } => DataType::Null,
-            sagax_data::ColumnBufferRef::List { .. } => DataType::List(Box::new(DataType::Null)),
-        })
-        .collect();
-    let mut chunk = sagax_data::DataChunk::with_schema(&col_types, b.len);
-    let ok = b.check_columns(&fids).is_ok()
-        // SAFETY: just checked; the rows are copied out below, before `b` is released.
-        && unsafe { b.bind_range(&fids, 0, b.len, &mut chunk) }.is_ok();
-    let mut rows = Vec::new();
-    if ok {
-        for ri in 0..b.len {
-            let mut row = Vec::with_capacity(chunk.columns.len());
-            for col in &chunk.columns {
-                row.push(unsafe { col.get_scalar(ri) });
-            }
-            rows.push(row);
-        }
+fn snapshot_batch(b: &sagax_data::ColumnBatch<'_>) -> Option<OwnedShadowInput> {
+    let mut owned_cols = Vec::with_capacity(b.columns.len());
+    for (fid, buf) in b.columns {
+        owned_cols.push((*fid, OwnedShadowCol::from_ref(buf)?));
     }
-    OwnedShadowInput::DecodedRows { rows, eof: false }
+    Some(OwnedShadowInput::Batch {
+        columns: owned_cols,
+        len: b.len,
+    })
 }
 
 fn scalar_to_param(s: &ScalarValue) -> ParamValue<'_> {

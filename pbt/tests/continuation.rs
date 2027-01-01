@@ -253,8 +253,15 @@ fn drive_pages(
 ) -> Result<()> {
     let mut current: Option<RowPage<'_>> = None;
     let mut answer: Option<ResumeInput<'_>> = None;
+    let mut mask_buf: Vec<u64> = Vec::new();
+    let mut pending_mask = false;
     for _ in 0..100_000 {
-        let input = answer.take().or_else(|| current.map(ResumeInput::Page));
+        let input = if pending_mask {
+            pending_mask = false;
+            Some(ResumeInput::AccessMask(&mask_buf))
+        } else {
+            answer.take().or_else(|| current.map(ResumeInput::Page))
+        };
         match driver.resume(input, budget, sink)? {
             Step::NeedPage(req) => {
                 current = pages.get(req.cursor as usize).copied();
@@ -277,8 +284,21 @@ fn drive_pages(
                     host.host_step(h.step_id, &h.rows)?,
                 ));
             }
+            Step::NeedAccessMask(req) => {
+                let ids = driver.pending_access_ids();
+                debug_assert_eq!(ids.len(), req.row_count);
+                mask_buf.clear();
+                mask_buf.resize(ids.len().div_ceil(64), 0);
+                for (i, &id) in ids.iter().enumerate() {
+                    if host.access_allow(id as i64)? {
+                        mask_buf[i / 64] |= 1u64 << (i % 64);
+                    }
+                }
+                pending_mask = true;
+            }
             Step::Yield => {}
             Step::Done => return Ok(()),
+            other => return Err(SagaxError::Protocol(format!("unexpected step {other:?}"))),
         }
     }
     Err(SagaxError::Execution("run did not finish".to_owned()))
@@ -294,8 +314,15 @@ fn drive_batches(
 ) -> Result<()> {
     let mut current: Option<ColumnBatch<'_>> = None;
     let mut answer: Option<ResumeInput<'_>> = None;
+    let mut mask_buf: Vec<u64> = Vec::new();
+    let mut pending_mask = false;
     for _ in 0..100_000 {
-        let input = answer.take().or_else(|| current.map(ResumeInput::Batch));
+        let input = if pending_mask {
+            pending_mask = false;
+            Some(ResumeInput::AccessMask(&mask_buf))
+        } else {
+            answer.take().or_else(|| current.map(ResumeInput::Batch))
+        };
         match driver.resume(input, budget, sink)? {
             Step::NeedPage(req) => {
                 current = batches.get(req.cursor as usize).copied();
@@ -318,8 +345,21 @@ fn drive_batches(
                     host.host_step(h.step_id, &h.rows)?,
                 ));
             }
+            Step::NeedAccessMask(req) => {
+                let ids = driver.pending_access_ids();
+                debug_assert_eq!(ids.len(), req.row_count);
+                mask_buf.clear();
+                mask_buf.resize(ids.len().div_ceil(64), 0);
+                for (i, &id) in ids.iter().enumerate() {
+                    if host.access_allow(id as i64)? {
+                        mask_buf[i / 64] |= 1u64 << (i % 64);
+                    }
+                }
+                pending_mask = true;
+            }
             Step::Yield => {}
             Step::Done => return Ok(()),
+            other => return Err(SagaxError::Protocol(format!("unexpected step {other:?}"))),
         }
     }
     Err(SagaxError::Execution("run did not finish".to_owned()))

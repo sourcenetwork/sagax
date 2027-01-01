@@ -71,10 +71,11 @@ impl Engine {
             ));
         }
 
+        let expected = PlanLowerer::lower(&spec, &*catalog, &*dialect)?;
         let program = match origin {
             ArtifactOrigin::RemotePeer => {
                 // D12: Never trust remote bytecode or native code; always lower locally.
-                Arc::new(PlanLowerer::lower(&spec, &*catalog, &*dialect)?)
+                Arc::new(expected)
             }
             ArtifactOrigin::TrustedSelf | ArtifactOrigin::LocalNode => {
                 if artifact.plan_key == key
@@ -82,9 +83,14 @@ impl Engine {
                 {
                     let decoded = BytecodeProgram::decode(bc_bytes)?;
                     BytecodeVerifier::verify(&decoded)?;
+                    if decoded.gate_signature() != expected.gate_signature() {
+                        return Err(SagaxError::BytecodeVerify(
+                            "imported bytecode access gates do not match the plan".to_owned(),
+                        ));
+                    }
                     Arc::new(decoded)
                 } else {
-                    Arc::new(PlanLowerer::lower(&spec, &*catalog, &*dialect)?)
+                    Arc::new(expected)
                 }
             }
         };

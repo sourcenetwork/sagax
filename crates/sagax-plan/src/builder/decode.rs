@@ -658,6 +658,10 @@ fn read_node(cur: &mut Reader<'_>, depth: usize) -> Result<PlanNode> {
             step_id: HostStepId(cur.read_u32()?),
             output_cols: read_types(cur, depth)?,
         }),
+        20 => Ok(PlanNode::AccessGate {
+            input: Box::new(read_node(cur, depth + 1)?),
+            id_col: cur.read_u16()?,
+        }),
         19 => {
             let input = Box::new(read_node(cur, depth + 1)?);
             let mode = match cur.read_u8()? {

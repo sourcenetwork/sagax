@@ -3,6 +3,7 @@
 mod agg_sink;
 mod cursor;
 mod decode;
+mod decode_masked;
 mod exec;
 mod join;
 #[cfg(test)]
@@ -13,6 +14,7 @@ mod scratch;
 mod shared;
 mod single_row;
 mod sinks;
+mod stage_resume;
 mod stages;
 mod topk_rank;
 mod types;
@@ -20,7 +22,6 @@ mod types;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use rapidhash::RapidHashMap;
 use sagax_core::{
     DataType, Dialect, KeyBounds, Ledger, NullOrder, ParamValue, Result, RunStats, SagaxError,
     ScalarValue, SortDir, SpillStore,
@@ -30,19 +31,22 @@ use sagax_plan::{JoinKind, SinkMode};
 use sagax_simd::SimdTable;
 
 use crate::handle::Shared;
+use pools::Slot;
 pub use row_program::{input_form, walk_shape_of};
 pub use scratch::{DEFAULT_WORKSPACE_RETAINED_BYTES, DriverScratch};
 pub use shared::DriverEnv;
-pub use single_row::{eval_single_row_filter, eval_single_row_filter_with};
+pub use single_row::{
+    eval_single_row_filter, eval_single_row_filter_with, eval_single_row_filter_with_access,
+};
 use types::emit_one_slice;
 pub use types::{
-    DocIdSink, HostStepRequest, KeySink, KeysRequest, MemoryRowSink, PageRequest, ResumeInput,
-    RowSink, SinkStatus, Step,
+    AccessGateMode, AccessMaskRequest, DocIdSink, HostStepRequest, KeySink, KeysRequest,
+    MemoryRowSink, PageRequest, ResumeInput, RowSink, SinkStatus, Step,
 };
 
 use crate::blocking::{
-    BoundedTopK, DistinctState, ExternalHashGroupBy, ExternalSort, GroupFinalizeCursor,
-    HashableKey, JoinTable, NestJoinState, RankFusionState, SetOpState, SortMergeCursor,
+    BoundedTopK, DistinctState, ExternalHashGroupBy, ExternalSort, GroupFinalizeCursor, JoinTable,
+    NestJoinState, RankFusionState, SetOpState, SortMergeCursor,
 };
 use crate::bytecode::{BytecodeProgram, PipelineSink, PipelineSource};
 use crate::state::{ExecutionKnobs, NativeHooks};
@@ -63,6 +67,15 @@ pub(super) enum PipeStageWait<'p> {
         op_index: u16,
         base_rows: Vec<Vec<ScalarValue>>,
         stage_idx: usize,
+    },
+    WaitingAccessMask {
+        op_index: u16,
+        slot: Slot,
+        stage_idx: usize,
+        skip_gate_stage: Option<usize>,
+        rows_in: usize,
+        borrowed_id_col: Option<u16>,
+        candidate_count: usize,
     },
     DrainingEmit {
         pending_rows: Vec<Vec<ScalarValue>>,
@@ -143,9 +156,14 @@ pub(super) struct DriverCore<'p> {
     /// Owned rows not yet admitted, each with the stage to resume at. Chunks are cut off the front
     /// as the budget allows, so no row is copied.
     pub(super) pending_chunks: VecDeque<(std::vec::IntoIter<Vec<ScalarValue>>, usize)>,
-    pub(super) limit_seen: usize,
-    pub(super) limit_emitted: usize,
+    /// Stage index of the highest filled `Limit` in the current pipeline, if any. Stops source
+    /// admission and stages strictly below it while letting stages at or above it finish.
+    pub(super) limit_stopped_at: Option<usize>,
+    /// Whether upfront `DenyAll` / `LIMIT 0` checks already ran for the current pipeline.
+    pub(super) pipeline_checked: bool,
+    pub(super) started: bool,
     pub(super) soft_spill_budget: usize,
+    pub(super) access_mode: AccessGateMode,
 }
 
 impl<'p> PipelineDriver<'p> {
@@ -300,6 +318,53 @@ impl<'p> PipelineDriver<'p> {
         &self.core.scratch.state.filter_last_selectivity
     }
 
+    /// Configure how [`sagax_plan::PlanNode::AccessGate`] behaves for this run.
+    ///
+    /// Must be called before the first [`Self::resume`]; changing the access mode mid-run returns
+    /// [`SagaxError::Protocol`].
+    pub fn set_access_mode(&mut self, mode: AccessGateMode) -> Result<()> {
+        if self.core.started {
+            return Err(SagaxError::Protocol(
+                "set_access_mode must be called before the first resume".to_owned(),
+            ));
+        }
+        self.core.access_mode = mode;
+        Ok(())
+    }
+
+    /// Current [`AccessGateMode`] of this run.
+    pub fn access_mode(&self) -> AccessGateMode {
+        self.core.access_mode
+    }
+
+    /// Borrow the active candidate row IDs awaiting a bitmask after [`Step::NeedAccessMask`].
+    /// Empty when no access mask step is pending.
+    pub fn pending_access_ids(&self) -> &[u64] {
+        match self.core.scratch.wait {
+            PipeStageWait::WaitingAccessMask {
+                slot,
+                borrowed_id_col: Some(col),
+                candidate_count,
+                ..
+            } => {
+                let pipe_idx = self.core.scratch.state.pipeline_idx;
+                self.core
+                    .scratch
+                    .pools
+                    .chunk_ref(pipe_idx, slot)
+                    .columns
+                    .get(col as usize)
+                    .and_then(|c| c.as_u64_slice(candidate_count))
+                    .unwrap_or(&[])
+            }
+            PipeStageWait::WaitingAccessMask {
+                borrowed_id_col: None,
+                ..
+            } => self.core.scratch.access_ids.as_slice(),
+            _ => &[],
+        }
+    }
+
     /// Run one bounded step of the query, returning the next [`Step`] for the host to fulfil.
     /// The page or batch is passed again on every call until `NeedPage` (see [`ResumeInput`]).
     ///
@@ -352,6 +417,7 @@ impl DriverCore<'_> {
     fn fail(&mut self, err: SagaxError) -> SagaxError {
         self.clear_pack();
         self.scratch.release_lent();
+        self.scratch.access_ids.clear();
         self.scratch.wait = PipeStageWait::Failed(Box::new(err.clone()));
         err
     }
@@ -363,6 +429,7 @@ impl DriverCore<'_> {
         budget_rows: usize,
         sink: &mut dyn RowSink,
     ) -> Result<Step> {
+        self.started = true;
         let mut budget_left = budget_rows.max(1);
         self.scratch.join.allowance = budget_left;
         let fresh = self.enter_input(&mut input)?;
@@ -514,23 +581,13 @@ impl DriverCore<'_> {
                     continue;
                 }
                 PipeStageWait::WaitingIndexDocs { requested_keys } => {
-                    let Some(ResumeInput::Keys(pairs)) = input.take() else {
-                        return Err(SagaxError::Protocol(
-                            "expected ResumeInput::Keys for IndexScan fetch_docs".to_owned(),
-                        ));
-                    };
-                    let mut by_key: RapidHashMap<HashableKey, Vec<Vec<ScalarValue>>> =
-                        RapidHashMap::default();
-                    for (k, r) in pairs {
-                        by_key.entry(HashableKey(vec![k])).or_default().push(r);
-                    }
-                    let mut rows = Vec::with_capacity(requested_keys.len());
-                    for k in requested_keys {
-                        if let Some(found) = by_key.get(&HashableKey(vec![k])) {
-                            rows.extend(found.iter().cloned());
-                        }
-                    }
-                    if let Some(step) = self.admit_owned_rows(prog, rows, &mut budget_left, sink)? {
+                    if let Some(step) = self.resume_index_docs(
+                        prog,
+                        &mut input,
+                        requested_keys,
+                        &mut budget_left,
+                        sink,
+                    )? {
                         return Ok(step);
                     }
                     if self.input_open() {
@@ -550,72 +607,15 @@ impl DriverCore<'_> {
                     kind,
                     stage_idx,
                 } => {
-                    let left_in = left_rows.len();
-                    let Some(ResumeInput::Keys(pairs)) = input.take() else {
-                        return Err(SagaxError::Protocol(
-                            "expected ResumeInput::Keys after NeedKeys".to_owned(),
-                        ));
-                    };
-                    let mut map: RapidHashMap<HashableKey, Vec<Vec<ScalarValue>>> =
-                        RapidHashMap::default();
-                    for (k, rrow) in pairs {
-                        map.entry(HashableKey(vec![k])).or_default().push(rrow);
-                    }
-                    let mut out_rows = Vec::new();
-                    let right_width = self.stage_lookup_right_width(prog, stage_idx);
-                    let mut hits = 0usize;
-                    let mut misses = 0usize;
-                    for lrow in left_rows {
-                        let lk = &lrow[left_key_col as usize];
-                        let matched = if lk.is_null() {
-                            None
-                        } else {
-                            map.get(&HashableKey(vec![lk.clone()]))
-                        };
-                        match (kind, matched) {
-                            (JoinKind::Inner | JoinKind::Right, Some(rrows)) => {
-                                hits += 1;
-                                for rr in rrows {
-                                    let mut combined = lrow.clone();
-                                    combined.extend(rr.iter().cloned());
-                                    out_rows.push(combined);
-                                }
-                            }
-                            (JoinKind::Inner | JoinKind::Right, None) => misses += 1,
-                            (JoinKind::Left | JoinKind::Full, Some(rrows)) => {
-                                hits += 1;
-                                for rr in rrows {
-                                    let mut combined = lrow.clone();
-                                    combined.extend(rr.iter().cloned());
-                                    out_rows.push(combined);
-                                }
-                            }
-                            (JoinKind::Left | JoinKind::Full, None) => {
-                                misses += 1;
-                                let mut combined = lrow;
-                                combined.resize(combined.len() + right_width, ScalarValue::Null);
-                                out_rows.push(combined);
-                            }
-                            (JoinKind::Semi, Some(_)) => {
-                                hits += 1;
-                                out_rows.push(lrow);
-                            }
-                            (JoinKind::Semi, None) => misses += 1,
-                            (JoinKind::Anti, None) => {
-                                misses += 1;
-                                out_rows.push(lrow);
-                            }
-                            (JoinKind::Anti, Some(_)) => hits += 1,
-                        }
-                    }
-                    let op_idx = self.stage_op_index(prog, stage_idx);
-                    self.scratch.state.record_probe(op_idx, hits, misses);
-                    self.scratch
-                        .state
-                        .record_op(op_idx, left_in, out_rows.len());
-                    if let Some(step) =
-                        self.run_stage_rows(prog, stage_idx, out_rows.into_iter(), sink)?
-                    {
+                    if let Some(step) = self.resume_keys_lookup(
+                        prog,
+                        &mut input,
+                        left_rows,
+                        left_key_col,
+                        kind,
+                        stage_idx,
+                        sink,
+                    )? {
                         return Ok(step);
                     }
                     if self.input_open() {
@@ -635,31 +635,43 @@ impl DriverCore<'_> {
                     base_rows,
                     stage_idx,
                 } => {
-                    let rows_in = base_rows.len();
-                    let Some(ResumeInput::HostColumns(extra)) = input.take() else {
-                        return Err(SagaxError::Protocol(
-                            "expected ResumeInput::HostColumns after Step::Host".to_owned(),
-                        ));
-                    };
-                    if extra.len() != rows_in {
-                        return Err(SagaxError::Protocol(
-                            "HostColumns row count mismatch".to_owned(),
-                        ));
-                    }
-                    let combined: Vec<Vec<ScalarValue>> = base_rows
-                        .into_iter()
-                        .zip(extra)
-                        .map(|(mut b, e)| {
-                            b.extend(e);
-                            b
-                        })
-                        .collect();
-                    self.scratch
-                        .state
-                        .record_op(op_index, rows_in, combined.len());
-                    if let Some(step) =
-                        self.run_stage_rows(prog, stage_idx, combined.into_iter(), sink)?
+                    if let Some(step) = self
+                        .resume_host_step(prog, &mut input, op_index, base_rows, stage_idx, sink)?
                     {
+                        return Ok(step);
+                    }
+                    if self.input_open() {
+                        return Ok(Step::Yield);
+                    }
+                    if self.can_finish() {
+                        if let Some(step) =
+                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                        {
+                            return Ok(step);
+                        }
+                        continue;
+                    }
+                }
+                PipeStageWait::WaitingAccessMask {
+                    op_index,
+                    slot,
+                    stage_idx,
+                    skip_gate_stage,
+                    rows_in,
+                    borrowed_id_col: _,
+                    candidate_count,
+                } => {
+                    if let Some(step) = self.resume_access_mask(
+                        prog,
+                        &mut input,
+                        op_index,
+                        slot,
+                        stage_idx,
+                        skip_gate_stage,
+                        rows_in,
+                        candidate_count,
+                        sink,
+                    )? {
                         return Ok(step);
                     }
                     if self.input_open() {
@@ -733,6 +745,37 @@ impl DriverCore<'_> {
 
             // 2. Initialize pipeline sink state if starting a fresh pipeline.
             self.ensure_sink_initialized(prog)?;
+
+            // Once per pipeline, check upfront `DenyAll` (no row leaves the run regardless of
+            // whether the plan has a gate) and upfront `LIMIT 0` (when the pipeline has a Limit).
+            if !self.pipeline_checked {
+                self.pipeline_checked = true;
+                if self.access_mode == AccessGateMode::DenyAll {
+                    let _ = input.take();
+                    self.release_join_state();
+                    self.scratch.state.pipeline_idx = prog.pipelines.len();
+                    self.scratch.state.finalize_filter_stats();
+                    return Ok(Step::Done);
+                }
+                let pipe_now = &prog.pipelines[self.scratch.state.pipeline_idx];
+                if pipe_now.has_limit
+                    && !self.source_eof
+                    && let Some(lim_stage) = self.pipeline_upfront_zero_limit_stage(pipe_now)
+                {
+                    if let PipelineSource::BlockingBuffer { buf_id, .. } = pipe_now.source {
+                        self.scratch.buffers[buf_id as usize].clear();
+                    }
+                    let _ = input.take();
+                    self.source_eof = true;
+                    self.limit_stopped_at = Some(lim_stage);
+                    if let Some(step) =
+                        self.finish_current_pipeline(prog, &mut budget_left, sink)?
+                    {
+                        return Ok(step);
+                    }
+                    continue;
+                }
+            }
 
             // 3. Check pipeline source to emit next NeedPage or consume BlockingBuffer.
             let pipe_idx = self.scratch.state.pipeline_idx;
@@ -897,46 +940,11 @@ impl DriverCore<'_> {
                     self.scratch.state.stats.steps_requested += 1;
                     return Ok(Step::NeedPage(req));
                 }
-                PipelineSource::HostSource { source_id, .. } => {
-                    if let Some(inp) = input.take() {
-                        match self.process_source_input(prog, inp, fresh, &mut budget_left, sink)? {
-                            Some(step) => return Ok(step),
-                            None => {
-                                if self.can_finish()
-                                    && let Some(step) =
-                                        self.finish_current_pipeline(prog, &mut budget_left, sink)?
-                                {
-                                    return Ok(step);
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    if self.can_finish() {
-                        if let Some(step) =
-                            self.finish_current_pipeline(prog, &mut budget_left, sink)?
-                        {
-                            return Ok(step);
-                        }
-                        continue;
-                    }
-                    let range = self.page_range(None, None, false)?;
-                    let cursor = self.page_cursor;
-                    self.page_cursor += 1;
-                    let req = PageRequest {
-                        pipeline_idx: pipe_idx,
-                        collection: None,
-                        index: None,
-                        source_id: Some(*source_id),
-                        projection: Arc::clone(&self.scratch.empty_proj),
-                        range,
-                        cursor,
+                PipelineSource::HostSource { .. } | PipelineSource::KeptInput { .. } => {
+                    let source_id = match &prog.pipelines[pipe_idx].source {
+                        PipelineSource::HostSource { source_id, .. } => Some(*source_id),
+                        _ => None,
                     };
-                    self.scratch.wait = PipeStageWait::WaitingPage;
-                    self.scratch.state.stats.steps_requested += 1;
-                    return Ok(Step::NeedPage(req));
-                }
-                PipelineSource::KeptInput { .. } => {
                     if let Some(inp) = input.take() {
                         match self.process_source_input(prog, inp, fresh, &mut budget_left, sink)? {
                             Some(step) => return Ok(step),
@@ -966,7 +974,7 @@ impl DriverCore<'_> {
                         pipeline_idx: pipe_idx,
                         collection: None,
                         index: None,
-                        source_id: None,
+                        source_id,
                         projection: Arc::clone(&self.scratch.empty_proj),
                         range,
                         cursor,

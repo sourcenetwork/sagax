@@ -22,7 +22,6 @@
         "max_lines": 1000,
         "over": {
             "crates/sagax-cache/src/cache.rs": 1043,
-            "crates/sagax-cache/src/cache_unit_tests.rs": 1225,
             "crates/sagax-cache/tests/cache_tests.rs": 1169,
             "crates/sagax-core/src/plugs/dialect.rs": 1089,
             "crates/sagax-core/src/vector.rs": 1033,
@@ -31,10 +30,9 @@
             "crates/sagax-data/tests/reference_agreement.rs": 1311,
             "crates/sagax-jit/src/compiler/layout_walk.rs": 1090,
             "crates/sagax-simd/src/prim.rs": 1014,
-            "crates/sagax/src/engine.rs": 1019,
             "pbt/tests/native.rs": 1047,
             "tests/tests/engine_close.rs": 1149,
-            "tests/tests/phase7_coverage_and_stability.rs": 1351
+            "tests/tests/phase7_coverage_and_stability.rs": 1278
         }
     },
     "text": {

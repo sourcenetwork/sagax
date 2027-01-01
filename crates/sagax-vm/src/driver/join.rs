@@ -387,10 +387,19 @@ impl<'p> DriverCore<'p> {
                 // The downstream takes owned rows when it stops (see the module comment), and a
                 // probe in it reads a chunk that holds views of this one's input.
                 let outer = core::mem::replace(&mut self.scratch.join.bound, input_bound);
-                let ran =
-                    self.run_chunk_through_stages(prog, Slot::Stage(idx), idx + 1, false, sink);
+                let ran = self.run_chunk_through_stages(
+                    prog,
+                    Slot::Stage(idx),
+                    idx + 1,
+                    false,
+                    None,
+                    sink,
+                );
                 self.scratch.join.bound = outer;
                 step = ran?;
+                if self.stage_stopped_by_limit(idx) {
+                    return Ok(step);
+                }
             }
             if probed == Probed::Done {
                 return Ok(step);
@@ -626,6 +635,9 @@ impl<'p> DriverCore<'p> {
                 }
                 return Ok(Some(step));
             }
+            if self.stage_stopped_by_limit(h.stage) {
+                break;
+            }
         }
         Ok(None)
     }
@@ -677,6 +689,10 @@ impl<'p> DriverCore<'p> {
             let tid = *table_id as usize;
             match self.scratch.join.end_phase {
                 EndPhase::Start => {
+                    if self.stage_stopped_by_limit(idx) {
+                        self.scratch.join.end_phase = EndPhase::Done;
+                        continue;
+                    }
                     let spilled = self
                         .join_tables
                         .get(tid)
@@ -743,6 +759,7 @@ impl<'p> DriverCore<'p> {
                             Slot::Stage(idx),
                             idx + 1,
                             false,
+                            None,
                             sink,
                         )? {
                             return Ok(Some(step));

@@ -107,6 +107,7 @@ impl<'p> PipelineDriver<'p> {
         })?;
         scratch.mem.bind(ledger_arc)?;
         scratch.group_mem.bind(ledger_arc)?;
+        scratch.bind_ledger(ledger_arc)?;
 
         let join_tables = (0..program.num_join_tables).map(|_| None).collect();
         let nest_states = (0..program.num_nest_states).map(|_| None).collect();
@@ -134,9 +135,11 @@ impl<'p> PipelineDriver<'p> {
             page_cursor: 0,
             scan_rows_seen: 0,
             pending_chunks: VecDeque::new(),
-            limit_seen: 0,
-            limit_emitted: 0,
+            limit_stopped_at: None,
+            pipeline_checked: false,
+            started: false,
             soft_spill_budget,
+            access_mode: super::AccessGateMode::default(),
         };
         Ok(Self { program, core })
     }

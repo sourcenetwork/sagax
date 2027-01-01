@@ -513,6 +513,7 @@ pub(super) fn visit_stage_output<'a>(
             prev.iter().all(|t| visit(Cow::Borrowed(t)))
                 && output_cols.iter().all(|t| visit(Cow::Borrowed(t)))
         }
+        StageOp::AccessGate { .. } => prev.iter().all(|t| visit(Cow::Borrowed(t))),
     }
 }
 
@@ -574,6 +575,13 @@ pub(super) fn fill_chunk_from_rows(
     rows: &[Vec<ScalarValue>],
     schema: &[DataType],
 ) -> Result<()> {
+    if rows.len() > u16::MAX as usize {
+        return Err(SagaxError::Execution(format!(
+            "chunk fan-out produced {} rows, exceeding single-chunk limit {}",
+            rows.len(),
+            u16::MAX
+        )));
+    }
     chunk.reset_for_schema(schema, rows.len().max(1));
     for row in rows {
         for (col, val) in chunk.columns.iter_mut().zip(row.iter()) {

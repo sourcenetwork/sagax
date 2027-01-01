@@ -1,8 +1,11 @@
 //! Worker-reusable execution buffers for zero-allocation hot pipeline hits.
 
+use core::fmt;
 use std::sync::Arc;
 
-use sagax_core::{DataType, FieldId, ParamValue, Result, SagaxError, ScalarValue, ScanRange};
+use sagax_core::{
+    DataType, FieldId, Ledger, ParamValue, Result, SagaxError, ScalarValue, ScanRange,
+};
 use sagax_data::kept::RunMemory;
 use sagax_data::layout::SlotTable;
 use sagax_data::{DataChunk, DecodeScratch};
@@ -19,6 +22,172 @@ use crate::state::{ExecutionKnobs, NativeHooks, PipelineState};
 
 /// Idle pooled bytes a worker keeps charged to the ledger between runs, unless the host sets it.
 pub const DEFAULT_WORKSPACE_RETAINED_BYTES: usize = 1024 * 1024;
+
+/// Wrapper around `Option<Arc<dyn Ledger>>` implementing `Debug`.
+#[derive(Default)]
+pub(super) struct LedgerHandle(pub(super) Option<Arc<dyn Ledger>>);
+
+impl fmt::Debug for LedgerHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Some(<ledger>)"
+        } else {
+            "None"
+        })
+    }
+}
+
+/// A reusable `Vec<T>` whose heap capacity is charged to the active [`Ledger`] before growth and
+/// released on trim, ledger change, or drop. Zero overhead on runs that never grow it.
+#[derive(Debug)]
+pub(super) struct LedgerBuf<T> {
+    v: Vec<T>,
+    charged: usize,
+    ledger: LedgerHandle,
+}
+
+impl<T> Default for LedgerBuf<T> {
+    fn default() -> Self {
+        Self {
+            v: Vec::new(),
+            charged: 0,
+            ledger: LedgerHandle(None),
+        }
+    }
+}
+
+impl<T> Drop for LedgerBuf<T> {
+    fn drop(&mut self) {
+        if self.charged > 0
+            && let Some(l) = &self.ledger.0
+        {
+            l.release(self.charged);
+            self.charged = 0;
+        }
+    }
+}
+
+impl<T> LedgerBuf<T> {
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[T] {
+        &self.v
+    }
+
+    #[inline]
+    pub(super) fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.v
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.v.len()
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.v.clear();
+    }
+
+    /// Rebind to `ledger`, releasing any old capacity to the previous ledger when it changed.
+    pub(super) fn rebind(&mut self, ledger: &Arc<dyn Ledger>) {
+        if self
+            .ledger
+            .0
+            .as_ref()
+            .is_some_and(|l| std::ptr::addr_eq(Arc::as_ptr(l), Arc::as_ptr(ledger)))
+        {
+            return;
+        }
+        self.release_storage();
+        self.ledger.0 = Some(Arc::clone(ledger));
+    }
+
+    /// Ensure capacity for at least `cap` elements, charging any delta to the bound ledger first.
+    #[inline]
+    pub(super) fn reserve_total(&mut self, cap: usize) -> Result<()> {
+        if cap <= self.v.capacity() {
+            return Ok(());
+        }
+        self.reserve_total_slow(cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_total_slow(&mut self, cap: usize) -> Result<()> {
+        let new_bytes = cap
+            .checked_mul(size_of::<T>())
+            .ok_or_else(|| SagaxError::Execution("scratch buffer byte size overflow".to_owned()))?;
+        let delta = new_bytes.saturating_sub(self.charged);
+        if delta > 0
+            && let Some(ledger) = &self.ledger.0
+        {
+            ledger.try_reserve(delta)?;
+        }
+        if self.v.try_reserve_exact(cap - self.v.len()).is_err() {
+            if delta > 0
+                && let Some(ledger) = &self.ledger.0
+            {
+                ledger.release(delta);
+            }
+            return Err(SagaxError::Execution(
+                "scratch buffer allocation failed".to_owned(),
+            ));
+        }
+        if self.ledger.0.is_some() {
+            self.charged += delta;
+        }
+        Ok(())
+    }
+
+    /// Push `val`, charging capacity growth to the bound ledger if needed.
+    #[inline]
+    pub(super) fn push(&mut self, val: T) -> Result<()> {
+        if self.v.len() == self.v.capacity() {
+            let next = (self.v.capacity().max(8)).saturating_mul(2);
+            self.reserve_total(next)?;
+        }
+        self.v.push(val);
+        Ok(())
+    }
+
+    /// Resize to `len` filled with `val`, charging capacity growth to the bound ledger first.
+    #[inline]
+    pub(super) fn resize(&mut self, len: usize, val: T) -> Result<()>
+    where
+        T: Clone,
+    {
+        if len > self.v.capacity() {
+            self.reserve_total(len)?;
+        }
+        self.v.resize(len, val);
+        Ok(())
+    }
+
+    /// Free the backing buffer and release its charged bytes when above `retain`. Returns bytes kept.
+    #[inline]
+    pub(super) fn trim_to(&mut self, retain: usize) -> usize {
+        if self.charged == 0 {
+            return 0;
+        }
+        if self.charged <= retain {
+            return self.charged;
+        }
+        self.release_storage();
+        0
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn release_storage(&mut self) {
+        self.v = Vec::new();
+        if self.charged > 0
+            && let Some(l) = &self.ledger.0
+        {
+            l.release(self.charged);
+        }
+        self.charged = 0;
+    }
+}
 
 /// Reusable scratch state carried across queries via `Workspace` to avoid per-hit heap allocations.
 ///
@@ -99,12 +268,46 @@ pub struct DriverScratch<'p> {
     pub(super) cursor: Option<InputCursor>,
     /// The emit position a sink stop asks the held chunk to resume at.
     pub(super) pending_hold: Option<PendingHold>,
+    /// Reusable candidate row-ID buffer for [`super::Step::NeedAccessMask`] (charged to ledger).
+    pub(super) access_ids: LedgerBuf<u64>,
+    /// Reusable shifted bitmask words for [`super::ResumeInput::MaskedPage`] chunks (charged).
+    pub(super) pre_mask_words: LedgerBuf<u64>,
+    /// Per-stage `(seen, emitted)` counters for [`crate::bytecode::StageOp::Limit`] (charged).
+    pub(super) limit_counts: LedgerBuf<(usize, usize)>,
+    /// Active ledger handle for pooled chunks and charged scratch buffers (checked once per run).
+    pub(super) bound_ledger: LedgerHandle,
 }
 
 impl DriverScratch<'_> {
     /// Set how many idle pooled bytes this scratch keeps, charged, between runs.
     pub fn set_retained_bytes(&mut self, bytes: usize) {
         self.retained_bytes = bytes;
+    }
+
+    /// Bind pooled chunk arenas and charged scratch buffers to `ledger`. On warm runs against the
+    /// same ledger this is a single pointer comparison.
+    #[inline]
+    pub(super) fn bind_ledger(&mut self, ledger: &Arc<dyn Ledger>) -> Result<()> {
+        if self
+            .bound_ledger
+            .0
+            .as_ref()
+            .is_some_and(|l| std::ptr::addr_eq(Arc::as_ptr(l), Arc::as_ptr(ledger)))
+        {
+            return Ok(());
+        }
+        self.bind_ledger_slow(ledger)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bind_ledger_slow(&mut self, ledger: &Arc<dyn Ledger>) -> Result<()> {
+        self.pools.bind(ledger)?;
+        self.access_ids.rebind(ledger);
+        self.pre_mask_words.rebind(ledger);
+        self.limit_counts.rebind(ledger);
+        self.bound_ledger.0 = Some(Arc::clone(ledger));
+        Ok(())
     }
 }
 
@@ -160,6 +363,10 @@ impl Default for DriverScratch<'_> {
             wait: PipeStageWait::Idle,
             cursor: None,
             pending_hold: None,
+            access_ids: LedgerBuf::default(),
+            pre_mask_words: LedgerBuf::default(),
+            limit_counts: LedgerBuf::default(),
+            bound_ledger: LedgerHandle(None),
         }
     }
 }
@@ -253,6 +460,10 @@ impl<'p> DriverScratch<'p> {
             wait,
             cursor,
             pending_hold,
+            access_ids,
+            pre_mask_words,
+            limit_counts,
+            bound_ledger: _,
         } = self;
         *pack_active = false;
         *pack_input_views = false;
@@ -261,6 +472,9 @@ impl<'p> DriverScratch<'p> {
         *wait = PipeStageWait::Idle;
         *cursor = None;
         *pending_hold = None;
+        access_ids.clear();
+        pre_mask_words.clear();
+        limit_counts.clear();
         join.reset();
     }
 
@@ -268,7 +482,15 @@ impl<'p> DriverScratch<'p> {
     pub(super) fn into_idle(mut self: Box<Self>) -> Box<DriverScratch<'static>> {
         self.clear_run();
         self.mem.end_run(self.retained_bytes);
-        self.group_mem.end_run(self.retained_bytes);
+        let rem = self
+            .retained_bytes
+            .saturating_sub(self.mem.pool().idle_bytes());
+        self.group_mem.end_run(rem);
+        let rem = rem.saturating_sub(self.group_mem.pool().idle_bytes());
+        self.pools.end_run(rem);
+        let rem = rem.saturating_sub(self.access_ids.trim_to(rem));
+        let rem = rem.saturating_sub(self.pre_mask_words.trim_to(rem));
+        let _ = self.limit_counts.trim_to(rem);
         // SAFETY: only the lifetime parameter changes, so the layout is identical; every field typed
         // by `'p` was just cleared, so nothing in the box refers to data of `'p`. The exhaustive destructure
         // in `clear_run` is what keeps the list of run fields complete.
@@ -345,6 +567,9 @@ impl<'p> DriverScratch<'p> {
         if self.last_program_ptr != prog_ptr || !self.matches_program(program) {
             self.last_program_ptr = prog_ptr;
             (self.pools, self.stage_schema) = ChunkPools::for_program(program);
+            if let Some(ledger) = &self.bound_ledger.0 {
+                self.pools.bind(ledger)?;
+            }
             self.filter_scratch.pool.size_for(program);
             self.proj_arcs.clear();
             for pipe in &program.pipelines {
@@ -441,6 +666,7 @@ mod tests {
                 page_id: 1,
                 entries: 0,
                 len: 0,
+                mask: None,
             },
             end: 0,
             next_row: 0,

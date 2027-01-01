@@ -15,16 +15,17 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use sagax::cache::QueryCache;
 use sagax::jit::{ExecutableMapping, HelperTable, JitCompiler, probe_load_mode};
 use sagax::{
-    BinaryOp, BytecodeVerifier, CacheConfig, CmpKind, CollectionId, DataType, Digest32, Engine,
+    BinaryOp, BytecodeVerifier, CacheConfig, CmpKind, CollectionId, DataType, Engine,
     ExecutionKnobs, Expr, FieldId, JsonValue, LayoutDecoder, LayoutId, NativeFilterTerm,
-    NoopNotifier, ParamValue, PlanBuilder, PlanLowerer, PlanNode, ResumeInput, RowEntry, RowPage,
-    RowSink, ScalarValue, SegmentHeader, SegmentRecord, SimdTable, SimdTier, SinkStatus,
-    StandardDialect, Step, UnlimitedLedger,
+    ParamValue, PlanBuilder, PlanLowerer, PlanNode, ResumeInput, RowEntry, RowPage, RowSink,
+    ScalarValue, SimdTable, SimdTier, SinkStatus, StandardDialect, Step,
 };
 use sagax_benches::{DfvUserDataset, build_user_filter_plan, run_bench};
+
+#[path = "phase0_derisking/crash_recovery.rs"]
+mod crash_recovery;
 
 #[derive(Default)]
 struct CountingSink {
@@ -42,6 +43,20 @@ impl RowSink for CountingSink {
         }
         Ok(SinkStatus::Ok)
     }
+}
+
+fn dfv_entries(ds: &DfvUserDataset) -> Vec<RowEntry<'_>> {
+    ds.encoded_rows
+        .iter()
+        .enumerate()
+        .map(|(i, b)| RowEntry {
+            key: &[],
+            value: b,
+            doc_id: None,
+            deleted: false,
+            version: i as u64,
+        })
+        .collect()
 }
 
 fn compile_probe_isa(
@@ -333,166 +348,6 @@ fn run_e2() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn run_e3() {
-    println!("\n=== E3: Crash-Resistant Recovery Fault Injection (Torn/Zeroed/Reordered/Flipped) ===");
-    let dir = std::env::temp_dir().join(format!("sagax_e3_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let ds = DfvUserDataset::generate(8);
-    let dialect = Arc::new(StandardDialect::new());
-    let seg_sz = 256 * 1024;
-    let cfg = CacheConfig::dir(&dir)
-        .max_bytes(4 * seg_sz as u64)
-        .max_memory(4 * 1024 * 1024)
-        .segment_size(seg_sz)
-        .warm_on_open(true)
-        .build()
-        .expect("cfg");
-
-    let mut target_seg = None;
-    {
-        let eng = Engine::builder()
-            .catalog(Arc::clone(&ds.catalog) as Arc<dyn sagax::Catalog>)
-            .dialect(Arc::clone(&dialect) as Arc<dyn sagax::Dialect>)
-            .layouts(Arc::clone(&ds.layouts))
-            .cache(cfg.clone())
-            .compile_policy(sagax::CompilePolicy::FirstRun)
-            .build()
-            .expect("eng");
-        let mut ws = eng.workspace();
-        let p = build_user_filter_plan(0, 1, 2);
-        let _ = eng.prepare(&mut ws, &p).expect("prep");
-        while eng.run_job() {}
-        let prepared = eng.prepare(&mut ws, &p).expect("prep2");
-        let mut run = prepared.start(&ws, &[ParamValue::Int64(10), ParamValue::Float64(1.0), ParamValue::String("US")]).expect("start");
-        let mut sink = CountingSink::default();
-        let _ = run.resume(Some(ResumeInput::DecodedRows { rows: Vec::new(), eof: true }), 100, &mut sink);
-        while eng.run_job() {}
-    }
-    for e in std::fs::read_dir(&dir).expect("readdir") {
-        let p = e.expect("ent").path();
-        if p.extension().and_then(|s| s.to_str()) == Some("sgax") {
-            target_seg = Some(p);
-        }
-    }
-    let seg_path = target_seg.expect("segment file written");
-    let orig_bytes = std::fs::read(&seg_path).expect("read seg");
-    let mut rec_start = orig_bytes.len();
-    let rec_len = u32::from_le_bytes([
-        orig_bytes[orig_bytes.len() - 36],
-        orig_bytes[orig_bytes.len() - 35],
-        orig_bytes[orig_bytes.len() - 34],
-        orig_bytes[orig_bytes.len() - 33],
-    ]) as usize
-        + 36;
-    rec_start -= rec_len;
-
-    let mut faults_tested = 0usize;
-    let mut accepted_bad = 0usize;
-
-    // A) Torn writes (truncated or zeroed suffixes inside record)
-    for cut in (rec_start..orig_bytes.len()).step_by((rec_len / 64).max(1)) {
-        let mut corrupted = orig_bytes.clone();
-        corrupted[cut..].fill(0);
-        let mut r_ok = false;
-        if let Ok(hdr) = SegmentHeader::decode(&corrupted[..64], None) {
-            let mut cur = corrupted.len();
-            while cur > hdr.page_size as usize + 36 {
-                let b_len = u32::from_le_bytes([
-                    corrupted[cur - 36],
-                    corrupted[cur - 35],
-                    corrupted[cur - 34],
-                    corrupted[cur - 33],
-                ]) as usize;
-                if b_len == 0 || b_len > cur - hdr.page_size as usize - 36 {
-                    break;
-                }
-                let rs = cur - 36 - b_len;
-                if SegmentRecord::decode_at(&corrupted[rs..cur], hdr.segment_id, rs as u64, None, None).is_ok() {
-                    r_ok = true;
-                }
-                cur = rs;
-            }
-        }
-        faults_tested += 1;
-        if r_ok {
-            accepted_bad += 1;
-        }
-    }
-
-    // B) Bit-flips across every region (header 0..64, code page 4096..4200, record body+trailer)
-    let positions: Vec<usize> = (0..64)
-        .chain(4096..4128)
-        .chain((rec_start..orig_bytes.len()).step_by((rec_len / 128).max(1)))
-        .collect();
-    for pos in positions {
-        let mut flipped = orig_bytes.clone();
-        flipped[pos] ^= 0x01;
-        let hdr_ok = SegmentHeader::decode(&flipped[..64], None).is_ok();
-        let rec_ok = if hdr_ok {
-            SegmentRecord::decode_at(&flipped[rec_start..], 1, rec_start as u64, None, None).is_ok()
-        } else {
-            false
-        };
-        // Also check code digest if code region was flipped.
-        let rec = SegmentRecord::decode_at(&orig_bytes[rec_start..], 1, rec_start as u64, None, None).expect("orig dec");
-        let nref = rec.native.expect("orig native");
-        let code_digest = Digest32::of(&flipped[nref.code_offset as usize..nref.code_offset as usize + nref.code_len as usize]);
-        let code_ok = code_digest == nref.code_digest;
-        faults_tested += 1;
-        if hdr_ok && rec_ok && code_ok {
-            accepted_bad += 1;
-        }
-    }
-
-    // C) Reordered pages: swap code page with zero/another offset and move record slice by +1 byte.
-    {
-        let mut reordered = orig_bytes.clone();
-        let moved_start = rec_start - 8;
-        let len = orig_bytes.len() - rec_start;
-        reordered.copy_within(rec_start..orig_bytes.len(), moved_start);
-        let slice_end = moved_start + len;
-        faults_tested += 1;
-        if SegmentRecord::decode_at(&reordered[moved_start..slice_end], 1, moved_start as u64, None, None).is_ok() {
-            accepted_bad += 1;
-        }
-    }
-
-    // D) Full directory recovery test on truncated file.
-    {
-        let trunc_dir = dir.join("recover_test");
-        let _ = std::fs::create_dir_all(&trunc_dir);
-        let mut torn = orig_bytes.clone();
-        let mid = rec_start + rec_len / 2;
-        torn[mid..].fill(0xAA);
-        std::fs::write(trunc_dir.join(format!("{:016x}.sgax", 1)), &torn).expect("write torn");
-        let rec_cfg = CacheConfig::dir(&trunc_dir)
-            .max_bytes(4 * seg_sz as u64)
-            .max_memory(4 * 1024 * 1024)
-            .segment_size(seg_sz)
-            .warm_on_open(true)
-            .build()
-            .expect("rec cfg");
-        let qc = QueryCache::open(
-            rec_cfg,
-            Arc::new(UnlimitedLedger::new()),
-            Arc::new(NoopNotifier),
-            None,
-        )
-        .expect("recover");
-        let dialect: Arc<dyn sagax::Dialect> = Arc::new(sagax::StandardDialect::new());
-        while qc.run_job(None, 0, &dialect, &Arc::new(sagax::LayoutRegistry::new())) {}
-        faults_tested += 1;
-        if qc.metrics().index_len != 0 {
-            accepted_bad += 1;
-        }
-    }
-
-    println!("E3 total injected faults tested: {faults_tested}, accepted corrupted records: {accepted_bad}");
-    assert_eq!(accepted_bad, 0, "E3 KILL CRITERION FAILED: corrupted record accepted");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 fn run_e4() {
     println!("\n=== E4: Plan Lowering/Verify Latency & Cranelift Settings Sweep ===");
     let ds = DfvUserDataset::generate(16);
@@ -719,18 +574,7 @@ fn run_e5_and_e0_proxy() {
 
     // 4. Generic LayoutDecoder (DFV\x01) vs specialized inline DFV decoder on 100k rows.
     let spec = ds.layouts.get(LayoutId::CollectionValue(CollectionId(1))).expect("layout").clone();
-    let entries: Vec<RowEntry<'_>> = ds
-        .encoded_rows
-        .iter()
-        .enumerate()
-        .map(|(i, b)| RowEntry {
-            key: &[],
-            value: b,
-            doc_id: None,
-            deleted: false,
-            version: i as u64,
-        })
-        .collect();
+    let entries = dfv_entries(&ds);
     let fids = [FieldId(1), FieldId(4), FieldId(5)];
     let mut vecs = vec![
         sagax::ColumnVector::with_capacity(DataType::Int64, 1024),
@@ -959,7 +803,7 @@ fn main() {
     println!("================================================================");
     run_e1();
     run_e2();
-    run_e3();
+    crash_recovery::run_e3();
     run_e4();
     run_e5_and_e0_proxy();
 }

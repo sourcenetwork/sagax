@@ -10,7 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Each push runs to its end: a version-only one would otherwise cancel the full run of the code before it.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
 defaults:
@@ -21,6 +22,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  scope:
+    name: scope-ci
+    uses: ./.github/workflows/scope.yml
+
   fmt:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -34,6 +39,8 @@ jobs:
 
 
   clippy:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.version_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -46,6 +53,8 @@ jobs:
 
 
   doc:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.version_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -58,6 +67,8 @@ jobs:
 
 
   test:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.version_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -70,6 +81,8 @@ jobs:
 
 
   wasm:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.version_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -81,6 +94,8 @@ jobs:
       - run: just wasm
 
   aarch64:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.version_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -92,6 +107,8 @@ jobs:
       - run: just aarch64
 
   no-jit:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.version_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -104,9 +121,18 @@ jobs:
 
 
   package:
+    needs: scope
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: A version bump can be released
+        if: needs.scope.outputs.unreleasable != ''
+        env:
+          WHY: ${{ needs.scope.outputs.unreleasable }}
+        run: |
+          echo "::error::$WHY"
+          exit 1
       - uses: actions/checkout@v7
       - uses: extractions/setup-just@v4
       - name: Install the pinned Rust toolchain

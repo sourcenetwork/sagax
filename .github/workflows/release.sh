@@ -3,9 +3,9 @@
 # --execute` pushes one.
 #   bash .github/workflows/release.sh v0.1.0             makes the release (needs GH_TOKEN)
 #   bash .github/workflows/release.sh v0.1.0 --dry-run   prints its name and notes only
-#   bash .github/workflows/release.sh v0.1.0 --check     checks CHANGELOG.md only (the hook in release.toml)
+#   bash .github/workflows/release.sh v0.1.0 --check     checks CHANGELOG.md only (release.toml, ci/version_only.py)
 # The release is named after the tag. Its notes are the version's section of CHANGELOG.md (the
-# `## ` heading that names the version, to the next one) and every commit since the previous
+# `## ` heading that names exactly this version, to the next one) and every commit since the previous
 # version tag, with a link to the whole diff. A tag with a pre-release part (v0.2.0-rc.1) makes a
 # pre-release. A release that exists already is left as it is.
 #
@@ -23,8 +23,9 @@ repo="${GITHUB_REPOSITORY:-sourcenetwork/sagax}"
 # A release's notes hold at most 125000 characters.
 most=120000
 
-pattern="$(printf '%s' "$version" | sed 's/[.]/[.]/g')"
-section="$(awk -v re="(^|[^0-9.])${pattern}([^0-9.]|\$)" '
+pattern="$(printf '%s' "$version" | sed 's/[.+]/[&]/g')"
+# No version character may follow, so a release candidate's section is not the final version's.
+section="$(awk -v re="(^|[^0-9.])${pattern}([^0-9A-Za-z.+-]|\$)" '
   /^## / { if (on) exit; if ($0 ~ re) { on = 1; next } }
   on' "$here/CHANGELOG.md")"
 if [ -z "$section" ]; then

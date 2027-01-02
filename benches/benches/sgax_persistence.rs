@@ -51,13 +51,19 @@ fn main() {
     // `.sgax` segment write + restart recovery benchmark with 16 distinct compiled plans.
     let ds = DfvUserDataset::generate(16);
     let dialect = Arc::new(StandardDialect::new());
-    let dir = std::env::temp_dir().join(format!(
-        "sagax_bench_sgax_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    ));
+    // The gate runs each process in a fresh directory of its own, and needs the same path length
+    // on both sides or the bytes allocated for it differ.
+    let dir = std::env::temp_dir().join(if sagax_benches::gate::active() {
+        "sagax_bench_sgax".to_owned()
+    } else {
+        format!(
+            "sagax_bench_sgax_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        )
+    });
     let _ = std::fs::create_dir_all(&dir);
 
     let cfg = CacheConfig::dir(&dir)

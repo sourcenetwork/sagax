@@ -9,6 +9,10 @@ description = "SAGAX: benchmark harness and real-life workload benchmarks for th
 license = "Apache-2.0"
 authors = ["Theo Mahmut Bulut <theo@source.network>"]
 
+[features]
+# The counting allocator of `just bench-gate`.
+gate = []
+
 [dependencies]
 sagax = { path = "../crates/sagax" }
 sagax-data = { path = "../crates/sagax-data", features = ["reference-decoder"] }

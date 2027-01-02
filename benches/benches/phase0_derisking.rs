@@ -958,8 +958,12 @@ fn main() {
     println!("SAGAX PHASE 0 DE-RISKING EXPERIMENTS (Xeon W-2295 / Linux x86_64)");
     println!("================================================================");
     run_e1();
-    run_e2();
-    run_e3();
+    if !sagax_benches::gate::excluded("e2_ro_exec_and_worker_stall") {
+        run_e2();
+    }
+    if !sagax_benches::gate::excluded("e3_crash_recovery_fault_injection") {
+        run_e3();
+    }
     run_e4();
     run_e5_and_e0_proxy();
 }

@@ -1,6 +1,7 @@
 //! Shared statistical harness, zero-alloc output sink, and real-life document/analytical
 //! datasets for `sagax-benches`.
 
+pub mod gate;
 pub mod row_shapes;
 
 use core::hint::black_box;
@@ -33,6 +34,9 @@ pub struct BenchResult {
 
 /// Run `warmup_iters` warmup passes followed by `samples` measured passes, batching
 /// `inner_reps` calls per sample to minimize clock quantization noise.
+///
+/// Under the [`gate`] one pass of at most `inner_reps` calls is counted instead, no time is taken,
+/// and the result holds zeros.
 pub fn run_bench<F>(
     name: &'static str,
     items_per_iter: u64,
@@ -45,6 +49,26 @@ where
     F: FnMut() -> u64,
 {
     let reps = inner_reps.max(1);
+    if gate::active() {
+        if let Some(case) = gate::claim(name) {
+            for _ in 0..warmup_iters {
+                black_box(f());
+            }
+            case.measure(reps as u64, |n| {
+                for _ in 0..n {
+                    black_box(f());
+                }
+            });
+        }
+        return BenchResult {
+            name,
+            min_ns: 0.0,
+            p50_ns: 0.0,
+            p95_ns: 0.0,
+            p99_ns: 0.0,
+            items_per_sec: 0.0,
+        };
+    }
     for _ in 0..warmup_iters {
         black_box(f());
     }

@@ -141,6 +141,9 @@ fn main() {
     });
 
     // 4. 8-thread concurrent wait-free Engine::prepare hits.
+    if sagax_benches::gate::excluded("engine_prepare_kovan_hit_8t_concurrent") {
+        return;
+    }
     let engine = Arc::new(engine);
     let bytes_arc = Arc::new(canonical_bytes);
     let total_ops = Arc::new(AtomicU64::new(0));

@@ -13,6 +13,7 @@ use sagax::{
     SpillHandle, SpillStore, StandardDialect, Step, encode_plan,
 };
 use sagax_benches::row_shapes::{Kind, make_catalog, make_spec, row_entries};
+use sagax_benches::gate;
 use sagax_benches::{FastRng, drive_dfv_pages, run_bench};
 
 #[derive(Default)]
@@ -506,25 +507,30 @@ fn run_join_group_lines() {
         let mut w = eng.workspace();
         let join_name: &'static str =
             Box::leak(format!("e2e_hash_join_50k_build_100k_probe_{tag}").into_boxed_str());
-        let _ = drive_rows_map(&eng, &mut w, &join_plan, &[], &sp_probe, &sp_build);
-        assert!(
-            spill.created() > 0,
-            "{join_name} did not spill: raise the grant pressure"
-        );
-        run_bench(join_name, 100_000, 1, 7, 1, || {
-            drive_rows_map(&eng, &mut w, &join_plan, &[], &sp_probe, &sp_build)
-        });
-        let before = spill.created();
+        if !gate::excluded(join_name) {
+            let before = spill.created();
+            let _ = drive_rows_map(&eng, &mut w, &join_plan, &[], &sp_probe, &sp_build);
+            assert!(
+                spill.created() > before,
+                "{join_name} did not spill: raise the grant pressure"
+            );
+            run_bench(join_name, 100_000, 1, 7, 1, || {
+                drive_rows_map(&eng, &mut w, &join_plan, &[], &sp_probe, &sp_build)
+            });
+        }
         let group_name: &'static str =
             Box::leak(format!("e2e_groupby_50k_groups_100k_rows_{tag}").into_boxed_str());
-        let _ = drive_rows_map(&eng, &mut w, &agg_plan, &[], &sp_events, &sp_build);
-        assert!(
-            spill.created() > before,
-            "{group_name} did not spill: raise the grant pressure"
-        );
-        run_bench(group_name, 100_000, 1, 7, 1, || {
-            drive_rows_map(&eng, &mut w, &agg_plan, &[], &sp_events, &sp_build)
-        });
+        if !gate::excluded(group_name) {
+            let before = spill.created();
+            let _ = drive_rows_map(&eng, &mut w, &agg_plan, &[], &sp_events, &sp_build);
+            assert!(
+                spill.created() > before,
+                "{group_name} did not spill: raise the grant pressure"
+            );
+            run_bench(group_name, 100_000, 1, 7, 1, || {
+                drive_rows_map(&eng, &mut w, &agg_plan, &[], &sp_events, &sp_build)
+            });
+        }
     }
 }
 
@@ -632,12 +638,8 @@ fn main() {
             filter: None,
         },
     ]);
-    let agg_rows: Vec<Vec<ScalarValue>> = main_rows
-        .iter()
-        .map(|r| vec![r[1].clone(), r[2].clone()])
-        .collect();
     run_bench("e2e_groupby_sum_10k", n_main as u64, 3, 15, 1, || {
-        drive_rows_map(&engine, &mut ws, &agg_plan, &[], &agg_rows, &build_rows)
+        drive_rows_map(&engine, &mut ws, &agg_plan, &[], &main_rows, &build_rows)
     });
 
     // 3. E2E HashJoin 5k x 2k via Engine.
